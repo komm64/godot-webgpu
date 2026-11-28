@@ -80,6 +80,9 @@ struct WGTexture {
 	WGPUTexture handle = nullptr; // null for shared/sliced views (they don't own the GPU texture)
 	WGPUTexture view_source = nullptr; // always the owning WGPUTexture; inherited by shared/sliced textures
 	WGPUTextureView default_view = nullptr;
+	// Same view with the RD view's component swizzle, for sampling only (render
+	// and storage views can't be swizzled). Null when the swizzle is identity.
+	WGPUTextureView sampled_view = nullptr;
 
 	// Returns the underlying WGPUTexture for any GPU op that needs the actual
 	// resource (copies, debug labels). Shared / sliced views have handle==nullptr

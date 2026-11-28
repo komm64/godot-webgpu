@@ -91,6 +91,7 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	bool timestamp_supported = false;
 	bool has_texture_formats_tier1 = false;
 	bool has_texture_formats_tier2 = false;
+	bool has_texture_component_swizzle = false;
 	bool has_rw_storage_textures = false; // WGSL language feature readonly_and_readwrite_storage_textures
 
 	struct RWShadowCopyTarget {
@@ -121,6 +122,7 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	WGPUBindGroupLayout depth_copy_bgl = nullptr;
 	WGPURenderPipeline depth_copy_pipeline = nullptr;
 	WGPUTextureView _depth_float_copy_view(WGTexture *p_tex);
+	void _create_sampled_view(WGTexture *p_tex, const WGPUTextureViewDescriptor &p_desc, const TextureView &p_view);
 	void _mark_depth_float_copies_dirty(WGCommandBuffer *p_cmd);
 	void _refresh_depth_float_copies(WGCommandBuffer *p_cmd);
 	void _free_depth_float_copy(WGPUTexture p_handle);

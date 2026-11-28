@@ -988,6 +988,11 @@ void RenderingDeviceDriverWebGPU::_check_capabilities() {
 		var d = Module['preinitializedWebGPUDevice'];
 		return (d && d.features && d.features.has('texture-formats-tier2')) ? 1 : 0;
 	});
+	// Not in the emdawnwebgpu header either; views that need it are made in JS.
+	has_texture_component_swizzle = (bool)EM_ASM_INT({
+		var d = Module['preinitializedWebGPUDevice'];
+		return (d && d.features && d.features.has('texture-component-swizzle')) ? 1 : 0;
+	});
 	if (has_rw_storage_textures) {
 		print_verbose("WebGPU: readonly-and-readwrite-storage-textures feature is available.");
 	} else {
@@ -1903,6 +1908,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 		delete tex;
 		ERR_FAIL_V_MSG(TextureID(), "WebGPU: wgpuTextureCreateView failed for default view.");
 	}
+	_create_sampled_view(tex, view_desc, p_view);
 
 	return TextureID(tex);
 }
@@ -1989,6 +1995,42 @@ static bool _is_srgb_format(WGPUTextureFormat p_format) {
 	}
 }
 
+// RD views can swizzle components (e.g. alpha forced to one for opaque render
+// targets, R broadcast for L8 images). WebGPU does that only with the
+// texture-component-swizzle feature, which the emdawnwebgpu header predates,
+// so the view is made on the JS object and imported.
+void RenderingDeviceDriverWebGPU::_create_sampled_view(WGTexture *p_tex, const WGPUTextureViewDescriptor &p_desc, const TextureView &p_view) {
+	const TextureSwizzle swizzle[4] = { p_view.swizzle_r, p_view.swizzle_g, p_view.swizzle_b, p_view.swizzle_a };
+	char str[5] = "rgba";
+	bool identity = true;
+	for (int i = 0; i < 4; i++) {
+		switch (swizzle[i]) {
+			case TEXTURE_SWIZZLE_ZERO: str[i] = '0'; break;
+			case TEXTURE_SWIZZLE_ONE: str[i] = '1'; break;
+			case TEXTURE_SWIZZLE_R: str[i] = 'r'; break;
+			case TEXTURE_SWIZZLE_G: str[i] = 'g'; break;
+			case TEXTURE_SWIZZLE_B: str[i] = 'b'; break;
+			case TEXTURE_SWIZZLE_A: str[i] = 'a'; break;
+			default: break;
+		}
+		identity = identity && str[i] == "rgba"[i];
+	}
+	if (identity || !has_texture_component_swizzle || p_tex->sample_count > 1 || _is_depth_format(p_desc.format)) {
+		return;
+	}
+	p_tex->sampled_view = (WGPUTextureView)(uintptr_t)EM_ASM_PTR({
+		var t = WebGPU.getJsObject($0);
+		var v = t.createView({
+			"format": WebGPU.TextureFormat[$1],
+			"dimension": WebGPU.TextureViewDimension[$2],
+			"baseMipLevel": $3, "mipLevelCount": $4,
+			"baseArrayLayer": $5, "arrayLayerCount": $6,
+			"swizzle": UTF8ToString($7),
+		});
+		return WebGPU.importJsTextureView(v);
+	}, p_tex->view_source, (int)p_desc.format, (int)p_desc.dimension, p_desc.baseMipLevel, p_desc.mipLevelCount, p_desc.baseArrayLayer, p_desc.arrayLayerCount, str);
+}
+
 RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared(TextureID p_original_texture, const TextureView &p_view) {
 	WGTexture *orig = (WGTexture *)(p_original_texture.id);
 	ERR_FAIL_NULL_V(orig, TextureID());
@@ -2029,6 +2071,8 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared(TextureID p_or
 		delete tex;
 		ERR_FAIL_V_MSG(TextureID(), "WebGPU: wgpuTextureCreateView failed for shared texture view.");
 	}
+	tex->sampled_view = nullptr; // Not the original's.
+	_create_sampled_view(tex, view_desc, p_view);
 	tex->handle = nullptr; // Shared texture does not own the WGPUTexture.
 
 	return TextureID(tex);
@@ -2040,6 +2084,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared_from_slice(Tex
 
 	WGTexture *tex = new WGTexture();
 	*tex = *orig;
+	tex->sampled_view = nullptr; // Not the original's.
 
 	WGPUTextureViewDescriptor view_desc = {};
 	view_desc.format = (p_view.format != DATA_FORMAT_MAX) ? _data_format_to_wgpu(p_view.format) : orig->format;
@@ -2335,6 +2380,9 @@ void RenderingDeviceDriverWebGPU::texture_free(TextureID p_texture) {
 
 	if (tex->default_view) {
 		wgpuTextureViewRelease(tex->default_view);
+	}
+	if (tex->sampled_view) {
+		wgpuTextureViewRelease(tex->sampled_view);
 	}
 	if (tex->handle && !tex->is_from_swap_chain) {
 		// Destroy eagerly: wgpuTextureRelease only drops the JS-side reference,
@@ -5617,6 +5665,9 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 						} else {
 							entry.textureView = tex->default_view;
 						}
+						if (entry.textureView == tex->default_view && tex->sampled_view) {
+							entry.textureView = tex->sampled_view;
+						}
 						us->bound_textures[entry.binding] = tex;
 						entries.push_back(entry);
 					}
@@ -5731,6 +5782,9 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 							}
 						} else {
 							te.textureView = tex->default_view;
+						}
+						if (te.textureView == tex->default_view && tex->sampled_view) {
+							te.textureView = tex->sampled_view;
 						}
 						us->bound_textures[te.binding] = tex;
 						entries.push_back(te);
