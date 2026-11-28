@@ -169,6 +169,27 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	WGPUBindGroupLayout empty_bind_group_layout = nullptr;
 	WGPUBindGroup empty_bind_group = nullptr;
 
+	// Clears of a render area smaller than the attachments, drawn as a
+	// triangle (a WebGPU loadOp clear always covers the whole attachment).
+	struct AreaClear {
+		uint32_t color_mask = 0;
+		WGPUColor colors[8] = {};
+		bool depth = false;
+		bool stencil = false;
+		float depth_value = 1.0f;
+		uint32_t stencil_value = 0;
+	};
+	static constexpr uint32_t AREA_CLEAR_DATA_SIZE = 9 * 16; // 8 colors + depth
+	static constexpr uint32_t AREA_CLEAR_SLOT_SIZE = 256; // minUniformBufferOffsetAlignment
+	static constexpr uint32_t AREA_CLEAR_SLOTS = 256;
+	WGPUBindGroupLayout area_clear_bgl = nullptr;
+	WGPUPipelineLayout area_clear_layout = nullptr;
+	WGPUBuffer area_clear_buffer = nullptr;
+	WGPUBindGroup area_clear_bind_group = nullptr;
+	uint32_t area_clear_slot = 0;
+	HashMap<String, WGPURenderPipeline> area_clear_pipelines;
+	void _clear_render_area(WGCommandBuffer *p_cmd, const LocalVector<WGPUTextureFormat> &p_color_formats, WGPUTextureFormat p_ds_format, uint32_t p_samples, const Rect2i &p_rect, const AreaClear &p_clear);
+
 	// --- Fallback Textures ---
 	// Small float texture used when a depth-format fallback texture is bound
 	// to a BGL entry that expects Float sample type (depth textures can't be

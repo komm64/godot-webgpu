@@ -396,6 +396,8 @@ struct WGCommandBuffer {
 		uint32_t current_subpass = 0;
 		WGPipelineWrapper *current_pipeline = nullptr;
 		WGPUIndexFormat current_index_format = WGPUIndexFormat_Uint32;
+		uint32_t render_area_x = 0;
+		uint32_t render_area_y = 0;
 		uint32_t render_area_width = 0;
 		uint32_t render_area_height = 0;
 		// Whether the current subpass cleared or drew into its depth attachment.
