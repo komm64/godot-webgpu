@@ -33,6 +33,14 @@ on:
         options:
           - 'no'
           - 'yes'
+      dlink:
+        description: Build with dlink_enabled=yes (GDExtension support). Apps without web GDExtensions can use no for a smaller, faster-starting wasm.
+        required: false
+        type: choice
+        default: 'yes'
+        options:
+          - 'yes'
+          - 'no'
       extra_scons:
         description: Extra SCons arguments, e.g. linkflags=--profiling-funcs to keep wasm function names for profiling.
         required: false
@@ -45,7 +53,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ github.workflow }}|${{ github.ref_name }}|${{ inputs.ref || '' }}|${{ inputs.target || '' }}|${{ inputs.threads || '' }}
+  group: ${{ github.workflow }}|${{ github.ref_name }}|${{ inputs.ref || '' }}|${{ inputs.target || '' }}|${{ inputs.threads || '' }}|${{ inputs.dlink || '' }}
   cancel-in-progress: true
 
 # dev_mode / production はターゲット別 (Compilation ステップで付与):
@@ -58,7 +66,6 @@ env:
   SCONS_FLAGS: >-
     tests=no
     debug_symbols=no
-    dlink_enabled=yes
     webgpu=yes
     opengl3=no
 
@@ -105,7 +112,7 @@ jobs:
       - name: Restore build cache
         uses: ./.github/actions/godot-cache-restore
         with:
-          cache-name: komm64-webgpu-web-template
+          cache-name: komm64-webgpu-web-template${{ inputs.dlink == 'no' && '-nodlink' || '' }}
         continue-on-error: true
 
       - name: Setup Python and SCons
@@ -114,21 +121,21 @@ jobs:
       - name: Compilation
         uses: ./.github/actions/godot-build
         with:
-          scons-flags: ${{ env.SCONS_FLAGS }} ${{ (github.event_name == 'push' || inputs.target == 'template_release') && 'production=yes' || 'dev_mode=yes' }} threads=${{ matrix.threads }} ${{ inputs.disable_3d == 'yes' && 'disable_3d=yes' || '' }} ${{ inputs.extra_scons }}
+          scons-flags: ${{ env.SCONS_FLAGS }} ${{ (github.event_name == 'push' || inputs.target == 'template_release') && 'production=yes' || 'dev_mode=yes' }} threads=${{ matrix.threads }} dlink_enabled=${{ inputs.dlink || 'yes' }} ${{ inputs.disable_3d == 'yes' && 'disable_3d=yes' || '' }} ${{ inputs.extra_scons }}
           platform: web
           target: ${{ github.event_name == 'push' && 'template_release' || inputs.target }}
 
       - name: Save build cache
         uses: ./.github/actions/godot-cache-save
         with:
-          cache-name: komm64-webgpu-web-template
+          cache-name: komm64-webgpu-web-template${{ inputs.dlink == 'no' && '-nodlink' || '' }}
         continue-on-error: true
 
       - name: Upload artifact
         uses: ./.github/actions/upload-artifact
         with:
           name: komm64-webgpu-web-${{ github.event_name == 'push' && 'template_release' || inputs.target }}${{ matrix.threads == 'yes' && '-threads' || '' }}
-          path: bin/godot.web.${{ github.event_name == 'push' && 'template_release' || inputs.target }}.wasm32*.dlink.zip
+          path: bin/godot.web.${{ github.event_name == 'push' && 'template_release' || inputs.target }}.wasm32*.zip
 
       - name: Upload symbol maps (if any)
         uses: actions/upload-artifact@v4
