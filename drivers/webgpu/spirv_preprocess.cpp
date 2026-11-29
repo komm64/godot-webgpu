@@ -32,6 +32,7 @@
 
 #include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
+#include "core/templates/pair.h"
 #include "core/templates/vector.h"
 
 #include <cfloat>
@@ -2985,6 +2986,96 @@ Vector<uint8_t> infer_readonly_storage(const Vector<uint8_t> &p_bytes) {
 	return out;
 }
 
+// ---- initialize_local_arrays ----
+
+Vector<uint8_t> initialize_local_arrays(const Vector<uint8_t> &p_bytes) {
+	static constexpr uint16_t OP_CONSTANT_NULL = 46;
+	static constexpr uint16_t OP_LABEL = 248;
+	static constexpr uint32_t SC_FUNCTION = 7;
+
+	const uint8_t *data = p_bytes.ptr();
+	const int64_t len = p_bytes.size();
+	const uint32_t total_words = (uint32_t)(len / 4);
+	if (total_words < 5) {
+		return p_bytes;
+	}
+
+	HashSet<uint32_t> array_types;
+	HashSet<uint32_t> array_pointer_types;
+	HashSet<uint32_t> constants;
+	// Candidate variable id -> word position of its OpVariable.
+	HashMap<uint32_t, uint32_t> candidates;
+	// Variable position -> (store position, constant id) for the rewrite.
+	HashMap<uint32_t, Pair<uint32_t, uint32_t>> rewrites;
+	HashSet<uint32_t> store_positions;
+	int labels_in_function = 0;
+
+	uint32_t pos = 5;
+	while (pos < total_words) {
+		const uint32_t w0 = read_word(data, len, pos);
+		const uint32_t wc = w0 >> 16;
+		const uint16_t op = (uint16_t)(w0 & 0xFFFF);
+		if (wc == 0 || pos + wc > total_words) {
+			return p_bytes;
+		}
+		if (op == OP_TYPE_ARRAY && wc >= 2) {
+			array_types.insert(read_word(data, len, pos + 1));
+		} else if (op == OP_TYPE_POINTER && wc == 4 && read_word(data, len, pos + 2) == SC_FUNCTION && array_types.has(read_word(data, len, pos + 3))) {
+			array_pointer_types.insert(read_word(data, len, pos + 1));
+		} else if ((op == OP_CONSTANT_COMPOSITE || op == OP_CONSTANT_NULL) && wc >= 3) {
+			constants.insert(read_word(data, len, pos + 2));
+		} else if (op == OP_FUNCTION) {
+			labels_in_function = 0;
+			candidates.clear();
+		} else if (op == OP_LABEL) {
+			labels_in_function++;
+		} else if (op == OP_VARIABLE && wc == 4 && read_word(data, len, pos + 3) == SC_FUNCTION && array_pointer_types.has(read_word(data, len, pos + 1))) {
+			candidates.insert(read_word(data, len, pos + 2), pos);
+		} else if (!candidates.is_empty()) {
+			// Any other mention of a candidate ends its candidacy; the first
+			// one may be the store we want.
+			for (uint32_t i = 1; i < wc; i++) {
+				const uint32_t id = read_word(data, len, pos + i);
+				HashMap<uint32_t, uint32_t>::Iterator it = candidates.find(id);
+				if (!it) {
+					continue;
+				}
+				if (op == OP_STORE && wc == 3 && i == 1 && labels_in_function == 1 && constants.has(read_word(data, len, pos + 2))) {
+					rewrites.insert(it->value, Pair<uint32_t, uint32_t>(pos, read_word(data, len, pos + 2)));
+					store_positions.insert(pos);
+				}
+				candidates.remove(it);
+			}
+		}
+		pos += wc;
+	}
+
+	if (rewrites.is_empty()) {
+		return p_bytes;
+	}
+
+	Vector<uint8_t> out;
+	out.resize(len);
+	out.resize(0);
+	append_bytes(out, data, 0, 5 * 4);
+	pos = 5;
+	while (pos < total_words) {
+		const uint32_t w0 = read_word(data, len, pos);
+		const uint32_t wc = w0 >> 16;
+		HashMap<uint32_t, Pair<uint32_t, uint32_t>>::Iterator it = rewrites.find(pos);
+		if (it) {
+			// OpVariable %type %id Function -> OpVariable %type %id Function %constant
+			push_word(out, (5u << 16) | (w0 & 0xFFFF));
+			append_bytes(out, data, (int64_t)(pos + 1) * 4, 3 * 4);
+			push_word(out, it->value.second);
+		} else if (!store_positions.has(pos)) {
+			append_bytes(out, data, (int64_t)pos * 4, (int64_t)wc * 4);
+		}
+		pos += wc;
+	}
+	return out;
+}
+
 // ---- strip_writeonly_storage_decoration ----
 
 Vector<uint8_t> strip_writeonly_storage_decoration(const Vector<uint8_t> &p_bytes) {
@@ -3262,6 +3353,7 @@ Vector<uint8_t> prepare_for_tint(const Vector<uint8_t> &p_bytes, bool p_freeze_s
 	spv = flatten_binding_arrays(spv);
 	spv = infer_readonly_storage(spv);
 	spv = strip_writeonly_storage_decoration(spv);
+	spv = initialize_local_arrays(spv);
 	spv = eliminate_dead_resources(spv);
 	return spv;
 }

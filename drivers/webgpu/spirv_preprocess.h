@@ -166,6 +166,14 @@ Vector<uint8_t> inline_opaque_functions(const Vector<uint8_t> &p_bytes);
 // perspective (it never reads from them anyway).
 Vector<uint8_t> strip_writeonly_storage_decoration(const Vector<uint8_t> &p_bytes);
 
+// Move the constant first stored to a function-scope array variable into the
+// variable's initializer, when that store is the variable's first use and
+// sits in the function's entry block. Tint then writes `var a = array(...)`
+// instead of `var a : array<...>;` plus a later `a = array(...)`; Firefox
+// (wgpu, D3D12) on Intel GPUs reads the latter's dynamically indexed
+// elements wrong (Godot's canvas quads collapse).
+Vector<uint8_t> initialize_local_arrays(const Vector<uint8_t> &p_bytes);
+
 // Remove resource (UniformConstant/Uniform/StorageBuffer) global variables
 // -- and any code that becomes dead as a result -- that this stage's entry
 // point never actually reads, via SPIRV-Tools' CreateAggressiveDCEPass().

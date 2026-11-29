@@ -33,6 +33,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 	spv = spirv_preprocess::flatten_binding_arrays(spv);
 	spv = spirv_preprocess::infer_readonly_storage(spv);
 	spv = spirv_preprocess::strip_writeonly_storage_decoration(spv);
+	spv = spirv_preprocess::initialize_local_arrays(spv);
 
 	return 0;
 }
