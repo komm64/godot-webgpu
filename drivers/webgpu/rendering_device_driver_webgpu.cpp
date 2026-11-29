@@ -11126,10 +11126,9 @@ uint64_t RenderingDeviceDriverWebGPU::limit_get(Limit p_limit) {
 
 RenderingDeviceDriver::DriverWorkarounds RenderingDeviceDriverWebGPU::get_driver_workarounds() const {
 	DriverWorkarounds workarounds;
-	// Pipelines are created on the calling thread here (see PipelineHashMapRD),
-	// so a draw never waits on a background compile and has no use for an
-	// ubershader; the browser takes 1-2 s to compile each of them.
-	workarounds.disable_ubershaders = true;
+	// Pipelines are compiled by the browser in the background (see
+	// render_pipeline_is_ready()); a draw uses the ubershader until its specialized
+	// pipeline is ready, as with background compilation on other drivers.
 	// The GPUDevice belongs to the main JS thread; pthread workers can't use it.
 	workarounds.create_on_calling_thread = true;
 	return workarounds;
