@@ -33,6 +33,7 @@
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
+#include "core/os/os.h"
 #include "core/string/string_builder.h"
 #include "core/version.h"
 #include "editor/editor_node.h"
@@ -93,6 +94,17 @@ bool ShaderBakerExportPlugin::_initialize_cache_directory() {
 
 bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportPlatform> &p_platform, const Vector<String> &p_features) {
 	if (!_is_active(p_features)) {
+		if (p_features.has("shader_baker")) {
+			WARN_PRINT("Shader baker needs the editor to run a RenderingDevice renderer (not --headless or Compatibility); shaders were not baked.");
+		}
+		return false;
+	}
+
+	// The baked shaders come from the renderer the editor runs, so it must be
+	// the one the export uses (rendering_method with the platform's overrides).
+	const String export_renderer = get_export_preset()->get_project_setting("rendering/renderer/rendering_method");
+	if (OS::get_singleton()->get_current_rendering_method() != export_renderer) {
+		WARN_PRINT(vformat("Shader baker skipped: the export uses the \"%s\" renderer but the editor runs \"%s\". Run the editor with --rendering-method %s to bake shaders.", export_renderer, OS::get_singleton()->get_current_rendering_method(), export_renderer));
 		return false;
 	}
 
