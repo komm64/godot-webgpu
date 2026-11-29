@@ -45,6 +45,18 @@ on:
         description: Extra SCons arguments, e.g. linkflags=--profiling-funcs to keep wasm function names for profiling.
         required: false
         default: ''
+  # Used by webgpu_demo_check.yml to build the template it tests.
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        default: template_release
+      threads:
+        type: string
+        default: 'no'
+      dlink:
+        type: string
+        default: 'yes'
   push:
     tags:
       - 'v*-webgpu*'

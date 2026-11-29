@@ -1,0 +1,93 @@
+name: WebGPU Demo Check
+
+# Exports representative godot-demo-projects with a template built from the
+# pull request and runs each in headless Chrome (SwiftShader). Fails on export
+# failures, WebGPU or JS errors, or a demo that never draws a frame.
+
+on:
+  pull_request:
+    branches: [4.7]
+    paths:
+      - '.github/workflows/webgpu_demo_check.yml'
+      - '.github/workflows/komm64-webgpu-web-build.yml'
+      - 'drivers/webgpu/**'
+      - 'servers/rendering/**'
+      - 'platform/web/**'
+      - 'misc/dist/html/**'
+      - 'webgpu_tests/demo_sweep/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write # required by the reusable build workflow
+
+concurrency:
+  group: demo-check|${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: 4.7.2-stable
+  DEMOS_COMMIT: b761b4cd5718a7118f2c95eb55f181d0a5f004f1
+
+jobs:
+  build:
+    uses: ./.github/workflows/komm64-webgpu-web-build.yml
+    with:
+      target: template_release
+      threads: 'no'
+      dlink: 'no'
+
+  demos:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download template
+        uses: actions/download-artifact@v4
+        with:
+          name: komm64-webgpu-web-template_release-nodlink
+          path: template
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Download Godot editor and demos
+        run: |
+          curl -sSLo /tmp/godot.zip "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          git init -q /tmp/demos
+          git -C /tmp/demos fetch -q --depth 1 https://github.com/godotengine/godot-demo-projects.git "$DEMOS_COMMIT"
+          git -C /tmp/demos checkout -q FETCH_HEAD
+
+      - name: Run demos
+        run: |
+          python3 webgpu_tests/demo_sweep/sweep.py --strict \
+            --godot /tmp/godot/Godot_v${GODOT_VERSION}_linux.x86_64 \
+            --template "$(ls template/*.zip | head -1)" \
+            --demos /tmp/demos --out /tmp/sweep \
+            --chrome "$(command -v google-chrome)" \
+            --seconds 5 --max-seconds 240 \
+            --filter 2d/platformer --filter 2d/dodge_the_creeps --filter 2d/particles \
+            --filter 2d/lights_and_shadows --filter 2d/screen_space_shaders --filter gui/control_gallery \
+            --filter 3d/platformer --filter 3d/material_testers --filter 3d/lights_and_shadows \
+            --filter 3d/particles
+
+      - name: Summary
+        if: always()
+        run: test -f /tmp/sweep/summary.md && cat /tmp/sweep/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-check
+          path: |
+            /tmp/sweep/summary.md
+            /tmp/sweep/results.json
+            /tmp/sweep/shots/
+          if-no-files-found: ignore
+          retention-days: 14

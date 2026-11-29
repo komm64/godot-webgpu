@@ -58,7 +58,7 @@ def win_abs_path(p: str | Path) -> str:
     return str(Path(s).resolve()).replace("\\", "/")
 
 
-def discover_demos(demos_dir: Path, filter_substr: str | None) -> list[tuple[str, str, Path]]:
+def discover_demos(demos_dir: Path, filters: list[str] | None) -> list[tuple[str, str, Path]]:
     """Find every project.godot under demos_dir, skipping .godot/ and addons/."""
     found: list[tuple[str, str, Path]] = []
     for root, dirnames, filenames in os.walk(demos_dir):
@@ -69,7 +69,7 @@ def discover_demos(demos_dir: Path, filter_substr: str | None) -> list[tuple[str
         rel = os.path.relpath(dir_path, demos_dir).replace("\\", "/")
         if rel == ".":
             rel = demos_dir.name
-        if filter_substr and filter_substr not in rel:
+        if filters and not any(f in rel for f in filters):
             continue
         name = rel.replace("/", "_")
         found.append((name, rel, dir_path))
@@ -310,6 +310,15 @@ def start_http_server(
     return server, thread
 
 
+# Windows uses the real GPU. Linux CI runners have none, so Chrome renders with
+# its bundled SwiftShader (Vulkan on the CPU).
+GPU_FLAGS = (
+    ["--enable-features=Vulkan", "--use-angle=d3d11"]
+    if sys.platform == "win32"
+    else ["--enable-features=Vulkan", "--use-angle=swiftshader", "--use-webgpu-adapter=swiftshader", "--enable-unsafe-swiftshader"]
+)
+
+
 def launch_chrome(chrome_exe: str, cdp_port: int, profile_dir: Path) -> subprocess.Popen:
     profile_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -318,8 +327,7 @@ def launch_chrome(chrome_exe: str, cdp_port: int, profile_dir: Path) -> subproce
         f"--remote-debugging-port={cdp_port}",
         f"--user-data-dir={win_abs_path(profile_dir)}",
         "--enable-unsafe-webgpu",
-        "--enable-features=Vulkan",
-        "--use-angle=d3d11",
+        *GPU_FLAGS,
         "--no-first-run",
         # A fresh Edge profile installs the signed-in user's synced extensions,
         # whose onboarding tabs push the demo tab to the background, where its
@@ -609,7 +617,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--template", required=True, help="Path to WebGPU web export template zip.")
     parser.add_argument("--demos", required=True, help="Path to godot-demo-projects directory.")
     parser.add_argument("--out", required=True, help="Output directory for work, web, shots, and reports.")
-    parser.add_argument("--filter", default=None, help="Optional substring filter on demo relative path.")
+    parser.add_argument(
+        "--filter",
+        action="append",
+        default=None,
+        help="Substring of a demo's relative path to run; repeat to run several (default: all).",
+    )
     parser.add_argument(
         "--chrome",
         default=default_chrome_path(),
@@ -642,6 +655,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Visits per exported demo in the same browser profile to measure warm caches (default: 1).",
     )
     parser.add_argument("--compare", default=None, help="Previous results.json for regression comparison.")
+    parser.add_argument("--strict", action="store_true", help="Exit with 1 if any demo fails (for CI).")
     return parser
 
 
@@ -769,6 +783,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.compare and any_regressed:
         print("Regressions detected against baseline.", file=sys.stderr)
+        return 1
+    if args.strict and any(is_failure(r) for r in results):
+        print("Some demos failed.", file=sys.stderr)
         return 1
     return 0
 
