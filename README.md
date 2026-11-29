@@ -82,9 +82,13 @@ engine shaders to WGSL. On Windows it uses WSL's `bash`, or Git Bash with
 LLVM `clang++`.
 
 The `komm64 WebGPU Web Build` GitHub Actions workflow builds the template
-on demand (Actions → Run workflow). A `v*-webgpu*` tag attaches both
-templates (`threads=no` and `threads=yes`) and the Windows editor
-(`komm64 WebGPU Editor Build`) to one Release.
+on demand (Actions → Run workflow). A `v*-webgpu*` tag attaches four
+templates (`threads=no`/`yes`, each with and without `dlink`) and the Windows
+editor (`komm64 WebGPU Editor Build`) to one Release. The `.dlink` templates
+load GDExtensions; set the export preset's `variant/extensions_support` to
+match the template. Without GDExtensions, the plain ones start faster
+(Surface Pro 7, Edge: 0.5–0.8 s sooner to the first frame, about 1 MB less
+to download after brotli).
 
 ## Using it
 
