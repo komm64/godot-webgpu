@@ -274,6 +274,30 @@ struct WGPipelineWrapper {
 	WGPURenderPipeline render_handle_u16 = nullptr;
 	bool is_strip = false;
 
+	// The browser compiles a pipeline's shaders when it is created, and Godot
+	// creates many pipelines it never binds (effects a scene does not use,
+	// variants it prepares ahead). Creation therefore waits for the first bind;
+	// until then the wrapper only keeps the creation arguments.
+	struct Deferred {
+		RenderingDeviceDriver::VertexFormatID vertex_format;
+		RenderingDeviceDriver::RenderPrimitive render_primitive = RenderingDeviceDriver::RENDER_PRIMITIVE_TRIANGLES;
+		RenderingDeviceDriver::PipelineRasterizationState rasterization_state;
+		RenderingDeviceDriver::PipelineMultisampleState multisample_state;
+		RenderingDeviceDriver::PipelineDepthStencilState depth_stencil_state;
+		RenderingDeviceDriver::PipelineColorBlendState blend_state;
+		LocalVector<int32_t> color_attachments;
+		RenderingDeviceDriver::RenderPassID render_pass;
+		uint32_t render_subpass = 0;
+		LocalVector<RenderingDeviceDriver::PipelineSpecializationConstant> specialization_constants;
+	};
+	Deferred *deferred = nullptr;
+	// A render pipeline is also created asynchronously as soon as it is
+	// requested: the browser compiles those on worker threads, in parallel, and
+	// the synchronous creation at first bind then finds the compiled shaders in
+	// the browser's cache. A result that arrives before the bind is used as is.
+	uint8_t async_pending = 0;
+	bool freed = false; // pipeline_free() ran while asynchronous results were pending.
+
 	WGPipelineWrapper() : render_handle(nullptr) {}
 };
 
