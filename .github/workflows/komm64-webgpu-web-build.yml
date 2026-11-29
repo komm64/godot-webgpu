@@ -73,12 +73,13 @@ jobs:
   webgpu-web-template:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    name: WebGPU web template (threads=${{ matrix.threads }})
+    name: WebGPU web template (threads=${{ matrix.threads }}, dlink=${{ matrix.dlink }})
     strategy:
       fail-fast: false
       matrix:
-        # A release tag ships both variants; a manual run builds the one asked for.
+        # A release tag ships every variant; a manual run builds the one asked for.
         threads: ${{ github.event_name == 'push' && fromJSON('["no", "yes"]') || fromJSON(format('["{0}"]', inputs.threads || 'no')) }}
+        dlink: ${{ github.event_name == 'push' && fromJSON('["yes", "no"]') || fromJSON(format('["{0}"]', inputs.dlink || 'yes')) }}
 
     steps:
       - name: Checkout
@@ -112,7 +113,7 @@ jobs:
       - name: Restore build cache
         uses: ./.github/actions/godot-cache-restore
         with:
-          cache-name: komm64-webgpu-web-template${{ inputs.dlink == 'no' && '-nodlink' || '' }}
+          cache-name: komm64-webgpu-web-template${{ matrix.dlink == 'no' && '-nodlink' || '' }}
         continue-on-error: true
 
       - name: Setup Python and SCons
@@ -121,20 +122,20 @@ jobs:
       - name: Compilation
         uses: ./.github/actions/godot-build
         with:
-          scons-flags: ${{ env.SCONS_FLAGS }} ${{ (github.event_name == 'push' || inputs.target == 'template_release') && 'production=yes' || 'dev_mode=yes' }} threads=${{ matrix.threads }} dlink_enabled=${{ inputs.dlink || 'yes' }} ${{ inputs.disable_3d == 'yes' && 'disable_3d=yes' || '' }} ${{ inputs.extra_scons }}
+          scons-flags: ${{ env.SCONS_FLAGS }} ${{ (github.event_name == 'push' || inputs.target == 'template_release') && 'production=yes' || 'dev_mode=yes' }} threads=${{ matrix.threads }} dlink_enabled=${{ matrix.dlink }} ${{ inputs.disable_3d == 'yes' && 'disable_3d=yes' || '' }} ${{ inputs.extra_scons }}
           platform: web
           target: ${{ github.event_name == 'push' && 'template_release' || inputs.target }}
 
       - name: Save build cache
         uses: ./.github/actions/godot-cache-save
         with:
-          cache-name: komm64-webgpu-web-template${{ inputs.dlink == 'no' && '-nodlink' || '' }}
+          cache-name: komm64-webgpu-web-template${{ matrix.dlink == 'no' && '-nodlink' || '' }}
         continue-on-error: true
 
       - name: Upload artifact
         uses: ./.github/actions/upload-artifact
         with:
-          name: komm64-webgpu-web-${{ github.event_name == 'push' && 'template_release' || inputs.target }}${{ matrix.threads == 'yes' && '-threads' || '' }}
+          name: komm64-webgpu-web-${{ github.event_name == 'push' && 'template_release' || inputs.target }}${{ matrix.threads == 'yes' && '-threads' || '' }}${{ matrix.dlink == 'no' && '-nodlink' || '' }}
           path: bin/godot.web.${{ github.event_name == 'push' && 'template_release' || inputs.target }}.wasm32*.zip
 
       - name: Upload symbol maps (if any)
@@ -149,5 +150,5 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: bin/godot.web.${{ github.event_name == 'push' && 'template_release' || inputs.target }}.wasm32*.dlink.zip
+          files: bin/godot.web.${{ github.event_name == 'push' && 'template_release' || inputs.target }}.wasm32*.zip
           generate_release_notes: true
