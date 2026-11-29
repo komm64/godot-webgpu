@@ -7451,8 +7451,11 @@ void RenderingDeviceDriverWebGPU::pipeline_free(PipelineID p_pipeline) {
 	WGPipelineWrapper *pw = (WGPipelineWrapper *)(p_pipeline.id);
 	ERR_FAIL_NULL(pw);
 	delete pw->deferred;
-	if (pw->type == WGPipelineWrapper::RENDER && pw->render_handle) {
-		wgpuRenderPipelineRelease(pw->render_handle);
+	pw->deferred = nullptr;
+	if (pw->type == WGPipelineWrapper::RENDER) {
+		if (pw->render_handle) {
+			wgpuRenderPipelineRelease(pw->render_handle);
+		}
 		if (pw->render_handle_u16) {
 			wgpuRenderPipelineRelease(pw->render_handle_u16);
 		}
@@ -7464,6 +7467,10 @@ void RenderingDeviceDriverWebGPU::pipeline_free(PipelineID p_pipeline) {
 		if (pw->specialized_modules[i]) {
 			wgpuShaderModuleRelease(pw->specialized_modules[i]);
 		}
+	}
+	if (pw->async_pending) {
+		pw->freed = true; // _render_pipeline_created() deletes it.
+		return;
 	}
 	delete pw;
 }
@@ -9086,11 +9093,43 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
 		d.specialization_constants.push_back(p_specialization_constants[i]);
 	}
+	_render_pipeline_build(pw, p_vertex_format, p_render_primitive, p_rasterization_state, p_multisample_state, p_depth_stencil_state, p_blend_state, p_color_attachments, p_render_pass, p_render_subpass, p_specialization_constants, true);
 	return PipelineID(pw);
+}
+
+void RenderingDeviceDriverWebGPU::_render_pipeline_create_async(WGPipelineWrapper *p_pipeline, const WGPURenderPipelineDescriptor &p_desc, WGPURenderPipeline *r_handle) {
+	WGPUCreateRenderPipelineAsyncCallbackInfo cb = {};
+	cb.mode = WGPUCallbackMode_AllowSpontaneous;
+	cb.callback = _render_pipeline_created;
+	cb.userdata1 = p_pipeline;
+	cb.userdata2 = r_handle;
+	p_pipeline->async_pending++;
+	wgpuDeviceCreateRenderPipelineAsync(device, &p_desc, cb);
+}
+
+void RenderingDeviceDriverWebGPU::_render_pipeline_created(WGPUCreatePipelineAsyncStatus p_status, WGPURenderPipeline p_handle, WGPUStringView p_message, void *p_userdata1, void *p_userdata2) {
+	WGPipelineWrapper *pw = (WGPipelineWrapper *)p_userdata1;
+	WGPURenderPipeline *slot = (WGPURenderPipeline *)p_userdata2;
+	pw->async_pending--;
+	if (p_handle) {
+		if (!pw->freed && pw->deferred && !*slot) {
+			*slot = p_handle;
+		} else {
+			wgpuRenderPipelineRelease(p_handle);
+		}
+	}
+	if (pw->freed && pw->async_pending == 0) {
+		delete pw;
+	}
 }
 
 bool RenderingDeviceDriverWebGPU::_pipeline_build(WGPipelineWrapper *p_pipeline) {
 	WGPipelineWrapper::Deferred *d = p_pipeline->deferred;
+	if (p_pipeline->type == WGPipelineWrapper::RENDER && p_pipeline->render_handle && (!p_pipeline->is_strip || p_pipeline->render_handle_u16)) {
+		p_pipeline->deferred = nullptr; // The asynchronous creation already finished.
+		delete d;
+		return true;
+	}
 	p_pipeline->deferred = nullptr;
 	const bool ok = p_pipeline->type == WGPipelineWrapper::RENDER
 			? _render_pipeline_build(p_pipeline, d->vertex_format, d->render_primitive, d->rasterization_state, d->multisample_state, d->depth_stencil_state, d->blend_state, d->color_attachments, d->render_pass, d->render_subpass, d->specialization_constants)
@@ -9099,10 +9138,15 @@ bool RenderingDeviceDriverWebGPU::_pipeline_build(WGPipelineWrapper *p_pipeline)
 	return ok;
 }
 
-bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pipeline, VertexFormatID p_vertex_format, RenderPrimitive p_render_primitive, const PipelineRasterizationState &p_rasterization_state, const PipelineMultisampleState &p_multisample_state, const PipelineDepthStencilState &p_depth_stencil_state, const PipelineColorBlendState &p_blend_state, VectorView<int32_t> p_color_attachments, RenderPassID p_render_pass, uint32_t p_render_subpass, VectorView<PipelineSpecializationConstant> p_specialization_constants) {
+bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pipeline, VertexFormatID p_vertex_format, RenderPrimitive p_render_primitive, const PipelineRasterizationState &p_rasterization_state, const PipelineMultisampleState &p_multisample_state, const PipelineDepthStencilState &p_depth_stencil_state, const PipelineColorBlendState &p_blend_state, VectorView<int32_t> p_color_attachments, RenderPassID p_render_pass, uint32_t p_render_subpass, VectorView<PipelineSpecializationConstant> p_specialization_constants, bool p_async) {
 	WGShader *shader = p_pipeline->shader;
 	ERR_FAIL_COND_V(!_shader_ensure_built(shader), false);
-	_creation_stats.render_pipelines++;
+	if (p_async && !shader->has_override_declarations && p_specialization_constants.size() > 0) {
+		return true; // Specialized modules would be translated twice; leave it to the bind.
+	}
+	if (!p_async) {
+		_creation_stats.render_pipelines++;
+	}
 	WGScopedMs timer(_creation_stats.render_pipeline_ms);
 	WGVertexFormat *vf = p_vertex_format.id ? (WGVertexFormat *)(p_vertex_format.id) : nullptr;
 	WGRenderPass *rp = (WGRenderPass *)(p_render_pass.id);
@@ -9520,15 +9564,21 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 	CharString _pipeline_label_cs = _pipeline_label_str.utf8();
 	desc.label = { _pipeline_label_cs.get_data(), WGPU_STRLEN };
 
-	WGPURenderPipeline pipeline = wgpuDeviceCreateRenderPipeline(device, &desc);
-	if (!pipeline) {
-		if (specialized_vertex) wgpuShaderModuleRelease(specialized_vertex);
-		if (specialized_fragment) wgpuShaderModuleRelease(specialized_fragment);
-		ERR_FAIL_V_MSG(false, "WebGPU: Failed to create render pipeline.");
-	}
-
 	WGPipelineWrapper *pw = p_pipeline;
-	pw->render_handle = pipeline;
+	if (p_async) {
+		_render_pipeline_create_async(pw, desc, &pw->render_handle);
+	} else {
+		WGPURenderPipeline pipeline = wgpuDeviceCreateRenderPipeline(device, &desc);
+		if (!pipeline) {
+			if (specialized_vertex) wgpuShaderModuleRelease(specialized_vertex);
+			if (specialized_fragment) wgpuShaderModuleRelease(specialized_fragment);
+			ERR_FAIL_V_MSG(false, "WebGPU: Failed to create render pipeline.");
+		}
+		if (pw->render_handle) {
+			wgpuRenderPipelineRelease(pw->render_handle); // Only the Uint16 variant was missing.
+		}
+		pw->render_handle = pipeline;
+	}
 	pw->specialized_modules[SHADER_STAGE_VERTEX] = specialized_vertex;
 	pw->specialized_modules[SHADER_STAGE_FRAGMENT] = specialized_fragment;
 	pw->stencil_reference = p_depth_stencil_state.front_op.reference;
@@ -9538,6 +9588,13 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 		// Create a Uint16 variant — WebGPU bakes stripIndexFormat into the pipeline,
 		// but Godot only knows the index format at bind time.
 		desc.primitive.stripIndexFormat = WGPUIndexFormat_Uint16;
+		if (p_async) {
+			_render_pipeline_create_async(pw, desc, &pw->render_handle_u16);
+			return true;
+		}
+		if (pw->render_handle_u16) {
+			wgpuRenderPipelineRelease(pw->render_handle_u16);
+		}
 		pw->render_handle_u16 = wgpuDeviceCreateRenderPipeline(device, &desc);
 		// Non-fatal if this fails — Uint32 variant still works for the common case.
 		if (!pw->render_handle_u16) {
