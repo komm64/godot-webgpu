@@ -31,11 +31,44 @@ const INIT_SCRIPT = `(() => {
     };
   }
 
+  // A WebGPU canvas only holds its image until the frame is presented, and
+  // headless Chrome on a software Vulkan driver composites it as black. So the
+  // canvas is read right after each queue submission of the frame that asked
+  // for it (the last submission, which draws to the canvas, wins).
+  if (typeof GPUQueue !== 'undefined') {
+    const origSubmit = GPUQueue.prototype.submit;
+    GPUQueue.prototype.submit = function (...a) {
+      const r = origSubmit.apply(this, a);
+      if (sweep.grabWanted) {
+        try {
+          const c = document.getElementById('canvas') || document.querySelector('canvas');
+          const o = document.createElement('canvas');
+          o.width = c.width;
+          o.height = c.height;
+          const g = o.getContext('2d');
+          g.drawImage(c, 0, 0);
+          const d = g.getImageData(0, 0, o.width, o.height).data;
+          let s = 0, s2 = 0, n = 0;
+          for (let i = 0; i < d.length; i += 4 * 97) {
+            const l = (d[i] + d[i + 1] + d[i + 2]) / 3;
+            s += l; s2 += l * l; n++;
+          }
+          const m = s / n;
+          sweep.canvas = { sd: Math.sqrt(Math.max(0, s2 / n - m * m)), png: o.toDataURL('image/png') };
+        } catch (e) {
+          sweep.canvas = { error: String(e) };
+        }
+      }
+      return r;
+    };
+  }
+
   function startFrameLoop() {
     if (window.__sweepRafStarted) return;
     window.__sweepRafStarted = true;
     function tick() {
       sweep.frames += 1;
+      if (sweep.grabWanted && sweep.canvas) sweep.grabWanted = false;
       if (sweep.firstFrame === null) {
         const canvas = document.getElementById('canvas') || document.querySelector('canvas');
         if (canvas) {
@@ -331,7 +364,29 @@ async function main() {
     }
     if (lastError) jsErrors.push(lastError.slice(0, 300));
 
+    // The canvas image read in the page (see INIT_SCRIPT) is the screenshot.
+    // A canvas of one color counts as an error: nothing was drawn.
+    let canvas = null;
     try {
+      await cdp.send('Runtime.evaluate', { expression: 'window.__sweep.grabWanted = true' }, 15000);
+      await sleep(1500);
+      const res = await cdp.send(
+        'Runtime.evaluate',
+        { expression: 'window.__sweep.canvas || null', returnByValue: true },
+        15000
+      );
+      canvas = res.result ? res.result.value : null;
+    } catch (err) {
+      canvas = null;
+    }
+    if (canvas && canvas.png) {
+      fs.mkdirSync(path.dirname(args.shot), { recursive: true });
+      fs.writeFileSync(args.shot, Buffer.from(canvas.png.split(',')[1], 'base64'));
+      shotWritten = args.shot;
+      if (canvas.sd < 0.5) jsErrors.push('Canvas is blank (one color) after the run');
+    }
+
+    if (!shotWritten) try {
       const shotRes = await cdp.send('Page.captureScreenshot', { format: 'png' }, 30000);
       if (shotRes.data) {
         fs.mkdirSync(path.dirname(args.shot), { recursive: true });
