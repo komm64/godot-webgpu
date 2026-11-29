@@ -19,11 +19,13 @@ python webgpu_tests/demo_sweep/sweep.py \
   [--jobs 1] \
   [--bake] \
   [--repeat 1] \
-  [--compare <old-results.json>]
+  [--compare <old-results.json>] \
+  [--strict]
 ```
 
 Key options:
-- `--filter <substring>`: Run only demos whose relative path contains `<substring>`.
+- `--filter <substring>`: Run only demos whose relative path contains `<substring>`. Repeat it to run several.
+- `--strict`: Exit with 1 if any demo fails (export failure, GPU or JS errors, or no frame). Used by CI.
 - `--jobs <N>`: Export up to `N` demos in parallel (default `1`).
 - `--bake`: Enable `shader_baker/enabled=true` in the Web export preset and export with `--rendering-method mobile` (without `--headless`, since shader baking needs a rendering device). Requires an editor built from the same commit as the template (this fork's editor, not stock Godot).
 - `--repeat <N>`: Visit each exported demo `N` times in the same browser profile to measure warm caches (default `1`). When `N > 1`, entries are named `<name>#<visit>` (`0..N-1`) and screenshots `shots/<name>_<visit>.png`.
@@ -60,4 +62,8 @@ Pass `--compare <old-results.json>` to check for regressions against a previous 
 - `js_errors` increase
 - `frames` dropping to `0` when previously `> 0`
 
-Exits with code `1` if any demo regressed, or `0` otherwise.
+Exits with code `1` if any demo regressed (or, with `--strict`, failed), or `0` otherwise.
+
+## CI
+
+`.github/workflows/webgpu_demo_check.yml` runs on pull requests to `4.7` that touch the renderer, the WebGPU driver, or the web platform. It builds a nothreads template without dlink, exports 10 demos with the stock Godot editor of the same version, and runs them in headless Chrome on Mesa's lavapipe (Vulkan on the CPU) with `--strict`. The summary is shown on the run page, and screenshots are uploaded as an artifact.

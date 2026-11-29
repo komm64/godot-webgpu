@@ -31,11 +31,79 @@ const INIT_SCRIPT = `(() => {
     };
   }
 
+  // A WebGPU canvas only holds its image until the frame is presented, and
+  // headless Chrome on a software Vulkan driver composites (and drawImage()s)
+  // it as black. So the canvas texture is copied on the GPU right after each
+  // queue submission of the frame that asked for it, and read back; the last
+  // submission of the frame, which draws to the canvas, wins.
+  if (typeof GPUCanvasContext !== 'undefined') {
+    const C = GPUCanvasContext.prototype;
+    const origConfigure = C.configure;
+    C.configure = function (cfg) {
+      this.__sweepDevice = cfg.device;
+      return origConfigure.call(this, { ...cfg, usage: (cfg.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC });
+    };
+    const origGet = C.getCurrentTexture;
+    C.getCurrentTexture = function () {
+      const t = origGet.call(this);
+      sweep.texture = t;
+      sweep.device = this.__sweepDevice;
+      return t;
+    };
+    const origSubmit = GPUQueue.prototype.submit;
+    GPUQueue.prototype.submit = function (...a) {
+      const r = origSubmit.apply(this, a);
+      const t = sweep.texture, dev = sweep.device;
+      if (sweep.grabWanted && t && dev && dev.queue === this) {
+        try {
+          const w = t.width, h = t.height, bpr = Math.ceil((w * 4) / 256) * 256;
+          const buf = dev.createBuffer({ size: bpr * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+          const enc = dev.createCommandEncoder();
+          enc.copyTextureToBuffer({ texture: t }, { buffer: buf, bytesPerRow: bpr }, [w, h]);
+          origSubmit.call(this, [enc.finish()]);
+          const bgra = String(t.format).startsWith('bgra');
+          const id = (sweep.grabId = (sweep.grabId || 0) + 1);
+          buf.mapAsync(GPUMapMode.READ).then(() => {
+            const src = new Uint8Array(buf.getMappedRange());
+            const img = new ImageData(w, h);
+            let s = 0, s2 = 0, n = 0;
+            for (let y = 0; y < h; y++) {
+              for (let x = 0; x < w; x++) {
+                const i = y * bpr + x * 4, o = (y * w + x) * 4;
+                img.data[o] = src[i + (bgra ? 2 : 0)];
+                img.data[o + 1] = src[i + 1];
+                img.data[o + 2] = src[i + (bgra ? 0 : 2)];
+                img.data[o + 3] = 255;
+                if ((x + y) % 7 === 0) {
+                  const l = (src[i] + src[i + 1] + src[i + 2]) / 3;
+                  s += l; s2 += l * l; n++;
+                }
+              }
+            }
+            buf.unmap();
+            buf.destroy();
+            if (id !== sweep.grabId) return; // a later submission of the frame replaced it
+            const o = document.createElement('canvas');
+            o.width = w;
+            o.height = h;
+            o.getContext('2d').putImageData(img, 0, 0);
+            const m = s / n;
+            sweep.canvas = { sd: Math.sqrt(Math.max(0, s2 / n - m * m)), png: o.toDataURL('image/png') };
+          }, (e) => { sweep.canvas = { error: String(e) }; });
+        } catch (e) {
+          sweep.canvas = { error: String(e) };
+        }
+      }
+      return r;
+    };
+  }
+
   function startFrameLoop() {
     if (window.__sweepRafStarted) return;
     window.__sweepRafStarted = true;
     function tick() {
       sweep.frames += 1;
+      if (sweep.grabWanted && sweep.grabId) sweep.grabWanted = false;
       if (sweep.firstFrame === null) {
         const canvas = document.getElementById('canvas') || document.querySelector('canvas');
         if (canvas) {
@@ -98,7 +166,7 @@ function parseArgs(argv) {
 // cannot get pointer lock, media or MIDI permissions.
 const WARNING_RE = /^(WARNING:|USER WARNING:|SHADER WARNING:)/;
 const ENV_RE =
-  /(status of 404|WrongDocumentError|NotAllowedError|Error getting user media|pointer lock)/;
+  /(status of 404|WrongDocumentError|NotAllowedError|Error getting user media|pointer lock|^Canvas not read:)/;
 // CDP calls that time out while the page's main thread is busy (a long shader
 // compile). A demo that never draws still fails on frames == 0.
 const STALL_RE = /^(Failed to read window\.__sweep|Screenshot failed): CDP .* timed out/;
@@ -331,7 +399,47 @@ async function main() {
     }
     if (lastError) jsErrors.push(lastError.slice(0, 300));
 
+    // The canvas image read in the page (see INIT_SCRIPT) is the screenshot.
+    // A canvas of one color counts as an error: nothing was drawn.
+    let canvas = null;
     try {
+      await cdp.send('Runtime.evaluate', { expression: 'window.__sweep.grabWanted = true' }, 15000);
+      // Reading the texture back can take seconds on a software driver.
+      for (let i = 0; i < 30 && !(canvas && (canvas.png || canvas.error)); i++) {
+        await sleep(500);
+        const res = await cdp.send(
+          'Runtime.evaluate',
+          { expression: 'window.__sweep.canvas || null', returnByValue: true },
+          15000
+        );
+        canvas = res.result ? res.result.value : null;
+      }
+    } catch (err) {
+      canvas = null;
+    }
+    if (!canvas || !canvas.png) {
+      // Not an engine error: say why the canvas could not be read.
+      let why = canvas && canvas.error ? canvas.error : 'no canvas image';
+      try {
+        const st = await cdp.send(
+          'Runtime.evaluate',
+          { expression: 'JSON.stringify({texture: !!window.__sweep.texture, device: !!window.__sweep.device, grabs: window.__sweep.grabId || 0, wanted: !!window.__sweep.grabWanted})', returnByValue: true },
+          15000
+        );
+        why += ' ' + (st.result ? st.result.value : '');
+      } catch (err) {
+        why += ` (${err.message})`;
+      }
+      jsErrors.push(`Canvas not read: ${why}`.slice(0, 300));
+    }
+    if (canvas && canvas.png) {
+      fs.mkdirSync(path.dirname(args.shot), { recursive: true });
+      fs.writeFileSync(args.shot, Buffer.from(canvas.png.split(',')[1], 'base64'));
+      shotWritten = args.shot;
+      if (canvas.sd < 0.5) jsErrors.push('Canvas is blank (one color) after the run');
+    }
+
+    if (!shotWritten) try {
       const shotRes = await cdp.send('Page.captureScreenshot', { format: 'png' }, 30000);
       if (shotRes.data) {
         fs.mkdirSync(path.dirname(args.shot), { recursive: true });
