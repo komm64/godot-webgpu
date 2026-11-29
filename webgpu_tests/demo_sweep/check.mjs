@@ -166,7 +166,7 @@ function parseArgs(argv) {
 // cannot get pointer lock, media or MIDI permissions.
 const WARNING_RE = /^(WARNING:|USER WARNING:|SHADER WARNING:)/;
 const ENV_RE =
-  /(status of 404|WrongDocumentError|NotAllowedError|Error getting user media|pointer lock)/;
+  /(status of 404|WrongDocumentError|NotAllowedError|Error getting user media|pointer lock|^Canvas not read:)/;
 // CDP calls that time out while the page's main thread is busy (a long shader
 // compile). A demo that never draws still fails on frames == 0.
 const STALL_RE = /^(Failed to read window\.__sweep|Screenshot failed): CDP .* timed out/;
@@ -413,6 +413,21 @@ async function main() {
       canvas = res.result ? res.result.value : null;
     } catch (err) {
       canvas = null;
+    }
+    if (!canvas || !canvas.png) {
+      // Not an engine error: say why the canvas could not be read.
+      let why = canvas && canvas.error ? canvas.error : 'no canvas image';
+      try {
+        const st = await cdp.send(
+          'Runtime.evaluate',
+          { expression: 'JSON.stringify({texture: !!window.__sweep.texture, device: !!window.__sweep.device, grabs: window.__sweep.grabId || 0, wanted: !!window.__sweep.grabWanted})', returnByValue: true },
+          15000
+        );
+        why += ' ' + (st.result ? st.result.value : '');
+      } catch (err) {
+        why += ` (${err.message})`;
+      }
+      jsErrors.push(`Canvas not read: ${why}`.slice(0, 300));
     }
     if (canvas && canvas.png) {
       fs.mkdirSync(path.dirname(args.shot), { recursive: true });
