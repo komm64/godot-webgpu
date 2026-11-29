@@ -5499,15 +5499,8 @@ void RenderingDeviceDriverWebGPU::shader_free(ShaderID p_shader) {
 }
 
 void RenderingDeviceDriverWebGPU::shader_destroy_modules(ShaderID p_shader) {
-	WGShader *shader = (WGShader *)(p_shader.id);
-	ERR_FAIL_NULL(shader);
-	for (int i = 0; i < 6; i++) {
-		if (shader->stage_modules[i]) {
-			wgpuShaderModuleRelease(shader->stage_modules[i]);
-			shader->stage_modules[i] = nullptr;
-		}
-	}
-	shader->module = nullptr;
+	// Kept until shader_free(): pipelines are created at their first bind
+	// (see WGPipelineWrapper::deferred), which may come after this call.
 }
 
 // =============================================================================
