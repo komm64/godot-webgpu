@@ -312,8 +312,11 @@ def start_http_server(
 
 # Windows uses the real GPU. Linux CI runners have none, so Chrome renders with
 # its bundled SwiftShader (Vulkan on the CPU).
+# SWEEP_GPU_FLAGS (space-separated) replaces them.
 GPU_FLAGS = (
-    ["--enable-features=Vulkan", "--use-angle=d3d11"]
+    os.environ["SWEEP_GPU_FLAGS"].split()
+    if os.environ.get("SWEEP_GPU_FLAGS")
+    else ["--enable-features=Vulkan", "--use-angle=d3d11"]
     if sys.platform == "win32"
     else ["--enable-features=Vulkan", "--use-angle=swiftshader", "--use-webgpu-adapter=swiftshader", "--enable-unsafe-swiftshader"]
 )
@@ -338,7 +341,10 @@ def launch_chrome(chrome_exe: str, cdp_port: int, profile_dir: Path) -> subproce
         "--disable-renderer-backgrounding",
         "about:blank",
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Chrome's own log (GPU process errors, crashes) goes next to the profile.
+    log = open(profile_dir.parent / "chrome.log", "ab")
+    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    log.close()
 
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
