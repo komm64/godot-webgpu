@@ -404,13 +404,16 @@ async function main() {
     let canvas = null;
     try {
       await cdp.send('Runtime.evaluate', { expression: 'window.__sweep.grabWanted = true' }, 15000);
-      await sleep(1500);
-      const res = await cdp.send(
-        'Runtime.evaluate',
-        { expression: 'window.__sweep.canvas || null', returnByValue: true },
-        15000
-      );
-      canvas = res.result ? res.result.value : null;
+      // Reading the texture back can take seconds on a software driver.
+      for (let i = 0; i < 30 && !(canvas && (canvas.png || canvas.error)); i++) {
+        await sleep(500);
+        const res = await cdp.send(
+          'Runtime.evaluate',
+          { expression: 'window.__sweep.canvas || null', returnByValue: true },
+          15000
+        );
+        canvas = res.result ? res.result.value : null;
+      }
     } catch (err) {
       canvas = null;
     }
