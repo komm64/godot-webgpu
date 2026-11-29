@@ -32,29 +32,64 @@ const INIT_SCRIPT = `(() => {
   }
 
   // A WebGPU canvas only holds its image until the frame is presented, and
-  // headless Chrome on a software Vulkan driver composites it as black. So the
-  // canvas is read right after each queue submission of the frame that asked
-  // for it (the last submission, which draws to the canvas, wins).
-  if (typeof GPUQueue !== 'undefined') {
+  // headless Chrome on a software Vulkan driver composites (and drawImage()s)
+  // it as black. So the canvas texture is copied on the GPU right after each
+  // queue submission of the frame that asked for it, and read back; the last
+  // submission of the frame, which draws to the canvas, wins.
+  if (typeof GPUCanvasContext !== 'undefined') {
+    const C = GPUCanvasContext.prototype;
+    const origConfigure = C.configure;
+    C.configure = function (cfg) {
+      this.__sweepDevice = cfg.device;
+      return origConfigure.call(this, { ...cfg, usage: (cfg.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC });
+    };
+    const origGet = C.getCurrentTexture;
+    C.getCurrentTexture = function () {
+      const t = origGet.call(this);
+      sweep.texture = t;
+      sweep.device = this.__sweepDevice;
+      return t;
+    };
     const origSubmit = GPUQueue.prototype.submit;
     GPUQueue.prototype.submit = function (...a) {
       const r = origSubmit.apply(this, a);
-      if (sweep.grabWanted) {
+      const t = sweep.texture, dev = sweep.device;
+      if (sweep.grabWanted && t && dev && dev.queue === this) {
         try {
-          const c = document.getElementById('canvas') || document.querySelector('canvas');
-          const o = document.createElement('canvas');
-          o.width = c.width;
-          o.height = c.height;
-          const g = o.getContext('2d');
-          g.drawImage(c, 0, 0);
-          const d = g.getImageData(0, 0, o.width, o.height).data;
-          let s = 0, s2 = 0, n = 0;
-          for (let i = 0; i < d.length; i += 4 * 97) {
-            const l = (d[i] + d[i + 1] + d[i + 2]) / 3;
-            s += l; s2 += l * l; n++;
-          }
-          const m = s / n;
-          sweep.canvas = { sd: Math.sqrt(Math.max(0, s2 / n - m * m)), png: o.toDataURL('image/png') };
+          const w = t.width, h = t.height, bpr = Math.ceil((w * 4) / 256) * 256;
+          const buf = dev.createBuffer({ size: bpr * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+          const enc = dev.createCommandEncoder();
+          enc.copyTextureToBuffer({ texture: t }, { buffer: buf, bytesPerRow: bpr }, [w, h]);
+          origSubmit.call(this, [enc.finish()]);
+          const bgra = String(t.format).startsWith('bgra');
+          const id = (sweep.grabId = (sweep.grabId || 0) + 1);
+          buf.mapAsync(GPUMapMode.READ).then(() => {
+            const src = new Uint8Array(buf.getMappedRange());
+            const img = new ImageData(w, h);
+            let s = 0, s2 = 0, n = 0;
+            for (let y = 0; y < h; y++) {
+              for (let x = 0; x < w; x++) {
+                const i = y * bpr + x * 4, o = (y * w + x) * 4;
+                img.data[o] = src[i + (bgra ? 2 : 0)];
+                img.data[o + 1] = src[i + 1];
+                img.data[o + 2] = src[i + (bgra ? 0 : 2)];
+                img.data[o + 3] = 255;
+                if ((x + y) % 7 === 0) {
+                  const l = (src[i] + src[i + 1] + src[i + 2]) / 3;
+                  s += l; s2 += l * l; n++;
+                }
+              }
+            }
+            buf.unmap();
+            buf.destroy();
+            if (id !== sweep.grabId) return; // a later submission of the frame replaced it
+            const o = document.createElement('canvas');
+            o.width = w;
+            o.height = h;
+            o.getContext('2d').putImageData(img, 0, 0);
+            const m = s / n;
+            sweep.canvas = { sd: Math.sqrt(Math.max(0, s2 / n - m * m)), png: o.toDataURL('image/png') };
+          }, (e) => { sweep.canvas = { error: String(e) }; });
         } catch (e) {
           sweep.canvas = { error: String(e) };
         }
@@ -68,7 +103,7 @@ const INIT_SCRIPT = `(() => {
     window.__sweepRafStarted = true;
     function tick() {
       sweep.frames += 1;
-      if (sweep.grabWanted && sweep.canvas) sweep.grabWanted = false;
+      if (sweep.grabWanted && sweep.grabId) sweep.grabWanted = false;
       if (sweep.firstFrame === null) {
         const canvas = document.getElementById('canvas') || document.querySelector('canvas');
         if (canvas) {
