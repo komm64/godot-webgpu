@@ -67,6 +67,18 @@ def native_frames(godot: str, project: Path, frames: int, movie_dir: Path, drive
     return sorted(movie_dir.glob("f*.png"))
 
 
+def movie_maker_hdr_2d(web: np.ndarray) -> np.ndarray:
+    """What Movie Maker writes for an HDR 2D viewport: it converts the linear
+    image to RGBA8 before linear_to_srgb(), so dark values are truncated
+    (movie_writer.cpp). Apply the same to the web frame so only rendering
+    differences remain."""
+    c = web / 255.0
+    lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    q = np.floor(np.clip(lin, 0, 1) * 255.0) / 255.0
+    srgb = np.where(q <= 0.0031308, q * 12.92, 1.055 * q ** (1 / 2.4) - 0.055)
+    return np.floor(np.clip(srgb, 0, 1) * 255.0).astype(np.int16)
+
+
 def compare(native: Path, web: np.ndarray) -> tuple[float, float, np.ndarray]:
     a = np.asarray(Image.open(native).convert("RGB")).astype(np.int16)
     if a.shape != web.shape:
@@ -113,6 +125,9 @@ def main() -> int:
             shutil.rmtree(movie, ignore_errors=True)
             continue
         web = np.asarray(Image.open(web_png).convert("RGB")).astype(np.int16)
+        hdr_2d = "viewport/hdr_2d=true" in (project / "project.godot").read_text(encoding="utf-8", errors="replace")
+        if hdr_2d:
+            web = movie_maker_hdr_2d(web)
         best = None
         for f in frames[max(0, args.frame - args.search):]:
             mean, changed, a = compare(f, web)

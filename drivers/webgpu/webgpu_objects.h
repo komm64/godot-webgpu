@@ -80,6 +80,9 @@ struct WGTexture {
 	WGPUTexture handle = nullptr; // null for shared/sliced views (they don't own the GPU texture)
 	WGPUTexture view_source = nullptr; // always the owning WGPUTexture; inherited by shared/sliced textures
 	WGPUTextureView default_view = nullptr;
+	// Same view with the RD view's component swizzle, for sampling only (render
+	// and storage views can't be swizzled). Null when the swizzle is identity.
+	WGPUTextureView sampled_view = nullptr;
 
 	// Returns the underlying WGPUTexture for any GPU op that needs the actual
 	// resource (copies, debug labels). Shared / sliced views have handle==nullptr
@@ -393,6 +396,8 @@ struct WGCommandBuffer {
 		uint32_t current_subpass = 0;
 		WGPipelineWrapper *current_pipeline = nullptr;
 		WGPUIndexFormat current_index_format = WGPUIndexFormat_Uint32;
+		uint32_t render_area_x = 0;
+		uint32_t render_area_y = 0;
 		uint32_t render_area_width = 0;
 		uint32_t render_area_height = 0;
 		// Whether the current subpass cleared or drew into its depth attachment.

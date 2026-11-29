@@ -91,6 +91,7 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	bool timestamp_supported = false;
 	bool has_texture_formats_tier1 = false;
 	bool has_texture_formats_tier2 = false;
+	bool has_texture_component_swizzle = false;
 	bool has_rw_storage_textures = false; // WGSL language feature readonly_and_readwrite_storage_textures
 
 	struct RWShadowCopyTarget {
@@ -121,6 +122,7 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	WGPUBindGroupLayout depth_copy_bgl = nullptr;
 	WGPURenderPipeline depth_copy_pipeline = nullptr;
 	WGPUTextureView _depth_float_copy_view(WGTexture *p_tex);
+	void _create_sampled_view(WGTexture *p_tex, const WGPUTextureViewDescriptor &p_desc, const TextureView &p_view);
 	void _mark_depth_float_copies_dirty(WGCommandBuffer *p_cmd);
 	void _refresh_depth_float_copies(WGCommandBuffer *p_cmd);
 	void _free_depth_float_copy(WGPUTexture p_handle);
@@ -166,6 +168,27 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	// Firefox/wgpu requires ALL bind group slots to be set before draw calls.
 	WGPUBindGroupLayout empty_bind_group_layout = nullptr;
 	WGPUBindGroup empty_bind_group = nullptr;
+
+	// Clears of a render area smaller than the attachments, drawn as a
+	// triangle (a WebGPU loadOp clear always covers the whole attachment).
+	struct AreaClear {
+		uint32_t color_mask = 0;
+		WGPUColor colors[8] = {};
+		bool depth = false;
+		bool stencil = false;
+		float depth_value = 1.0f;
+		uint32_t stencil_value = 0;
+	};
+	static constexpr uint32_t AREA_CLEAR_DATA_SIZE = 9 * 16; // 8 colors + depth
+	static constexpr uint32_t AREA_CLEAR_SLOT_SIZE = 256; // minUniformBufferOffsetAlignment
+	static constexpr uint32_t AREA_CLEAR_SLOTS = 256;
+	WGPUBindGroupLayout area_clear_bgl = nullptr;
+	WGPUPipelineLayout area_clear_layout = nullptr;
+	WGPUBuffer area_clear_buffer = nullptr;
+	WGPUBindGroup area_clear_bind_group = nullptr;
+	uint32_t area_clear_slot = 0;
+	HashMap<String, WGPURenderPipeline> area_clear_pipelines;
+	void _clear_render_area(WGCommandBuffer *p_cmd, const LocalVector<WGPUTextureFormat> &p_color_formats, WGPUTextureFormat p_ds_format, uint32_t p_samples, const Rect2i &p_rect, const AreaClear &p_clear);
 
 	// --- Fallback Textures ---
 	// Small float texture used when a depth-format fallback texture is bound

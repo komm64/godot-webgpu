@@ -337,6 +337,9 @@ const Engine = (function () {
 				// sliced-3d features on top of the base ones.
 				'texture-compression-bc-sliced-3d',
 				'texture-compression-astc-sliced-3d',
+				// View swizzles: opaque render targets read with alpha 1, L8/LA8
+				// images broadcast R.
+				'texture-component-swizzle',
 			];
 			for (var i = 0; i < optionalFeatures.length; i++) {
 				if (adapter.features.has(optionalFeatures[i])) {

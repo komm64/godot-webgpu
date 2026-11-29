@@ -440,6 +440,33 @@ static bool _is_depth_format(WGPUTextureFormat p_format) {
 
 // Returns true for 32-bit float formats that require the float32-filterable
 // feature for linear sampling (R32Float, RG32Float, RGBA32Float).
+static bool _is_integer_format(WGPUTextureFormat p_format) {
+	switch (p_format) {
+		case WGPUTextureFormat_R8Uint:
+		case WGPUTextureFormat_R8Sint:
+		case WGPUTextureFormat_R16Uint:
+		case WGPUTextureFormat_R16Sint:
+		case WGPUTextureFormat_R32Uint:
+		case WGPUTextureFormat_R32Sint:
+		case WGPUTextureFormat_RG8Uint:
+		case WGPUTextureFormat_RG8Sint:
+		case WGPUTextureFormat_RG16Uint:
+		case WGPUTextureFormat_RG16Sint:
+		case WGPUTextureFormat_RG32Uint:
+		case WGPUTextureFormat_RG32Sint:
+		case WGPUTextureFormat_RGBA8Uint:
+		case WGPUTextureFormat_RGBA8Sint:
+		case WGPUTextureFormat_RGBA16Uint:
+		case WGPUTextureFormat_RGBA16Sint:
+		case WGPUTextureFormat_RGBA32Uint:
+		case WGPUTextureFormat_RGBA32Sint:
+		case WGPUTextureFormat_RGB10A2Uint:
+			return true;
+		default:
+			return false;
+	}
+}
+
 static bool _is_float32_format(WGPUTextureFormat p_format) {
 	switch (p_format) {
 		case WGPUTextureFormat_R32Float:
@@ -497,6 +524,26 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 	if (empty_bind_group) {
 		wgpuBindGroupRelease(empty_bind_group);
 		empty_bind_group = nullptr;
+	}
+	for (KeyValue<String, WGPURenderPipeline> &kv : area_clear_pipelines) {
+		wgpuRenderPipelineRelease(kv.value);
+	}
+	area_clear_pipelines.clear();
+	if (area_clear_bind_group) {
+		wgpuBindGroupRelease(area_clear_bind_group);
+		area_clear_bind_group = nullptr;
+	}
+	if (area_clear_buffer) {
+		wgpuBufferRelease(area_clear_buffer);
+		area_clear_buffer = nullptr;
+	}
+	if (area_clear_layout) {
+		wgpuPipelineLayoutRelease(area_clear_layout);
+		area_clear_layout = nullptr;
+	}
+	if (area_clear_bgl) {
+		wgpuBindGroupLayoutRelease(area_clear_bgl);
+		area_clear_bgl = nullptr;
 	}
 	if (empty_bind_group_layout) {
 		wgpuBindGroupLayoutRelease(empty_bind_group_layout);
@@ -987,6 +1034,11 @@ void RenderingDeviceDriverWebGPU::_check_capabilities() {
 	has_texture_formats_tier2 = (bool)EM_ASM_INT({
 		var d = Module['preinitializedWebGPUDevice'];
 		return (d && d.features && d.features.has('texture-formats-tier2')) ? 1 : 0;
+	});
+	// Not in the emdawnwebgpu header either; views that need it are made in JS.
+	has_texture_component_swizzle = (bool)EM_ASM_INT({
+		var d = Module['preinitializedWebGPUDevice'];
+		return (d && d.features && d.features.has('texture-component-swizzle')) ? 1 : 0;
 	});
 	if (has_rw_storage_textures) {
 		print_verbose("WebGPU: readonly-and-readwrite-storage-textures feature is available.");
@@ -1903,6 +1955,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 		delete tex;
 		ERR_FAIL_V_MSG(TextureID(), "WebGPU: wgpuTextureCreateView failed for default view.");
 	}
+	_create_sampled_view(tex, view_desc, p_view);
 
 	return TextureID(tex);
 }
@@ -1989,6 +2042,42 @@ static bool _is_srgb_format(WGPUTextureFormat p_format) {
 	}
 }
 
+// RD views can swizzle components (e.g. alpha forced to one for opaque render
+// targets, R broadcast for L8 images). WebGPU does that only with the
+// texture-component-swizzle feature, which the emdawnwebgpu header predates,
+// so the view is made on the JS object and imported.
+void RenderingDeviceDriverWebGPU::_create_sampled_view(WGTexture *p_tex, const WGPUTextureViewDescriptor &p_desc, const TextureView &p_view) {
+	const TextureSwizzle swizzle[4] = { p_view.swizzle_r, p_view.swizzle_g, p_view.swizzle_b, p_view.swizzle_a };
+	char str[5] = "rgba";
+	bool identity = true;
+	for (int i = 0; i < 4; i++) {
+		switch (swizzle[i]) {
+			case TEXTURE_SWIZZLE_ZERO: str[i] = '0'; break;
+			case TEXTURE_SWIZZLE_ONE: str[i] = '1'; break;
+			case TEXTURE_SWIZZLE_R: str[i] = 'r'; break;
+			case TEXTURE_SWIZZLE_G: str[i] = 'g'; break;
+			case TEXTURE_SWIZZLE_B: str[i] = 'b'; break;
+			case TEXTURE_SWIZZLE_A: str[i] = 'a'; break;
+			default: break;
+		}
+		identity = identity && str[i] == "rgba"[i];
+	}
+	if (identity || !has_texture_component_swizzle || p_tex->sample_count > 1 || _is_depth_format(p_desc.format)) {
+		return;
+	}
+	p_tex->sampled_view = (WGPUTextureView)(uintptr_t)EM_ASM_PTR({
+		var t = WebGPU.getJsObject($0);
+		var v = t.createView({
+			"format": WebGPU.TextureFormat[$1],
+			"dimension": WebGPU.TextureViewDimension[$2],
+			"baseMipLevel": $3, "mipLevelCount": $4,
+			"baseArrayLayer": $5, "arrayLayerCount": $6,
+			"swizzle": UTF8ToString($7),
+		});
+		return WebGPU.importJsTextureView(v);
+	}, p_tex->view_source, (int)p_desc.format, (int)p_desc.dimension, p_desc.baseMipLevel, p_desc.mipLevelCount, p_desc.baseArrayLayer, p_desc.arrayLayerCount, str);
+}
+
 RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared(TextureID p_original_texture, const TextureView &p_view) {
 	WGTexture *orig = (WGTexture *)(p_original_texture.id);
 	ERR_FAIL_NULL_V(orig, TextureID());
@@ -2029,6 +2118,8 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared(TextureID p_or
 		delete tex;
 		ERR_FAIL_V_MSG(TextureID(), "WebGPU: wgpuTextureCreateView failed for shared texture view.");
 	}
+	tex->sampled_view = nullptr; // Not the original's.
+	_create_sampled_view(tex, view_desc, p_view);
 	tex->handle = nullptr; // Shared texture does not own the WGPUTexture.
 
 	return TextureID(tex);
@@ -2040,6 +2131,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared_from_slice(Tex
 
 	WGTexture *tex = new WGTexture();
 	*tex = *orig;
+	tex->sampled_view = nullptr; // Not the original's.
 
 	WGPUTextureViewDescriptor view_desc = {};
 	view_desc.format = (p_view.format != DATA_FORMAT_MAX) ? _data_format_to_wgpu(p_view.format) : orig->format;
@@ -2335,6 +2427,9 @@ void RenderingDeviceDriverWebGPU::texture_free(TextureID p_texture) {
 
 	if (tex->default_view) {
 		wgpuTextureViewRelease(tex->default_view);
+	}
+	if (tex->sampled_view) {
+		wgpuTextureViewRelease(tex->sampled_view);
 	}
 	if (tex->handle && !tex->is_from_swap_chain) {
 		// Destroy eagerly: wgpuTextureRelease only drops the JS-side reference,
@@ -5617,6 +5712,9 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 						} else {
 							entry.textureView = tex->default_view;
 						}
+						if (entry.textureView == tex->default_view && tex->sampled_view) {
+							entry.textureView = tex->sampled_view;
+						}
 						us->bound_textures[entry.binding] = tex;
 						entries.push_back(entry);
 					}
@@ -5731,6 +5829,9 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 							}
 						} else {
 							te.textureView = tex->default_view;
+						}
+						if (te.textureView == tex->default_view && tex->sampled_view) {
+							te.textureView = tex->sampled_view;
 						}
 						us->bound_textures[te.binding] = tex;
 						entries.push_back(te);
@@ -7725,6 +7826,8 @@ void RenderingDeviceDriverWebGPU::command_begin_render_pass(CommandBufferID p_cm
 	cmd->render_state.render_pass = rp;
 	cmd->render_state.framebuffer = fb;
 	cmd->render_state.current_subpass = 0;
+	cmd->render_state.render_area_x = MAX(p_rect.position.x, 0);
+	cmd->render_state.render_area_y = MAX(p_rect.position.y, 0);
 	cmd->render_state.render_area_width = p_rect.size.x > 0 ? (uint32_t)p_rect.size.x : fb->width;
 	cmd->render_state.render_area_height = p_rect.size.y > 0 ? (uint32_t)p_rect.size.y : fb->height;
 
@@ -7931,6 +8034,58 @@ void RenderingDeviceDriverWebGPU::command_begin_render_pass(CommandBufferID p_cm
 	}
 #endif // WEBGPU_VERBOSE
 
+	// Vulkan and D3D12 clear only the render area; a WebGPU clear covers the
+	// whole attachment and would wipe what earlier passes drew beside it (the
+	// rows of other 2D lights in the shadow texture, shadow atlas tiles).
+	// Load instead and clear the area with a draw.
+	AreaClear area_clear;
+	LocalVector<WGPUTextureFormat> area_color_formats;
+	WGPUTextureFormat area_ds_format = WGPUTextureFormat_Undefined;
+	uint32_t area_samples = 1;
+	const WGTexture *area_tex = fb->attachments.is_empty() ? nullptr : fb->attachments[0];
+	if (area_tex && !rp->is_swap_chain_pass &&
+			(p_rect.position.x > 0 || p_rect.position.y > 0 ||
+					(p_rect.size.x > 0 && (uint32_t)p_rect.size.x < area_tex->width) ||
+					(p_rect.size.y > 0 && (uint32_t)p_rect.size.y < area_tex->height))) {
+		bool supported = color_attachments.size() <= 8;
+		for (uint32_t i = 0; i < color_attachments.size() && supported; i++) {
+			const RDD::AttachmentReference &ref = subpass.color_references[i];
+			WGTexture *tex = ref.attachment < fb->attachments.size() ? fb->attachments[ref.attachment] : nullptr;
+			supported = color_attachments[i].view != nullptr && tex != nullptr && !_is_integer_format(tex->format);
+			if (supported) {
+				area_color_formats.push_back(tex->format);
+				area_samples = tex->sample_count;
+			}
+		}
+		if (ds_att_ptr && supported) {
+			WGTexture *tex = fb->attachments[ds_ref.attachment];
+			supported = tex != nullptr;
+			if (supported) {
+				area_ds_format = tex->format;
+				area_samples = tex->sample_count;
+			}
+		}
+		if (supported) {
+			for (uint32_t i = 0; i < color_attachments.size(); i++) {
+				if (color_attachments[i].loadOp == WGPULoadOp_Clear) {
+					area_clear.color_mask |= 1u << i;
+					area_clear.colors[i] = color_attachments[i].clearValue;
+					color_attachments[i].loadOp = WGPULoadOp_Load;
+				}
+			}
+			if (ds_att_ptr && ds_att.depthLoadOp == WGPULoadOp_Clear) {
+				area_clear.depth = true;
+				area_clear.depth_value = ds_att.depthClearValue;
+				ds_att.depthLoadOp = WGPULoadOp_Load;
+			}
+			if (ds_att_ptr && ds_att.stencilLoadOp == WGPULoadOp_Clear) {
+				area_clear.stencil = true;
+				area_clear.stencil_value = ds_att.stencilClearValue;
+				ds_att.stencilLoadOp = WGPULoadOp_Load;
+			}
+		}
+	}
+
 	WGPURenderPassDescriptor pass_desc = {};
 	pass_desc.colorAttachmentCount = color_attachments.size();
 	pass_desc.colorAttachments = color_attachments.ptr();
@@ -7938,6 +8093,10 @@ void RenderingDeviceDriverWebGPU::command_begin_render_pass(CommandBufferID p_cm
 
 	cmd->render_encoder = wgpuCommandEncoderBeginRenderPass(cmd->encoder, &pass_desc);
 	cmd->active_encoder = WGCommandBuffer::RENDER;
+	if (area_clear.color_mask || area_clear.depth || area_clear.stencil) {
+		_clear_render_area(cmd, area_color_formats, area_ds_format, area_samples,
+				Rect2i(cmd->render_state.render_area_x, cmd->render_state.render_area_y, cmd->render_state.render_area_width, cmd->render_state.render_area_height), area_clear);
+	}
 
 	// Reset cached state — new render pass requires binding everything fresh.
 	cmd->render_state.current_pipeline = nullptr;
@@ -7945,6 +8104,128 @@ void RenderingDeviceDriverWebGPU::command_begin_render_pass(CommandBufferID p_cm
 	cmd->render_state.current_index_offset = 0;
 	memset(cmd->render_state.current_vertex_buffers, 0, sizeof(cmd->render_state.current_vertex_buffers));
 	memset(cmd->render_state.current_vertex_offsets, 0, sizeof(cmd->render_state.current_vertex_offsets));
+}
+
+void RenderingDeviceDriverWebGPU::_clear_render_area(WGCommandBuffer *p_cmd, const LocalVector<WGPUTextureFormat> &p_color_formats, WGPUTextureFormat p_ds_format, uint32_t p_samples, const Rect2i &p_rect, const AreaClear &p_clear) {
+	if (!area_clear_buffer) {
+		WGPUBindGroupLayoutEntry e = {};
+		e.binding = 0;
+		e.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
+		e.buffer.type = WGPUBufferBindingType_Uniform;
+		e.buffer.hasDynamicOffset = true;
+		e.buffer.minBindingSize = AREA_CLEAR_DATA_SIZE;
+		WGPUBindGroupLayoutDescriptor bgl_desc = {};
+		bgl_desc.entryCount = 1;
+		bgl_desc.entries = &e;
+		area_clear_bgl = wgpuDeviceCreateBindGroupLayout(device, &bgl_desc);
+		WGPUPipelineLayoutDescriptor pl_desc = {};
+		pl_desc.bindGroupLayoutCount = 1;
+		pl_desc.bindGroupLayouts = &area_clear_bgl;
+		area_clear_layout = wgpuDeviceCreatePipelineLayout(device, &pl_desc);
+		WGPUBufferDescriptor buf_desc = {};
+		buf_desc.size = AREA_CLEAR_SLOT_SIZE * AREA_CLEAR_SLOTS;
+		buf_desc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+		area_clear_buffer = wgpuDeviceCreateBuffer(device, &buf_desc);
+		WGPUBindGroupEntry be = {};
+		be.binding = 0;
+		be.buffer = area_clear_buffer;
+		be.size = AREA_CLEAR_DATA_SIZE;
+		WGPUBindGroupDescriptor bg_desc = {};
+		bg_desc.layout = area_clear_bgl;
+		bg_desc.entryCount = 1;
+		bg_desc.entries = &be;
+		area_clear_bind_group = wgpuDeviceCreateBindGroup(device, &bg_desc);
+	}
+
+	String key = vformat("%d/%d/%d/%d/%d", (int)p_samples, (int)p_ds_format, (int)p_clear.color_mask, (int)p_clear.depth, (int)p_clear.stencil);
+	for (WGPUTextureFormat f : p_color_formats) {
+		key += vformat("/%d", (int)f);
+	}
+	WGPURenderPipeline *found = area_clear_pipelines.getptr(key);
+	WGPURenderPipeline pipeline = found ? *found : nullptr;
+	if (!found) {
+		String outputs;
+		String writes;
+		for (uint32_t i = 0; i < p_color_formats.size(); i++) {
+			if (p_clear.color_mask & (1u << i)) {
+				outputs += vformat("@location(%d) c%d: vec4f, ", i, i);
+				writes += vformat("o.c%d = u.c[%d]; ", i, i);
+			}
+		}
+		String code = "struct U { c: array<vec4f, 8>, z: vec4f }\n"
+					  "@group(0) @binding(0) var<uniform> u: U;\n"
+					  "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n"
+					  "  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0;\n"
+					  "  return vec4f(p, u.z.x, 1.0);\n"
+					  "}\n";
+		if (outputs.is_empty()) {
+			code += "@fragment fn fs() {}\n";
+		} else {
+			code += "struct O { " + outputs + "}\n@fragment fn fs() -> O { var o: O; " + writes + "return o; }\n";
+		}
+		CharString code_cs = code.utf8();
+		WGPUShaderSourceWGSL wgsl = {};
+		wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+		wgsl.code = { code_cs.get_data(), WGPU_STRLEN };
+		WGPUShaderModuleDescriptor mod_desc = {};
+		mod_desc.nextInChain = &wgsl.chain;
+		WGPUShaderModule module = wgpuDeviceCreateShaderModule(device, &mod_desc);
+
+		WGPUColorTargetState targets[8] = {};
+		for (uint32_t i = 0; i < p_color_formats.size(); i++) {
+			targets[i].format = p_color_formats[i];
+			targets[i].writeMask = (p_clear.color_mask & (1u << i)) ? WGPUColorWriteMask_All : WGPUColorWriteMask_None;
+		}
+		WGPUFragmentState frag = {};
+		frag.module = module;
+		frag.entryPoint = { "fs", WGPU_STRLEN };
+		frag.targetCount = p_color_formats.size();
+		frag.targets = targets;
+		WGPUDepthStencilState ds = {};
+		WGPURenderPipelineDescriptor desc = {};
+		if (p_ds_format != WGPUTextureFormat_Undefined) {
+			ds.format = p_ds_format;
+			ds.depthWriteEnabled = p_clear.depth ? WGPUOptionalBool_True : WGPUOptionalBool_False;
+			ds.depthCompare = WGPUCompareFunction_Always;
+			const WGPUStencilOperation op = p_clear.stencil ? WGPUStencilOperation_Replace : WGPUStencilOperation_Keep;
+			ds.stencilFront = { WGPUCompareFunction_Always, WGPUStencilOperation_Keep, WGPUStencilOperation_Keep, op };
+			ds.stencilBack = ds.stencilFront;
+			ds.stencilReadMask = 0xFF;
+			ds.stencilWriteMask = p_clear.stencil ? 0xFF : 0;
+			desc.depthStencil = &ds;
+		}
+		desc.layout = area_clear_layout;
+		desc.vertex.module = module;
+		desc.vertex.entryPoint = { "vs", WGPU_STRLEN };
+		desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+		desc.multisample.count = p_samples;
+		desc.multisample.mask = 0xFFFFFFFF;
+		desc.fragment = &frag;
+		pipeline = wgpuDeviceCreateRenderPipeline(device, &desc);
+		wgpuShaderModuleRelease(module);
+		area_clear_pipelines.insert(key, pipeline);
+	}
+	ERR_FAIL_NULL(pipeline);
+
+	float data[AREA_CLEAR_DATA_SIZE / sizeof(float)] = {};
+	for (uint32_t i = 0; i < 8; i++) {
+		data[i * 4 + 0] = (float)p_clear.colors[i].r;
+		data[i * 4 + 1] = (float)p_clear.colors[i].g;
+		data[i * 4 + 2] = (float)p_clear.colors[i].b;
+		data[i * 4 + 3] = (float)p_clear.colors[i].a;
+	}
+	data[32] = p_clear.depth_value;
+	const uint32_t offset = (area_clear_slot++ % AREA_CLEAR_SLOTS) * AREA_CLEAR_SLOT_SIZE;
+	wgpuQueueWriteBuffer(queue, area_clear_buffer, offset, data, sizeof(data));
+
+	WGPURenderPassEncoder enc = p_cmd->render_encoder;
+	wgpuRenderPassEncoderSetPipeline(enc, pipeline);
+	wgpuRenderPassEncoderSetBindGroup(enc, 0, area_clear_bind_group, 1, &offset);
+	wgpuRenderPassEncoderSetStencilReference(enc, p_clear.stencil_value);
+	wgpuRenderPassEncoderSetViewport(enc, p_rect.position.x, p_rect.position.y, p_rect.size.x, p_rect.size.y, 0.0f, 1.0f);
+	wgpuRenderPassEncoderSetScissorRect(enc, p_rect.position.x, p_rect.position.y, p_rect.size.x, p_rect.size.y);
+	wgpuRenderPassEncoderDraw(enc, 3, 1, 0, 0);
+	p_cmd->invalidate_bind_groups();
 }
 
 void RenderingDeviceDriverWebGPU::command_end_render_pass(CommandBufferID p_cmd_buffer) {
@@ -8118,11 +8399,13 @@ void RenderingDeviceDriverWebGPU::command_render_set_scissor(CommandBufferID p_c
 		uint32_t h = MAX(sr.size.y, 0);
 		// Clamp scissor to the SMALLER of (render area) and (actual framebuffer size).
 		// WebGPU requires scissor to fit within attachment dimensions.
+		// The render area need not start at the origin (a row of the 2D shadow
+		// texture, a shadow atlas tile), so it ends at origin + size.
 		uint32_t clamp_w = 0;
 		uint32_t clamp_h = 0;
 		if (cmd->render_state.render_area_width > 0) {
-			clamp_w = cmd->render_state.render_area_width;
-			clamp_h = cmd->render_state.render_area_height;
+			clamp_w = cmd->render_state.render_area_x + cmd->render_state.render_area_width;
+			clamp_h = cmd->render_state.render_area_y + cmd->render_state.render_area_height;
 		}
 		if (cmd->render_state.framebuffer) {
 			uint32_t fb_w = cmd->render_state.framebuffer->width;
