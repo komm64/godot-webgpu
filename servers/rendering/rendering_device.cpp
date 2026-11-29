@@ -5345,6 +5345,13 @@ bool RenderingDevice::render_pipeline_is_valid(RID p_pipeline) {
 	return render_pipeline_owner.owns(p_pipeline);
 }
 
+bool RenderingDevice::render_pipeline_is_ready(RID p_pipeline) {
+	_THREAD_SAFE_METHOD_
+
+	const RenderPipeline *pipeline = render_pipeline_owner.get_or_null(p_pipeline);
+	return pipeline == nullptr || driver->pipeline_is_ready(pipeline->driver_id);
+}
+
 RID RenderingDevice::compute_pipeline_create(RID p_shader, const Vector<PipelineSpecializationConstant> &p_specialization_constants) {
 	Shader *shader;
 

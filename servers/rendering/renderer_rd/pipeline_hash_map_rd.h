@@ -210,6 +210,9 @@ public:
 			} else {
 				return RID();
 			}
+		} else if (!p_wait_for_compilation && !RD::get_singleton()->render_pipeline_is_ready(e->value())) {
+			// The driver still compiles it in the background (create_on_calling_thread drivers): use the ubershader meanwhile.
+			return RID();
 		} else {
 			return e->value();
 		}

@@ -676,6 +676,8 @@ public:
 	/******************/
 
 	virtual void pipeline_free(PipelineID p_pipeline) = 0;
+	// False while the driver still compiles the pipeline in the background; binding it then waits for that.
+	virtual bool pipeline_is_ready(PipelineID p_pipeline) { return true; }
 
 	// ----- BINDING -----
 
