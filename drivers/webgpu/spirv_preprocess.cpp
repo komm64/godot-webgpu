@@ -32,7 +32,6 @@
 
 #include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
-#include "core/templates/pair.h"
 #include "core/templates/vector.h"
 
 #include <cfloat>
@@ -3003,10 +3002,12 @@ Vector<uint8_t> initialize_local_arrays(const Vector<uint8_t> &p_bytes) {
 	HashSet<uint32_t> array_types;
 	HashSet<uint32_t> array_pointer_types;
 	HashSet<uint32_t> constants;
-	// Candidate variable id -> word position of its OpVariable.
+	// Candidate variable id -> word position of its OpVariable; ids already
+	// used once are in `used`.
 	HashMap<uint32_t, uint32_t> candidates;
-	// Variable position -> (store position, constant id) for the rewrite.
-	HashMap<uint32_t, Pair<uint32_t, uint32_t>> rewrites;
+	HashSet<uint32_t> used;
+	// Variable position -> constant id to initialize it with.
+	HashMap<uint32_t, uint32_t> rewrites;
 	HashSet<uint32_t> store_positions;
 	int labels_in_function = 0;
 
@@ -3027,6 +3028,7 @@ Vector<uint8_t> initialize_local_arrays(const Vector<uint8_t> &p_bytes) {
 		} else if (op == OP_FUNCTION) {
 			labels_in_function = 0;
 			candidates.clear();
+			used.clear();
 		} else if (op == OP_LABEL) {
 			labels_in_function++;
 		} else if (op == OP_VARIABLE && wc == 4 && read_word(data, len, pos + 3) == SC_FUNCTION && array_pointer_types.has(read_word(data, len, pos + 1))) {
@@ -3036,15 +3038,15 @@ Vector<uint8_t> initialize_local_arrays(const Vector<uint8_t> &p_bytes) {
 			// one may be the store we want.
 			for (uint32_t i = 1; i < wc; i++) {
 				const uint32_t id = read_word(data, len, pos + i);
-				HashMap<uint32_t, uint32_t>::Iterator it = candidates.find(id);
-				if (!it) {
+				const uint32_t *var_pos = candidates.getptr(id);
+				if (!var_pos || used.has(id)) {
 					continue;
 				}
 				if (op == OP_STORE && wc == 3 && i == 1 && labels_in_function == 1 && constants.has(read_word(data, len, pos + 2))) {
-					rewrites.insert(it->value, Pair<uint32_t, uint32_t>(pos, read_word(data, len, pos + 2)));
+					rewrites.insert(*var_pos, read_word(data, len, pos + 2));
 					store_positions.insert(pos);
 				}
-				candidates.remove(it);
+				used.insert(id);
 			}
 		}
 		pos += wc;
@@ -3062,12 +3064,12 @@ Vector<uint8_t> initialize_local_arrays(const Vector<uint8_t> &p_bytes) {
 	while (pos < total_words) {
 		const uint32_t w0 = read_word(data, len, pos);
 		const uint32_t wc = w0 >> 16;
-		HashMap<uint32_t, Pair<uint32_t, uint32_t>>::Iterator it = rewrites.find(pos);
-		if (it) {
+		const uint32_t *init = rewrites.getptr(pos);
+		if (init) {
 			// OpVariable %type %id Function -> OpVariable %type %id Function %constant
 			push_word(out, (5u << 16) | (w0 & 0xFFFF));
 			append_bytes(out, data, (int64_t)(pos + 1) * 4, 3 * 4);
-			push_word(out, it->value.second);
+			push_word(out, *init);
 		} else if (!store_positions.has(pos)) {
 			append_bytes(out, data, (int64_t)pos * 4, (int64_t)wc * 4);
 		}
