@@ -311,14 +311,15 @@ def start_http_server(
 
 
 # Windows uses the real GPU. Linux CI runners have none, so Chrome renders with
-# its bundled SwiftShader (Vulkan on the CPU).
+# Mesa's lavapipe (Vulkan on the CPU, package mesa-vulkan-drivers). Chrome's
+# bundled SwiftShader loses the WebGPU device when the page is composited.
 # SWEEP_GPU_FLAGS (space-separated) replaces them.
 GPU_FLAGS = (
     os.environ["SWEEP_GPU_FLAGS"].split()
     if os.environ.get("SWEEP_GPU_FLAGS")
     else ["--enable-features=Vulkan", "--use-angle=d3d11"]
     if sys.platform == "win32"
-    else ["--enable-features=Vulkan", "--use-angle=swiftshader", "--use-webgpu-adapter=swiftshader", "--enable-unsafe-swiftshader"]
+    else ["--enable-features=Vulkan", "--use-angle=vulkan", "--use-vulkan=native"]
 )
 
 

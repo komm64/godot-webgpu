@@ -1,7 +1,7 @@
 name: WebGPU Demo Check
 
 # Exports representative godot-demo-projects with a template built from the
-# pull request and runs each in headless Chrome (SwiftShader). Fails on export
+# pull request and runs each in headless Chrome (Mesa lavapipe). Fails on export
 # failures, WebGPU or JS errors, or a demo that never draws a frame.
 
 on:
@@ -57,6 +57,7 @@ jobs:
 
       - name: Download Godot editor and demos
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq mesa-vulkan-drivers > /dev/null
           curl -sSLo /tmp/godot.zip "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
           unzip -q /tmp/godot.zip -d /tmp/godot
           git init -q /tmp/demos
