@@ -340,6 +340,8 @@ const Engine = (function () {
 				// View swizzles: opaque render targets read with alpha 1, L8/LA8
 				// images broadcast R.
 				'texture-component-swizzle',
+				// D32_SFLOAT_S8_UINT (Forward+ picks it for depth with stencil).
+				'depth32float-stencil8',
 			];
 			for (var i = 0; i < optionalFeatures.length; i++) {
 				if (adapter.features.has(optionalFeatures[i])) {

@@ -549,6 +549,15 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		wgpuBindGroupLayoutRelease(empty_bind_group_layout);
 		empty_bind_group_layout = nullptr;
 	}
+	if (empty_pass_view) {
+		wgpuTextureViewRelease(empty_pass_view);
+		empty_pass_view = nullptr;
+	}
+	if (empty_pass_texture) {
+		wgpuTextureDestroy(empty_pass_texture);
+		wgpuTextureRelease(empty_pass_texture);
+		empty_pass_texture = nullptr;
+	}
 
 	// Release fallback textures and views.
 	if (fallback_float_texture_view) {
@@ -2659,6 +2668,10 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 	if (_data_format_to_wgpu(p_format) == WGPUTextureFormat_Undefined) {
 		return 0;
 	}
+	// depth32float-stencil8 is an optional feature (requested in engine.js).
+	if (p_format == DATA_FORMAT_D32_SFLOAT_S8_UINT && !wgpuDeviceHasFeature(device, WGPUFeatureName_Depth32FloatStencil8)) {
+		return 0;
+	}
 
 	// These bits apply to every supported format.
 	BitField<TextureUsageBits> flags = TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_CAN_UPDATE_BIT | TEXTURE_USAGE_CAN_COPY_FROM_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT;
@@ -3834,6 +3847,40 @@ void RenderingDeviceDriverWebGPU::swap_chain_free(SwapChainID p_swap_chain) {
 // =============================================================================
 // FRAMEBUFFER
 // =============================================================================
+
+void RenderingDeviceDriverWebGPU::_add_empty_pass_target(LocalVector<WGPURenderPassColorAttachment> &r_color_attachments, bool p_has_depth_stencil, const WGFramebuffer *p_fb) {
+	if (!r_color_attachments.is_empty() || p_has_depth_stencil || p_fb == nullptr) {
+		return;
+	}
+	const uint32_t w = MAX(p_fb->width, 1u);
+	const uint32_t h = MAX(p_fb->height, 1u);
+	if (empty_pass_texture == nullptr || empty_pass_width != w || empty_pass_height != h) {
+		if (empty_pass_view) {
+			wgpuTextureViewRelease(empty_pass_view);
+		}
+		if (empty_pass_texture) {
+			wgpuTextureRelease(empty_pass_texture); // Passes already encoded keep their reference.
+		}
+		WGPUTextureDescriptor td = {};
+		td.label = { "empty pass target", WGPU_STRLEN };
+		td.usage = WGPUTextureUsage_RenderAttachment;
+		td.dimension = WGPUTextureDimension_2D;
+		td.size = { w, h, 1 };
+		td.format = WGPUTextureFormat_R8Unorm;
+		td.mipLevelCount = 1;
+		td.sampleCount = 1;
+		empty_pass_texture = wgpuDeviceCreateTexture(device, &td);
+		empty_pass_view = wgpuTextureCreateView(empty_pass_texture, nullptr);
+		empty_pass_width = w;
+		empty_pass_height = h;
+	}
+	WGPURenderPassColorAttachment att = {};
+	att.view = empty_pass_view;
+	att.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+	att.loadOp = WGPULoadOp_Clear;
+	att.storeOp = WGPUStoreOp_Discard;
+	r_color_attachments.push_back(att);
+}
 
 RDD::FramebufferID RenderingDeviceDriverWebGPU::framebuffer_create(RenderPassID p_render_pass, VectorView<TextureID> p_attachments, uint32_t p_width, uint32_t p_height) {
 	WGFramebuffer *fb = new WGFramebuffer();
@@ -7668,6 +7715,7 @@ void RenderingDeviceDriverWebGPU::_flush_push_constants(WGCommandBuffer *p_cmd_b
 					ds_att_ptr = &ds_att;
 				}
 
+				_add_empty_pass_target(color_attachments, ds_att_ptr != nullptr, fb);
 				WGPURenderPassDescriptor pass_desc = {};
 				pass_desc.colorAttachmentCount = color_attachments.size();
 				pass_desc.colorAttachments = color_attachments.ptr();
@@ -8109,6 +8157,7 @@ void RenderingDeviceDriverWebGPU::command_begin_render_pass(CommandBufferID p_cm
 		}
 	}
 
+	_add_empty_pass_target(color_attachments, ds_att_ptr != nullptr, fb);
 	WGPURenderPassDescriptor pass_desc = {};
 	pass_desc.colorAttachmentCount = color_attachments.size();
 	pass_desc.colorAttachments = color_attachments.ptr();
@@ -8382,6 +8431,7 @@ void RenderingDeviceDriverWebGPU::command_next_render_subpass(CommandBufferID p_
 	}
 
 	// --- Begin new render pass for this subpass ---
+	_add_empty_pass_target(color_attachments, ds_att_ptr != nullptr, fb);
 	WGPURenderPassDescriptor pass_desc = {};
 	pass_desc.colorAttachmentCount = color_attachments.size();
 	pass_desc.colorAttachments = color_attachments.ptr();
@@ -9548,6 +9598,16 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 		} else {
 			color_targets[i].writeMask = WGPUColorWriteMask_All;
 		}
+	}
+
+	// A pass without attachments gets an R8 target (_add_empty_pass_target);
+	// the pipeline lists it and doesn't write it.
+	if (color_target_count == 0 && ds_ptr == nullptr) {
+		WGPUColorTargetState empty_target = {};
+		empty_target.format = WGPUTextureFormat_R8Unorm;
+		empty_target.writeMask = WGPUColorWriteMask_None;
+		color_targets.push_back(empty_target);
+		color_target_count = 1;
 	}
 
 	// --- Fragment state ---

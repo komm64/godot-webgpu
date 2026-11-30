@@ -169,6 +169,14 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	WGPUBindGroupLayout empty_bind_group_layout = nullptr;
 	WGPUBindGroup empty_bind_group = nullptr;
 
+	// WebGPU render passes and pipelines need an attachment; RD allows none
+	// (Forward+'s cluster render rasterizes into storage buffers only). Such
+	// passes get this R8 target, which pipelines without targets don't write.
+	WGPUTexture empty_pass_texture = nullptr;
+	WGPUTextureView empty_pass_view = nullptr;
+	uint32_t empty_pass_width = 0;
+	uint32_t empty_pass_height = 0;
+
 	// Clears of a render area smaller than the attachments, drawn as a
 	// triangle (a WebGPU loadOp clear always covers the whole attachment).
 	struct AreaClear {
@@ -266,6 +274,7 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	WGPUTextureViewDimension _texture_type_to_view_dimension(TextureType p_type) const;
 
 	void _flush_push_constants(WGCommandBuffer *p_cmd_buf, WGShader *p_shader);
+	void _add_empty_pass_target(LocalVector<WGPURenderPassColorAttachment> &r_color_attachments, bool p_has_depth_stencil, const WGFramebuffer *p_fb);
 	// Creates a pipeline whose creation was deferred (see WGPipelineWrapper::Deferred).
 	_FORCE_INLINE_ bool _pipeline_ensure_built(WGPipelineWrapper *p_pipeline) { return !p_pipeline->deferred || _pipeline_build(p_pipeline); }
 	bool _pipeline_build(WGPipelineWrapper *p_pipeline);
