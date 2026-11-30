@@ -142,74 +142,11 @@ node screenshot_tests.mjs --update-baselines  # first run creates baselines
 node screenshot_tests.mjs                      # subsequent runs compare
 ```
 
-## CI Pipeline
+## CI
 
-Defined in `.github/workflows/webgpu_tests.yml`. Runs on push/PR to `webgpu-4.6.2` when `drivers/webgpu/`, `servers/rendering/`, or `webgpu_tests/` are modified.
+The per-PR check is `.github/workflows/webgpu_demo_check.yml` (see [demo_sweep](demo_sweep/)): it builds the web template from the pull request, exports representative godot-demo-projects and runs them in headless Chrome (Mesa lavapipe), failing on export errors, WebGPU or JS errors, or a demo that never draws a frame. The template build itself runs every engine shader variant through Tint (WGSL precompile) and prints the failures.
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│  CI Pipeline (.github/workflows/webgpu_tests.yml)               │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                 │
-│  ┌─────────────────┐  (parallel, no build needed)               │
-│  │ shader-corpus   │  9 GLSL fixtures → SPIR-V → WGSL          │
-│  └─────────────────┘                                            │
-│                                                                 │
-│  ┌─────────────────┐  (parallel, no build needed)               │
-│  │ resource-       │  GPU resource stress test in Chrome        │
-│  │ lifecycle       │                                            │
-│  └─────────────────┘                                            │
-│                                                                 │
-│  ┌─────────────────┐  (parallel, no build needed)               │
-│  │ screenshot-     │  Visual regression Chrome + Firefox        │
-│  │ comparison      │                                            │
-│  └─────────────────┘                                            │
-│                                                                 │
-│  ┌─────────────────┐  (parallel, no build needed)               │
-│  │ scene-smoketest │  18 scenes × Chrome + Firefox              │
-│  │                 │  (pre-exported in repo)                    │
-│  └─────────────────┘                                            │
-│                                                                 │
-│  ┌─────────────────┐                                            │
-│  │ build-webgpu    │  Web template + Linux editor + export      │
-│  │ (~60 min)       │  + SPIR-V dump (309 shaders)               │
-│  └────────┬────────┘                                            │
-│           │                                                     │
-│           ├──────────────┐                                      │
-│           ▼              ▼                                      │
-│  ┌────────────────┐  ┌──────────────┐                           │
-│  │ validate-spirv │  │ smoke-test   │                           │
-│  │ All SPIR-V     │  │ Headless     │                           │
-│  │ through Tint   │  │ Chrome run   │                           │
-│  └────────────────┘  └──────────────┘                           │
-│                                                                 │
-│  ┌─────────────────────────────────────────────────────┐        │
-│  │ test-summary   │  Aggregates results, gates merge   │        │
-│  └─────────────────────────────────────────────────────┘        │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-### CI Jobs Detail
-
-| Job | Depends on | Timeout | Blocks merge? |
-|-----|-----------|---------|---------------|
-| `shader-corpus` | — | 10 min | Yes |
-| `build-webgpu` | — | 90 min | Yes |
-| `validate-spirv` | build-webgpu | 10 min | Yes |
-| `smoke-test` | build-webgpu | 15 min | Yes |
-| `scene-smoketest` | — | 20 min | Yes |
-| `resource-lifecycle` | — | 15 min | Yes |
-| `screenshot-comparison` | — | 20 min | No (warning only) |
-| `test-summary` | all above | — | — |
-
-### Trigger Paths
-
-CI runs when any of these paths change:
-- `drivers/webgpu/**`
-- `webgpu_tests/**`
-- `servers/rendering/**`
-
-Can also be triggered manually via `workflow_dispatch`.
+The other tests here are run locally (see above). They used to run in `webgpu_tests.yml` on the 4.6.2 branch; that workflow was removed on 4.7 (#20) because the demo check covers what the smoke test, scene smoketest and screenshot comparison did, and the rest don't test the C++ driver: the driver unit tests are JS models of its logic, and the shader corpus tests the pinned Tint on fixtures.
 
 ## SPIR-V Dump (Engine Integration)
 
