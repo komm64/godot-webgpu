@@ -1953,6 +1953,149 @@ Vector<uint8_t> strip_restrict_decoration(const Vector<uint8_t> &p_bytes) {
 	return out;
 }
 
+// ---- lower_subgroup_ops ----
+
+Vector<uint8_t> lower_subgroup_ops(const Vector<uint8_t> &p_bytes) {
+	const int64_t len = p_bytes.size();
+	const uint32_t total_words = (uint32_t)(len / 4);
+	if (total_words < 5) {
+		return p_bytes;
+	}
+	const uint8_t *data = p_bytes.ptr();
+	static constexpr uint16_t OP_CAPABILITY = 17;
+	static constexpr uint16_t OP_COMPOSITE_CONSTRUCT = 80;
+	static constexpr uint16_t OP_COMPOSITE_EXTRACT = 81;
+	static constexpr uint16_t OP_SELECT = 169;
+	static constexpr uint16_t OP_BITWISE_AND = 199;
+	static constexpr uint16_t OP_GNU_BROADCAST = 337;
+	static constexpr uint16_t OP_GNU_BROADCAST_FIRST = 338;
+	static constexpr uint16_t OP_GNU_BALLOT = 339;
+	static constexpr uint16_t OP_GNU_BALLOT_BIT_COUNT = 342;
+	static constexpr uint16_t OP_GNU_ARITH_FIRST = 349; // OpGroupNonUniformIAdd
+	static constexpr uint16_t OP_GNU_ARITH_LAST = 364; // OpGroupNonUniformLogicalXor
+	static constexpr uint32_t CAP_GROUP_NON_UNIFORM_FIRST = 61; // GroupNonUniform
+	static constexpr uint32_t CAP_GROUP_NON_UNIFORM_LAST = 68; // GroupNonUniformQuad
+	static constexpr uint32_t GROUP_OP_EXCLUSIVE_SCAN = 2;
+
+	// Find a 32-bit unsigned int type and whether any subgroup op is present.
+	uint32_t uint_type = 0;
+	bool found = false;
+	uint32_t pos = 5;
+	while (pos < total_words) {
+		uint32_t w0 = read_word(data, len, pos);
+		uint32_t wc = (w0 >> 16);
+		uint16_t op = (uint16_t)(w0 & 0xFFFF);
+		if (wc == 0 || pos + wc > total_words) {
+			return p_bytes;
+		}
+		if (op == OP_TYPE_INT && wc == 4 && read_word(data, len, pos + 2) == 32 && read_word(data, len, pos + 3) == 0 && uint_type == 0) {
+			uint_type = read_word(data, len, pos + 1);
+		}
+		if (op == OP_GNU_BROADCAST || op == OP_GNU_BROADCAST_FIRST || op == OP_GNU_BALLOT || op == OP_GNU_BALLOT_BIT_COUNT ||
+				(op >= OP_GNU_ARITH_FIRST && op <= OP_GNU_ARITH_LAST)) {
+			found = true;
+		}
+		pos += wc;
+	}
+	if (!found || uint_type == 0) {
+		return p_bytes;
+	}
+
+	uint32_t bound = read_word(data, len, 3);
+	const uint32_t c0 = bound++;
+	const uint32_t c1 = bound++;
+
+	Vector<uint8_t> out;
+	append_bytes(out, data, 0, 20);
+	bool constants_injected = false;
+	pos = 5;
+	while (pos < total_words) {
+		uint32_t w0 = read_word(data, len, pos);
+		uint32_t wc = (w0 >> 16);
+		uint16_t op = (uint16_t)(w0 & 0xFFFF);
+		auto w = [&](uint32_t i) { return read_word(data, len, pos + i); };
+
+		if (op == OP_CAPABILITY && wc == 2 && w(1) >= CAP_GROUP_NON_UNIFORM_FIRST && w(1) <= CAP_GROUP_NON_UNIFORM_LAST) {
+			pos += wc;
+			continue;
+		}
+		if (op == OP_FUNCTION && !constants_injected) {
+			for (uint32_t c : { c0, c1 }) {
+				push_word(out, (4u << 16) | OP_CONSTANT);
+				push_word(out, uint_type);
+				push_word(out, c);
+				push_word(out, c == c1 ? 1 : 0);
+			}
+			constants_injected = true;
+		}
+		// [result type, result, scope, value(, id)] -> the value.
+		if ((op == OP_GNU_BROADCAST || op == OP_GNU_BROADCAST_FIRST) && wc >= 5) {
+			push_word(out, (4u << 16) | OP_COPY_OBJECT);
+			push_word(out, w(1));
+			push_word(out, w(2));
+			push_word(out, w(4));
+			pos += wc;
+			continue;
+		}
+		// [result type, result, scope, group op, value(, cluster size)] -> the value.
+		if (op >= OP_GNU_ARITH_FIRST && op <= OP_GNU_ARITH_LAST && wc >= 6 && w(4) != GROUP_OP_EXCLUSIVE_SCAN) {
+			push_word(out, (4u << 16) | OP_COPY_OBJECT);
+			push_word(out, w(1));
+			push_word(out, w(2));
+			push_word(out, w(5));
+			pos += wc;
+			continue;
+		}
+		// [uvec4, result, scope, predicate] -> uvec4(predicate ? 1 : 0, 0, 0, 0).
+		if (op == OP_GNU_BALLOT && wc == 5) {
+			const uint32_t bit = bound++;
+			push_word(out, (6u << 16) | OP_SELECT);
+			push_word(out, uint_type);
+			push_word(out, bit);
+			push_word(out, w(4));
+			push_word(out, c1);
+			push_word(out, c0);
+			push_word(out, (7u << 16) | OP_COMPOSITE_CONSTRUCT);
+			push_word(out, w(1));
+			push_word(out, w(2));
+			push_word(out, bit);
+			push_word(out, c0);
+			push_word(out, c0);
+			push_word(out, c0);
+			pos += wc;
+			continue;
+		}
+		// [uint, result, scope, group op, uvec4] -> 0 for an exclusive scan,
+		// otherwise bit 0 of the ballot.
+		if (op == OP_GNU_BALLOT_BIT_COUNT && wc == 6) {
+			if (w(4) == GROUP_OP_EXCLUSIVE_SCAN) {
+				push_word(out, (4u << 16) | OP_COPY_OBJECT);
+				push_word(out, w(1));
+				push_word(out, w(2));
+				push_word(out, c0);
+			} else {
+				const uint32_t x = bound++;
+				push_word(out, (5u << 16) | OP_COMPOSITE_EXTRACT);
+				push_word(out, uint_type);
+				push_word(out, x);
+				push_word(out, w(5));
+				push_word(out, 0);
+				push_word(out, (5u << 16) | OP_BITWISE_AND);
+				push_word(out, w(1));
+				push_word(out, w(2));
+				push_word(out, x);
+				push_word(out, c1);
+			}
+			pos += wc;
+			continue;
+		}
+		append_bytes(out, data, pos * 4, wc * 4);
+		pos += wc;
+	}
+	((uint32_t *)out.ptrw())[3] = bound;
+	return out;
+}
+
 // ---- privatize_builtin_input ----
 
 Vector<uint8_t> privatize_builtin_input(const Vector<uint8_t> &p_bytes, uint32_t p_builtin) {
@@ -3350,6 +3493,7 @@ Vector<uint8_t> prepare_for_tint(const Vector<uint8_t> &p_bytes, bool p_freeze_s
 	spv = strip_restrict_decoration(spv);
 	spv = privatize_builtin_input(spv, 16); // PointCoord
 	spv = privatize_builtin_input(spv, 23); // HelperInvocation
+	spv = lower_subgroup_ops(spv);
 	spv = strip_memory_barrier(spv);
 	spv = fix_nonfinite_literals(spv);
 	spv = flatten_binding_arrays(spv);

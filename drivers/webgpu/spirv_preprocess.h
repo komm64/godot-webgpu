@@ -102,6 +102,13 @@ Vector<uint8_t> strip_restrict_decoration(const Vector<uint8_t> &p_bytes);
 //   so reading false is safe (as with sc_use_helper_check off on Apple).
 Vector<uint8_t> privatize_builtin_input(const Vector<uint8_t> &p_bytes, uint32_t p_builtin);
 
+// Lower subgroup operations as if each subgroup had one invocation: a
+// broadcast or a reduction returns its own value, a ballot sets bit 0 when
+// the predicate holds. Tint's SPIR-V reader doesn't take them and WebGPU
+// subgroups are optional. Forward+ uses them only to merge work across
+// invocations, so the result is the same, without that saving.
+Vector<uint8_t> lower_subgroup_ops(const Vector<uint8_t> &p_bytes);
+
 // Replace OpMemoryBarrier with OpNop. Tint does not support
 // OpMemoryBarrier (SPIR-V 225); WGSL has no direct equivalent.
 // workgroupBarrier() (from OpControlBarrier) covers synchronization.
