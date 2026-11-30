@@ -235,6 +235,11 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	// for -- there is no "correct" Godot-level sampler to defer to here, so a dedicated nearest
 	// sampler is used unconditionally for any binding the shader-side scan determined needs it.
 	WGPUSampler dummy_nonfiltering_sampler = nullptr;
+	// Samplers created with a compare op. A binding's sampler type can differ
+	// from the sampler RD passes (a comparison sampler where the shader does
+	// plain sampling, or the reverse); _sampler_for_binding() swaps in a dummy.
+	HashSet<WGPUSampler> comparison_samplers;
+	WGPUSampler _sampler_for_binding(WGPUSampler p_sampler, WGPUSamplerBindingType p_type) const;
 	// 1x1 storage textures bound to image bindings that no shader stage uses
 	// (visibility None). Their layout format is only a placeholder, since the
 	// WGSL no longer declares them, so the real texture may not match it.

@@ -3114,6 +3114,9 @@ RDD::SamplerID RenderingDeviceDriverWebGPU::sampler_create(const SamplerState &p
 
 	WGPUSampler sampler = wgpuDeviceCreateSampler(device, &desc);
 	ERR_FAIL_COND_V(sampler == nullptr, SamplerID());
+	if (p_state.enable_compare) {
+		comparison_samplers.insert(sampler);
+	}
 
 	// Store the WGPUSampler handle directly as the ID (no wrapper struct needed).
 	return SamplerID((uint64_t)sampler);
@@ -3122,7 +3125,29 @@ RDD::SamplerID RenderingDeviceDriverWebGPU::sampler_create(const SamplerState &p
 void RenderingDeviceDriverWebGPU::sampler_free(SamplerID p_sampler) {
 	WGPUSampler sampler = (WGPUSampler)(p_sampler.id);
 	if (sampler) {
+		comparison_samplers.erase(sampler);
 		wgpuSamplerRelease(sampler);
+	}
+}
+
+// The sampler to bind where a layout expects p_type. NonFiltering always gets
+// the nearest dummy (Godot has no such concept, see dummy_nonfiltering_sampler);
+// a comparison sampler where plain sampling is expected, or the reverse, gets
+// the matching dummy.
+WGPUSampler RenderingDeviceDriverWebGPU::_sampler_for_binding(WGPUSampler p_sampler, WGPUSamplerBindingType p_type) const {
+	if (p_sampler == nullptr) {
+		return p_sampler;
+	}
+	const bool is_comparison = comparison_samplers.has(p_sampler) || p_sampler == dummy_comparison_sampler;
+	switch (p_type) {
+		case WGPUSamplerBindingType_NonFiltering:
+			return dummy_nonfiltering_sampler ? dummy_nonfiltering_sampler : p_sampler;
+		case WGPUSamplerBindingType_Filtering:
+			return (is_comparison && dummy_filtering_sampler) ? dummy_filtering_sampler : p_sampler;
+		case WGPUSamplerBindingType_Comparison:
+			return (!is_comparison && dummy_comparison_sampler) ? dummy_comparison_sampler : p_sampler;
+		default:
+			return p_sampler;
 	}
 }
 
@@ -5671,11 +5696,10 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 					// (usually linear-filtering) sampler RID the uniform set was given for
 					// this slot -- substitute the dedicated nearest dummy sampler instead,
 					// unconditionally, since any filtering sampler here fails validation.
-					if (p_set_index < (uint32_t)shader->bind_group_infos.size() && dummy_nonfiltering_sampler) {
+					if (p_set_index < (uint32_t)shader->bind_group_infos.size()) {
 						for (const auto &bge : shader->bind_group_infos[p_set_index].entries) {
-							if (bge.layout_entry.binding == entry.binding &&
-									bge.layout_entry.sampler.type == WGPUSamplerBindingType_NonFiltering) {
-								entry.sampler = dummy_nonfiltering_sampler;
+							if (bge.layout_entry.binding == entry.binding) {
+								entry.sampler = _sampler_for_binding(entry.sampler, bge.layout_entry.sampler.type);
 								break;
 							}
 						}
@@ -5790,7 +5814,7 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 				// Look up expected texture dimension and sample type from the shader layout.
 				WGPUTextureViewDimension swt_expected_dim = WGPUTextureViewDimension_Undefined;
 				bool swt_expected_ms = false;
-				bool swt_expected_nonfiltering = false;
+				WGPUSamplerBindingType swt_expected_sampler = WGPUSamplerBindingType_BindingNotUsed;
 				if (p_set_index < (uint32_t)shader->bind_group_infos.size()) {
 					uint32_t tex_binding = uniform.binding * 2 + 1;
 					uint32_t samp_binding = uniform.binding * 2 + 0;
@@ -5798,9 +5822,8 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 						if (bge.layout_entry.binding == tex_binding) {
 							swt_expected_dim = bge.layout_entry.texture.viewDimension;
 							swt_expected_ms = (bool)bge.layout_entry.texture.multisampled;
-						} else if (bge.layout_entry.binding == samp_binding &&
-								bge.layout_entry.sampler.type == WGPUSamplerBindingType_NonFiltering) {
-							swt_expected_nonfiltering = true;
+						} else if (bge.layout_entry.binding == samp_binding) {
+							swt_expected_sampler = bge.layout_entry.sampler.type;
 						}
 					}
 				}
@@ -5813,7 +5836,7 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 						// See the analogous substitution in the standalone UNIFORM_TYPE_SAMPLER
 						// case above (Task 8.8/8.9) — Godot has no NonFiltering concept and just
 						// passes whatever sampler RID it has for this slot.
-						se.sampler = (swt_expected_nonfiltering && dummy_nonfiltering_sampler) ? dummy_nonfiltering_sampler : sampler;
+						se.sampler = _sampler_for_binding(sampler, swt_expected_sampler);
 						entries.push_back(se);
 					}
 					if (tex && tex->default_view) {
@@ -6219,25 +6242,8 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_get_compatible_bind_group(WGUniformS
 					}
 				}
 
-				WGPUSamplerBindingType source_samp_type = WGPUSamplerBindingType_BindingNotUsed;
-				if (p_us->source_shader && p_set_idx < (uint32_t)p_us->source_shader->bind_group_infos.size()) {
-					for (const auto &bge : p_us->source_shader->bind_group_infos[p_set_idx].entries) {
-						if (bge.layout_entry.binding == entry.binding &&
-								bge.layout_entry.sampler.type != WGPUSamplerBindingType_BindingNotUsed) {
-							source_samp_type = bge.layout_entry.sampler.type;
-							break;
-						}
-					}
-				}
-
-				if ((target_samp_type == WGPUSamplerBindingType_Filtering ||
-						target_samp_type == WGPUSamplerBindingType_NonFiltering) &&
-						source_samp_type == WGPUSamplerBindingType_Comparison && dummy_filtering_sampler) {
-					entry.sampler = dummy_filtering_sampler;
-				} else if (target_samp_type == WGPUSamplerBindingType_Comparison &&
-						source_samp_type != WGPUSamplerBindingType_Comparison && dummy_comparison_sampler) {
-					entry.sampler = dummy_comparison_sampler;
-				}
+				// The dummies the source substituted are recognized as well.
+				entry.sampler = _sampler_for_binding(entry.sampler, target_samp_type);
 			}
 
 			// --- Texture view adaptation ---
@@ -9523,8 +9529,11 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 	memset(blend_states.ptr(), 0, sizeof(WGPUBlendState) * color_target_count);
 
 	for (uint32_t i = 0; i < color_target_count; i++) {
-		// Get texture format from subpass color reference i.
-		WGPUTextureFormat fmt = WGPUTextureFormat_RGBA8Unorm; // Placeholder for unused slots.
+		// Get texture format from subpass color reference i. A slot without an
+		// attachment stays Undefined, a null target: RD (as Vulkan) uses such a
+		// pipeline in passes with fewer color attachments (Forward+'s MSAA color
+		// pass), and WebGPU only matches them when the extra slots are null.
+		WGPUTextureFormat fmt = WGPUTextureFormat_Undefined;
 		if (i < (uint32_t)subpass.color_references.size()) {
 			int32_t att_idx = subpass.color_references[i].attachment;
 			if (att_idx != ATTACHMENT_UNUSED && (uint32_t)att_idx < (uint32_t)rp->attachments.size()) {
@@ -9544,6 +9553,9 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 			}
 		}
 		color_targets[i].format = fmt;
+		if (fmt == WGPUTextureFormat_Undefined) {
+			continue;
+		}
 
 		if (p_color_attachments[i] == ATTACHMENT_UNUSED) {
 			color_targets[i].writeMask = WGPUColorWriteMask_None;
