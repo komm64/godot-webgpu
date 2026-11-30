@@ -1281,6 +1281,7 @@ RDD::BufferID RenderingDeviceDriverWebGPU::buffer_create(uint64_t p_size, BitFie
 		delete buf;
 		ERR_FAIL_V(BufferID());
 	}
+	memory_used += buf->size;
 
 	return BufferID(buf);
 }
@@ -1316,6 +1317,7 @@ RDD::BufferID RenderingDeviceDriverWebGPU::buffer_create_with_data(uint64_t p_si
 		}
 	}
 	wgpuBufferUnmap(buf->handle);
+	memory_used += buf->size;
 
 	return BufferID(buf);
 }
@@ -1328,6 +1330,7 @@ bool RenderingDeviceDriverWebGPU::buffer_set_texel_format(BufferID p_buffer, Dat
 void RenderingDeviceDriverWebGPU::buffer_free(BufferID p_buffer) {
 	WGBuffer *buf = (WGBuffer *)(p_buffer.id);
 	ERR_FAIL_NULL(buf);
+	memory_used -= buf->size;
 
 	// Drop any readback-cache entry for this buffer.
 	uint64_t key = (uint64_t)(uintptr_t)buf;
@@ -2105,6 +2108,9 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 	}
 	_create_sampled_view(tex, view_desc, p_view);
 
+	tex->allocation_size = (uint64_t)get_image_format_required_size(p_format.format, tex->width, tex->height, tex->depth, tex->mipmaps) * tex->layers * tex->sample_count;
+	memory_used += tex->allocation_size;
+
 	return TextureID(tex);
 }
 
@@ -2232,6 +2238,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared(TextureID p_or
 
 	WGTexture *tex = new WGTexture();
 	*tex = *orig; // Copy base properties.
+	tex->allocation_size = 0; // The original owns the memory.
 
 	// Create a new view with potentially different format.
 	WGPUTextureViewDescriptor view_desc = {};
@@ -2279,6 +2286,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared_from_slice(Tex
 
 	WGTexture *tex = new WGTexture();
 	*tex = *orig;
+	tex->allocation_size = 0; // The original owns the memory.
 	tex->sampled_view = nullptr; // Not the original's.
 
 	WGPUTextureViewDescriptor view_desc = {};
@@ -2593,6 +2601,7 @@ void RenderingDeviceDriverWebGPU::texture_free(TextureID p_texture) {
 		}
 		wgpuTextureRelease(tex->handle);
 	}
+	memory_used -= tex->allocation_size;
 	delete tex;
 }
 
@@ -10451,8 +10460,10 @@ uint64_t RenderingDeviceDriverWebGPU::get_resource_native_handle(DriverResource 
 	return p_driver_id.id;
 }
 
+// The browser does not report GPU memory, so this counts what Godot asked for:
+// buffers and owning textures, without the driver's own helper resources.
 uint64_t RenderingDeviceDriverWebGPU::get_total_memory_used() {
-	return 0; // TODO: Track internally.
+	return memory_used;
 }
 
 uint64_t RenderingDeviceDriverWebGPU::get_lazily_memory_used() {
