@@ -5653,10 +5653,17 @@ WGPUTextureView RenderingDeviceDriverWebGPU::_unused_storage_substitute(const WG
 	}
 	for (const WGShader::BindGroupEntry &bge : p_shader->bind_group_infos[p_set].entries) {
 		const WGPUBindGroupLayoutEntry &le = bge.layout_entry;
-		if (le.binding == p_binding && le.visibility == WGPUShaderStage_None &&
-				le.storageTexture.format != WGPUTextureFormat_Undefined && le.storageTexture.format != p_texture->format) {
+		if (le.binding != p_binding || le.storageTexture.format == WGPUTextureFormat_Undefined || le.storageTexture.format == p_texture->format) {
+			continue;
+		}
+		if (le.visibility == WGPUShaderStage_None) {
 			return _get_unused_storage_view(p_binding, le.storageTexture.format, le.storageTexture.viewDimension);
 		}
+		// A used storage image must match the shader's format qualifier (Vulkan requires it too).
+		// WebGPU rejects the bind group, so name the binding instead of failing silently.
+		ERR_PRINT(vformat("WebGPU: storage image at set %d binding %d has format 0x%x, but the shader declares 0x%x.",
+				p_set, p_binding / 2, (int)p_texture->format, (int)le.storageTexture.format));
+		return nullptr;
 	}
 	return nullptr;
 }
