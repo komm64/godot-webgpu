@@ -3898,6 +3898,18 @@ bool RenderingDeviceDriverWebGPU::_shader_ensure_built(WGShader *p_shader) {
 	return !p_shader->build_failed;
 }
 
+// Moves the push constant ring's declaration from group 3 to p_group (one
+// digit, see _shader_build) in a WGSL string, in place.
+static void _move_push_constant_group(char *p_wgsl, uint32_t p_group) {
+	static const char decl[] = "@group(3u) @binding(120u)"; // PUSH_CONSTANT_RING_BINDING
+	if (p_wgsl == nullptr || p_group == 3 || p_group > 9) {
+		return;
+	}
+	for (char *q = strstr(p_wgsl, decl); q != nullptr; q = strstr(q + 1, decl)) {
+		q[7] = char('0' + p_group);
+	}
+}
+
 bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) {
 	_creation_stats.shaders++;
 	WGScopedMs timer(_creation_stats.shader_ms);
@@ -3914,6 +3926,13 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 	}
 
 	shader->push_constant_bind_group = wg_container->get_push_constant_bind_group();
+	// The push constant ring shares group 3 with the shader's set 3. Firefox
+	// (wgpu on D3D12) fails some of those pipelines ("The parameter is
+	// incorrect"), so where the device has a free group, the ring gets its own.
+	if (shader->push_constant_bind_group == 3 && shader_refl.uniform_sets.size() > 3 && !shader_refl.uniform_sets[3].is_empty() &&
+			(uint32_t)shader_refl.uniform_sets.size() < MIN(device_limits.maxBindGroups, 10u)) {
+		shader->push_constant_bind_group = shader_refl.uniform_sets.size();
+	}
 	shader->push_constant_binding = wg_container->get_push_constant_binding();
 	shader->push_constant_size = shader_refl.push_constant_size;
 
@@ -4118,6 +4137,7 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 			}
 		}
 
+		_move_push_constant_group(wgsl_str, shader->push_constant_bind_group);
 		if (s.shader_stage == RDD::SHADER_STAGE_VERTEX || s.shader_stage == RDD::SHADER_STAGE_FRAGMENT) {
 			_demote_render_storage(wgsl_str, s.shader_stage == RDD::SHADER_STAGE_FRAGMENT, shader->fragment_only_storage);
 		}
@@ -5295,7 +5315,7 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 	//   - All descriptor sets (0 .. set_count - 1)
 	//   - The push constant bind group slot (if any)
 	const bool has_pc = wg_container->has_push_constants();
-	const uint32_t pc_group = has_pc ? wg_container->get_push_constant_bind_group() : UINT32_MAX;
+	const uint32_t pc_group = has_pc ? shader->push_constant_bind_group : UINT32_MAX;
 	const uint32_t total_groups = has_pc ? MAX(set_count, pc_group + 1) : set_count;
 
 	LocalVector<WGPUBindGroupLayout> all_layouts;
@@ -8880,7 +8900,7 @@ WGPUShaderModule RenderingDeviceDriverWebGPU::_create_module_with_spec_constants
 		const PackedByteArray &p_spirv,
 		VectorView<PipelineSpecializationConstant> p_constants,
 		ShaderStage p_stage,
-		const LocalVector<uint32_t> &p_fragment_only_storage) {
+		const WGShader *p_shader) {
 	_creation_stats.spec_modules++;
 	WGScopedMs timer(_creation_stats.spec_ms);
 	PackedByteArray patched = _patch_spirv_spec_constants(p_spirv, p_constants);
@@ -8950,8 +8970,9 @@ WGPUShaderModule RenderingDeviceDriverWebGPU::_create_module_with_spec_constants
 		}
 	}
 
+	_move_push_constant_group(wgsl_str, p_shader->push_constant_bind_group);
 	if (p_stage == SHADER_STAGE_VERTEX || p_stage == SHADER_STAGE_FRAGMENT) {
-		_demote_render_storage(wgsl_str, p_stage == SHADER_STAGE_FRAGMENT, p_fragment_only_storage);
+		_demote_render_storage(wgsl_str, p_stage == SHADER_STAGE_FRAGMENT, p_shader->fragment_only_storage);
 	}
 
 	// FLATTEN-BA: Remove binding_array<T, N> → T (same pass as in shader_create_from_container).
@@ -9202,14 +9223,14 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 			// Legacy path: patch SPIR-V and create specialized modules via Tint.
 			if (!shader->stage_spirv[SHADER_STAGE_VERTEX].is_empty()) {
 				specialized_vertex = _create_module_with_spec_constants(
-						shader->stage_spirv[SHADER_STAGE_VERTEX], p_specialization_constants, SHADER_STAGE_VERTEX, shader->fragment_only_storage);
+						shader->stage_spirv[SHADER_STAGE_VERTEX], p_specialization_constants, SHADER_STAGE_VERTEX, shader);
 				if (specialized_vertex) {
 					vertex_module = specialized_vertex;
 				}
 			}
 			if (!shader->stage_spirv[SHADER_STAGE_FRAGMENT].is_empty()) {
 				specialized_fragment = _create_module_with_spec_constants(
-						shader->stage_spirv[SHADER_STAGE_FRAGMENT], p_specialization_constants, SHADER_STAGE_FRAGMENT, shader->fragment_only_storage);
+						shader->stage_spirv[SHADER_STAGE_FRAGMENT], p_specialization_constants, SHADER_STAGE_FRAGMENT, shader);
 				if (specialized_fragment) {
 					fragment_module = specialized_fragment;
 				}
@@ -9780,7 +9801,7 @@ bool RenderingDeviceDriverWebGPU::_compute_pipeline_build(WGPipelineWrapper *p_p
 			}
 		} else if (!shader->stage_spirv[SHADER_STAGE_COMPUTE].is_empty()) {
 			specialized_compute = _create_module_with_spec_constants(
-					shader->stage_spirv[SHADER_STAGE_COMPUTE], p_specialization_constants, SHADER_STAGE_COMPUTE, shader->fragment_only_storage);
+					shader->stage_spirv[SHADER_STAGE_COMPUTE], p_specialization_constants, SHADER_STAGE_COMPUTE, shader);
 			if (specialized_compute) {
 				compute_module = specialized_compute;
 			}
