@@ -19,7 +19,10 @@ No unrelated engine changes are included.
    `drivers/webgpu/`: the `RenderingDeviceDriver` implementation, the SPIR-V
    preprocess (`spirv_preprocess.cpp`) or the WGSL translation. Shared code
    (`servers/`, `scene/`, `core/`, the `renderer_rd` shaders) stays as in
-   upstream.
+   upstream. The exception is choosing renderer features by an RD limit,
+   which upstream does too (Forward+ falls back to Mobile below 48 textures
+   per stage): the Mobile renderer leaves area lights out where a stage has
+   16 sampled textures, WebGPU's lowest tier.
 2. **Shared changes must not change other drivers.** When the shared code has
    to change, the change works the same on Vulkan, D3D12 and Metal, or is a
    new `RenderingDeviceDriver` virtual whose default keeps the old behavior
