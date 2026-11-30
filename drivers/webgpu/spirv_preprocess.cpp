@@ -2604,8 +2604,7 @@ static bool collect_id_operand_words(const Vector<uint8_t> &p_bytes, HashSet<uin
 			nullptr);
 	spvContextDestroy(context);
 	if (result != SPV_SUCCESS) {
-		fprintf(stderr, "WebGPU: SPIR-V could not be parsed for id remapping (%d).
-", (int)result);
+		fprintf(stderr, "WebGPU: SPIR-V could not be parsed for id remapping (%d).\n", (int)result);
 		return false;
 	}
 	return true;
