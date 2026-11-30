@@ -549,6 +549,15 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		wgpuBindGroupLayoutRelease(empty_bind_group_layout);
 		empty_bind_group_layout = nullptr;
 	}
+	if (empty_pass_view) {
+		wgpuTextureViewRelease(empty_pass_view);
+		empty_pass_view = nullptr;
+	}
+	if (empty_pass_texture) {
+		wgpuTextureDestroy(empty_pass_texture);
+		wgpuTextureRelease(empty_pass_texture);
+		empty_pass_texture = nullptr;
+	}
 
 	// Release fallback textures and views.
 	if (fallback_float_texture_view) {
@@ -2659,6 +2668,10 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 	if (_data_format_to_wgpu(p_format) == WGPUTextureFormat_Undefined) {
 		return 0;
 	}
+	// depth32float-stencil8 is an optional feature (requested in engine.js).
+	if (p_format == DATA_FORMAT_D32_SFLOAT_S8_UINT && !wgpuDeviceHasFeature(device, WGPUFeatureName_Depth32FloatStencil8)) {
+		return 0;
+	}
 
 	// These bits apply to every supported format.
 	BitField<TextureUsageBits> flags = TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_CAN_UPDATE_BIT | TEXTURE_USAGE_CAN_COPY_FROM_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT;
@@ -3077,8 +3090,10 @@ RDD::SamplerID RenderingDeviceDriverWebGPU::sampler_create(const SamplerState &p
 	desc.addressModeU = map_address(p_state.repeat_u);
 	desc.addressModeV = map_address(p_state.repeat_v);
 	desc.addressModeW = map_address(p_state.repeat_w);
-	desc.lodMinClamp = p_state.min_lod;
-	desc.lodMaxClamp = p_state.max_lod;
+	// WebGPU rejects a negative clamp. The LOD never goes below 0, so 0 clamps
+	// the same (Forward+ samplers use -1000).
+	desc.lodMinClamp = MAX(p_state.min_lod, 0.0f);
+	desc.lodMaxClamp = MAX(p_state.max_lod, desc.lodMinClamp);
 
 	if (p_state.enable_compare) {
 		desc.compare = map_compare(p_state.compare_op);
@@ -3099,6 +3114,9 @@ RDD::SamplerID RenderingDeviceDriverWebGPU::sampler_create(const SamplerState &p
 
 	WGPUSampler sampler = wgpuDeviceCreateSampler(device, &desc);
 	ERR_FAIL_COND_V(sampler == nullptr, SamplerID());
+	if (p_state.enable_compare) {
+		comparison_samplers.insert(sampler);
+	}
 
 	// Store the WGPUSampler handle directly as the ID (no wrapper struct needed).
 	return SamplerID((uint64_t)sampler);
@@ -3107,7 +3125,48 @@ RDD::SamplerID RenderingDeviceDriverWebGPU::sampler_create(const SamplerState &p
 void RenderingDeviceDriverWebGPU::sampler_free(SamplerID p_sampler) {
 	WGPUSampler sampler = (WGPUSampler)(p_sampler.id);
 	if (sampler) {
+		comparison_samplers.erase(sampler);
 		wgpuSamplerRelease(sampler);
+	}
+}
+
+// The sampler type p_shader's layout has at p_binding of p_set. A combined
+// sampler+texture is recorded under its texture's binding (p_binding + 1).
+WGPUSamplerBindingType RenderingDeviceDriverWebGPU::_layout_sampler_type(const WGShader *p_shader, uint32_t p_set, uint32_t p_binding) {
+	if (p_shader == nullptr || p_set >= (uint32_t)p_shader->bind_group_infos.size()) {
+		return WGPUSamplerBindingType_BindingNotUsed;
+	}
+	for (const auto &bge : p_shader->bind_group_infos[p_set].entries) {
+		if (bge.layout_entry.binding == p_binding && bge.layout_entry.sampler.type != WGPUSamplerBindingType_BindingNotUsed) {
+			return bge.layout_entry.sampler.type;
+		}
+	}
+	for (const auto &bge : p_shader->bind_group_infos[p_set].entries) {
+		if (bge.layout_entry.binding == p_binding + 1 && bge.godot_type == RDD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE) {
+			return bge.combined_sampler_type;
+		}
+	}
+	return WGPUSamplerBindingType_BindingNotUsed;
+}
+
+// The sampler to bind where a layout expects p_type. NonFiltering always gets
+// the nearest dummy (Godot has no such concept, see dummy_nonfiltering_sampler);
+// a comparison sampler where plain sampling is expected, or the reverse, gets
+// the matching dummy.
+WGPUSampler RenderingDeviceDriverWebGPU::_sampler_for_binding(WGPUSampler p_sampler, WGPUSamplerBindingType p_type) const {
+	if (p_sampler == nullptr) {
+		return p_sampler;
+	}
+	const bool is_comparison = comparison_samplers.has(p_sampler) || p_sampler == dummy_comparison_sampler;
+	switch (p_type) {
+		case WGPUSamplerBindingType_NonFiltering:
+			return dummy_nonfiltering_sampler ? dummy_nonfiltering_sampler : p_sampler;
+		case WGPUSamplerBindingType_Filtering:
+			return (is_comparison && dummy_filtering_sampler) ? dummy_filtering_sampler : p_sampler;
+		case WGPUSamplerBindingType_Comparison:
+			return (!is_comparison && dummy_comparison_sampler) ? dummy_comparison_sampler : p_sampler;
+		default:
+			return p_sampler;
 	}
 }
 
@@ -3832,6 +3891,40 @@ void RenderingDeviceDriverWebGPU::swap_chain_free(SwapChainID p_swap_chain) {
 // =============================================================================
 // FRAMEBUFFER
 // =============================================================================
+
+void RenderingDeviceDriverWebGPU::_add_empty_pass_target(LocalVector<WGPURenderPassColorAttachment> &r_color_attachments, bool p_has_depth_stencil, const WGFramebuffer *p_fb) {
+	if (!r_color_attachments.is_empty() || p_has_depth_stencil || p_fb == nullptr) {
+		return;
+	}
+	const uint32_t w = MAX(p_fb->width, 1u);
+	const uint32_t h = MAX(p_fb->height, 1u);
+	if (empty_pass_texture == nullptr || empty_pass_width != w || empty_pass_height != h) {
+		if (empty_pass_view) {
+			wgpuTextureViewRelease(empty_pass_view);
+		}
+		if (empty_pass_texture) {
+			wgpuTextureRelease(empty_pass_texture); // Passes already encoded keep their reference.
+		}
+		WGPUTextureDescriptor td = {};
+		td.label = { "empty pass target", WGPU_STRLEN };
+		td.usage = WGPUTextureUsage_RenderAttachment;
+		td.dimension = WGPUTextureDimension_2D;
+		td.size = { w, h, 1 };
+		td.format = WGPUTextureFormat_R8Unorm;
+		td.mipLevelCount = 1;
+		td.sampleCount = 1;
+		empty_pass_texture = wgpuDeviceCreateTexture(device, &td);
+		empty_pass_view = wgpuTextureCreateView(empty_pass_texture, nullptr);
+		empty_pass_width = w;
+		empty_pass_height = h;
+	}
+	WGPURenderPassColorAttachment att = {};
+	att.view = empty_pass_view;
+	att.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+	att.loadOp = WGPULoadOp_Clear;
+	att.storeOp = WGPUStoreOp_Discard;
+	r_color_attachments.push_back(att);
+}
 
 RDD::FramebufferID RenderingDeviceDriverWebGPU::framebuffer_create(RenderPassID p_render_pass, VectorView<TextureID> p_attachments, uint32_t p_width, uint32_t p_height) {
 	WGFramebuffer *fb = new WGFramebuffer();
@@ -5075,6 +5168,7 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 					}
 
 					bge.layout_entry = tex_entry; // Store texture entry as the primary.
+					bge.combined_sampler_type = samp_entry.sampler.type;
 				} break;
 
 				case RDD::UNIFORM_TYPE_IMAGE: {
@@ -5622,15 +5716,7 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 					// (usually linear-filtering) sampler RID the uniform set was given for
 					// this slot -- substitute the dedicated nearest dummy sampler instead,
 					// unconditionally, since any filtering sampler here fails validation.
-					if (p_set_index < (uint32_t)shader->bind_group_infos.size() && dummy_nonfiltering_sampler) {
-						for (const auto &bge : shader->bind_group_infos[p_set_index].entries) {
-							if (bge.layout_entry.binding == entry.binding &&
-									bge.layout_entry.sampler.type == WGPUSamplerBindingType_NonFiltering) {
-								entry.sampler = dummy_nonfiltering_sampler;
-								break;
-							}
-						}
-					}
+					entry.sampler = _sampler_for_binding(entry.sampler, _layout_sampler_type(shader, p_set_index, entry.binding));
 
 					entries.push_back(entry);
 				}
@@ -5701,6 +5787,11 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 									fallback_cube_texture_view != nullptr) {
 								// Can't create a cube view from a texture with < 6 layers.
 								entry.textureView = fallback_cube_texture_view;
+							} else if (tex->view_dimension == WGPUTextureViewDimension_3D &&
+									expected_dim == WGPUTextureViewDimension_2D && fallback_float_texture_view != nullptr) {
+								// Nor a 2D view of a 3D texture (a binding no stage uses
+								// has a 2D placeholder layout, e.g. volumetric fog's).
+								entry.textureView = fallback_float_texture_view;
 							} else if (tex->view_source != nullptr) {
 								// Use slice base offsets so slice views don't
 								// silently remap to mip 0 / layer 0 of the parent.
@@ -5741,7 +5832,7 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 				// Look up expected texture dimension and sample type from the shader layout.
 				WGPUTextureViewDimension swt_expected_dim = WGPUTextureViewDimension_Undefined;
 				bool swt_expected_ms = false;
-				bool swt_expected_nonfiltering = false;
+				WGPUSamplerBindingType swt_expected_sampler = WGPUSamplerBindingType_BindingNotUsed;
 				if (p_set_index < (uint32_t)shader->bind_group_infos.size()) {
 					uint32_t tex_binding = uniform.binding * 2 + 1;
 					uint32_t samp_binding = uniform.binding * 2 + 0;
@@ -5749,11 +5840,9 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 						if (bge.layout_entry.binding == tex_binding) {
 							swt_expected_dim = bge.layout_entry.texture.viewDimension;
 							swt_expected_ms = (bool)bge.layout_entry.texture.multisampled;
-						} else if (bge.layout_entry.binding == samp_binding &&
-								bge.layout_entry.sampler.type == WGPUSamplerBindingType_NonFiltering) {
-							swt_expected_nonfiltering = true;
 						}
 					}
+					swt_expected_sampler = _layout_sampler_type(shader, p_set_index, samp_binding);
 				}
 				for (uint32_t j = 0; j < uniform.ids.size() / 2; j++) {
 					WGPUSampler sampler = (WGPUSampler)(uniform.ids[j * 2 + 0].id);
@@ -5764,7 +5853,7 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 						// See the analogous substitution in the standalone UNIFORM_TYPE_SAMPLER
 						// case above (Task 8.8/8.9) — Godot has no NonFiltering concept and just
 						// passes whatever sampler RID it has for this slot.
-						se.sampler = (swt_expected_nonfiltering && dummy_nonfiltering_sampler) ? dummy_nonfiltering_sampler : sampler;
+						se.sampler = _sampler_for_binding(sampler, swt_expected_sampler);
 						entries.push_back(se);
 					}
 					if (tex && tex->default_view) {
@@ -6150,45 +6239,13 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_get_compatible_bind_group(WGUniformS
 		for (auto &entry : adapted) {
 			// --- Sampler adaptation ---
 			if (entry.sampler != nullptr) {
-				WGPUSamplerBindingType target_samp_type = WGPUSamplerBindingType_BindingNotUsed;
-				for (const auto &bge : p_target_shader->bind_group_infos[p_set_idx].entries) {
-					if (bge.layout_entry.binding == entry.binding &&
-							bge.layout_entry.sampler.type != WGPUSamplerBindingType_BindingNotUsed) {
-						target_samp_type = bge.layout_entry.sampler.type;
-						break;
-					}
-				}
-				// Fallback: check source shader for SWT sampler info.
-				if (target_samp_type == WGPUSamplerBindingType_BindingNotUsed &&
-						p_us->source_shader && p_set_idx < (uint32_t)p_us->source_shader->bind_group_infos.size()) {
-					for (const auto &bge : p_us->source_shader->bind_group_infos[p_set_idx].entries) {
-						if (bge.layout_entry.binding == entry.binding &&
-								bge.layout_entry.sampler.type != WGPUSamplerBindingType_BindingNotUsed) {
-							target_samp_type = bge.layout_entry.sampler.type;
-							break;
-						}
-					}
+				WGPUSamplerBindingType target_samp_type = _layout_sampler_type(p_target_shader, p_set_idx, entry.binding);
+				if (target_samp_type == WGPUSamplerBindingType_BindingNotUsed) {
+					target_samp_type = _layout_sampler_type(p_us->source_shader, p_set_idx, entry.binding);
 				}
 
-				WGPUSamplerBindingType source_samp_type = WGPUSamplerBindingType_BindingNotUsed;
-				if (p_us->source_shader && p_set_idx < (uint32_t)p_us->source_shader->bind_group_infos.size()) {
-					for (const auto &bge : p_us->source_shader->bind_group_infos[p_set_idx].entries) {
-						if (bge.layout_entry.binding == entry.binding &&
-								bge.layout_entry.sampler.type != WGPUSamplerBindingType_BindingNotUsed) {
-							source_samp_type = bge.layout_entry.sampler.type;
-							break;
-						}
-					}
-				}
-
-				if ((target_samp_type == WGPUSamplerBindingType_Filtering ||
-						target_samp_type == WGPUSamplerBindingType_NonFiltering) &&
-						source_samp_type == WGPUSamplerBindingType_Comparison && dummy_filtering_sampler) {
-					entry.sampler = dummy_filtering_sampler;
-				} else if (target_samp_type == WGPUSamplerBindingType_Comparison &&
-						source_samp_type != WGPUSamplerBindingType_Comparison && dummy_comparison_sampler) {
-					entry.sampler = dummy_comparison_sampler;
-				}
+				// The dummies the source substituted are recognized as well.
+				entry.sampler = _sampler_for_binding(entry.sampler, target_samp_type);
 			}
 
 			// --- Texture view adaptation ---
@@ -7666,6 +7723,7 @@ void RenderingDeviceDriverWebGPU::_flush_push_constants(WGCommandBuffer *p_cmd_b
 					ds_att_ptr = &ds_att;
 				}
 
+				_add_empty_pass_target(color_attachments, ds_att_ptr != nullptr, fb);
 				WGPURenderPassDescriptor pass_desc = {};
 				pass_desc.colorAttachmentCount = color_attachments.size();
 				pass_desc.colorAttachments = color_attachments.ptr();
@@ -8107,6 +8165,7 @@ void RenderingDeviceDriverWebGPU::command_begin_render_pass(CommandBufferID p_cm
 		}
 	}
 
+	_add_empty_pass_target(color_attachments, ds_att_ptr != nullptr, fb);
 	WGPURenderPassDescriptor pass_desc = {};
 	pass_desc.colorAttachmentCount = color_attachments.size();
 	pass_desc.colorAttachments = color_attachments.ptr();
@@ -8380,6 +8439,7 @@ void RenderingDeviceDriverWebGPU::command_next_render_subpass(CommandBufferID p_
 	}
 
 	// --- Begin new render pass for this subpass ---
+	_add_empty_pass_target(color_attachments, ds_att_ptr != nullptr, fb);
 	WGPURenderPassDescriptor pass_desc = {};
 	pass_desc.colorAttachmentCount = color_attachments.size();
 	pass_desc.colorAttachments = color_attachments.ptr();
@@ -9471,8 +9531,11 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 	memset(blend_states.ptr(), 0, sizeof(WGPUBlendState) * color_target_count);
 
 	for (uint32_t i = 0; i < color_target_count; i++) {
-		// Get texture format from subpass color reference i.
-		WGPUTextureFormat fmt = WGPUTextureFormat_RGBA8Unorm; // Placeholder for unused slots.
+		// Get texture format from subpass color reference i. A slot without an
+		// attachment stays Undefined, a null target: RD (as Vulkan) uses such a
+		// pipeline in passes with fewer color attachments (Forward+'s MSAA color
+		// pass), and WebGPU only matches them when the extra slots are null.
+		WGPUTextureFormat fmt = WGPUTextureFormat_Undefined;
 		if (i < (uint32_t)subpass.color_references.size()) {
 			int32_t att_idx = subpass.color_references[i].attachment;
 			if (att_idx != ATTACHMENT_UNUSED && (uint32_t)att_idx < (uint32_t)rp->attachments.size()) {
@@ -9492,6 +9555,9 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 			}
 		}
 		color_targets[i].format = fmt;
+		if (fmt == WGPUTextureFormat_Undefined) {
+			continue;
+		}
 
 		if (p_color_attachments[i] == ATTACHMENT_UNUSED) {
 			color_targets[i].writeMask = WGPUColorWriteMask_None;
@@ -9546,6 +9612,20 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 		} else {
 			color_targets[i].writeMask = WGPUColorWriteMask_All;
 		}
+	}
+
+	// A pass without attachments gets an R8 target (_add_empty_pass_target);
+	// the pipeline lists it and doesn't write it.
+	if (color_target_count == 0 && ds_ptr == nullptr) {
+		WGPUColorTargetState empty_target = {};
+		empty_target.format = WGPUTextureFormat_R8Unorm;
+		empty_target.writeMask = WGPUColorWriteMask_None;
+		color_targets.push_back(empty_target);
+		color_target_count = 1;
+		// The target has one sample; the pass rasterizes without attachments,
+		// so the sample count only affects coverage.
+		multisample.count = 1;
+		multisample.alphaToCoverageEnabled = false;
 	}
 
 	// --- Fragment state ---

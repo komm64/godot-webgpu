@@ -1891,11 +1891,12 @@ Vector<uint8_t> strip_restrict_decoration(const Vector<uint8_t> &p_bytes) {
 
 	const uint8_t *data = p_bytes.ptr();
 	static constexpr uint32_t DECO_RESTRICT = 19;
+	static constexpr uint32_t DECO_VOLATILE = 21;
 	static constexpr uint32_t DECO_INPUT_ATTACHMENT_INDEX = 43;
 
 	// Helper: is this a decoration we need to strip?
 	auto is_stripped_deco = [](uint32_t d) {
-		return d == DECO_RESTRICT || d == DECO_INPUT_ATTACHMENT_INDEX;
+		return d == DECO_RESTRICT || d == DECO_VOLATILE || d == DECO_INPUT_ATTACHMENT_INDEX;
 	};
 
 	// Quick scan: any stripped decoration present?
@@ -1953,19 +1954,161 @@ Vector<uint8_t> strip_restrict_decoration(const Vector<uint8_t> &p_bytes) {
 	return out;
 }
 
-// ---- privatize_point_coord ----
+// ---- lower_subgroup_ops ----
 
-Vector<uint8_t> privatize_point_coord(const Vector<uint8_t> &p_bytes) {
+Vector<uint8_t> lower_subgroup_ops(const Vector<uint8_t> &p_bytes) {
 	const int64_t len = p_bytes.size();
 	const uint32_t total_words = (uint32_t)(len / 4);
 	if (total_words < 5) {
 		return p_bytes;
 	}
 	const uint8_t *data = p_bytes.ptr();
-	static constexpr uint32_t BUILTIN_POINT_COORD = 16;
+	static constexpr uint16_t OP_CAPABILITY = 17;
+	static constexpr uint16_t OP_COMPOSITE_CONSTRUCT = 80;
+	static constexpr uint16_t OP_COMPOSITE_EXTRACT = 81;
+	static constexpr uint16_t OP_SELECT = 169;
+	static constexpr uint16_t OP_BITWISE_AND = 199;
+	static constexpr uint16_t OP_GNU_BROADCAST = 337;
+	static constexpr uint16_t OP_GNU_BROADCAST_FIRST = 338;
+	static constexpr uint16_t OP_GNU_BALLOT = 339;
+	static constexpr uint16_t OP_GNU_BALLOT_BIT_COUNT = 342;
+	static constexpr uint16_t OP_GNU_ARITH_FIRST = 349; // OpGroupNonUniformIAdd
+	static constexpr uint16_t OP_GNU_ARITH_LAST = 364; // OpGroupNonUniformLogicalXor
+	static constexpr uint32_t CAP_GROUP_NON_UNIFORM_FIRST = 61; // GroupNonUniform
+	static constexpr uint32_t CAP_GROUP_NON_UNIFORM_LAST = 68; // GroupNonUniformQuad
+	static constexpr uint32_t GROUP_OP_EXCLUSIVE_SCAN = 2;
+
+	// Find a 32-bit unsigned int type and whether any subgroup op is present.
+	uint32_t uint_type = 0;
+	bool found = false;
+	uint32_t pos = 5;
+	while (pos < total_words) {
+		uint32_t w0 = read_word(data, len, pos);
+		uint32_t wc = (w0 >> 16);
+		uint16_t op = (uint16_t)(w0 & 0xFFFF);
+		if (wc == 0 || pos + wc > total_words) {
+			return p_bytes;
+		}
+		if (op == OP_TYPE_INT && wc == 4 && read_word(data, len, pos + 2) == 32 && read_word(data, len, pos + 3) == 0 && uint_type == 0) {
+			uint_type = read_word(data, len, pos + 1);
+		}
+		if (op == OP_GNU_BROADCAST || op == OP_GNU_BROADCAST_FIRST || op == OP_GNU_BALLOT || op == OP_GNU_BALLOT_BIT_COUNT ||
+				(op >= OP_GNU_ARITH_FIRST && op <= OP_GNU_ARITH_LAST)) {
+			found = true;
+		}
+		pos += wc;
+	}
+	if (!found || uint_type == 0) {
+		return p_bytes;
+	}
+
+	uint32_t bound = read_word(data, len, 3);
+	const uint32_t c0 = bound++;
+	const uint32_t c1 = bound++;
+
+	Vector<uint8_t> out;
+	append_bytes(out, data, 0, 20);
+	bool constants_injected = false;
+	pos = 5;
+	while (pos < total_words) {
+		uint32_t w0 = read_word(data, len, pos);
+		uint32_t wc = (w0 >> 16);
+		uint16_t op = (uint16_t)(w0 & 0xFFFF);
+		auto w = [&](uint32_t i) { return read_word(data, len, pos + i); };
+
+		if (op == OP_CAPABILITY && wc == 2 && w(1) >= CAP_GROUP_NON_UNIFORM_FIRST && w(1) <= CAP_GROUP_NON_UNIFORM_LAST) {
+			pos += wc;
+			continue;
+		}
+		if (op == OP_FUNCTION && !constants_injected) {
+			for (uint32_t c : { c0, c1 }) {
+				push_word(out, (4u << 16) | OP_CONSTANT);
+				push_word(out, uint_type);
+				push_word(out, c);
+				push_word(out, c == c1 ? 1 : 0);
+			}
+			constants_injected = true;
+		}
+		// [result type, result, scope, value(, id)] -> the value.
+		if ((op == OP_GNU_BROADCAST || op == OP_GNU_BROADCAST_FIRST) && wc >= 5) {
+			push_word(out, (4u << 16) | OP_COPY_OBJECT);
+			push_word(out, w(1));
+			push_word(out, w(2));
+			push_word(out, w(4));
+			pos += wc;
+			continue;
+		}
+		// [result type, result, scope, group op, value(, cluster size)] -> the value.
+		if (op >= OP_GNU_ARITH_FIRST && op <= OP_GNU_ARITH_LAST && wc >= 6 && w(4) != GROUP_OP_EXCLUSIVE_SCAN) {
+			push_word(out, (4u << 16) | OP_COPY_OBJECT);
+			push_word(out, w(1));
+			push_word(out, w(2));
+			push_word(out, w(5));
+			pos += wc;
+			continue;
+		}
+		// [uvec4, result, scope, predicate] -> uvec4(predicate ? 1 : 0, 0, 0, 0).
+		if (op == OP_GNU_BALLOT && wc == 5) {
+			const uint32_t bit = bound++;
+			push_word(out, (6u << 16) | OP_SELECT);
+			push_word(out, uint_type);
+			push_word(out, bit);
+			push_word(out, w(4));
+			push_word(out, c1);
+			push_word(out, c0);
+			push_word(out, (7u << 16) | OP_COMPOSITE_CONSTRUCT);
+			push_word(out, w(1));
+			push_word(out, w(2));
+			push_word(out, bit);
+			push_word(out, c0);
+			push_word(out, c0);
+			push_word(out, c0);
+			pos += wc;
+			continue;
+		}
+		// [uint, result, scope, group op, uvec4] -> 0 for an exclusive scan,
+		// otherwise bit 0 of the ballot.
+		if (op == OP_GNU_BALLOT_BIT_COUNT && wc == 6) {
+			if (w(4) == GROUP_OP_EXCLUSIVE_SCAN) {
+				push_word(out, (4u << 16) | OP_COPY_OBJECT);
+				push_word(out, w(1));
+				push_word(out, w(2));
+				push_word(out, c0);
+			} else {
+				const uint32_t x = bound++;
+				push_word(out, (5u << 16) | OP_COMPOSITE_EXTRACT);
+				push_word(out, uint_type);
+				push_word(out, x);
+				push_word(out, w(5));
+				push_word(out, 0);
+				push_word(out, (5u << 16) | OP_BITWISE_AND);
+				push_word(out, w(1));
+				push_word(out, w(2));
+				push_word(out, x);
+				push_word(out, c1);
+			}
+			pos += wc;
+			continue;
+		}
+		append_bytes(out, data, pos * 4, wc * 4);
+		pos += wc;
+	}
+	((uint32_t *)out.ptrw())[3] = bound;
+	return out;
+}
+
+// ---- privatize_builtin_input ----
+
+Vector<uint8_t> privatize_builtin_input(const Vector<uint8_t> &p_bytes, uint32_t p_builtin) {
+	const int64_t len = p_bytes.size();
+	const uint32_t total_words = (uint32_t)(len / 4);
+	if (total_words < 5) {
+		return p_bytes;
+	}
+	const uint8_t *data = p_bytes.ptr();
 	static constexpr uint32_t SC_PRIVATE = 6;
 
-	// Find the PointCoord variable, its pointee type, and make sure it is only
+	// Find the builtin's variable, its pointee type, and make sure it is only
 	// loaded (an access chain would yield Input-typed pointers).
 	uint32_t var_id = 0;
 	uint32_t pos = 5;
@@ -1977,7 +2120,7 @@ Vector<uint8_t> privatize_point_coord(const Vector<uint8_t> &p_bytes) {
 			return p_bytes;
 		}
 		if (op == OP_DECORATE && wc >= 4 && read_word(data, len, pos + 2) == DECO_BUILTIN &&
-				read_word(data, len, pos + 3) == BUILTIN_POINT_COORD) {
+				read_word(data, len, pos + 3) == p_builtin) {
 			var_id = read_word(data, len, pos + 1);
 			break;
 		}
@@ -2427,6 +2570,46 @@ Vector<uint8_t> fix_nonfinite_literals(const Vector<uint8_t> &p_bytes) {
 	return out;
 }
 
+// ---- collect_id_operand_words ----
+//
+// The word positions of every id operand in the module, from the SPIR-V
+// grammar, so that id remapping never touches a literal.
+
+static bool collect_id_operand_words(const Vector<uint8_t> &p_bytes, HashSet<uint32_t> &r_words) {
+	struct Ctx {
+		const uint32_t *base;
+		HashSet<uint32_t> *words;
+	} ctx = { (const uint32_t *)p_bytes.ptr(), &r_words };
+	spv_context context = spvContextCreate(SPV_ENV_VULKAN_1_2);
+	const spv_result_t result = spvBinaryParse(
+			context, &ctx, ctx.base, (size_t)(p_bytes.size() / 4), nullptr,
+			[](void *p_user, const spv_parsed_instruction_t *p_inst) -> spv_result_t {
+				Ctx *c = (Ctx *)p_user;
+				const uint32_t start = (uint32_t)(p_inst->words - c->base);
+				for (uint16_t i = 0; i < p_inst->num_operands; i++) {
+					switch (p_inst->operands[i].type) {
+						case SPV_OPERAND_TYPE_ID:
+						case SPV_OPERAND_TYPE_TYPE_ID:
+						case SPV_OPERAND_TYPE_RESULT_ID:
+						case SPV_OPERAND_TYPE_SCOPE_ID:
+						case SPV_OPERAND_TYPE_MEMORY_SEMANTICS_ID:
+							c->words->insert(start + p_inst->operands[i].offset);
+							break;
+						default:
+							break;
+					}
+				}
+				return SPV_SUCCESS;
+			},
+			nullptr);
+	spvContextDestroy(context);
+	if (result != SPV_SUCCESS) {
+		fprintf(stderr, "WebGPU: SPIR-V could not be parsed for id remapping (%d).\n", (int)result);
+		return false;
+	}
+	return true;
+}
+
 // ---- flatten_binding_arrays ----
 //
 // Tint rejects OpTypeArray/OpTypeRuntimeArray of handle types (image, sampler,
@@ -2440,8 +2623,7 @@ Vector<uint8_t> fix_nonfinite_literals(const Vector<uint8_t> &p_bytes) {
 // referenced anywhere). OpAccessChain into handle array variables becomes
 // a direct variable reference.
 //
-// Literal values in OpConstant/OpSpecConstant/OpSwitch are excluded from
-// replacement to avoid false positives.
+// Only id operands are replaced (see collect_id_operand_words).
 
 Vector<uint8_t> flatten_binding_arrays(const Vector<uint8_t> &p_bytes) {
 	const uint8_t *data = p_bytes.ptr();
@@ -2596,6 +2778,11 @@ Vector<uint8_t> flatten_binding_arrays(const Vector<uint8_t> &p_bytes) {
 		pos += wc;
 	}
 
+	HashSet<uint32_t> id_words;
+	if (!collect_id_operand_words(p_bytes, id_words)) {
+		return p_bytes;
+	}
+
 	// Pass 4: Rewrite the SPIR-V.
 	// - Strip OpTypeArray/OpTypeRuntimeArray for handle types.
 	// - Strip duplicate OpTypePointer (from pointer dedup).
@@ -2642,86 +2829,30 @@ Vector<uint8_t> flatten_binding_arrays(const Vector<uint8_t> &p_bytes) {
 			}
 		}
 
-		// Determine which word positions hold literal values (not IDs)
-		// and should be excluded from replacement.
-		// OpConstant/OpSpecConstant: words 3+ are literal values.
-		// OpConstantComposite/OpSpecConstantComposite: words 3+ are constituent IDs (DO replace).
-		// OpSwitch: alternating case literals starting at word 3 (word 3=literal, 4=label, 5=literal...).
-		// OpDecorate: word 1 is the target id (DO replace), word 2+ (the Decoration
-		// enum and its decoration-specific params -- e.g. Offset/ArrayStride/
-		// MatrixStride/Binding/DescriptorSet/SpecId/Location numbers) are literals.
-		// OpMemberDecorate: word 1 is the struct type id (DO replace), word 2 (member
-		// index) and word 3+ (decoration + params, same as OpDecorate) are literals.
-		// Without these two, a literal value that happens to numerically equal some
-		// unrelated array/access-chain/pointer-type id elsewhere in the module (e.g.
-		// a struct member's Offset) gets silently overwritten with that id's mapped
-		// replacement value -- corrupting the struct's layout. See
-		// webgpu_notes/TASKS.md Task 8.10 for how this was found (a real,
-		// reproduced-in-browser bug: DirectionalLightData's Offset for
-		// shadow_transmittance_bias was replaced this way, inflating the whole
-		// array's buffer-size requirement far beyond what was actually bound).
-		bool has_literals = false;
-		uint32_t literal_start = 0;
-		bool switch_alternating = false;
-
-		if (op == OP_CONSTANT || op == OP_SPEC_CONSTANT) {
-			has_literals = true;
-			literal_start = 3;
-		} else if (op == OP_DECORATE || op == OP_MEMBER_DECORATE) {
-			has_literals = true;
-			literal_start = 2;
-		} else if (op == 251 /* OpSwitch */) {
-			switch_alternating = true;
-		}
-
-		// Check if this instruction has any word that needs replacement.
+		// Only id operands are replaced: a literal (a member index, an
+		// OpConstant value, a decoration number, a string) can equal a
+		// remapped id.
 		bool needs_rewrite = false;
 		for (uint32_t i = 1; i < wc; i++) {
-			if (has_literals && i >= literal_start) {
-				continue;
-			}
-			if (switch_alternating && i >= 2 && ((i - 2) % 2 == 0)) {
-				continue; // Case literal positions in OpSwitch.
-			}
-			uint32_t word = read_word(data, len, pos + i);
-			if (array_to_elem.has(word) || ac_to_var.has(word) || ptr_remap.has(word)) {
+			const uint32_t word = read_word(data, len, pos + i);
+			if (id_words.has(pos + i) && (array_to_elem.has(word) || ac_to_var.has(word) || ptr_remap.has(word))) {
 				needs_rewrite = true;
 				break;
 			}
 		}
 
 		if (needs_rewrite) {
-			for (uint32_t i = 0; i < wc; i++) {
+			push_word(out, w0);
+			for (uint32_t i = 1; i < wc; i++) {
 				uint32_t word = read_word(data, len, pos + i);
-				if (i == 0) {
-					push_word(out, word);
-					continue;
-				}
-				if (has_literals && i >= literal_start) {
-					push_word(out, word);
-					continue;
-				}
-				if (switch_alternating && i >= 2 && ((i - 2) % 2 == 0)) {
-					push_word(out, word);
-					continue;
-				}
-				// Replace array type ID → element type ID.
-				const uint32_t *elem = array_to_elem.getptr(word);
-				if (elem) {
-					push_word(out, *elem);
-					continue;
-				}
-				// Replace access chain result → variable ID.
-				const uint32_t *var = ac_to_var.getptr(word);
-				if (var) {
-					push_word(out, *var);
-					continue;
-				}
-				// Replace duplicate pointer type ID → canonical ID.
-				const uint32_t *canonical = ptr_remap.getptr(word);
-				if (canonical) {
-					push_word(out, *canonical);
-					continue;
+				if (id_words.has(pos + i)) {
+					if (const uint32_t *elem = array_to_elem.getptr(word)) {
+						word = *elem; // Array type -> element type.
+					} else if (const uint32_t *var = ac_to_var.getptr(word)) {
+						word = *var; // Access chain result -> variable.
+					} else if (const uint32_t *canonical = ptr_remap.getptr(word)) {
+						word = *canonical; // Duplicate pointer type -> canonical.
+					}
 				}
 				push_word(out, word);
 			}
@@ -3349,7 +3480,9 @@ Vector<uint8_t> prepare_for_tint(const Vector<uint8_t> &p_bytes, bool p_freeze_s
 	spv = fix_depth2_images(spv).bytes;
 	spv = negate_position_y(spv);
 	spv = strip_restrict_decoration(spv);
-	spv = privatize_point_coord(spv);
+	spv = privatize_builtin_input(spv, 16); // PointCoord
+	spv = privatize_builtin_input(spv, 23); // HelperInvocation
+	spv = lower_subgroup_ops(spv);
 	spv = strip_memory_barrier(spv);
 	spv = fix_nonfinite_literals(spv);
 	spv = flatten_binding_arrays(spv);

@@ -169,6 +169,14 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	WGPUBindGroupLayout empty_bind_group_layout = nullptr;
 	WGPUBindGroup empty_bind_group = nullptr;
 
+	// WebGPU render passes and pipelines need an attachment; RD allows none
+	// (Forward+'s cluster render rasterizes into storage buffers only). Such
+	// passes get this R8 target, which pipelines without targets don't write.
+	WGPUTexture empty_pass_texture = nullptr;
+	WGPUTextureView empty_pass_view = nullptr;
+	uint32_t empty_pass_width = 0;
+	uint32_t empty_pass_height = 0;
+
 	// Clears of a render area smaller than the attachments, drawn as a
 	// triangle (a WebGPU loadOp clear always covers the whole attachment).
 	struct AreaClear {
@@ -227,6 +235,12 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	// for -- there is no "correct" Godot-level sampler to defer to here, so a dedicated nearest
 	// sampler is used unconditionally for any binding the shader-side scan determined needs it.
 	WGPUSampler dummy_nonfiltering_sampler = nullptr;
+	// Samplers created with a compare op. A binding's sampler type can differ
+	// from the sampler RD passes (a comparison sampler where the shader does
+	// plain sampling, or the reverse); _sampler_for_binding() swaps in a dummy.
+	HashSet<WGPUSampler> comparison_samplers;
+	WGPUSampler _sampler_for_binding(WGPUSampler p_sampler, WGPUSamplerBindingType p_type) const;
+	static WGPUSamplerBindingType _layout_sampler_type(const WGShader *p_shader, uint32_t p_set, uint32_t p_binding);
 	// 1x1 storage textures bound to image bindings that no shader stage uses
 	// (visibility None). Their layout format is only a placeholder, since the
 	// WGSL no longer declares them, so the real texture may not match it.
@@ -266,6 +280,7 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	WGPUTextureViewDimension _texture_type_to_view_dimension(TextureType p_type) const;
 
 	void _flush_push_constants(WGCommandBuffer *p_cmd_buf, WGShader *p_shader);
+	void _add_empty_pass_target(LocalVector<WGPURenderPassColorAttachment> &r_color_attachments, bool p_has_depth_stencil, const WGFramebuffer *p_fb);
 	// Creates a pipeline whose creation was deferred (see WGPipelineWrapper::Deferred).
 	_FORCE_INLINE_ bool _pipeline_ensure_built(WGPipelineWrapper *p_pipeline) { return !p_pipeline->deferred || _pipeline_build(p_pipeline); }
 	bool _pipeline_build(WGPipelineWrapper *p_pipeline);

@@ -179,6 +179,9 @@ struct WGShader {
 		WGPUBindGroupLayoutEntry layout_entry = {};
 		RDD::UniformType godot_type = RDD::UNIFORM_TYPE_MAX;
 		uint32_t array_length = 0; // >1 for binding_array (e.g., texture arrays)
+		// UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: layout_entry is the texture's; this is
+		// its sampler's type (at the binding before it).
+		WGPUSamplerBindingType combined_sampler_type = WGPUSamplerBindingType_BindingNotUsed;
 	};
 	struct BindGroupInfo {
 		LocalVector<BindGroupEntry> entries;
