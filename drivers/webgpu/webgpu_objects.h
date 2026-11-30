@@ -198,6 +198,10 @@ struct WGShader {
 	// The shadow binding is synchronized from uploads and post-dispatch compute copies.
 	HashMap<uint32_t, uint32_t> rw_storage_splits;
 
+	// Groups whose layout has a nearest sampler at DEPTH_NEAREST_SAMPLER_BINDING for
+	// plain sampling of depth textures (see _split_depth_samplers).
+	HashSet<uint32_t> depth_nearest_groups;
+
 	// Read-only storage texture → sampled texture conversions.
 	// Set of (set << 16 | binding) keys. When readonly-and-readwrite-storage-textures
 	// is unavailable, read-only storage textures are converted to sampled textures

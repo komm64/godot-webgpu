@@ -148,6 +148,9 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	// Chosen high enough to avoid collision with split combined-sampler bindings
 	// (original binding N → sampler@N*2, image@N*2+1; max original ~20 → max split ~41).
 	static constexpr uint32_t PUSH_CONSTANT_RING_BINDING = 120;
+	// Nearest sampler a group gets when its shaders sample a depth texture with a
+	// filtering sampler (see _split_depth_samplers).
+	static constexpr uint32_t DEPTH_NEAREST_SAMPLER_BINDING = 121;
 	uint32_t push_constant_ring_offset = 0;
 
 	// CPU-side shadow of the ring buffer for batched writes.
