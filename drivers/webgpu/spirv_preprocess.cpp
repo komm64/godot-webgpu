@@ -2570,6 +2570,47 @@ Vector<uint8_t> fix_nonfinite_literals(const Vector<uint8_t> &p_bytes) {
 	return out;
 }
 
+// ---- collect_id_operand_words ----
+//
+// The word positions of every id operand in the module, from the SPIR-V
+// grammar, so that id remapping never touches a literal.
+
+static bool collect_id_operand_words(const Vector<uint8_t> &p_bytes, HashSet<uint32_t> &r_words) {
+	struct Ctx {
+		const uint32_t *base;
+		HashSet<uint32_t> *words;
+	} ctx = { (const uint32_t *)p_bytes.ptr(), &r_words };
+	spv_context context = spvContextCreate(SPV_ENV_VULKAN_1_2);
+	const spv_result_t result = spvBinaryParse(
+			context, &ctx, ctx.base, (size_t)(p_bytes.size() / 4), nullptr,
+			[](void *p_user, const spv_parsed_instruction_t *p_inst) -> spv_result_t {
+				Ctx *c = (Ctx *)p_user;
+				const uint32_t start = (uint32_t)(p_inst->words - c->base);
+				for (uint16_t i = 0; i < p_inst->num_operands; i++) {
+					switch (p_inst->operands[i].type) {
+						case SPV_OPERAND_TYPE_ID:
+						case SPV_OPERAND_TYPE_TYPE_ID:
+						case SPV_OPERAND_TYPE_RESULT_ID:
+						case SPV_OPERAND_TYPE_SCOPE_ID:
+						case SPV_OPERAND_TYPE_MEMORY_SEMANTICS_ID:
+							c->words->insert(start + p_inst->operands[i].offset);
+							break;
+						default:
+							break;
+					}
+				}
+				return SPV_SUCCESS;
+			},
+			nullptr);
+	spvContextDestroy(context);
+	if (result != SPV_SUCCESS) {
+		fprintf(stderr, "WebGPU: SPIR-V could not be parsed for id remapping (%d).
+", (int)result);
+		return false;
+	}
+	return true;
+}
+
 // ---- flatten_binding_arrays ----
 //
 // Tint rejects OpTypeArray/OpTypeRuntimeArray of handle types (image, sampler,
@@ -2583,8 +2624,7 @@ Vector<uint8_t> fix_nonfinite_literals(const Vector<uint8_t> &p_bytes) {
 // referenced anywhere). OpAccessChain into handle array variables becomes
 // a direct variable reference.
 //
-// Literal values in OpConstant/OpSpecConstant/OpSwitch are excluded from
-// replacement to avoid false positives.
+// Only id operands are replaced (see collect_id_operand_words).
 
 Vector<uint8_t> flatten_binding_arrays(const Vector<uint8_t> &p_bytes) {
 	const uint8_t *data = p_bytes.ptr();
@@ -2739,6 +2779,11 @@ Vector<uint8_t> flatten_binding_arrays(const Vector<uint8_t> &p_bytes) {
 		pos += wc;
 	}
 
+	HashSet<uint32_t> id_words;
+	if (!collect_id_operand_words(p_bytes, id_words)) {
+		return p_bytes;
+	}
+
 	// Pass 4: Rewrite the SPIR-V.
 	// - Strip OpTypeArray/OpTypeRuntimeArray for handle types.
 	// - Strip duplicate OpTypePointer (from pointer dedup).
@@ -2785,100 +2830,30 @@ Vector<uint8_t> flatten_binding_arrays(const Vector<uint8_t> &p_bytes) {
 			}
 		}
 
-		// Determine which word positions hold literal values (not IDs)
-		// and should be excluded from replacement.
-		// OpConstant/OpSpecConstant: words 3+ are literal values.
-		// OpConstantComposite/OpSpecConstantComposite: words 3+ are constituent IDs (DO replace).
-		// OpSwitch: alternating case literals starting at word 3 (word 3=literal, 4=label, 5=literal...).
-		// OpDecorate: word 1 is the target id (DO replace), word 2+ (the Decoration
-		// enum and its decoration-specific params -- e.g. Offset/ArrayStride/
-		// MatrixStride/Binding/DescriptorSet/SpecId/Location numbers) are literals.
-		// OpMemberDecorate: word 1 is the struct type id (DO replace), word 2 (member
-		// index) and word 3+ (decoration + params, same as OpDecorate) are literals.
-		// Without these two, a literal value that happens to numerically equal some
-		// unrelated array/access-chain/pointer-type id elsewhere in the module (e.g.
-		// a struct member's Offset) gets silently overwritten with that id's mapped
-		// replacement value -- corrupting the struct's layout. See
-		// webgpu_notes/TASKS.md Task 8.10 for how this was found (a real,
-		// reproduced-in-browser bug: DirectionalLightData's Offset for
-		// shadow_transmittance_bias was replaced this way, inflating the whole
-		// array's buffer-size requirement far beyond what was actually bound).
-		bool has_literals = false;
-		uint32_t literal_start = 0;
-		bool switch_alternating = false;
-
-		if (op == OP_CONSTANT || op == OP_SPEC_CONSTANT) {
-			has_literals = true;
-			literal_start = 3;
-		} else if (op == OP_DECORATE || op == OP_MEMBER_DECORATE) {
-			has_literals = true;
-			literal_start = 2;
-		} else if (op == OP_NAME || op == 6 /* OpMemberName */) {
-			// The member index and the name string are literals.
-			has_literals = true;
-			literal_start = 2;
-		} else if (op == OP_ENTRY_POINT) {
-			// Execution model, then the function id, then the name string and the
-			// interface ids. Skip the whole instruction: its ids are variables,
-			// which this pass doesn't replace.
-			append_bytes(out, data, pos * 4, wc * 4);
-			pos += wc;
-			continue;
-		} else if (op == 251 /* OpSwitch */) {
-			switch_alternating = true;
-		}
-
-		// Check if this instruction has any word that needs replacement.
+		// Only id operands are replaced: a literal (a member index, an
+		// OpConstant value, a decoration number, a string) can equal a
+		// remapped id.
 		bool needs_rewrite = false;
 		for (uint32_t i = 1; i < wc; i++) {
-			if (has_literals && i >= literal_start) {
-				continue;
-			}
-			if (switch_alternating && i >= 2 && ((i - 2) % 2 == 0)) {
-				continue; // Case literal positions in OpSwitch.
-			}
-			if (op == 12 /* OpExtInst */ && i == 4) {
-				continue; // The extended instruction number.
-			}
-			uint32_t word = read_word(data, len, pos + i);
-			if (array_to_elem.has(word) || ac_to_var.has(word) || ptr_remap.has(word)) {
+			const uint32_t word = read_word(data, len, pos + i);
+			if (id_words.has(pos + i) && (array_to_elem.has(word) || ac_to_var.has(word) || ptr_remap.has(word))) {
 				needs_rewrite = true;
 				break;
 			}
 		}
 
 		if (needs_rewrite) {
-			for (uint32_t i = 0; i < wc; i++) {
+			push_word(out, w0);
+			for (uint32_t i = 1; i < wc; i++) {
 				uint32_t word = read_word(data, len, pos + i);
-				if (i == 0) {
-					push_word(out, word);
-					continue;
-				}
-				if (has_literals && i >= literal_start) {
-					push_word(out, word);
-					continue;
-				}
-				if ((switch_alternating && i >= 2 && ((i - 2) % 2 == 0)) || (op == 12 /* OpExtInst */ && i == 4)) {
-					push_word(out, word);
-					continue;
-				}
-				// Replace array type ID → element type ID.
-				const uint32_t *elem = array_to_elem.getptr(word);
-				if (elem) {
-					push_word(out, *elem);
-					continue;
-				}
-				// Replace access chain result → variable ID.
-				const uint32_t *var = ac_to_var.getptr(word);
-				if (var) {
-					push_word(out, *var);
-					continue;
-				}
-				// Replace duplicate pointer type ID → canonical ID.
-				const uint32_t *canonical = ptr_remap.getptr(word);
-				if (canonical) {
-					push_word(out, *canonical);
-					continue;
+				if (id_words.has(pos + i)) {
+					if (const uint32_t *elem = array_to_elem.getptr(word)) {
+						word = *elem; // Array type -> element type.
+					} else if (const uint32_t *var = ac_to_var.getptr(word)) {
+						word = *var; // Access chain result -> variable.
+					} else if (const uint32_t *canonical = ptr_remap.getptr(word)) {
+						word = *canonical; // Duplicate pointer type -> canonical.
+					}
 				}
 				push_word(out, word);
 			}
