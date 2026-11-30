@@ -2813,6 +2813,17 @@ Vector<uint8_t> flatten_binding_arrays(const Vector<uint8_t> &p_bytes) {
 		} else if (op == OP_DECORATE || op == OP_MEMBER_DECORATE) {
 			has_literals = true;
 			literal_start = 2;
+		} else if (op == OP_NAME || op == 6 /* OpMemberName */) {
+			// The member index and the name string are literals.
+			has_literals = true;
+			literal_start = 2;
+		} else if (op == OP_ENTRY_POINT) {
+			// Execution model, then the function id, then the name string and the
+			// interface ids. Skip the whole instruction: its ids are variables,
+			// which this pass doesn't replace.
+			append_bytes(out, data, pos * 4, wc * 4);
+			pos += wc;
+			continue;
 		} else if (op == 251 /* OpSwitch */) {
 			switch_alternating = true;
 		}
@@ -2825,6 +2836,9 @@ Vector<uint8_t> flatten_binding_arrays(const Vector<uint8_t> &p_bytes) {
 			}
 			if (switch_alternating && i >= 2 && ((i - 2) % 2 == 0)) {
 				continue; // Case literal positions in OpSwitch.
+			}
+			if (op == 12 /* OpExtInst */ && i == 4) {
+				continue; // The extended instruction number.
 			}
 			uint32_t word = read_word(data, len, pos + i);
 			if (array_to_elem.has(word) || ac_to_var.has(word) || ptr_remap.has(word)) {
@@ -2844,7 +2858,7 @@ Vector<uint8_t> flatten_binding_arrays(const Vector<uint8_t> &p_bytes) {
 					push_word(out, word);
 					continue;
 				}
-				if (switch_alternating && i >= 2 && ((i - 2) % 2 == 0)) {
+				if ((switch_alternating && i >= 2 && ((i - 2) % 2 == 0)) || (op == 12 /* OpExtInst */ && i == 4)) {
 					push_word(out, word);
 					continue;
 				}
