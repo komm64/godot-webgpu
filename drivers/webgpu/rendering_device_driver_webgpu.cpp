@@ -221,6 +221,145 @@ static void _demote_render_storage(char *p_wgsl, bool p_fragment, const LocalVec
 	}
 }
 
+static bool _wgsl_ident_char(char p_c) {
+	return p_c == '_' || (p_c >= 'a' && p_c <= 'z') || (p_c >= 'A' && p_c <= 'Z') || (p_c >= '0' && p_c <= '9');
+}
+
+// WebGPU samples a depth texture only through a non-filtering or comparison
+// sampler; Vulkan takes any sampler. Godot reads the shadow atlas through
+// SAMPLER_LINEAR_CLAMP, the sampler that fog, lightmaps and the screen-space
+// buffers also use, so making that binding non-filtering turns all of them
+// nearest. Instead, every plain sample of a depth texture (a global, or a
+// function parameter of depth type) takes a nearest sampler of its own, at
+// p_binding in one group, and the original sampler binding stays filtering.
+// r_group holds that group: when it is empty, the lowest group of a depth
+// texture is chosen and inserted, so all stages and specializations of a shader
+// agree. Returns the WGSL, reallocated when changed.
+static char *_split_depth_samplers(char *p_wgsl, uint32_t p_binding, HashSet<uint32_t> &r_group) {
+	if (strstr(p_wgsl, "texture_depth_") == nullptr) {
+		return p_wgsl;
+	}
+	auto skip_spaces = [](const char *p_c) {
+		while (*p_c == ' ' || *p_c == '\n' || *p_c == '\t') {
+			p_c++;
+		}
+		return p_c;
+	};
+	auto ident_end = [](const char *p_c) {
+		while (_wgsl_ident_char(*p_c)) {
+			p_c++;
+		}
+		return p_c;
+	};
+	auto is_depth_type = [](const char *p_type) {
+		return strncmp(p_type, "texture_depth_", 14) == 0 && strncmp(p_type, "texture_depth_multisampled", 26) != 0;
+	};
+
+	// Global declarations: "@group(G) @binding(B) var NAME : TYPE;".
+	const char *first_decl = nullptr;
+	HashSet<String> depth_globals;
+	uint32_t depth_group = UINT32_MAX;
+	for (const char *q = strstr(p_wgsl, "@group("); q != nullptr; q = strstr(q + 1, "@group(")) {
+		unsigned int grp = 0, bnd = 0;
+		const char *semi = strchr(q, ';');
+		const char *var = strstr(q, " var ");
+		if (!parse_group_binding(q, grp, bnd) || semi == nullptr || var == nullptr || var > semi) {
+			continue;
+		}
+		if (first_decl == nullptr) {
+			first_decl = q;
+		}
+		const char *name = var + 5;
+		const char *name_end = ident_end(name);
+		const char *type = name_end;
+		while (*type == ' ' || *type == ':') {
+			type++;
+		}
+		if (is_depth_type(type)) {
+			depth_globals.insert(String::utf8(name, (int)(name_end - name)));
+			depth_group = MIN(depth_group, (uint32_t)grp);
+		}
+	}
+	if (first_decl == nullptr || (depth_globals.is_empty() && r_group.is_empty())) {
+		return p_wgsl;
+	}
+
+	// Sampler arguments of plain sample calls on a depth texture. textureGather
+	// on a depth texture takes (texture, sampler, ...) too; handle arguments are
+	// always plain identifiers.
+	LocalVector<const char *> sampler_args;
+	HashSet<String> depth_params; // Of the function being scanned.
+	static const char *const fns[] = { "textureSample(", "textureSampleLevel(", "textureSampleBias(", "textureSampleGrad(", "textureGather(" };
+	for (const char *p = first_decl; *p; p++) {
+		if (p > p_wgsl && _wgsl_ident_char(p[-1])) {
+			continue;
+		}
+		if (strncmp(p, "fn ", 3) == 0) {
+			// "fn NAME(a : T, b : U) ...": collect its depth texture parameters.
+			depth_params.clear();
+			const char *c = strchr(p, '(');
+			const char *close = c ? strchr(c, ')') : nullptr;
+			while (c && close && c < close) {
+				const char *param = skip_spaces(c + 1);
+				const char *param_end = ident_end(param);
+				const char *type = skip_spaces(param_end);
+				if (*type == ':' && is_depth_type(skip_spaces(type + 1))) {
+					depth_params.insert(String::utf8(param, (int)(param_end - param)));
+				}
+				c = strchr(param, ',');
+			}
+			continue;
+		}
+		if (*p != 't') {
+			continue;
+		}
+		for (const char *fn : fns) {
+			const size_t fn_len = strlen(fn);
+			if (strncmp(p, fn, fn_len) != 0) {
+				continue;
+			}
+			const char *tex = skip_spaces(p + fn_len);
+			const char *tex_end = ident_end(tex);
+			const char *samp = skip_spaces(tex_end);
+			const String tex_name = String::utf8(tex, (int)(tex_end - tex));
+			if (*samp == ',' && (depth_globals.has(tex_name) || depth_params.has(tex_name))) {
+				sampler_args.push_back(skip_spaces(samp + 1));
+			}
+			break;
+		}
+	}
+	if (sampler_args.is_empty()) {
+		return p_wgsl;
+	}
+	if (r_group.is_empty()) {
+		r_group.insert(depth_group);
+	}
+	const String sampler_name = "depth_nearest_sampler";
+
+	String out = String::utf8(p_wgsl, (int)(first_decl - p_wgsl));
+	out += vformat("@group(%d) @binding(%d) var %s : sampler;\n", *r_group.begin(), p_binding, sampler_name);
+	const char *from = first_decl;
+	for (const char *at : sampler_args) {
+		out += String::utf8(from, (int)(at - from));
+		out += sampler_name;
+		from = ident_end(at);
+	}
+	out += String::utf8(from);
+	free(p_wgsl);
+	const CharString cs = out.utf8();
+	char *result = (char *)malloc(cs.length() + 1);
+	memcpy(result, cs.get_data(), cs.length() + 1);
+	return result;
+}
+
+static WGPUBindGroupLayoutEntry _depth_nearest_sampler_layout_entry(uint32_t p_binding, WGPUShaderStage p_visibility) {
+	WGPUBindGroupLayoutEntry entry = {};
+	entry.binding = p_binding;
+	entry.visibility = p_visibility;
+	entry.sampler.type = WGPUSamplerBindingType_NonFiltering;
+	return entry;
+}
+
 // =============================================================================
 // SPIR-V → WGSL conversion (Tint + SPIR-V preprocessing)
 // =============================================================================
@@ -4110,6 +4249,9 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 	// Populated when readonly-and-readwrite-storage-textures is unavailable.
 	HashMap<uint32_t, uint32_t> wgsl_rw_storage_splits;
 
+	// Groups given a nearest sampler for depth textures (see _split_depth_samplers).
+	HashSet<uint32_t> depth_nearest_groups;
+
 	// Read-only storage texture → sampled texture conversions.
 	// Set of (set << 16 | binding) keys for read-only storage textures converted to texture_2d.
 	HashSet<uint32_t> wgsl_read_storage_to_sampled;
@@ -4231,6 +4373,7 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 		}
 
 		_move_push_constant_group(wgsl_str, shader->push_constant_bind_group);
+		wgsl_str = _split_depth_samplers(wgsl_str, DEPTH_NEAREST_SAMPLER_BINDING, depth_nearest_groups);
 		if (s.shader_stage == RDD::SHADER_STAGE_VERTEX || s.shader_stage == RDD::SHADER_STAGE_FRAGMENT) {
 			_demote_render_storage(wgsl_str, s.shader_stage == RDD::SHADER_STAGE_FRAGMENT, shader->fragment_only_storage);
 		}
@@ -5371,6 +5514,10 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 			entries.push_back(shadow_entry);
 		}
 
+		if (depth_nearest_groups.has(set)) {
+			entries.push_back(_depth_nearest_sampler_layout_entry(DEPTH_NEAREST_SAMPLER_BINDING, resolve_stage_visibility(((uint32_t)set << 16) | DEPTH_NEAREST_SAMPLER_BINDING, WGPUShaderStage_Fragment)));
+		}
+
 		// Log any duplicate binding indices for debugging.
 		for (uint32_t a = 0; a < entries.size(); a++) {
 			for (uint32_t b = a + 1; b < entries.size(); b++) {
@@ -5402,6 +5549,7 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 
 	// Store read_write storage texture splits for bind group creation.
 	shader->rw_storage_splits = wgsl_rw_storage_splits;
+	shader->depth_nearest_groups = depth_nearest_groups;
 	shader->read_storage_to_sampled = wgsl_read_storage_to_sampled;
 
 	// --- Build WGPUPipelineLayout ---
@@ -5501,6 +5649,9 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 					se.texture.viewDimension = wgsl_tex_dims.has(shadow_key) ? wgsl_tex_dims[shadow_key] : WGPUTextureViewDimension_2D;
 					se.texture.multisampled = false;
 					merged_entries.push_back(se);
+				}
+				if (depth_nearest_groups.has(i)) {
+					merged_entries.push_back(_depth_nearest_sampler_layout_entry(DEPTH_NEAREST_SAMPLER_BINDING, resolve_stage_visibility(((uint32_t)i << 16) | DEPTH_NEAREST_SAMPLER_BINDING, WGPUShaderStage_Fragment)));
 				}
 
 				WGPUBindGroupLayoutDescriptor merged_desc = {};
@@ -6160,6 +6311,13 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 		}
 	}
 
+	if (shader->depth_nearest_groups.has(p_set_index)) {
+		WGPUBindGroupEntry nearest_entry = {};
+		nearest_entry.binding = DEPTH_NEAREST_SAMPLER_BINDING;
+		nearest_entry.sampler = dummy_nonfiltering_sampler;
+		entries.push_back(nearest_entry);
+	}
+
 	// If this is the merged PC group, inject the push constant ring buffer at PUSH_CONSTANT_RING_BINDING.
 	// Dynamic offset is 0 here; _flush_push_constants will rebind with the correct offset.
 	if (is_pc_group) {
@@ -6424,6 +6582,11 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_get_compatible_bind_group(WGUniformS
 	if (p_target_shader->merged_pc_group_layout && p_set_idx == p_target_shader->push_constant_bind_group) {
 		target_bindings.insert(PUSH_CONSTANT_RING_BINDING);
 	}
+	// The nearest depth sampler is the driver's own, so the source may not have it.
+	const bool target_depth_nearest = p_target_shader->depth_nearest_groups.has(p_set_idx);
+	if (target_depth_nearest) {
+		target_bindings.insert(DEPTH_NEAREST_SAMPLER_BINDING);
+	}
 
 	// Filter adapted entries: only keep entries whose binding exists in the target BGL.
 	LocalVector<WGPUBindGroupEntry> filtered;
@@ -6431,6 +6594,12 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_get_compatible_bind_group(WGUniformS
 		if (target_bindings.has(e.binding)) {
 			filtered.push_back(e);
 		}
+	}
+	if (target_depth_nearest && !(p_us->source_shader && p_us->source_shader->depth_nearest_groups.has(p_set_idx))) {
+		WGPUBindGroupEntry nearest_entry = {};
+		nearest_entry.binding = DEPTH_NEAREST_SAMPLER_BINDING;
+		nearest_entry.sampler = dummy_nonfiltering_sampler;
+		filtered.push_back(nearest_entry);
 	}
 
 	// Create re-bound bind group with target layout.
@@ -9038,6 +9207,13 @@ WGPUShaderModule RenderingDeviceDriverWebGPU::_create_module_with_spec_constants
 	}
 
 	_move_push_constant_group(wgsl_str, p_shader->push_constant_bind_group);
+	{
+		HashSet<uint32_t> depth_nearest_group;
+		for (uint32_t g : p_shader->depth_nearest_groups) {
+			depth_nearest_group.insert(g);
+		}
+		wgsl_str = _split_depth_samplers(wgsl_str, DEPTH_NEAREST_SAMPLER_BINDING, depth_nearest_group);
+	}
 	if (p_stage == SHADER_STAGE_VERTEX || p_stage == SHADER_STAGE_FRAGMENT) {
 		_demote_render_storage(wgsl_str, p_stage == SHADER_STAGE_FRAGMENT, p_shader->fragment_only_storage);
 	}
