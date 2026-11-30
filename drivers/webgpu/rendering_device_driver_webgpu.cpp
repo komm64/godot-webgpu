@@ -9208,7 +9208,10 @@ WGPUShaderModule RenderingDeviceDriverWebGPU::_create_module_with_spec_constants
 
 	_move_push_constant_group(wgsl_str, p_shader->push_constant_bind_group);
 	{
-		HashSet<uint32_t> depth_nearest_group = p_shader->depth_nearest_groups;
+		HashSet<uint32_t> depth_nearest_group;
+		for (uint32_t g : p_shader->depth_nearest_groups) {
+			depth_nearest_group.insert(g);
+		}
 		wgsl_str = _split_depth_samplers(wgsl_str, DEPTH_NEAREST_SAMPLER_BINDING, depth_nearest_group);
 	}
 	if (p_stage == SHADER_STAGE_VERTEX || p_stage == SHADER_STAGE_FRAGMENT) {
