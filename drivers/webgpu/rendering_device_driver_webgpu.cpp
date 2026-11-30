@@ -3077,8 +3077,10 @@ RDD::SamplerID RenderingDeviceDriverWebGPU::sampler_create(const SamplerState &p
 	desc.addressModeU = map_address(p_state.repeat_u);
 	desc.addressModeV = map_address(p_state.repeat_v);
 	desc.addressModeW = map_address(p_state.repeat_w);
-	desc.lodMinClamp = p_state.min_lod;
-	desc.lodMaxClamp = p_state.max_lod;
+	// WebGPU rejects a negative clamp. The LOD never goes below 0, so 0 clamps
+	// the same (Forward+ samplers use -1000).
+	desc.lodMinClamp = MAX(p_state.min_lod, 0.0f);
+	desc.lodMaxClamp = MAX(p_state.max_lod, desc.lodMinClamp);
 
 	if (p_state.enable_compare) {
 		desc.compare = map_compare(p_state.compare_op);

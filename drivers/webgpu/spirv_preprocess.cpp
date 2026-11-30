@@ -1891,11 +1891,12 @@ Vector<uint8_t> strip_restrict_decoration(const Vector<uint8_t> &p_bytes) {
 
 	const uint8_t *data = p_bytes.ptr();
 	static constexpr uint32_t DECO_RESTRICT = 19;
+	static constexpr uint32_t DECO_VOLATILE = 21;
 	static constexpr uint32_t DECO_INPUT_ATTACHMENT_INDEX = 43;
 
 	// Helper: is this a decoration we need to strip?
 	auto is_stripped_deco = [](uint32_t d) {
-		return d == DECO_RESTRICT || d == DECO_INPUT_ATTACHMENT_INDEX;
+		return d == DECO_RESTRICT || d == DECO_VOLATILE || d == DECO_INPUT_ATTACHMENT_INDEX;
 	};
 
 	// Quick scan: any stripped decoration present?
