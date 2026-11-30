@@ -6345,6 +6345,7 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 	bg_desc.entries = entries.size() > 0 ? entries.ptr() : nullptr;
 
 	WGPUBindGroup bg = wgpuDeviceCreateBindGroup(device, &bg_desc);
+	perf.bind_groups_created++;
 	if (bg == nullptr) {
 		delete us;
 		ERR_FAIL_V_MSG(UniformSetID(), "WebGPU: wgpuDeviceCreateBindGroup failed.");
@@ -10349,11 +10350,16 @@ void RenderingDeviceDriverWebGPU::begin_segment(uint32_t p_frame_index, uint32_t
 				' SetVB/f=' + $5 +
 				' FI/f=' + $6 +
 				' RingOF/f=' + $7 +
-				' DepthCopy/f=' + ($8 / $9).toFixed(2));
+				' DepthCopy/f=' + ($8 / $9).toFixed(2) +
+				' Pipe/f=' + ($10 / $9).toFixed(1) +
+				' GapBG/f=' + ($11 / $9).toFixed(1) +
+				' NewBG/f=' + ($12 / $9).toFixed(1) +
+				' RebindBG/f=' + ($13 / $9).toFixed(1));
 		}, fps, perf.draw_calls / f, perf.set_bind_group_calls / f,
 				perf.push_constant_writes / f, perf.render_passes / f,
 				perf.set_vertex_buffer_calls / f, perf.first_instance_draws / f,
-				perf.ring_overflows / f, perf.depth_copies, f);
+				perf.ring_overflows / f, perf.depth_copies, f, perf.set_pipeline_calls,
+				perf.gap_bind_group_calls, perf.bind_groups_created, perf.bind_group_cache_misses);
 		const WGCreationStats &cs = _creation_stats;
 		EM_ASM({
 			console.log('[PERF] create: shaders=' + $0 + '/' + $12 + '/' + $1.toFixed(0) + 'ms tint=' + $2 + '/' + $3.toFixed(0) + 'ms baked=' + $13 + ' precompiled=' + $4 + ' disk=' + $11 +
