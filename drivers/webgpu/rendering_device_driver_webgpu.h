@@ -65,6 +65,7 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 		uint32_t first_instance_draws = 0;
 		uint32_t ring_overflows = 0;
 		uint32_t depth_copies = 0;
+		uint32_t bind_groups_created = 0;
 		double last_log_time = 0;
 		uint32_t frames_since_log = 0;
 		void reset() {
@@ -80,6 +81,7 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 			first_instance_draws = 0;
 			ring_overflows = 0;
 			depth_copies = 0;
+			bind_groups_created = 0;
 		}
 	} perf;
 
