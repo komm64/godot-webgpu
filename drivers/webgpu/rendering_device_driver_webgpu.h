@@ -240,6 +240,7 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	// plain sampling, or the reverse); _sampler_for_binding() swaps in a dummy.
 	HashSet<WGPUSampler> comparison_samplers;
 	WGPUSampler _sampler_for_binding(WGPUSampler p_sampler, WGPUSamplerBindingType p_type) const;
+	static WGPUSamplerBindingType _layout_sampler_type(const WGShader *p_shader, uint32_t p_set, uint32_t p_binding);
 	// 1x1 storage textures bound to image bindings that no shader stage uses
 	// (visibility None). Their layout format is only a placeholder, since the
 	// WGSL no longer declares them, so the real texture may not match it.
