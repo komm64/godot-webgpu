@@ -92,11 +92,15 @@ Vector<uint8_t> negate_position_y(const Vector<uint8_t> &p_bytes);
 // InputAttachmentIndex (43) — Vulkan subpass inputs, no WebGPU equivalent.
 Vector<uint8_t> strip_restrict_decoration(const Vector<uint8_t> &p_bytes);
 
-// Turn the BuiltIn PointCoord input into a Private variable. WGSL has no point
-// coordinate and Tint rejects the builtin. The renderers emulate point size
-// with quads when SUPPORTS_POINT_SIZE is false, so gl_PointCoord only remains
-// in branches that never run.
-Vector<uint8_t> privatize_point_coord(const Vector<uint8_t> &p_bytes);
+// Turn a BuiltIn input that WGSL lacks and Tint rejects into a Private
+// variable, which reads as zero/false:
+// - PointCoord (16): the renderers emulate point size with quads when
+//   SUPPORTS_POINT_SIZE is false, so gl_PointCoord only remains in branches
+//   that never run.
+// - HelperInvocation (23): Forward+'s cluster_render.glsl skips helper
+//   invocations' atomics with it. Helper invocations' writes have no effect,
+//   so reading false is safe (as with sc_use_helper_check off on Apple).
+Vector<uint8_t> privatize_builtin_input(const Vector<uint8_t> &p_bytes, uint32_t p_builtin);
 
 // Replace OpMemoryBarrier with OpNop. Tint does not support
 // OpMemoryBarrier (SPIR-V 225); WGSL has no direct equivalent.

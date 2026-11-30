@@ -1953,19 +1953,18 @@ Vector<uint8_t> strip_restrict_decoration(const Vector<uint8_t> &p_bytes) {
 	return out;
 }
 
-// ---- privatize_point_coord ----
+// ---- privatize_builtin_input ----
 
-Vector<uint8_t> privatize_point_coord(const Vector<uint8_t> &p_bytes) {
+Vector<uint8_t> privatize_builtin_input(const Vector<uint8_t> &p_bytes, uint32_t p_builtin) {
 	const int64_t len = p_bytes.size();
 	const uint32_t total_words = (uint32_t)(len / 4);
 	if (total_words < 5) {
 		return p_bytes;
 	}
 	const uint8_t *data = p_bytes.ptr();
-	static constexpr uint32_t BUILTIN_POINT_COORD = 16;
 	static constexpr uint32_t SC_PRIVATE = 6;
 
-	// Find the PointCoord variable, its pointee type, and make sure it is only
+	// Find the builtin's variable, its pointee type, and make sure it is only
 	// loaded (an access chain would yield Input-typed pointers).
 	uint32_t var_id = 0;
 	uint32_t pos = 5;
@@ -1977,7 +1976,7 @@ Vector<uint8_t> privatize_point_coord(const Vector<uint8_t> &p_bytes) {
 			return p_bytes;
 		}
 		if (op == OP_DECORATE && wc >= 4 && read_word(data, len, pos + 2) == DECO_BUILTIN &&
-				read_word(data, len, pos + 3) == BUILTIN_POINT_COORD) {
+				read_word(data, len, pos + 3) == p_builtin) {
 			var_id = read_word(data, len, pos + 1);
 			break;
 		}
@@ -3349,7 +3348,8 @@ Vector<uint8_t> prepare_for_tint(const Vector<uint8_t> &p_bytes, bool p_freeze_s
 	spv = fix_depth2_images(spv).bytes;
 	spv = negate_position_y(spv);
 	spv = strip_restrict_decoration(spv);
-	spv = privatize_point_coord(spv);
+	spv = privatize_builtin_input(spv, 16); // PointCoord
+	spv = privatize_builtin_input(spv, 23); // HelperInvocation
 	spv = strip_memory_barrier(spv);
 	spv = fix_nonfinite_literals(spv);
 	spv = flatten_binding_arrays(spv);
