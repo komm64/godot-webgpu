@@ -2486,11 +2486,27 @@ void RenderingDeviceDriverWebGPU::_mark_depth_float_copies_dirty(WGCommandBuffer
 	}
 }
 
-void RenderingDeviceDriverWebGPU::_refresh_depth_float_copies(WGCommandBuffer *p_cmd) {
+// The depth texture a subpass renders into, or null.
+WGPUTexture RenderingDeviceDriverWebGPU::_subpass_depth_texture(const WGRenderPass *p_render_pass, const WGFramebuffer *p_framebuffer, uint32_t p_subpass) {
+	if (p_render_pass == nullptr || p_framebuffer == nullptr || p_subpass >= p_render_pass->subpasses.size()) {
+		return nullptr;
+	}
+	const uint32_t idx = p_render_pass->subpasses[p_subpass].depth_stencil_reference.attachment;
+	if (idx == RDD::AttachmentReference::UNUSED || idx >= p_framebuffer->attachments.size() || p_framebuffer->attachments[idx] == nullptr) {
+		return nullptr;
+	}
+	return p_framebuffer->attachments[idx]->view_source;
+}
+
+// Refreshes the dirty copies before a pass. p_keep_dirty is the depth
+// attachment of that pass: a pass cannot sample its own attachment (a feedback
+// loop on Vulkan too), so its copy waits for the next pass. Several shadow
+// passes into one atlas then copy it once, not once per pass.
+void RenderingDeviceDriverWebGPU::_refresh_depth_float_copies(WGCommandBuffer *p_cmd, WGPUTexture p_keep_dirty) {
 	bool ended = false;
 	for (KeyValue<WGPUTexture, DepthFloatCopy> &kv : depth_float_copies) {
 		DepthFloatCopy &copy = kv.value;
-		if (!copy.dirty) {
+		if (!copy.dirty || kv.key == p_keep_dirty) {
 			continue;
 		}
 		if (!ended) {
@@ -8068,7 +8084,7 @@ void RenderingDeviceDriverWebGPU::command_begin_render_pass(CommandBufferID p_cm
 	ERR_FAIL_NULL(cmd);
 	ERR_FAIL_NULL(rp);
 	ERR_FAIL_NULL(fb);
-	_refresh_depth_float_copies(cmd);
+	_refresh_depth_float_copies(cmd, _subpass_depth_texture(rp, fb, 0));
 
 	perf.render_passes++;
 
@@ -8521,7 +8537,7 @@ void RenderingDeviceDriverWebGPU::command_next_render_subpass(CommandBufferID p_
 	}
 
 	_mark_depth_float_copies_dirty(cmd);
-	_refresh_depth_float_copies(cmd);
+	_refresh_depth_float_copies(cmd, _subpass_depth_texture(cmd->render_state.render_pass, cmd->render_state.framebuffer, cmd->render_state.current_subpass + 1));
 
 	// Advance to next subpass.
 	cmd->render_state.current_subpass++;
