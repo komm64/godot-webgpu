@@ -2242,6 +2242,7 @@ void main() {
 				diffuse_light, direct_specular_light);
 	}
 
+#ifndef AREA_LIGHTS_DISABLED
 	uint area_light_count = sc_area_lights(8);
 	uvec2 area_indices = instances.data[draw_call.instance_index].area_lights;
 	for (uint i = 0; i < area_light_count; i++) {
@@ -2273,6 +2274,7 @@ void main() {
 #endif
 				diffuse_light, direct_specular_light);
 	}
+#endif // !AREA_LIGHTS_DISABLED
 #endif // !VERTEX_LIGHTING
 
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
