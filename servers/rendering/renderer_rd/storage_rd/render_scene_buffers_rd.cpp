@@ -847,7 +847,7 @@ RD::DataFormat RenderSceneBuffersRD::get_velocity_format() {
 }
 
 uint32_t RenderSceneBuffersRD::get_velocity_usage_bits(bool p_resolve, bool p_msaa, bool p_storage) {
-	return get_color_usage_bits(p_resolve, p_msaa, p_storage);
+	return get_color_usage_bits(p_resolve, p_msaa, p_storage) | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT; // TAA copies it to prev_velocity.
 }
 
 RD::DataFormat RenderSceneBuffersRD::get_vrs_format() {
