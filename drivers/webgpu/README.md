@@ -84,9 +84,9 @@ prevents redundant re-creation.
   texture formats in WebGPU. The driver maps these to RGBA equivalents.
 - **No multi-draw-indirect** — Each indirect draw is dispatched individually.
 - **No subgroup operations** — `LIMIT_SUBGROUP_IN_SHADERS` reports 0.
-- **Mobile renderer auto-selected** — Forward+ requires ≥48 sampled textures
-  per stage; most WebGPU implementations report 16, so the mobile renderer is
-  used automatically.
+- **Forward+ needs 48 sampled textures per stage** — The device requests the
+  adapter's limits. Where the adapter allows fewer than 48 (the WebGPU default
+  is 16), Godot falls back to the Mobile renderer, as on other drivers.
 - **Timestamp queries** — Optional; depend on the `timestamp-query` device
   feature. Graceful fallback to dummy results when unavailable.
 - **Synchronous readback** — Not available in WebGPU. Timestamp and buffer
