@@ -621,12 +621,20 @@ static bool _is_float32_format(WGPUTextureFormat p_format) {
 // texture BGL entry. Integer formats → Uint/Sint, everything else → UnfilterableFloat.
 static WGPUTextureSampleType _texture_sample_type_for_format(WGPUTextureFormat p_format) {
 	switch (p_format) {
+		case WGPUTextureFormat_R8Uint:
+		case WGPUTextureFormat_RG8Uint:
+		case WGPUTextureFormat_R16Uint:
+		case WGPUTextureFormat_RG16Uint:
 		case WGPUTextureFormat_R32Uint:
 		case WGPUTextureFormat_RGBA8Uint:
 		case WGPUTextureFormat_RG32Uint:
 		case WGPUTextureFormat_RGBA16Uint:
 		case WGPUTextureFormat_RGBA32Uint:
 			return WGPUTextureSampleType_Uint;
+		case WGPUTextureFormat_R8Sint:
+		case WGPUTextureFormat_RG8Sint:
+		case WGPUTextureFormat_R16Sint:
+		case WGPUTextureFormat_RG16Sint:
 		case WGPUTextureFormat_R32Sint:
 		case WGPUTextureFormat_RGBA8Sint:
 		case WGPUTextureFormat_RG32Sint:
@@ -2241,8 +2249,10 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared(TextureID p_or
 	tex->allocation_size = 0; // The original owns the memory.
 
 	// Create a new view with potentially different format.
+	// Preserve orig->format when the view does not reinterpret the format, so
+	// promoted storage formats (e.g. RG8Uint -> RG32Uint) keep their GPU format.
 	WGPUTextureViewDescriptor view_desc = {};
-	if (p_view.format != DATA_FORMAT_MAX) {
+	if (p_view.format != DATA_FORMAT_MAX && p_view.format != orig->rd_format) {
 		view_desc.format = _data_format_to_wgpu(p_view.format);
 		tex->format = view_desc.format;
 		tex->rd_format = p_view.format;
@@ -2291,9 +2301,12 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared_from_slice(Tex
 	tex->sampled_view = nullptr; // Not the original's.
 
 	WGPUTextureViewDescriptor view_desc = {};
-	view_desc.format = (p_view.format != DATA_FORMAT_MAX) ? _data_format_to_wgpu(p_view.format) : orig->format;
-	if (p_view.format != DATA_FORMAT_MAX) {
+	if (p_view.format != DATA_FORMAT_MAX && p_view.format != orig->rd_format) {
+		view_desc.format = _data_format_to_wgpu(p_view.format);
+		tex->format = view_desc.format;
 		tex->rd_format = p_view.format;
+	} else {
+		view_desc.format = orig->format;
 	}
 	view_desc.baseMipLevel = p_mipmap;
 	view_desc.mipLevelCount = p_mipmaps;
@@ -2968,8 +2981,12 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 	switch (p_format) {
 		case DATA_FORMAT_R8_UNORM:
 		case DATA_FORMAT_R8_SNORM:
+		case DATA_FORMAT_R8_UINT:
+		case DATA_FORMAT_R8_SINT:
 		case DATA_FORMAT_R8G8_UNORM:
 		case DATA_FORMAT_R8G8_SNORM:
+		case DATA_FORMAT_R8G8_UINT:
+		case DATA_FORMAT_R8G8_SINT:
 		case DATA_FORMAT_R8G8B8A8_UNORM:
 		case DATA_FORMAT_R8G8B8A8_SNORM:
 		case DATA_FORMAT_R8G8B8A8_UINT:
@@ -2977,6 +2994,8 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 		case DATA_FORMAT_R16_SFLOAT:
 		case DATA_FORMAT_R16_SNORM:
 		case DATA_FORMAT_R16_UNORM:
+		case DATA_FORMAT_R16_UINT:
+		case DATA_FORMAT_R16_SINT:
 		case DATA_FORMAT_R16G16_SFLOAT:
 		case DATA_FORMAT_R16G16_SNORM:
 		case DATA_FORMAT_R16G16_UNORM:
@@ -6618,7 +6637,8 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_get_compatible_bind_group(WGUniformS
 		}
 	}
 	// Add push constant ring buffer binding if this is the PC group.
-	if (p_target_shader->merged_pc_group_layout && p_set_idx == p_target_shader->push_constant_bind_group) {
+	const bool target_needs_pc = (p_target_shader->merged_pc_group_layout && p_set_idx == p_target_shader->push_constant_bind_group);
+	if (target_needs_pc) {
 		target_bindings.insert(PUSH_CONSTANT_RING_BINDING);
 	}
 	// The nearest depth sampler is the driver's own, so the source may not have it.
@@ -6629,10 +6649,22 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_get_compatible_bind_group(WGUniformS
 
 	// Filter adapted entries: only keep entries whose binding exists in the target BGL.
 	LocalVector<WGPUBindGroupEntry> filtered;
+	bool has_pc_entry = false;
 	for (const auto &e : adapted) {
 		if (target_bindings.has(e.binding)) {
+			if (e.binding == PUSH_CONSTANT_RING_BINDING) {
+				has_pc_entry = true;
+			}
 			filtered.push_back(e);
 		}
+	}
+	if (target_needs_pc && !has_pc_entry) {
+		WGPUBindGroupEntry pc_entry = {};
+		pc_entry.binding = PUSH_CONSTANT_RING_BINDING;
+		pc_entry.buffer = push_constant_ring_buffer;
+		pc_entry.offset = 0;
+		pc_entry.size = PUSH_CONSTANT_SLOT_ALIGNMENT;
+		filtered.push_back(pc_entry);
 	}
 	if (target_depth_nearest && !(p_us->source_shader && p_us->source_shader->depth_nearest_groups.has(p_set_idx))) {
 		WGPUBindGroupEntry nearest_entry = {};
