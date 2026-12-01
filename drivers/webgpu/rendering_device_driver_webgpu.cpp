@@ -2015,16 +2015,17 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 	tex->sample_count = _supported_sample_count(p_format.samples);
 	tex->usage = _texture_usage_to_wgpu(p_format.usage_bits);
 
-	// WebGPU does not support R8/RG8/R16/RG16 as storage texel formats.
-	// Upgrade to 32-bit equivalents when storage binding is needed.
+	// WebGPU does not support R8/RG8/R16/RG16 (and RG11B10Ufloat without tier1)
+	// as storage texel formats. Promote them when storage binding is needed.
 	if (tex->usage & WGPUTextureUsage_StorageBinding) {
 		tex->format = _promote_storage_format(tex->format);
 		// Shaders split read_write storage textures the device cannot bind
-		// directly (see _wgsl_read_write_storage_supported) and convert read-only
-		// ones when the WGSL feature is missing. Those need CopySrc (for the
-		// read shadow copies) and TextureBinding (to bind as texture_2d). Which
-		// shaders split is only known at shader creation, so always add them.
-		tex->usage |= WGPUTextureUsage_CopySrc | WGPUTextureUsage_TextureBinding;
+		// directly (see _wgsl_read_write_storage_supported), convert read-only
+		// ones when the WGSL feature is missing, and emulate 2D r32ui/r32i
+		// image atomics via copyTextureToBuffer/copyBufferToTexture. Those need
+		// CopySrc, CopyDst, and TextureBinding. Which shaders need them is only
+		// known at shader creation, so always add them.
+		tex->usage |= WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
 	}
 
 	// When float32-filterable is not supported (e.g. Adreno GPU), float32
@@ -2247,6 +2248,9 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared(TextureID p_or
 	WGTexture *tex = new WGTexture();
 	*tex = *orig; // Copy base properties.
 	tex->allocation_size = 0; // The original owns the memory.
+	tex->atomic_buffer = nullptr;
+	tex->atomic_buffer_size = 0;
+	tex->atomic_buffer_stride = 0;
 
 	// Create a new view with potentially different format.
 	// Preserve orig->format when the view does not reinterpret the format, so
@@ -2299,6 +2303,9 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared_from_slice(Tex
 	*tex = *orig;
 	tex->allocation_size = 0; // The original owns the memory.
 	tex->sampled_view = nullptr; // Not the original's.
+	tex->atomic_buffer = nullptr;
+	tex->atomic_buffer_size = 0;
+	tex->atomic_buffer_stride = 0;
 
 	WGPUTextureViewDescriptor view_desc = {};
 	if (p_view.format != DATA_FORMAT_MAX && p_view.format != orig->rd_format) {
@@ -2612,6 +2619,12 @@ void RenderingDeviceDriverWebGPU::texture_free(TextureID p_texture) {
 		_free_depth_float_copy(tex->handle);
 	}
 
+	if (tex->atomic_buffer) {
+		wgpuBufferRelease(tex->atomic_buffer);
+		tex->atomic_buffer = nullptr;
+		tex->atomic_buffer_size = 0;
+		tex->atomic_buffer_stride = 0;
+	}
 	if (tex->default_view) {
 		wgpuTextureViewRelease(tex->default_view);
 	}
@@ -3013,6 +3026,7 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 		case DATA_FORMAT_R32G32B32A32_SFLOAT:
 		case DATA_FORMAT_R32G32B32A32_UINT:
 		case DATA_FORMAT_R32G32B32A32_SINT:
+		case DATA_FORMAT_B10G11R11_UFLOAT_PACK32:
 			flags.set_flag(TEXTURE_USAGE_STORAGE_BIT);
 			break;
 		default:
@@ -3184,6 +3198,9 @@ WGPUTextureFormat RenderingDeviceDriverWebGPU::_promote_storage_format(WGPUTextu
 			return WGPUTextureFormat_RG32Uint;
 		case WGPUTextureFormat_RG16Sint:
 			return WGPUTextureFormat_RG32Sint;
+		case WGPUTextureFormat_RG11B10Ufloat:
+			if (has_texture_formats_tier1) { return p_format; }
+			return WGPUTextureFormat_RGBA16Float;
 		// RGBA16Snorm/RGBA16Unorm not in base emdawnwebgpu 4.0.10 headers
 		default:
 			return p_format;
@@ -4233,6 +4250,9 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 	// Maps (set_index << 16 | binding) → storage texture format (from WGSL scan). Used for IMAGE BGL entries.
 	HashMap<uint32_t, WGPUTextureFormat> wgsl_storage_tex_format;
 
+	// Storage image bindings lowered to storage buffers for 2D r32ui/r32i image atomics.
+	HashSet<uint32_t> wgsl_atomic_image_bindings;
+
 	// Maps (set_index << 16 | binding) → true if Tint output has var<uniform> (e.g. for texture buffers).
 	HashMap<uint32_t, bool> wgsl_is_uniform;
 
@@ -4356,16 +4376,18 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 		// DEPTH_ALIAS parsing removed — depth=2 images are now depth=1 in SPIR-V,
 		// and a single texture_depth_2d variable handles both sampling modes.
 
-		// Remap unsupported 8-bit storage texture format names in WGSL.
-		// r8* and rg8* are not valid base WebGPU storage texel formats — remap to
-		// 32-bit equivalents. With texture-formats-tier1 these formats are valid
-		// natively, so skip the remap to preserve blendable/filterable properties.
+		// Remap unsupported tier1 storage texture format names in WGSL.
+		// r8*, rg8*, and rg11b10ufloat are not valid base WebGPU storage texel
+		// formats — remap to core equivalents. With texture-formats-tier1 these
+		// formats are valid natively, so skip the remap.
 		if (!has_texture_formats_tier1 &&
 				(strstr(wgsl_str, "r8unorm") || strstr(wgsl_str, "r8snorm") ||
 				strstr(wgsl_str, "r8uint") || strstr(wgsl_str, "r8sint") ||
 				strstr(wgsl_str, "rg8unorm") || strstr(wgsl_str, "rg8snorm") ||
-				strstr(wgsl_str, "rg8uint") || strstr(wgsl_str, "rg8sint"))) {
+				strstr(wgsl_str, "rg8uint") || strstr(wgsl_str, "rg8sint") ||
+				strstr(wgsl_str, "rg11b10ufloat"))) {
 			String ws(wgsl_str);
+			ws = ws.replace("rg11b10ufloat", "rgba16float");
 			ws = ws.replace("rg8unorm", "rg32float");
 			ws = ws.replace("rg8snorm", "rg32float");
 			ws = ws.replace("rg8uint", "rg32uint");
@@ -4568,6 +4590,13 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 					{ char buf[256]; int len = (int)(ne - vp); if (len > 255) len = 255; memcpy(buf, vp, len); buf[len] = '\0'; info.var_name = buf; }
 					{ char buf[256]; int len = (int)(lt - ts); if (len > 255) len = 255; memcpy(buf, ts, len); buf[len] = '\0'; info.dim_type = buf; }
 					{ char buf[64]; if (fmt_len > 63) fmt_len = 63; memcpy(buf, lt + 1, fmt_len); buf[fmt_len] = '\0'; info.fmt = String(buf).strip_edges(); }
+					CharString fmt_cs = info.fmt.utf8();
+					if (_storage_format_supports_read_write(fmt_cs.get_data(), (size_t)fmt_cs.length())) {
+						// Keep formats the device supports natively as read_write (needed for
+						// intra-dispatch readback such as SPD mip 5).
+						p = semi;
+						continue;
+					}
 					rw_infos.push_back(info);
 					p = semi;
 				}
@@ -4805,6 +4834,7 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 						else if (info.fmt == "rg8uint") tf = WGPUTextureFormat_RG8Uint;
 						else if (info.fmt == "rg8sint") tf = WGPUTextureFormat_RG8Sint;
 						else if (info.fmt == "bgra8unorm") tf = WGPUTextureFormat_BGRA8Unorm;
+						else if (info.fmt == "rg11b10ufloat") tf = WGPUTextureFormat_RG11B10Ufloat;
 						wgsl_storage_tex_format[key] = tf;
 					}
 				}
@@ -5124,6 +5154,7 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 									else if (strncmp(fmt, "rgba16snorm,", 12) == 0) tf = WGPUTextureFormat_RGBA16Float; // Fallback
 									else if (strncmp(fmt, "rgba16unorm,", 12) == 0) tf = WGPUTextureFormat_RGBA16Float; // Fallback
 									else if (strncmp(fmt, "bgra8unorm,", 11) == 0) tf = WGPUTextureFormat_BGRA8Unorm;
+									else if (strncmp(fmt, "rg11b10ufloat,", 14) == 0) tf = WGPUTextureFormat_RG11B10Ufloat;
 									wgsl_storage_tex_format[key] = tf;
 									// Parse access mode (after comma, skip space)
 									const char *acc = comma + 1;
@@ -5379,7 +5410,13 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 					entry.binding = u.binding * 2; // Preprocessing doubles all non-combined bindings.
 					uint32_t k = ((uint32_t)set << 16) | (u.binding * 2);
 					entry.visibility = resolve_stage_visibility(k, vis);
-					if (wgsl_read_storage_to_sampled.has(k)) {
+					if (wgsl_ssbo_readonly.has(k)) {
+						// 2D r32ui/r32i storage image using image atomics was lowered to a storage buffer.
+						entry.buffer.type = wgsl_ssbo_readonly[k] ? WGPUBufferBindingType_ReadOnlyStorage : WGPUBufferBindingType_Storage;
+						entry.buffer.hasDynamicOffset = false;
+						entry.buffer.minBindingSize = 0;
+						wgsl_atomic_image_bindings.insert(k);
+					} else if (wgsl_read_storage_to_sampled.has(k)) {
 						// Read-only storage texture was converted to sampled texture_2d.
 						// Create a sampled texture BGL entry instead of storage.
 						WGPUTextureFormat fmt = wgsl_storage_tex_format.has(k) ? wgsl_storage_tex_format[k] : WGPUTextureFormat_RGBA8Unorm;
@@ -5563,7 +5600,7 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 				continue;
 			}
 			uint32_t shadow_key = ((uint32_t)split_grp << 16) | shadow_bnd;
-			WGPUTextureFormat shadow_fmt = wgsl_storage_tex_format.has(shadow_key) ? wgsl_storage_tex_format[shadow_key] : WGPUTextureFormat_RGBA8Unorm;
+			WGPUTextureFormat shadow_fmt = wgsl_storage_tex_format.has(write_key) ? wgsl_storage_tex_format[write_key] : WGPUTextureFormat_RGBA8Unorm;
 			WGPUBindGroupLayoutEntry shadow_entry = {};
 			shadow_entry.binding = shadow_bnd;
 			shadow_entry.visibility = WGPUShaderStage_Compute;
@@ -5610,6 +5647,7 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 	shader->rw_storage_splits = wgsl_rw_storage_splits;
 	shader->depth_nearest_groups = depth_nearest_groups;
 	shader->read_storage_to_sampled = wgsl_read_storage_to_sampled;
+	shader->atomic_image_bindings = wgsl_atomic_image_bindings;
 
 	// --- Build WGPUPipelineLayout ---
 	// The number of bind groups in the pipeline layout must cover:
@@ -6164,12 +6202,24 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 					if (tex != nullptr) {
 						WGPUBindGroupEntry entry = {};
 						entry.binding = uniform.binding * 2;
-						entry.textureView = tex->default_view;
-						if (WGPUTextureView substitute = _unused_storage_substitute(shader, p_set_index, entry.binding, tex)) {
-							entry.textureView = substitute;
+						uint32_t k = ((uint32_t)p_set_index << 16) | entry.binding;
+						if (shader->atomic_image_bindings.has(k)) {
+							WGPUBuffer atomic_buf = _ensure_atomic_image_buffer(tex);
+							if (atomic_buf) {
+								entry.buffer = atomic_buf;
+								entry.offset = 0;
+								entry.size = tex->atomic_buffer_size;
+								us->atomic_image_syncs.push_back(tex);
+								entries.push_back(entry);
+							}
+						} else {
+							entry.textureView = tex->default_view;
+							if (WGPUTextureView substitute = _unused_storage_substitute(shader, p_set_index, entry.binding, tex)) {
+								entry.textureView = substitute;
+							}
+							us->bound_textures[entry.binding] = tex;
+							entries.push_back(entry);
 						}
-						us->bound_textures[entry.binding] = tex;
-						entries.push_back(entry);
 					}
 				}
 			} break;
@@ -6817,6 +6867,154 @@ void RenderingDeviceDriverWebGPU::_copy_texture_to_rw_shadow(WGCommandBuffer *p_
 	}
 }
 
+void RenderingDeviceDriverWebGPU::_restore_compute_pass_after_encoder_break(WGCommandBuffer *p_cmd_buf, WGPipelineWrapper *p_pipeline) {
+	if (!p_pipeline || !p_pipeline->compute_handle) {
+		return;
+	}
+
+	// Restore the compute pass state so consecutive dispatches without explicit
+	// rebinds continue to work after an inter-dispatch copy.
+	WGPUComputePassDescriptor pass_desc = {};
+	p_cmd_buf->compute_encoder = wgpuCommandEncoderBeginComputePass(p_cmd_buf->encoder, &pass_desc);
+	p_cmd_buf->active_encoder = WGCommandBuffer::COMPUTE;
+	wgpuComputePassEncoderSetPipeline(p_cmd_buf->compute_encoder, p_pipeline->compute_handle);
+
+	WGShader *shader = p_pipeline->shader;
+	if (shader) {
+		for (uint32_t gap_idx : shader->gap_bind_group_indices) {
+			wgpuComputePassEncoderSetBindGroup(p_cmd_buf->compute_encoder, gap_idx, empty_bind_group, 0, nullptr);
+		}
+	}
+
+	for (uint32_t i = 0; i < WGCommandBuffer::MAX_BIND_GROUPS; i++) {
+		const WGCommandBuffer::BoundGroupState &bs = p_cmd_buf->last_bound_state[i];
+		if (bs.group) {
+			wgpuComputePassEncoderSetBindGroup(p_cmd_buf->compute_encoder, i, bs.group, bs.dynamic_offset_count, bs.dynamic_offsets);
+			p_cmd_buf->bound_bind_groups[i] = bs.group;
+		}
+	}
+
+	if (shader && shader->push_constant_size > 0 && shader->push_constant_bind_group != UINT32_MAX) {
+		bool use_merged = (shader->merged_pc_group_layout && p_cmd_buf->current_pc_bind_group != nullptr);
+		WGPUBindGroup pc_bind_group_to_use = use_merged ? p_cmd_buf->current_pc_bind_group : push_constant_bind_group;
+		if (pc_bind_group_to_use) {
+			uint32_t dyn_offsets[WGCommandBuffer::MAX_PC_GROUP_MATERIAL_DYN + 1] = {};
+			uint32_t num_dyn_offsets = 1;
+			if (use_merged && p_cmd_buf->pc_group_material_dyn_count > 0) {
+				uint32_t mat_count = p_cmd_buf->pc_group_material_dyn_count;
+				if (mat_count > WGCommandBuffer::MAX_PC_GROUP_MATERIAL_DYN) {
+					mat_count = WGCommandBuffer::MAX_PC_GROUP_MATERIAL_DYN;
+				}
+				for (uint32_t j = 0; j < mat_count; j++) {
+					dyn_offsets[j] = p_cmd_buf->pc_group_material_dyn_offsets[j];
+				}
+				dyn_offsets[mat_count] = p_cmd_buf->last_flushed_pc_offset;
+				num_dyn_offsets = mat_count + 1;
+			} else {
+				dyn_offsets[0] = p_cmd_buf->last_flushed_pc_offset;
+			}
+			wgpuComputePassEncoderSetBindGroup(p_cmd_buf->compute_encoder, shader->push_constant_bind_group, pc_bind_group_to_use, num_dyn_offsets, dyn_offsets);
+		}
+	}
+}
+
+static constexpr uint64_t ATOMIC_IMAGE_DATA_OFFSET = 32; // 16-byte header + 16-byte OOB trash (data[0..3]).
+
+WGPUBuffer RenderingDeviceDriverWebGPU::_ensure_atomic_image_buffer(WGTexture *p_tex) {
+	ERR_FAIL_NULL_V(p_tex, nullptr);
+	if (p_tex->atomic_buffer) {
+		return p_tex->atomic_buffer;
+	}
+	const uint32_t width = MAX(1u, p_tex->width);
+	const uint32_t height = MAX(1u, p_tex->height);
+	// bytesPerRow must be a multiple of 256 bytes (64 u32 texels) for copyTextureToBuffer / copyBufferToTexture.
+	const uint32_t stride = (width + 63u) & ~63u;
+	const uint64_t size = ATOMIC_IMAGE_DATA_OFFSET + (uint64_t)stride * height * 4u;
+
+	WGPUBufferDescriptor desc = {};
+	desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+	desc.size = size;
+	WGPUBuffer buf = wgpuDeviceCreateBuffer(device, &desc);
+	if (!buf) {
+		ERR_PRINT("WebGPU: failed to create atomic image backing buffer.");
+		return nullptr;
+	}
+	const uint32_t header[8] = { stride, width, height, 0, 0, 0, 0, 0 };
+	wgpuQueueWriteBuffer(queue, buf, 0, header, sizeof(header));
+
+	p_tex->atomic_buffer = buf;
+	p_tex->atomic_buffer_size = size;
+	p_tex->atomic_buffer_stride = stride;
+	return buf;
+}
+
+void RenderingDeviceDriverWebGPU::_sync_atomic_image_buffers_for_compute_dispatch(WGCommandBuffer *p_cmd_buf, bool p_to_texture) {
+	ERR_FAIL_NULL(p_cmd_buf);
+	if (p_cmd_buf->active_encoder != WGCommandBuffer::COMPUTE) {
+		return;
+	}
+
+	bool needs_sync = false;
+	for (uint32_t i = 0; i < WGCommandBuffer::MAX_BIND_GROUPS; i++) {
+		const WGUniformSet *us = p_cmd_buf->last_bound_state[i].uniform_set;
+		if (us && !us->atomic_image_syncs.is_empty()) {
+			needs_sync = true;
+			break;
+		}
+	}
+	if (!needs_sync) {
+		return;
+	}
+
+	WGPipelineWrapper *pipeline = p_cmd_buf->render_state.current_pipeline;
+	p_cmd_buf->end_active_encoder();
+
+	LocalVector<WGTexture *> synced;
+	for (uint32_t i = 0; i < WGCommandBuffer::MAX_BIND_GROUPS; i++) {
+		const WGUniformSet *us = p_cmd_buf->last_bound_state[i].uniform_set;
+		if (!us) {
+			continue;
+		}
+		for (WGTexture *tex : us->atomic_image_syncs) {
+			if (!tex || !tex->atomic_buffer || !tex->gpu_handle()) {
+				continue;
+			}
+			bool seen = false;
+			for (WGTexture *s : synced) {
+				if (s == tex) {
+					seen = true;
+					break;
+				}
+			}
+			if (seen) {
+				continue;
+			}
+			synced.push_back(tex);
+
+			WGPUTexelCopyTextureInfo tex_info = {};
+			tex_info.texture = tex->gpu_handle();
+			tex_info.mipLevel = tex->base_mipmap;
+			tex_info.origin = { 0, 0, tex->base_layer };
+			tex_info.aspect = WGPUTextureAspect_All;
+
+			WGPUTexelCopyBufferInfo buf_info = {};
+			buf_info.buffer = tex->atomic_buffer;
+			buf_info.layout.offset = ATOMIC_IMAGE_DATA_OFFSET;
+			buf_info.layout.bytesPerRow = tex->atomic_buffer_stride * 4u;
+			buf_info.layout.rowsPerImage = MAX(1u, tex->height);
+
+			WGPUExtent3D extent = { MAX(1u, tex->width), MAX(1u, tex->height), 1 };
+			if (p_to_texture) {
+				wgpuCommandEncoderCopyBufferToTexture(p_cmd_buf->encoder, &buf_info, &tex_info, &extent);
+			} else {
+				wgpuCommandEncoderCopyTextureToBuffer(p_cmd_buf->encoder, &tex_info, &buf_info, &extent);
+			}
+		}
+	}
+
+	_restore_compute_pass_after_encoder_break(p_cmd_buf, pipeline);
+}
+
 void RenderingDeviceDriverWebGPU::_sync_rw_storage_texture_shadows_after_compute_dispatch(WGCommandBuffer *p_cmd_buf) {
 	ERR_FAIL_NULL(p_cmd_buf);
 	if (p_cmd_buf->active_encoder != WGCommandBuffer::COMPUTE) {
@@ -6882,54 +7080,7 @@ void RenderingDeviceDriverWebGPU::_sync_rw_storage_texture_shadows_after_compute
 		}
 	}
 
-	if (!pipeline || !pipeline->compute_handle) {
-		return;
-	}
-
-	// Restore the compute pass state so consecutive dispatches without explicit
-	// rebinds continue to work after the inter-dispatch shadow copy.
-	WGPUComputePassDescriptor pass_desc = {};
-	p_cmd_buf->compute_encoder = wgpuCommandEncoderBeginComputePass(p_cmd_buf->encoder, &pass_desc);
-	p_cmd_buf->active_encoder = WGCommandBuffer::COMPUTE;
-	wgpuComputePassEncoderSetPipeline(p_cmd_buf->compute_encoder, pipeline->compute_handle);
-
-	WGShader *shader = pipeline->shader;
-	if (shader) {
-		for (uint32_t gap_idx : shader->gap_bind_group_indices) {
-			wgpuComputePassEncoderSetBindGroup(p_cmd_buf->compute_encoder, gap_idx, empty_bind_group, 0, nullptr);
-		}
-	}
-
-	for (uint32_t i = 0; i < WGCommandBuffer::MAX_BIND_GROUPS; i++) {
-		const WGCommandBuffer::BoundGroupState &bs = p_cmd_buf->last_bound_state[i];
-		if (bs.group) {
-			wgpuComputePassEncoderSetBindGroup(p_cmd_buf->compute_encoder, i, bs.group, bs.dynamic_offset_count, bs.dynamic_offsets);
-			p_cmd_buf->bound_bind_groups[i] = bs.group;
-		}
-	}
-
-	if (shader && shader->push_constant_size > 0 && shader->push_constant_bind_group != UINT32_MAX) {
-		bool use_merged = (shader->merged_pc_group_layout && p_cmd_buf->current_pc_bind_group != nullptr);
-		WGPUBindGroup pc_bind_group_to_use = use_merged ? p_cmd_buf->current_pc_bind_group : push_constant_bind_group;
-		if (pc_bind_group_to_use) {
-			uint32_t dyn_offsets[WGCommandBuffer::MAX_PC_GROUP_MATERIAL_DYN + 1] = {};
-			uint32_t num_dyn_offsets = 1;
-			if (use_merged && p_cmd_buf->pc_group_material_dyn_count > 0) {
-				uint32_t mat_count = p_cmd_buf->pc_group_material_dyn_count;
-				if (mat_count > WGCommandBuffer::MAX_PC_GROUP_MATERIAL_DYN) {
-					mat_count = WGCommandBuffer::MAX_PC_GROUP_MATERIAL_DYN;
-				}
-				for (uint32_t j = 0; j < mat_count; j++) {
-					dyn_offsets[j] = p_cmd_buf->pc_group_material_dyn_offsets[j];
-				}
-				dyn_offsets[mat_count] = p_cmd_buf->last_flushed_pc_offset;
-				num_dyn_offsets = mat_count + 1;
-			} else {
-				dyn_offsets[0] = p_cmd_buf->last_flushed_pc_offset;
-			}
-			wgpuComputePassEncoderSetBindGroup(p_cmd_buf->compute_encoder, shader->push_constant_bind_group, pc_bind_group_to_use, num_dyn_offsets, dyn_offsets);
-		}
-	}
+	_restore_compute_pass_after_encoder_break(p_cmd_buf, pipeline);
 }
 
 // =============================================================================
@@ -7482,7 +7633,26 @@ void RenderingDeviceDriverWebGPU::command_copy_buffer_to_texture(CommandBufferID
 			const uint8_t *data_ptr = src->shadow_map + region.buffer_offset;
 			uint64_t data_size = (uint64_t)aligned_bpr * rows_per_image;
 
-			wgpuQueueWriteTexture(queue, &dst_copy, data_ptr, data_size, &layout, &extent);
+			// Convert 16-bit normalized integer uploads when the GPU texture uses the R16Float fallback.
+			if (dst->format == WGPUTextureFormat_R16Float &&
+					(dst->rd_format == DATA_FORMAT_R16_SNORM || dst->rd_format == DATA_FORMAT_R16_UNORM)) {
+				LocalVector<uint8_t> converted;
+				converted.resize(data_size);
+				memcpy(converted.ptr(), data_ptr, data_size);
+				const bool is_snorm = (dst->rd_format == DATA_FORMAT_R16_SNORM);
+				for (uint32_t y = 0; y < rows_per_image; y++) {
+					uint16_t *row = reinterpret_cast<uint16_t *>(converted.ptr() + (uint64_t)y * aligned_bpr);
+					for (uint32_t x = 0; x < copy_w; x++) {
+						float v = is_snorm
+								? CLAMP(float(int16_t(row[x])) / 32767.0f, -1.0f, 1.0f)
+								: float(row[x]) / 65535.0f;
+						row[x] = Math::make_half_float(v);
+					}
+				}
+				wgpuQueueWriteTexture(queue, &dst_copy, converted.ptr(), data_size, &layout, &extent);
+			} else {
+				wgpuQueueWriteTexture(queue, &dst_copy, data_ptr, data_size, &layout, &extent);
+			}
 		} else {
 			// Standard path: copy from GPU buffer to texture.
 			WGPUTexelCopyBufferInfo src_info = {};
@@ -9222,13 +9392,15 @@ WGPUShaderModule RenderingDeviceDriverWebGPU::_create_module_with_spec_constants
 
 	// Format remapping passes (must match shader_create_from_container).
 
-	// Remap unsupported 8-bit storage texture format names in WGSL.
+	// Remap unsupported tier1 storage texture format names in WGSL.
 	if (!has_texture_formats_tier1 &&
 			(strstr(wgsl_str, "r8unorm") || strstr(wgsl_str, "r8snorm") ||
 			strstr(wgsl_str, "r8uint") || strstr(wgsl_str, "r8sint") ||
 			strstr(wgsl_str, "rg8unorm") || strstr(wgsl_str, "rg8snorm") ||
-			strstr(wgsl_str, "rg8uint") || strstr(wgsl_str, "rg8sint"))) {
+			strstr(wgsl_str, "rg8uint") || strstr(wgsl_str, "rg8sint") ||
+			strstr(wgsl_str, "rg11b10ufloat"))) {
 		String ws(wgsl_str);
+		ws = ws.replace("rg11b10ufloat", "rgba16float");
 		ws = ws.replace("rg8unorm", "rg32float");
 		ws = ws.replace("rg8snorm", "rg32float");
 		ws = ws.replace("rg8uint", "rg32uint");
@@ -10057,11 +10229,14 @@ void RenderingDeviceDriverWebGPU::command_compute_dispatch(CommandBufferID p_cmd
 	ERR_FAIL_NULL(cmd);
 	ERR_FAIL_COND(!cmd->compute_encoder);
 
+	_sync_atomic_image_buffers_for_compute_dispatch(cmd, false);
+
 	if (cmd->render_state.current_pipeline) {
 		_flush_push_constants(cmd, cmd->render_state.current_pipeline->shader);
 	}
 
 	wgpuComputePassEncoderDispatchWorkgroups(cmd->compute_encoder, p_x_groups, p_y_groups, p_z_groups);
+	_sync_atomic_image_buffers_for_compute_dispatch(cmd, true);
 	_sync_rw_storage_texture_shadows_after_compute_dispatch(cmd);
 }
 
@@ -10072,11 +10247,14 @@ void RenderingDeviceDriverWebGPU::command_compute_dispatch_indirect(CommandBuffe
 	ERR_FAIL_NULL(indirect);
 	ERR_FAIL_COND(!cmd->compute_encoder);
 
+	_sync_atomic_image_buffers_for_compute_dispatch(cmd, false);
+
 	if (cmd->render_state.current_pipeline) {
 		_flush_push_constants(cmd, cmd->render_state.current_pipeline->shader);
 	}
 
 	wgpuComputePassEncoderDispatchWorkgroupsIndirect(cmd->compute_encoder, indirect->handle, p_offset);
+	_sync_atomic_image_buffers_for_compute_dispatch(cmd, true);
 	_sync_rw_storage_texture_shadows_after_compute_dispatch(cmd);
 }
 

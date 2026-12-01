@@ -1974,6 +1974,8 @@ Vector<uint8_t> lower_subgroup_ops(const Vector<uint8_t> &p_bytes) {
 	static constexpr uint16_t OP_GNU_BALLOT_BIT_COUNT = 342;
 	static constexpr uint16_t OP_GNU_ARITH_FIRST = 349; // OpGroupNonUniformIAdd
 	static constexpr uint16_t OP_GNU_ARITH_LAST = 364; // OpGroupNonUniformLogicalXor
+	static constexpr uint16_t OP_GNU_QUAD_BROADCAST = 365;
+	static constexpr uint16_t OP_GNU_QUAD_SWAP = 366;
 	static constexpr uint32_t CAP_GROUP_NON_UNIFORM_FIRST = 61; // GroupNonUniform
 	static constexpr uint32_t CAP_GROUP_NON_UNIFORM_LAST = 68; // GroupNonUniformQuad
 	static constexpr uint32_t GROUP_OP_EXCLUSIVE_SCAN = 2;
@@ -1993,6 +1995,7 @@ Vector<uint8_t> lower_subgroup_ops(const Vector<uint8_t> &p_bytes) {
 			uint_type = read_word(data, len, pos + 1);
 		}
 		if (op == OP_GNU_BROADCAST || op == OP_GNU_BROADCAST_FIRST || op == OP_GNU_BALLOT || op == OP_GNU_BALLOT_BIT_COUNT ||
+				op == OP_GNU_QUAD_BROADCAST || op == OP_GNU_QUAD_SWAP ||
 				(op >= OP_GNU_ARITH_FIRST && op <= OP_GNU_ARITH_LAST)) {
 			found = true;
 		}
@@ -2029,8 +2032,8 @@ Vector<uint8_t> lower_subgroup_ops(const Vector<uint8_t> &p_bytes) {
 			}
 			constants_injected = true;
 		}
-		// [result type, result, scope, value(, id)] -> the value.
-		if ((op == OP_GNU_BROADCAST || op == OP_GNU_BROADCAST_FIRST) && wc >= 5) {
+		// [result type, result, scope, value(, id/dir)] -> the value.
+		if ((op == OP_GNU_BROADCAST || op == OP_GNU_BROADCAST_FIRST || op == OP_GNU_QUAD_BROADCAST || op == OP_GNU_QUAD_SWAP) && wc >= 5) {
 			push_word(out, (4u << 16) | OP_COPY_OBJECT);
 			push_word(out, w(1));
 			push_word(out, w(2));
@@ -3380,6 +3383,732 @@ Vector<uint8_t> eliminate_dead_resources(const Vector<uint8_t> &p_bytes) {
 	return out;
 }
 
+// ---- fix_unknown_storage_image_format ----
+
+Vector<uint8_t> fix_unknown_storage_image_format(const Vector<uint8_t> &p_bytes) {
+	const int64_t len = p_bytes.size();
+	if (len < 20 || (len % 4) != 0) {
+		return p_bytes;
+	}
+	const uint8_t *data = p_bytes.ptr();
+	const uint32_t total_words = (uint32_t)(len / 4);
+
+	static constexpr uint32_t FMT_UNKNOWN = 0;
+	static constexpr uint32_t FMT_RGBA16F = 2;
+	static constexpr uint32_t FMT_RGBA32I = 21;
+	static constexpr uint32_t FMT_RGBA32UI = 30;
+
+	HashMap<uint32_t, uint32_t> int_signedness; // type_id -> signedness (0=u, 1=s)
+	bool found = false;
+
+	uint32_t pos = 5;
+	while (pos < total_words) {
+		const uint32_t w0 = read_word(data, len, pos);
+		const uint32_t wc = w0 >> 16;
+		const uint16_t op = (uint16_t)(w0 & 0xFFFF);
+		if (wc == 0 || pos + wc > total_words) {
+			return p_bytes;
+		}
+		if (op == OP_TYPE_INT && wc == 4) {
+			int_signedness.insert(read_word(data, len, pos + 1), read_word(data, len, pos + 3));
+		} else if (op == OP_TYPE_IMAGE && wc >= 9) {
+			const uint32_t sampled = read_word(data, len, pos + 7);
+			const uint32_t fmt = read_word(data, len, pos + 8);
+			if (sampled == 2 && fmt == FMT_UNKNOWN) {
+				found = true;
+			}
+		}
+		pos += wc;
+	}
+
+	if (!found) {
+		return p_bytes;
+	}
+
+	Vector<uint8_t> out = p_bytes;
+	pos = 5;
+	while (pos < total_words) {
+		const uint32_t w0 = read_word(data, len, pos);
+		const uint32_t wc = w0 >> 16;
+		const uint16_t op = (uint16_t)(w0 & 0xFFFF);
+		if (wc == 0 || pos + wc > total_words) {
+			break;
+		}
+		if (op == OP_TYPE_IMAGE && wc >= 9) {
+			const uint32_t sampled = read_word(data, len, pos + 7);
+			const uint32_t fmt = read_word(data, len, pos + 8);
+			if (sampled == 2 && fmt == FMT_UNKNOWN) {
+				const uint32_t sampled_ty = read_word(data, len, pos + 2);
+				uint32_t replacement = FMT_RGBA16F;
+				if (const uint32_t *sign = int_signedness.getptr(sampled_ty)) {
+					replacement = (*sign != 0) ? FMT_RGBA32I : FMT_RGBA32UI;
+				}
+				memcpy(out.ptrw() + (pos + 8) * 4, &replacement, 4);
+			}
+		}
+		pos += wc;
+	}
+
+	return out;
+}
+
+// ---- lower_image_atomics ----
+
+static bool is_lowerable_atomic_image_2d(uint32_t p_dim, uint32_t p_arrayed, uint32_t p_ms, uint32_t p_sampled, uint32_t p_format) {
+	static constexpr uint32_t DIM_2D = 1;
+	static constexpr uint32_t FMT_R32I = 24;
+	static constexpr uint32_t FMT_R32UI = 33;
+	return p_dim == DIM_2D && p_arrayed == 0 && p_ms == 0 && p_sampled == 2 &&
+			(p_format == FMT_R32UI || p_format == FMT_R32I);
+}
+
+Vector<uint8_t> lower_image_atomics(const Vector<uint8_t> &p_bytes) {
+	const int64_t len = p_bytes.size();
+	if (len < 20 || (len % 4) != 0) {
+		return p_bytes;
+	}
+	const uint8_t *data = p_bytes.ptr();
+	const uint32_t total_words = (uint32_t)(len / 4);
+
+	static constexpr uint16_t OP_UNDEF = 1;
+	static constexpr uint16_t OP_EXT_INST = 12;
+	static constexpr uint16_t OP_TYPE_STRUCT = 30;
+	static constexpr uint16_t OP_IMAGE_TEXEL_POINTER = 60;
+	static constexpr uint16_t OP_COMPOSITE_CONSTRUCT = 80;
+	static constexpr uint16_t OP_COMPOSITE_EXTRACT = 81;
+	static constexpr uint16_t OP_IMAGE_READ = 98;
+	static constexpr uint16_t OP_IMAGE_WRITE = 99;
+	static constexpr uint16_t OP_IMAGE_QUERY_SIZE = 104;
+	static constexpr uint16_t OP_BITCAST = 124;
+	static constexpr uint16_t OP_IADD = 128;
+	static constexpr uint16_t OP_IMUL = 132;
+	static constexpr uint16_t OP_LOGICAL_AND = 167;
+	static constexpr uint16_t OP_SELECT = 169;
+	static constexpr uint16_t OP_ULESS_THAN = 176;
+	static constexpr uint16_t OP_ATOMIC_LOAD = 227;
+	static constexpr uint32_t SC_IMAGE = 11;
+	static constexpr uint32_t DECO_BLOCK = 2;
+	static constexpr uint32_t DECO_ARRAY_STRIDE = 6;
+	static constexpr uint32_t DECO_NON_READABLE = 25;
+	static constexpr uint32_t DECO_OFFSET = 35;
+
+	struct ImgTypeInfo {
+		uint32_t sampled_ty = 0;
+		uint32_t dim = 0;
+		uint32_t arrayed = 0;
+		uint32_t ms = 0;
+		uint32_t sampled = 0;
+		uint32_t format = 0;
+	};
+	struct PtrTypeInfo {
+		uint32_t sc = 0;
+		uint32_t pointee = 0;
+	};
+	struct VecTypeInfo {
+		uint32_t elem_ty = 0;
+		uint32_t count = 0;
+	};
+
+	uint32_t bool_ty = 0;
+	uint32_t u32_ty = 0;
+	HashSet<uint32_t> all_type_ids;
+	HashMap<uint32_t, ImgTypeInfo> img_types;
+	HashMap<uint32_t, PtrTypeInfo> ptr_types;
+	HashMap<uint32_t, VecTypeInfo> vec_types;
+	HashMap<uint32_t, uint32_t> var_ptr_type;
+	HashMap<uint32_t, uint32_t> id_type;
+	HashMap<uint32_t, uint32_t> atomic_vars; // var_id -> elem_ty
+	bool has_unlowered_texel_ptr = false;
+
+	// Pass 1: collect types, variables, and OpImageTexelPointer targets.
+	uint32_t pos = 5;
+	while (pos < total_words) {
+		const uint32_t w0 = read_word(data, len, pos);
+		const uint32_t wc = w0 >> 16;
+		const uint16_t op = (uint16_t)(w0 & 0xFFFF);
+		if (wc == 0 || pos + wc > total_words) {
+			return p_bytes;
+		}
+		if (op >= 19 && op <= 39 && wc >= 2) {
+			all_type_ids.insert(read_word(data, len, pos + 1));
+		}
+		switch (op) {
+			case OP_TYPE_BOOL:
+				if (wc == 2 && bool_ty == 0) {
+					bool_ty = read_word(data, len, pos + 1);
+				}
+				break;
+			case OP_TYPE_INT:
+				if (wc == 4 && read_word(data, len, pos + 2) == 32 && read_word(data, len, pos + 3) == 0 && u32_ty == 0) {
+					u32_ty = read_word(data, len, pos + 1);
+				}
+				break;
+			case OP_TYPE_VECTOR:
+				if (wc == 4) {
+					vec_types.insert(read_word(data, len, pos + 1), { read_word(data, len, pos + 2), read_word(data, len, pos + 3) });
+				}
+				break;
+			case OP_TYPE_IMAGE:
+				if (wc >= 9) {
+					img_types.insert(read_word(data, len, pos + 1), {
+							read_word(data, len, pos + 2),
+							read_word(data, len, pos + 3),
+							read_word(data, len, pos + 5),
+							read_word(data, len, pos + 6),
+							read_word(data, len, pos + 7),
+							read_word(data, len, pos + 8) });
+				}
+				break;
+			case OP_TYPE_POINTER:
+				if (wc == 4) {
+					ptr_types.insert(read_word(data, len, pos + 1), { read_word(data, len, pos + 2), read_word(data, len, pos + 3) });
+				}
+				break;
+			case OP_VARIABLE:
+				if (wc >= 4) {
+					const uint32_t ty = read_word(data, len, pos + 1);
+					const uint32_t id = read_word(data, len, pos + 2);
+					var_ptr_type.insert(id, ty);
+					id_type.insert(id, ty);
+				}
+				break;
+			case OP_IMAGE_TEXEL_POINTER:
+				if (wc >= 6) {
+					const uint32_t img_ptr = read_word(data, len, pos + 3);
+					const uint32_t *v_ptr_ty = var_ptr_type.getptr(img_ptr);
+					const PtrTypeInfo *pti = v_ptr_ty ? ptr_types.getptr(*v_ptr_ty) : nullptr;
+					const ImgTypeInfo *iti = (pti && pti->sc == SC_UNIFORM_CONSTANT) ? img_types.getptr(pti->pointee) : nullptr;
+					if (iti && is_lowerable_atomic_image_2d(iti->dim, iti->arrayed, iti->ms, iti->sampled, iti->format)) {
+						atomic_vars.insert(img_ptr, iti->sampled_ty);
+					} else {
+						has_unlowered_texel_ptr = true;
+					}
+					id_type.insert(read_word(data, len, pos + 2), read_word(data, len, pos + 1));
+				}
+				break;
+			default:
+				if (wc >= 3 && (op == OP_UNDEF || op == OP_EXT_INST || (op >= 41 && op != OP_FUNCTION_END &&
+						op != OP_STORE && op != OP_DECORATE && op != OP_MEMBER_DECORATE &&
+						op != OP_DECORATION_GROUP && op != 74 && op != 75 && op != OP_IMAGE_WRITE &&
+						op != 224 && op != 225 && op != OP_ATOMIC_STORE && (op < 245 || op > 256)))) {
+					const uint32_t w1 = read_word(data, len, pos + 1);
+					if (all_type_ids.has(w1)) {
+						id_type.insert(read_word(data, len, pos + 2), w1);
+					}
+				}
+				break;
+		}
+		pos += wc;
+	}
+
+	if (atomic_vars.is_empty()) {
+		return p_bytes;
+	}
+
+	// Pass 1b: track OpLoad results of lowered image variables so OpImageWrite / OpImageRead /
+	// OpImageQuerySize on them are lowered and the OpLoad + any debug OpName are dropped.
+	HashMap<uint32_t, uint32_t> loaded_img_to_var;
+	HashSet<uint32_t> dropped_ids;
+	pos = 5;
+	while (pos < total_words) {
+		const uint32_t w0 = read_word(data, len, pos);
+		const uint32_t wc = w0 >> 16;
+		const uint16_t op = (uint16_t)(w0 & 0xFFFF);
+		if (wc == 0 || pos + wc > total_words) {
+			break;
+		}
+		if (op == OP_LOAD && wc >= 4) {
+			const uint32_t ptr_id = read_word(data, len, pos + 3);
+			if (atomic_vars.has(ptr_id)) {
+				const uint32_t res_id = read_word(data, len, pos + 2);
+				loaded_img_to_var.insert(res_id, ptr_id);
+				dropped_ids.insert(res_id);
+			}
+		}
+		pos += wc;
+	}
+
+	// Allocate synthetic type and constant IDs.
+	uint32_t bound = read_word(data, len, 3);
+	const bool emit_bool_ty = (bool_ty == 0);
+	if (emit_bool_ty) {
+		bool_ty = bound++;
+	}
+	const bool emit_u32_ty = (u32_ty == 0);
+	if (emit_u32_ty) {
+		u32_ty = bound++;
+	}
+	const uint32_t c_u32_0 = bound++;
+	const uint32_t c_u32_1 = bound++;
+	const uint32_t c_u32_2 = bound++;
+	const uint32_t c_u32_4 = bound++;
+	const uint32_t ptr_sb_u32 = bound++;
+
+	struct BufTypeSet {
+		uint32_t elem_ty = 0;
+		uint32_t rta_ty = 0;
+		uint32_t struct_ty = 0;
+		uint32_t ptr_sb_struct = 0;
+		uint32_t ptr_sb_elem = 0;
+		uint32_t c_elem_0 = 0;
+		uint32_t c_elem_1 = 0;
+	};
+	HashMap<uint32_t, BufTypeSet> buf_types;
+	for (const KeyValue<uint32_t, uint32_t> &kv : atomic_vars) {
+		const uint32_t elem_ty = kv.value;
+		if (buf_types.has(elem_ty)) {
+			continue;
+		}
+		BufTypeSet bts;
+		bts.elem_ty = elem_ty;
+		bts.rta_ty = bound++;
+		bts.struct_ty = bound++;
+		bts.ptr_sb_struct = bound++;
+		bts.ptr_sb_elem = (elem_ty == u32_ty) ? ptr_sb_u32 : bound++;
+		bts.c_elem_0 = (elem_ty == u32_ty) ? c_u32_0 : bound++;
+		bts.c_elem_1 = (elem_ty == u32_ty) ? c_u32_1 : bound++;
+		buf_types.insert(elem_ty, bts);
+	}
+
+	// Pass 2: rebuild SPIR-V module.
+	Vector<uint8_t> out;
+	append_bytes(out, data, 0, 20);
+	// StorageBuffer storage class requires SPIR-V >= 1.3.
+	uint32_t version = read_word(data, len, 1);
+	if (version < 0x00010300u) {
+		version = 0x00010300u;
+		memcpy(out.ptrw() + 4, &version, 4);
+	}
+
+	bool injected_decorations = false;
+	bool injected_types_and_vars = false;
+
+	auto emit_elem_ptr = [&](uint32_t p_var_id, uint32_t p_coord_id, uint32_t p_out_ptr_id) {
+		const BufTypeSet &bts = buf_types[atomic_vars[p_var_id]];
+		const uint32_t *coord_ty_ptr = id_type.getptr(p_coord_id);
+		const VecTypeInfo *coord_vec = coord_ty_ptr ? vec_types.getptr(*coord_ty_ptr) : nullptr;
+		const uint32_t coord_elem_ty = coord_vec ? coord_vec->elem_ty : u32_ty;
+
+		const uint32_t cx_raw = bound++;
+		push_word(out, (5u << 16) | OP_COMPOSITE_EXTRACT);
+		push_word(out, coord_elem_ty);
+		push_word(out, cx_raw);
+		push_word(out, p_coord_id);
+		push_word(out, 0);
+
+		const uint32_t cy_raw = bound++;
+		push_word(out, (5u << 16) | OP_COMPOSITE_EXTRACT);
+		push_word(out, coord_elem_ty);
+		push_word(out, cy_raw);
+		push_word(out, p_coord_id);
+		push_word(out, 1);
+
+		uint32_t cx = cx_raw;
+		uint32_t cy = cy_raw;
+		if (coord_elem_ty != u32_ty) {
+			cx = bound++;
+			push_word(out, (4u << 16) | OP_BITCAST);
+			push_word(out, u32_ty);
+			push_word(out, cx);
+			push_word(out, cx_raw);
+
+			cy = bound++;
+			push_word(out, (4u << 16) | OP_BITCAST);
+			push_word(out, u32_ty);
+			push_word(out, cy);
+			push_word(out, cy_raw);
+		}
+
+		// Load header fields: stride (member 0), width (member 1), height (member 2).
+		const uint32_t p_stride = bound++;
+		push_word(out, (5u << 16) | OP_ACCESS_CHAIN);
+		push_word(out, ptr_sb_u32);
+		push_word(out, p_stride);
+		push_word(out, p_var_id);
+		push_word(out, c_u32_0);
+		const uint32_t stride = bound++;
+		push_word(out, (4u << 16) | OP_LOAD);
+		push_word(out, u32_ty);
+		push_word(out, stride);
+		push_word(out, p_stride);
+
+		const uint32_t p_width = bound++;
+		push_word(out, (5u << 16) | OP_ACCESS_CHAIN);
+		push_word(out, ptr_sb_u32);
+		push_word(out, p_width);
+		push_word(out, p_var_id);
+		push_word(out, c_u32_1);
+		const uint32_t width = bound++;
+		push_word(out, (4u << 16) | OP_LOAD);
+		push_word(out, u32_ty);
+		push_word(out, width);
+		push_word(out, p_width);
+
+		const uint32_t p_height = bound++;
+		push_word(out, (5u << 16) | OP_ACCESS_CHAIN);
+		push_word(out, ptr_sb_u32);
+		push_word(out, p_height);
+		push_word(out, p_var_id);
+		push_word(out, c_u32_2);
+		const uint32_t height = bound++;
+		push_word(out, (4u << 16) | OP_LOAD);
+		push_word(out, u32_ty);
+		push_word(out, height);
+		push_word(out, p_height);
+
+		// Bounds check: unsigned (cx < width && cy < height) catches negative signed coords too.
+		const uint32_t x_ok = bound++;
+		push_word(out, (5u << 16) | OP_ULESS_THAN);
+		push_word(out, bool_ty);
+		push_word(out, x_ok);
+		push_word(out, cx);
+		push_word(out, width);
+
+		const uint32_t y_ok = bound++;
+		push_word(out, (5u << 16) | OP_ULESS_THAN);
+		push_word(out, bool_ty);
+		push_word(out, y_ok);
+		push_word(out, cy);
+		push_word(out, height);
+
+		const uint32_t in_bounds = bound++;
+		push_word(out, (5u << 16) | OP_LOGICAL_AND);
+		push_word(out, bool_ty);
+		push_word(out, in_bounds);
+		push_word(out, x_ok);
+		push_word(out, y_ok);
+
+		// data[0..3] is out-of-bounds trash; pixel (0,0) starts at data[4] (byte offset 32).
+		const uint32_t row_off = bound++;
+		push_word(out, (5u << 16) | OP_IMUL);
+		push_word(out, u32_ty);
+		push_word(out, row_off);
+		push_word(out, cy);
+		push_word(out, stride);
+
+		const uint32_t lin_off = bound++;
+		push_word(out, (5u << 16) | OP_IADD);
+		push_word(out, u32_ty);
+		push_word(out, lin_off);
+		push_word(out, row_off);
+		push_word(out, cx);
+
+		const uint32_t pix_idx = bound++;
+		push_word(out, (5u << 16) | OP_IADD);
+		push_word(out, u32_ty);
+		push_word(out, pix_idx);
+		push_word(out, lin_off);
+		push_word(out, c_u32_4);
+
+		const uint32_t idx = bound++;
+		push_word(out, (6u << 16) | OP_SELECT);
+		push_word(out, u32_ty);
+		push_word(out, idx);
+		push_word(out, in_bounds);
+		push_word(out, pix_idx);
+		push_word(out, c_u32_0);
+
+		push_word(out, (6u << 16) | OP_ACCESS_CHAIN);
+		push_word(out, bts.ptr_sb_elem);
+		push_word(out, p_out_ptr_id);
+		push_word(out, p_var_id);
+		push_word(out, c_u32_4);
+		push_word(out, idx);
+	};
+
+	pos = 5;
+	while (pos < total_words) {
+		const uint32_t w0 = read_word(data, len, pos);
+		const uint32_t wc = w0 >> 16;
+		const uint16_t op = (uint16_t)(w0 & 0xFFFF);
+		if (wc == 0 || pos + wc > total_words) {
+			break;
+		}
+
+		// Inject buffer struct/array decorations at the end of the annotation section.
+		if (!injected_decorations && ((op >= 19 && op <= 52) || op == OP_VARIABLE || op == OP_FUNCTION)) {
+			injected_decorations = true;
+			for (const KeyValue<uint32_t, BufTypeSet> &kv : buf_types) {
+				const BufTypeSet &bts = kv.value;
+				// OpDecorate rta_ty ArrayStride 4
+				push_word(out, (4u << 16) | OP_DECORATE);
+				push_word(out, bts.rta_ty);
+				push_word(out, DECO_ARRAY_STRIDE);
+				push_word(out, 4);
+				// OpDecorate struct_ty Block
+				push_word(out, (3u << 16) | OP_DECORATE);
+				push_word(out, bts.struct_ty);
+				push_word(out, DECO_BLOCK);
+				// OpMemberDecorate struct_ty 0..4 Offset 0..16
+				for (uint32_t m = 0; m < 5; m++) {
+					push_word(out, (5u << 16) | OP_MEMBER_DECORATE);
+					push_word(out, bts.struct_ty);
+					push_word(out, m);
+					push_word(out, DECO_OFFSET);
+					push_word(out, m * 4);
+				}
+			}
+		}
+
+		// Inject synthetic types, constants, and rewritten StorageBuffer variables at the end of Section 9.
+		if (!injected_types_and_vars && op == OP_FUNCTION) {
+			injected_types_and_vars = true;
+			if (emit_bool_ty) {
+				push_word(out, (2u << 16) | OP_TYPE_BOOL);
+				push_word(out, bool_ty);
+			}
+			if (emit_u32_ty) {
+				push_word(out, (4u << 16) | OP_TYPE_INT);
+				push_word(out, u32_ty);
+				push_word(out, 32);
+				push_word(out, 0);
+			}
+			auto emit_u32_const = [&](uint32_t id, uint32_t val) {
+				push_word(out, (4u << 16) | OP_CONSTANT);
+				push_word(out, u32_ty);
+				push_word(out, id);
+				push_word(out, val);
+			};
+			emit_u32_const(c_u32_0, 0);
+			emit_u32_const(c_u32_1, 1);
+			emit_u32_const(c_u32_2, 2);
+			emit_u32_const(c_u32_4, 4);
+
+			push_word(out, (4u << 16) | OP_TYPE_POINTER);
+			push_word(out, ptr_sb_u32);
+			push_word(out, SC_STORAGE_BUFFER);
+			push_word(out, u32_ty);
+
+			for (const KeyValue<uint32_t, BufTypeSet> &kv : buf_types) {
+				const BufTypeSet &bts = kv.value;
+				push_word(out, (3u << 16) | OP_TYPE_RUNTIME_ARRAY);
+				push_word(out, bts.rta_ty);
+				push_word(out, bts.elem_ty);
+
+				push_word(out, (7u << 16) | OP_TYPE_STRUCT);
+				push_word(out, bts.struct_ty);
+				push_word(out, u32_ty);
+				push_word(out, u32_ty);
+				push_word(out, u32_ty);
+				push_word(out, u32_ty);
+				push_word(out, bts.rta_ty);
+
+				push_word(out, (4u << 16) | OP_TYPE_POINTER);
+				push_word(out, bts.ptr_sb_struct);
+				push_word(out, SC_STORAGE_BUFFER);
+				push_word(out, bts.struct_ty);
+
+				if (bts.ptr_sb_elem != ptr_sb_u32) {
+					push_word(out, (4u << 16) | OP_TYPE_POINTER);
+					push_word(out, bts.ptr_sb_elem);
+					push_word(out, SC_STORAGE_BUFFER);
+					push_word(out, bts.elem_ty);
+				}
+				if (bts.c_elem_0 != c_u32_0) {
+					push_word(out, (4u << 16) | OP_CONSTANT);
+					push_word(out, bts.elem_ty);
+					push_word(out, bts.c_elem_0);
+					push_word(out, 0);
+					push_word(out, (4u << 16) | OP_CONSTANT);
+					push_word(out, bts.elem_ty);
+					push_word(out, bts.c_elem_1);
+					push_word(out, 1);
+				}
+			}
+
+			for (const KeyValue<uint32_t, uint32_t> &kv : atomic_vars) {
+				const BufTypeSet &bts = buf_types[kv.value];
+				push_word(out, (4u << 16) | OP_VARIABLE);
+				push_word(out, bts.ptr_sb_struct);
+				push_word(out, kv.key);
+				push_word(out, SC_STORAGE_BUFFER);
+			}
+		}
+
+		// Drop OpName / OpDecorate targeting dropped OpLoad IDs, and NonReadable/NonWritable on lowered vars.
+		if (op == OP_NAME && wc >= 2 && dropped_ids.has(read_word(data, len, pos + 1))) {
+			pos += wc;
+			continue;
+		}
+		if (op == OP_DECORATE && wc >= 3) {
+			const uint32_t target = read_word(data, len, pos + 1);
+			const uint32_t deco = read_word(data, len, pos + 2);
+			if (dropped_ids.has(target) ||
+					(atomic_vars.has(target) && (deco == DECO_NON_READABLE || deco == DECO_NON_WRITABLE))) {
+				pos += wc;
+				continue;
+			}
+		}
+		// Drop StorageClass::Image pointer types once no OpImageTexelPointer remains.
+		if (op == OP_TYPE_POINTER && wc == 4 && !has_unlowered_texel_ptr && read_word(data, len, pos + 2) == SC_IMAGE) {
+			pos += wc;
+			continue;
+		}
+		// Original OpVariable for lowered atomic images is re-emitted before OpFunction.
+		if (op == OP_VARIABLE && wc >= 4 && atomic_vars.has(read_word(data, len, pos + 2))) {
+			pos += wc;
+			continue;
+		}
+		// Drop OpLoad of lowered image variables.
+		if (op == OP_LOAD && wc >= 4 && dropped_ids.has(read_word(data, len, pos + 2))) {
+			pos += wc;
+			continue;
+		}
+		// Rewrite OpImageTexelPointer -> bounds-checked OpAccessChain into StorageBuffer data[].
+		if (op == OP_IMAGE_TEXEL_POINTER && wc >= 6) {
+			const uint32_t var_id = read_word(data, len, pos + 3);
+			if (atomic_vars.has(var_id)) {
+				const uint32_t res_id = read_word(data, len, pos + 2);
+				const uint32_t coord_id = read_word(data, len, pos + 4);
+				emit_elem_ptr(var_id, coord_id, res_id);
+				pos += wc;
+				continue;
+			}
+		}
+		// Rewrite OpImageWrite -> OpAtomicStore.
+		if (op == OP_IMAGE_WRITE && wc >= 4) {
+			const uint32_t loaded_img = read_word(data, len, pos + 1);
+			if (const uint32_t *var_ptr = loaded_img_to_var.getptr(loaded_img)) {
+				const uint32_t var_id = *var_ptr;
+				const uint32_t coord_id = read_word(data, len, pos + 2);
+				const uint32_t texel_id = read_word(data, len, pos + 3);
+				const BufTypeSet &bts = buf_types[atomic_vars[var_id]];
+
+				const uint32_t elem_ptr = bound++;
+				emit_elem_ptr(var_id, coord_id, elem_ptr);
+
+				const uint32_t *texel_ty = id_type.getptr(texel_id);
+				uint32_t val_id = texel_id;
+				if (!texel_ty || *texel_ty != bts.elem_ty) {
+					val_id = bound++;
+					push_word(out, (5u << 16) | OP_COMPOSITE_EXTRACT);
+					push_word(out, bts.elem_ty);
+					push_word(out, val_id);
+					push_word(out, texel_id);
+					push_word(out, 0);
+				}
+
+				push_word(out, (5u << 16) | OP_ATOMIC_STORE);
+				push_word(out, elem_ptr);
+				push_word(out, c_u32_1); // Scope: Device
+				push_word(out, c_u32_0); // Semantics: None
+				push_word(out, val_id);
+				pos += wc;
+				continue;
+			}
+		}
+		// Rewrite OpImageRead -> OpAtomicLoad.
+		if (op == OP_IMAGE_READ && wc >= 5) {
+			const uint32_t loaded_img = read_word(data, len, pos + 3);
+			if (const uint32_t *var_ptr = loaded_img_to_var.getptr(loaded_img)) {
+				const uint32_t var_id = *var_ptr;
+				const uint32_t res_ty = read_word(data, len, pos + 1);
+				const uint32_t res_id = read_word(data, len, pos + 2);
+				const uint32_t coord_id = read_word(data, len, pos + 4);
+				const BufTypeSet &bts = buf_types[atomic_vars[var_id]];
+
+				const uint32_t elem_ptr = bound++;
+				emit_elem_ptr(var_id, coord_id, elem_ptr);
+
+				if (res_ty == bts.elem_ty) {
+					push_word(out, (6u << 16) | OP_ATOMIC_LOAD);
+					push_word(out, bts.elem_ty);
+					push_word(out, res_id);
+					push_word(out, elem_ptr);
+					push_word(out, c_u32_1);
+					push_word(out, c_u32_0);
+				} else {
+					const uint32_t val_id = bound++;
+					push_word(out, (6u << 16) | OP_ATOMIC_LOAD);
+					push_word(out, bts.elem_ty);
+					push_word(out, val_id);
+					push_word(out, elem_ptr);
+					push_word(out, c_u32_1);
+					push_word(out, c_u32_0);
+
+					const VecTypeInfo *vti = vec_types.getptr(res_ty);
+					const uint32_t comp_count = vti ? vti->count : 4;
+					push_word(out, ((3u + comp_count) << 16) | OP_COMPOSITE_CONSTRUCT);
+					push_word(out, res_ty);
+					push_word(out, res_id);
+					push_word(out, val_id);
+					for (uint32_t c = 1; c < comp_count; c++) {
+						push_word(out, (c == 3) ? bts.c_elem_1 : bts.c_elem_0);
+					}
+				}
+				pos += wc;
+				continue;
+			}
+		}
+		// Rewrite OpImageQuerySize -> load width/height from buffer header.
+		if (op == OP_IMAGE_QUERY_SIZE && wc == 4) {
+			const uint32_t loaded_img = read_word(data, len, pos + 3);
+			if (const uint32_t *var_ptr = loaded_img_to_var.getptr(loaded_img)) {
+				const uint32_t var_id = *var_ptr;
+				const uint32_t res_ty = read_word(data, len, pos + 1);
+				const uint32_t res_id = read_word(data, len, pos + 2);
+				const VecTypeInfo *vti = vec_types.getptr(res_ty);
+				const uint32_t res_elem_ty = vti ? vti->elem_ty : u32_ty;
+
+				const uint32_t p_w = bound++;
+				push_word(out, (5u << 16) | OP_ACCESS_CHAIN);
+				push_word(out, ptr_sb_u32);
+				push_word(out, p_w);
+				push_word(out, var_id);
+				push_word(out, c_u32_1);
+				uint32_t w_val = bound++;
+				push_word(out, (4u << 16) | OP_LOAD);
+				push_word(out, u32_ty);
+				push_word(out, w_val);
+				push_word(out, p_w);
+
+				const uint32_t p_h = bound++;
+				push_word(out, (5u << 16) | OP_ACCESS_CHAIN);
+				push_word(out, ptr_sb_u32);
+				push_word(out, p_h);
+				push_word(out, var_id);
+				push_word(out, c_u32_2);
+				uint32_t h_val = bound++;
+				push_word(out, (4u << 16) | OP_LOAD);
+				push_word(out, u32_ty);
+				push_word(out, h_val);
+				push_word(out, p_h);
+
+				if (res_elem_ty != u32_ty) {
+					const uint32_t w_cast = bound++;
+					push_word(out, (4u << 16) | OP_BITCAST);
+					push_word(out, res_elem_ty);
+					push_word(out, w_cast);
+					push_word(out, w_val);
+					w_val = w_cast;
+
+					const uint32_t h_cast = bound++;
+					push_word(out, (4u << 16) | OP_BITCAST);
+					push_word(out, res_elem_ty);
+					push_word(out, h_cast);
+					push_word(out, h_val);
+					h_val = h_cast;
+				}
+
+				push_word(out, (5u << 16) | OP_COMPOSITE_CONSTRUCT);
+				push_word(out, res_ty);
+				push_word(out, res_id);
+				push_word(out, w_val);
+				push_word(out, h_val);
+				pos += wc;
+				continue;
+			}
+		}
+
+		append_bytes(out, data, pos * 4, wc * 4);
+		pos += wc;
+	}
+
+	// Update SPIR-V ID bound in header word 3.
+	memcpy(out.ptrw() + 12, &bound, 4);
+	return out;
+}
+
 // ---- find_unsupported_feature ----
 
 const char *find_unsupported_feature(const Vector<uint8_t> &p_bytes) {
@@ -3395,20 +4124,44 @@ const char *find_unsupported_feature(const Vector<uint8_t> &p_bytes) {
 	const int64_t len = p_bytes.size();
 	const uint32_t total_words = (uint32_t)(len / 4);
 
+	HashMap<uint32_t, bool> img_type_lowerable;
+	HashMap<uint32_t, uint32_t> uc_ptr_pointee;
+	HashMap<uint32_t, uint32_t> ptr_value_type;
+
 	uint32_t pos = 5;
 	while (pos < total_words) {
 		const uint32_t w0 = read_word(data, len, pos);
 		const uint32_t wc = w0 >> 16;
+		const uint16_t op = (uint16_t)(w0 & 0xFFFF);
 		if (wc == 0 || pos + wc > total_words) {
 			return nullptr;
 		}
-		if ((w0 & 0xFFFF) == OP_DECORATE && wc >= 4 && read_word(data, len, pos + 2) == DECO_BUILTIN && read_word(data, len, pos + 3) == BUILTIN_VIEW_INDEX) {
+		if (op == OP_TYPE_IMAGE && wc >= 9) {
+			img_type_lowerable.insert(read_word(data, len, pos + 1),
+					is_lowerable_atomic_image_2d(
+							read_word(data, len, pos + 3),
+							read_word(data, len, pos + 5),
+							read_word(data, len, pos + 6),
+							read_word(data, len, pos + 7),
+							read_word(data, len, pos + 8)));
+		} else if (op == OP_TYPE_POINTER && wc == 4 && read_word(data, len, pos + 2) == SC_UNIFORM_CONSTANT) {
+			uc_ptr_pointee.insert(read_word(data, len, pos + 1), read_word(data, len, pos + 3));
+		} else if ((op == OP_VARIABLE || op == OP_FUNCTION_PARAMETER) && wc >= 3) {
+			ptr_value_type.insert(read_word(data, len, pos + 2), read_word(data, len, pos + 1));
+		}
+		if (op == OP_DECORATE && wc >= 4 && read_word(data, len, pos + 2) == DECO_BUILTIN && read_word(data, len, pos + 3) == BUILTIN_VIEW_INDEX) {
 			return "multiview (gl_ViewIndex)";
 		}
-		if ((w0 & 0xFFFF) == OP_IMAGE_TEXEL_POINTER) {
-			return "image atomics";
+		if (op == OP_IMAGE_TEXEL_POINTER) {
+			const uint32_t img_ptr = wc >= 4 ? read_word(data, len, pos + 3) : 0;
+			const uint32_t *ptr_ty = ptr_value_type.getptr(img_ptr);
+			const uint32_t *img_ty = ptr_ty ? uc_ptr_pointee.getptr(*ptr_ty) : nullptr;
+			const bool *lowerable = img_ty ? img_type_lowerable.getptr(*img_ty) : nullptr;
+			if (!lowerable || !*lowerable) {
+				return "image atomics";
+			}
 		}
-		if ((w0 & 0xFFFF) == OP_CAPABILITY_ID && wc >= 2) {
+		if (op == OP_CAPABILITY_ID && wc >= 2) {
 			switch (read_word(data, len, pos + 1)) {
 				case CAP_FLOAT64:
 					return "64-bit floats";
@@ -3506,6 +4259,8 @@ Vector<uint8_t> prepare_for_tint(const Vector<uint8_t> &p_bytes, bool p_freeze_s
 	spv = strip_memory_barrier(spv);
 	spv = fix_nonfinite_literals(spv);
 	spv = flatten_binding_arrays(spv);
+	spv = fix_unknown_storage_image_format(spv);
+	spv = lower_image_atomics(spv);
 	spv = infer_readonly_storage(spv);
 	spv = strip_writeonly_storage_decoration(spv);
 	spv = initialize_local_arrays(spv);

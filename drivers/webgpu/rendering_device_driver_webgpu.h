@@ -264,7 +264,10 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	// --- BGL Rebinding Helper ---
 	WGPUBindGroup _get_compatible_bind_group(WGUniformSet *p_us, WGShader *p_target_shader, uint32_t p_set_idx);
 	void _copy_texture_to_rw_shadow(WGCommandBuffer *p_cmd_buf, const WGTexture *p_source, WGPUTexture p_shadow);
+	void _restore_compute_pass_after_encoder_break(WGCommandBuffer *p_cmd_buf, WGPipelineWrapper *p_pipeline);
 	void _sync_rw_storage_texture_shadows_after_compute_dispatch(WGCommandBuffer *p_cmd_buf);
+	WGPUBuffer _ensure_atomic_image_buffer(WGTexture *p_tex);
+	void _sync_atomic_image_buffers_for_compute_dispatch(WGCommandBuffer *p_cmd_buf, bool p_to_texture);
 
 	// --- Pixel Format Mapping ---
 	// TODO: Move to dedicated pixel_formats_webgpu.h/cpp when ready.

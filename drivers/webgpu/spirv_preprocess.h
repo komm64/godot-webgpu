@@ -130,6 +130,17 @@ Vector<uint8_t> fix_nonfinite_literals(const Vector<uint8_t> &p_bytes);
 // Rewrites pointer types, removes access chains, and updates loads.
 Vector<uint8_t> flatten_binding_arrays(const Vector<uint8_t> &p_bytes);
 
+// Assign an explicit storage format to formatless storage images
+// (GL_EXT_shader_image_load_formatted / SpvImageFormatUnknown). WGSL requires
+// an explicit texel format on every texture_storage_* declaration.
+Vector<uint8_t> fix_unknown_storage_image_format(const Vector<uint8_t> &p_bytes);
+
+// Lower 2D r32ui/r32i storage images that use OpImageTexelPointer (image
+// atomics) to StorageBuffer structs ({stride, width, height, pad, data[]})
+// so Tint can translate them to WGSL buffer atomics. The driver copies the
+// texture to/from a backing buffer around compute dispatches.
+Vector<uint8_t> lower_image_atomics(const Vector<uint8_t> &p_bytes);
+
 // Infer read-only storage buffers by analyzing write operations.
 // Adds OpDecorate NonWritable to StorageBuffer variables that are never
 // written to (no OpStore, OpAtomicStore, OpCopyMemory, etc.). This allows
