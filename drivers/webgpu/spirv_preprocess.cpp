@@ -3385,6 +3385,12 @@ Vector<uint8_t> eliminate_dead_resources(const Vector<uint8_t> &p_bytes) {
 const char *find_unsupported_feature(const Vector<uint8_t> &p_bytes) {
 	static constexpr uint32_t BUILTIN_VIEW_INDEX = 4440;
 	static constexpr uint32_t OP_IMAGE_TEXEL_POINTER = 60;
+	static constexpr uint32_t OP_CAPABILITY_ID = 17;
+	// WGSL has no such types.
+	static constexpr uint32_t CAP_FLOAT64 = 10;
+	static constexpr uint32_t CAP_INT64 = 11;
+	static constexpr uint32_t CAP_INT16 = 22;
+	static constexpr uint32_t CAP_INT8 = 39;
 	const uint8_t *data = p_bytes.ptr();
 	const int64_t len = p_bytes.size();
 	const uint32_t total_words = (uint32_t)(len / 4);
@@ -3401,6 +3407,16 @@ const char *find_unsupported_feature(const Vector<uint8_t> &p_bytes) {
 		}
 		if ((w0 & 0xFFFF) == OP_IMAGE_TEXEL_POINTER) {
 			return "image atomics";
+		}
+		if ((w0 & 0xFFFF) == OP_CAPABILITY_ID && wc >= 2) {
+			switch (read_word(data, len, pos + 1)) {
+				case CAP_FLOAT64:
+					return "64-bit floats";
+				case CAP_INT64:
+				case CAP_INT16:
+				case CAP_INT8:
+					return "non-32-bit integers";
+			}
 		}
 		pos += wc;
 	}

@@ -218,7 +218,7 @@ Vector<uint8_t> initialize_local_arrays(const Vector<uint8_t> &p_bytes);
 Vector<uint8_t> eliminate_dead_resources(const Vector<uint8_t> &p_bytes);
 
 // The WebGPU-unsupported feature the module uses (multiview's gl_ViewIndex,
-// image atomics), or nullptr. Tint stops the process on these instead of
+// image atomics, 64-bit floats, integers other than 32-bit), or nullptr. Tint stops the process on these instead of
 // reporting an error. Godot only picks such variants when the device reports
 // the feature, but the shader baker translates every variant.
 const char *find_unsupported_feature(const Vector<uint8_t> &p_bytes);
