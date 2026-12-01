@@ -52,9 +52,9 @@ char *webgpu_spirv_to_wgsl(const uint8_t *p_spv, int p_size, String *r_error) {
 	input.resize(p_size);
 	memcpy(input.ptrw(), p_spv, p_size);
 
-	if (spirv_preprocess::uses_view_index(input)) {
+	if (const char *feature = spirv_preprocess::find_unsupported_feature(input)) {
 		if (r_error) {
-			*r_error = "multiview (gl_ViewIndex) is not supported by WebGPU";
+			*r_error = String(feature) + " is not supported by WebGPU";
 		}
 		return nullptr;
 	}
