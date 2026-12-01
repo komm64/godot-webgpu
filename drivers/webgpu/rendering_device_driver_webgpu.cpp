@@ -2258,9 +2258,10 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared(TextureID p_or
 
 	// sRGB formats are incompatible with StorageBinding in WebGPU.
 	// If creating an sRGB view of a storage texture, fall back to linear format.
-	if (_is_srgb_format(view_desc.format) && (orig->usage & WGPUTextureUsage_StorageBinding)) {
-		view_desc.format = orig->format;
-		tex->format = orig->format;
+	// A storage texture was created with its format promoted (R16Float -> R32Float, ...); promote the view the same way.
+	if (orig->usage & WGPUTextureUsage_StorageBinding) {
+		view_desc.format = _is_srgb_format(view_desc.format) ? orig->format : _promote_storage_format(view_desc.format);
+		tex->format = view_desc.format;
 	}
 
 	// view_source was already inherited from orig via *tex = *orig.
@@ -2326,9 +2327,10 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared_from_slice(Tex
 
 	// sRGB formats are incompatible with StorageBinding in WebGPU.
 	// Fall back to the parent's linear format if sRGB is requested on a storage texture.
-	if (_is_srgb_format(view_desc.format) && (orig->usage & WGPUTextureUsage_StorageBinding)) {
-		view_desc.format = orig->format;
-		tex->format = orig->format;
+	// A storage texture was created with its format promoted (R16Float -> R32Float, ...); promote the view the same way.
+	if (orig->usage & WGPUTextureUsage_StorageBinding) {
+		view_desc.format = _is_srgb_format(view_desc.format) ? orig->format : _promote_storage_format(view_desc.format);
+		tex->format = view_desc.format;
 	}
 
 	tex->default_view = wgpuTextureCreateView(tex->view_source, &view_desc);
