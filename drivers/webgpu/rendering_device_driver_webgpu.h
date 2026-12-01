@@ -126,7 +126,8 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	WGPUTextureView _depth_float_copy_view(WGTexture *p_tex);
 	void _create_sampled_view(WGTexture *p_tex, const WGPUTextureViewDescriptor &p_desc, const TextureView &p_view);
 	void _mark_depth_float_copies_dirty(WGCommandBuffer *p_cmd);
-	void _refresh_depth_float_copies(WGCommandBuffer *p_cmd);
+	void _refresh_depth_float_copies(WGCommandBuffer *p_cmd, WGPUTexture p_keep_dirty = nullptr);
+	static WGPUTexture _subpass_depth_texture(const WGRenderPass *p_render_pass, const WGFramebuffer *p_framebuffer, uint32_t p_subpass);
 	void _free_depth_float_copy(WGPUTexture p_handle);
 	bool float32_filterable_supported = false;
 	bool float32_blendable_supported = false;
