@@ -117,6 +117,10 @@ struct WGTexture {
 	bool is_external = false;
 	// Bytes counted in RenderingDeviceDriverWebGPU::memory_used (owning textures only).
 	uint64_t allocation_size = 0;
+	// Backing storage buffer for 2D r32ui/r32i image atomic emulation (see lower_image_atomics).
+	WGPUBuffer atomic_buffer = nullptr;
+	uint64_t atomic_buffer_size = 0;
+	uint32_t atomic_buffer_stride = 0;
 };
 
 // =============================================================================
@@ -209,6 +213,10 @@ struct WGShader {
 	// is unavailable, read-only storage textures are converted to sampled textures
 	// in the WGSL and BGL so the shader compiles on Firefox/wgpu.
 	HashSet<uint32_t> read_storage_to_sampled;
+
+	// Storage image bindings lowered to storage buffers for 2D r32ui/r32i image atomics.
+	// Set of (set << 16 | binding) keys (doubled WebGPU binding).
+	HashSet<uint32_t> atomic_image_bindings;
 
 	// Pipeline layout gap indices — slots between set_count and pc_group that
 	// need empty bind groups bound before draw (Firefox/wgpu requirement).
@@ -338,6 +346,10 @@ struct WGUniformSet {
 		WGPUTexture shadow;
 	};
 	LocalVector<RWShadowRegistration> rw_shadow_registrations;
+
+	// Textures bound via lowered atomic-image storage buffers; copied
+	// texture <-> atomic_buffer around compute dispatches.
+	LocalVector<WGTexture *> atomic_image_syncs;
 
 	// Rebind cache: when a bind group is created with shader A's BGL but
 	// needs to be used with shader B's pipeline (different BGL), we
