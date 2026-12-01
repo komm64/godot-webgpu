@@ -115,6 +115,8 @@ struct WGTexture {
 	// Imported browser GPUTexture objects are owned by JavaScript. Godot owns
 	// the emdawnwebgpu wrapper and its views, but must not destroy the texture.
 	bool is_external = false;
+	// Bytes counted in RenderingDeviceDriverWebGPU::memory_used (owning textures only).
+	uint64_t allocation_size = 0;
 };
 
 // =============================================================================
