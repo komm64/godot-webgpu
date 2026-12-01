@@ -705,6 +705,26 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		wgpuTextureRelease(empty_pass_texture);
 		empty_pass_texture = nullptr;
 	}
+	if (reinterpret_copy_buffer) {
+		wgpuBufferDestroy(reinterpret_copy_buffer);
+		wgpuBufferRelease(reinterpret_copy_buffer);
+		reinterpret_copy_buffer = nullptr;
+		reinterpret_copy_buffer_size = 0;
+	}
+	if (clear_zero_buffer) {
+		wgpuBufferDestroy(clear_zero_buffer);
+		wgpuBufferRelease(clear_zero_buffer);
+		clear_zero_buffer = nullptr;
+		clear_zero_buffer_size = 0;
+	}
+	if (r4g4b4a4_unpack_pipeline) {
+		wgpuComputePipelineRelease(r4g4b4a4_unpack_pipeline);
+		r4g4b4a4_unpack_pipeline = nullptr;
+	}
+	if (r4g4b4a4_unpack_bgl) {
+		wgpuBindGroupLayoutRelease(r4g4b4a4_unpack_bgl);
+		r4g4b4a4_unpack_bgl = nullptr;
+	}
 
 	// Release fallback textures and views.
 	if (fallback_float_texture_view) {
@@ -731,6 +751,19 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		wgpuTextureRelease(fallback_ms_texture);
 		fallback_ms_texture = nullptr;
 	}
+	for (const KeyValue<uint64_t, WGPUTextureView> &kv : fallback_sampled_views) {
+		if (kv.value) {
+			wgpuTextureViewRelease(kv.value);
+		}
+	}
+	fallback_sampled_views.clear();
+	for (const KeyValue<uint64_t, WGPUTexture> &kv : fallback_sampled_textures) {
+		if (kv.value) {
+			wgpuTextureDestroy(kv.value);
+			wgpuTextureRelease(kv.value);
+		}
+	}
+	fallback_sampled_textures.clear();
 
 	// Release dummy samplers.
 	if (dummy_filtering_sampler) {
@@ -2060,6 +2093,13 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 	// See: servers/rendering/renderer_rd/storage_rd/texture_storage.cpp which
 	// handles swizzle emulation for backends that don't support it natively.
 
+	// R4G4B4A4_UNORM_PACK16 does not exist in WebGPU and is backed by RGBA8Unorm.
+	// Allow StorageBinding so cross-format copies from R16_UINT/R32Uint can unpack
+	// the packed 4-bit channels via a compute pass.
+	if (p_format.format == DATA_FORMAT_R4G4B4A4_UNORM_PACK16) {
+		tex->usage |= WGPUTextureUsage_StorageBinding;
+	}
+
 	WGPUTextureDescriptor desc = {};
 	desc.dimension = tex->dimension;
 	desc.format = tex->format;
@@ -3038,8 +3078,30 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 
 bool RenderingDeviceDriverWebGPU::texture_can_make_shared_with_format(TextureID p_texture, DataFormat p_format, bool &r_raw_reinterpretation) {
 	r_raw_reinterpretation = false;
-	// TODO: Check WebGPU view format compatibility rules.
-	return true;
+	WGTexture *tex = (WGTexture *)(p_texture.id);
+	ERR_FAIL_NULL_V(tex, true);
+
+	if (p_format == DATA_FORMAT_MAX || p_format == tex->rd_format) {
+		return true;
+	}
+
+	WGPUTextureFormat dst_fmt = _data_format_to_wgpu(p_format);
+	if (dst_fmt == WGPUTextureFormat_Undefined) {
+		return false;
+	}
+
+	// WebGPU only allows a view format to differ from the texture format by
+	// sRGB/linear (same-format views and sRGB pairs keep the existing view path).
+	// Any other reinterpretation (e.g. R32_UINT -> RGB9E5Ufloat or
+	// R16_UINT -> R4G4B4A4_UNORM_PACK16) uses RenderingDevice's shared_fallback
+	// sampled copy, updated via command_copy_texture whenever the source changes.
+	if (dst_fmt == tex->format) {
+		return true;
+	}
+	if (_get_srgb_view_format(tex->format) == dst_fmt) {
+		return true;
+	}
+	return false;
 }
 
 WGPUTextureUsage RenderingDeviceDriverWebGPU::_texture_usage_to_wgpu(BitField<TextureUsageBits> p_usage) const {
@@ -3105,6 +3167,9 @@ WGPUTextureFormat RenderingDeviceDriverWebGPU::_data_format_to_wgpu(DataFormat p
 
 	// Fallback approximations for formats not in the base WebGPU spec.
 	switch (p_format) {
+		// R4G4B4A4_UNORM_PACK16 is not in WebGPU; RGBA8Unorm represents every
+		// 4-bit UNORM value (k/15 == (k*17)/255) exactly and is filterable.
+		case DATA_FORMAT_R4G4B4A4_UNORM_PACK16: return WGPUTextureFormat_RGBA8Unorm;
 		// R16/RG16/RGBA16 Unorm/Snorm: not in emdawnwebgpu 4.0.10, use float fallback.
 		case DATA_FORMAT_R16_UNORM:
 		case DATA_FORMAT_R16_SNORM: return WGPUTextureFormat_R16Float;
@@ -5603,7 +5668,7 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 			WGPUTextureFormat shadow_fmt = wgsl_storage_tex_format.has(write_key) ? wgsl_storage_tex_format[write_key] : WGPUTextureFormat_RGBA8Unorm;
 			WGPUBindGroupLayoutEntry shadow_entry = {};
 			shadow_entry.binding = shadow_bnd;
-			shadow_entry.visibility = WGPUShaderStage_Compute;
+			shadow_entry.visibility = resolve_stage_visibility(shadow_key, WGPUShaderStage_Compute);
 			shadow_entry.texture.sampleType = _texture_sample_type_for_format(shadow_fmt);
 			shadow_entry.texture.viewDimension = wgsl_tex_dims.has(shadow_key) ? wgsl_tex_dims[shadow_key] : WGPUTextureViewDimension_2D;
 			shadow_entry.texture.multisampled = false;
@@ -5732,14 +5797,15 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 				}
 				// Add rw_storage split entries to the merged layout (sampled texture, not ReadOnly storage).
 				for (const KeyValue<uint32_t, uint32_t> &kv : wgsl_rw_storage_splits) {
-					uint32_t split_grp = kv.key >> 16;
+					uint32_t write_key = kv.key;
+					uint32_t split_grp = write_key >> 16;
 					uint32_t shadow_bnd = kv.value;
 					if (split_grp != i) { continue; }
 					uint32_t shadow_key = ((uint32_t)split_grp << 16) | shadow_bnd;
-					WGPUTextureFormat shadow_fmt = wgsl_storage_tex_format.has(shadow_key) ? wgsl_storage_tex_format[shadow_key] : WGPUTextureFormat_RGBA8Unorm;
+					WGPUTextureFormat shadow_fmt = wgsl_storage_tex_format.has(write_key) ? wgsl_storage_tex_format[write_key] : WGPUTextureFormat_RGBA8Unorm;
 					WGPUBindGroupLayoutEntry se = {};
 					se.binding = shadow_bnd;
-					se.visibility = WGPUShaderStage_Compute;
+					se.visibility = resolve_stage_visibility(shadow_key, WGPUShaderStage_Compute);
 					se.texture.sampleType = _texture_sample_type_for_format(shadow_fmt);
 					se.texture.viewDimension = wgsl_tex_dims.has(shadow_key) ? wgsl_tex_dims[shadow_key] : WGPUTextureViewDimension_2D;
 					se.texture.multisampled = false;
@@ -5867,14 +5933,81 @@ void RenderingDeviceDriverWebGPU::shader_destroy_modules(ShaderID p_shader) {
 // UNIFORM SET
 // =============================================================================
 
+WGPUTextureView RenderingDeviceDriverWebGPU::_get_fallback_sampled_view(WGPUTextureSampleType p_sample_type, WGPUTextureViewDimension p_dimension) {
+	if (p_dimension == WGPUTextureViewDimension_Undefined) {
+		p_dimension = WGPUTextureViewDimension_2D;
+	}
+	if (p_sample_type == WGPUTextureSampleType_Float || p_sample_type == WGPUTextureSampleType_UnfilterableFloat ||
+			p_sample_type == WGPUTextureSampleType_BindingNotUsed || p_sample_type == WGPUTextureSampleType_Undefined) {
+		if (p_dimension == WGPUTextureViewDimension_2D && fallback_float_texture_view) {
+			return fallback_float_texture_view;
+		}
+		if (p_dimension == WGPUTextureViewDimension_Cube && fallback_cube_texture_view) {
+			return fallback_cube_texture_view;
+		}
+	}
+	WGPUTextureFormat fmt = WGPUTextureFormat_RGBA8Unorm;
+	if (p_sample_type == WGPUTextureSampleType_Uint) {
+		fmt = WGPUTextureFormat_R8Uint;
+	} else if (p_sample_type == WGPUTextureSampleType_Sint) {
+		fmt = WGPUTextureFormat_R8Sint;
+	} else if (p_sample_type == WGPUTextureSampleType_Depth) {
+		fmt = WGPUTextureFormat_Depth32Float;
+	}
+	const uint64_t key = ((uint64_t)fmt << 8) | (uint64_t)p_dimension;
+	if (WGPUTextureView *view = fallback_sampled_views.getptr(key)) {
+		return *view;
+	}
+	WGPUTextureDescriptor td = {};
+	td.usage = WGPUTextureUsage_TextureBinding;
+	td.dimension = (p_dimension == WGPUTextureViewDimension_1D) ? WGPUTextureDimension_1D
+			: ((p_dimension == WGPUTextureViewDimension_3D) ? WGPUTextureDimension_3D : WGPUTextureDimension_2D);
+	const uint32_t layers = (p_dimension == WGPUTextureViewDimension_Cube || p_dimension == WGPUTextureViewDimension_CubeArray) ? 6u : 1u;
+	td.size = { 1, 1, layers };
+	td.format = fmt;
+	td.mipLevelCount = 1;
+	td.sampleCount = 1;
+	WGPUTexture texture = wgpuDeviceCreateTexture(device, &td);
+	ERR_FAIL_NULL_V(texture, nullptr);
+	WGPUTextureViewDescriptor vd = {};
+	vd.format = fmt;
+	vd.dimension = p_dimension;
+	vd.mipLevelCount = 1;
+	vd.arrayLayerCount = (p_dimension == WGPUTextureViewDimension_3D) ? 1u : layers;
+	vd.aspect = (p_sample_type == WGPUTextureSampleType_Depth) ? WGPUTextureAspect_DepthOnly : WGPUTextureAspect_All;
+	WGPUTextureView view = wgpuTextureCreateView(texture, &vd);
+	fallback_sampled_textures[key] = texture;
+	fallback_sampled_views[key] = view;
+	return view;
+}
+
+bool RenderingDeviceDriverWebGPU::_is_fallback_sampled_view(WGPUTextureView p_view) const {
+	if (!p_view) {
+		return false;
+	}
+	if (p_view == fallback_float_texture_view || p_view == fallback_cube_texture_view || p_view == fallback_ms_texture_view) {
+		return true;
+	}
+	for (const KeyValue<uint64_t, WGPUTextureView> &kv : fallback_sampled_views) {
+		if (kv.value == p_view) {
+			return true;
+		}
+	}
+	return false;
+}
+
 WGPUTextureView RenderingDeviceDriverWebGPU::_get_unused_storage_view(uint32_t p_binding, WGPUTextureFormat p_format, WGPUTextureViewDimension p_dimension) {
+	if (p_dimension == WGPUTextureViewDimension_Undefined) {
+		p_dimension = WGPUTextureViewDimension_2D;
+	}
 	const uint64_t key = ((uint64_t)p_binding << 32) | ((uint64_t)p_format << 8) | (uint64_t)p_dimension;
 	if (WGPUTextureView *view = unused_storage_views.getptr(key)) {
 		return *view;
 	}
 	WGPUTextureDescriptor td = {};
 	td.usage = WGPUTextureUsage_StorageBinding;
-	td.dimension = p_dimension == WGPUTextureViewDimension_3D ? WGPUTextureDimension_3D : WGPUTextureDimension_2D;
+	td.dimension = (p_dimension == WGPUTextureViewDimension_1D) ? WGPUTextureDimension_1D
+			: ((p_dimension == WGPUTextureViewDimension_3D) ? WGPUTextureDimension_3D : WGPUTextureDimension_2D);
 	td.size = { 1, 1, 1 };
 	td.format = p_format;
 	td.mipLevelCount = 1;
@@ -5899,7 +6032,10 @@ WGPUTextureView RenderingDeviceDriverWebGPU::_unused_storage_substitute(const WG
 	}
 	for (const WGShader::BindGroupEntry &bge : p_shader->bind_group_infos[p_set].entries) {
 		const WGPUBindGroupLayoutEntry &le = bge.layout_entry;
-		if (le.binding != p_binding || le.storageTexture.format == WGPUTextureFormat_Undefined || le.storageTexture.format == p_texture->format) {
+		if (le.binding != p_binding || le.storageTexture.format == WGPUTextureFormat_Undefined) {
+			continue;
+		}
+		if (le.storageTexture.format == p_texture->format && le.storageTexture.viewDimension == p_texture->view_dimension) {
 			continue;
 		}
 		if (le.visibility == WGPUShaderStage_None) {
@@ -5907,11 +6043,24 @@ WGPUTextureView RenderingDeviceDriverWebGPU::_unused_storage_substitute(const WG
 		}
 		// A used storage image must match the shader's format qualifier (Vulkan requires it too).
 		// WebGPU rejects the bind group, so name the binding instead of failing silently.
-		ERR_PRINT(vformat("WebGPU: storage image at set %d binding %d has format 0x%x, but the shader declares 0x%x.",
-				p_set, p_binding / 2, (int)p_texture->format, (int)le.storageTexture.format));
+		if (le.storageTexture.format != p_texture->format) {
+			ERR_PRINT(vformat("WebGPU: storage image at set %d binding %d has format 0x%x, but the shader declares 0x%x.",
+					p_set, p_binding / 2, (int)p_texture->format, (int)le.storageTexture.format));
+		}
 		return nullptr;
 	}
 	return nullptr;
+}
+
+static bool _is_int_sample_mismatch(WGPUTextureFormat p_format, WGPUTextureSampleType p_expected) {
+	WGPUTextureSampleType actual = _texture_sample_type_for_format(p_format);
+	if (p_expected == WGPUTextureSampleType_Float || p_expected == WGPUTextureSampleType_UnfilterableFloat) {
+		return actual == WGPUTextureSampleType_Uint || actual == WGPUTextureSampleType_Sint;
+	}
+	if (p_expected == WGPUTextureSampleType_Uint || p_expected == WGPUTextureSampleType_Sint) {
+		return actual != p_expected;
+	}
+	return false;
 }
 
 RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) {
@@ -6009,42 +6158,33 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 						if (depth_copy) {
 							entry.textureView = depth_copy;
 						} else if (expected_sample == WGPUTextureSampleType_Float &&
-								_is_depth_format(tex->format) &&
-								fallback_float_texture_view != nullptr) {
-							// Also check if we need cube dimension for the depth fallback.
-							if (expected_dim == WGPUTextureViewDimension_Cube && fallback_cube_texture_view != nullptr) {
-								entry.textureView = fallback_cube_texture_view;
-							} else {
-								entry.textureView = fallback_float_texture_view;
-							}
+								_is_depth_format(tex->format)) {
+							entry.textureView = _get_fallback_sampled_view(expected_sample, expected_dim);
 						} else if (expected_sample == WGPUTextureSampleType_Float &&
 								!float32_filterable_supported &&
-								_is_float32_format(tex->format) &&
-								fallback_float_texture_view != nullptr) {
+								_is_float32_format(tex->format)) {
 							// R32Float/RG32Float/RGBA32Float textures are unfilterable
 							// without the float32-filterable feature (e.g., Android Chrome
 							// on Adreno). Substitute a filterable RGBA8 fallback to avoid
 							// validation errors. The texture data is lost but rendering
 							// continues without GPU errors.
-							if (expected_dim == WGPUTextureViewDimension_Cube && fallback_cube_texture_view != nullptr) {
-								entry.textureView = fallback_cube_texture_view;
-							} else {
-								entry.textureView = fallback_float_texture_view;
-							}
+							entry.textureView = _get_fallback_sampled_view(expected_sample, expected_dim);
+						} else if (_is_int_sample_mismatch(tex->format, expected_sample)) {
+							// Integer/float sample-type mismatch (e.g., an unused utexture
+							// whose layout defaulted to Float, or a float fallback bound to
+							// a Uint/Sint slot). Substitute a matching fallback view.
+							entry.textureView = _get_fallback_sampled_view(expected_sample, expected_dim);
 						} else if (expected_dim != WGPUTextureViewDimension_Undefined &&
 								expected_dim != tex->view_dimension) {
 							// Fix dimension mismatch: if the layout expects a different dimension
 							// than the texture's default view (e.g., 2D vs Cube), create a
 							// compatible view or use a fallback texture.
-							if (expected_dim == WGPUTextureViewDimension_Cube && tex->layers < 6 &&
-									fallback_cube_texture_view != nullptr) {
-								// Can't create a cube view from a texture with < 6 layers.
-								entry.textureView = fallback_cube_texture_view;
-							} else if (tex->view_dimension == WGPUTextureViewDimension_3D &&
-									expected_dim == WGPUTextureViewDimension_2D && fallback_float_texture_view != nullptr) {
-								// Nor a 2D view of a 3D texture (a binding no stage uses
-								// has a 2D placeholder layout, e.g. volumetric fog's).
-								entry.textureView = fallback_float_texture_view;
+							bool dim_class_incompatible =
+									(expected_dim == WGPUTextureViewDimension_Cube && tex->layers < 6) ||
+									(tex->dimension == WGPUTextureDimension_3D && expected_dim != WGPUTextureViewDimension_3D) ||
+									(tex->dimension != WGPUTextureDimension_3D && expected_dim == WGPUTextureViewDimension_3D);
+							if (dim_class_incompatible) {
+								entry.textureView = _get_fallback_sampled_view(expected_sample, expected_dim);
 							} else if (tex->view_source != nullptr) {
 								// Use slice base offsets so slice views don't
 								// silently remap to mip 0 / layer 0 of the parent.
@@ -6084,6 +6224,7 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 				// Sampler at binding*2+j*2+0, texture at binding*2+j*2+1 (matches layout and SPIR-V preprocessor).
 				// Look up expected texture dimension and sample type from the shader layout.
 				WGPUTextureViewDimension swt_expected_dim = WGPUTextureViewDimension_Undefined;
+				WGPUTextureSampleType swt_expected_sample = WGPUTextureSampleType_Undefined;
 				bool swt_expected_ms = false;
 				WGPUSamplerBindingType swt_expected_sampler = WGPUSamplerBindingType_BindingNotUsed;
 				if (p_set_index < (uint32_t)shader->bind_group_infos.size()) {
@@ -6092,6 +6233,7 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 					for (const auto &bge : shader->bind_group_infos[p_set_index].entries) {
 						if (bge.layout_entry.binding == tex_binding) {
 							swt_expected_dim = bge.layout_entry.texture.viewDimension;
+							swt_expected_sample = bge.layout_entry.texture.sampleType;
 							swt_expected_ms = (bool)bge.layout_entry.texture.multisampled;
 						}
 					}
@@ -6133,34 +6275,28 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 								us->temp_views.push_back(depth_view);
 							}
 							te.textureView = depth_view ? depth_view : tex->default_view;
-						} else if (_is_depth_format(tex->format) && swt_expected_dim == WGPUTextureViewDimension_2D &&
+						} else if (_is_depth_format(tex->format) && swt_expected_sample == WGPUTextureSampleType_Float &&
+								swt_expected_dim == WGPUTextureViewDimension_2D &&
 								_depth_float_copy_view(tex) != nullptr) {
-							// Combined sampler+texture bindings are always Float.
 							te.textureView = _depth_float_copy_view(tex);
-						} else if (_is_depth_format(tex->format) && fallback_float_texture_view != nullptr) {
-							// Fix depth/float mismatch: combined sampler+texture bindings
-							// are always Float. If a depth fallback texture is provided,
-							// substitute a float fallback.
-							if (swt_expected_dim == WGPUTextureViewDimension_Cube && fallback_cube_texture_view != nullptr) {
-								te.textureView = fallback_cube_texture_view;
-							} else {
-								te.textureView = fallback_float_texture_view;
-							}
-						} else if (!float32_filterable_supported &&
-								_is_float32_format(tex->format) &&
-								fallback_float_texture_view != nullptr) {
+						} else if (_is_depth_format(tex->format) && swt_expected_sample == WGPUTextureSampleType_Float) {
+							te.textureView = _get_fallback_sampled_view(swt_expected_sample, swt_expected_dim);
+						} else if (swt_expected_sample == WGPUTextureSampleType_Float &&
+								!float32_filterable_supported &&
+								_is_float32_format(tex->format)) {
 							// R32Float/RG32Float/RGBA32Float unfilterable without feature.
-							if (swt_expected_dim == WGPUTextureViewDimension_Cube && fallback_cube_texture_view != nullptr) {
-								te.textureView = fallback_cube_texture_view;
-							} else {
-								te.textureView = fallback_float_texture_view;
-							}
+							te.textureView = _get_fallback_sampled_view(swt_expected_sample, swt_expected_dim);
+						} else if (_is_int_sample_mismatch(tex->format, swt_expected_sample)) {
+							te.textureView = _get_fallback_sampled_view(swt_expected_sample, swt_expected_dim);
 						} else if (swt_expected_dim != WGPUTextureViewDimension_Undefined &&
 								swt_expected_dim != tex->view_dimension) {
 							// Fix dimension mismatch (e.g., Cube↔2D with fallback textures).
-							if (swt_expected_dim == WGPUTextureViewDimension_Cube && tex->layers < 6 &&
-									fallback_cube_texture_view != nullptr) {
-								te.textureView = fallback_cube_texture_view;
+							bool dim_class_incompatible =
+									(swt_expected_dim == WGPUTextureViewDimension_Cube && tex->layers < 6) ||
+									(tex->dimension == WGPUTextureDimension_3D && swt_expected_dim != WGPUTextureViewDimension_3D) ||
+									(tex->dimension != WGPUTextureDimension_3D && swt_expected_dim == WGPUTextureViewDimension_3D);
+							if (dim_class_incompatible) {
+								te.textureView = _get_fallback_sampled_view(swt_expected_sample, swt_expected_dim);
 							} else if (tex->view_source != nullptr) {
 								// Use slice base offsets so slice views don't
 								// silently remap to mip 0 / layer 0 of the parent.
@@ -6539,114 +6675,90 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_get_compatible_bind_group(WGUniformS
 					}
 				}
 			}
-			// If the target BGL expects Float but the entry has a depth-format texture view,
-			// substitute the fallback float texture view.
+			// Adapt sampled texture sample type and view dimension between source and target BGLs.
 			if (entry.textureView != nullptr) {
 				WGPUTextureSampleType target_tex_sample = WGPUTextureSampleType_BindingNotUsed;
+				WGPUTextureViewDimension target_dim = WGPUTextureViewDimension_Undefined;
 				bool target_reads = false;
 				for (const auto &bge : p_target_shader->bind_group_infos[p_set_idx].entries) {
 					if (bge.layout_entry.binding == entry.binding &&
 							bge.layout_entry.texture.sampleType != WGPUTextureSampleType_BindingNotUsed) {
 						target_tex_sample = bge.layout_entry.texture.sampleType;
+						target_dim = bge.layout_entry.texture.viewDimension;
 						target_reads = bge.layout_entry.visibility != WGPUShaderStage_None;
 						break;
 					}
 				}
-				// Check source BGL to detect if the texture was originally depth.
 				WGPUTextureSampleType source_tex_sample = WGPUTextureSampleType_BindingNotUsed;
+				WGPUTextureViewDimension source_dim = WGPUTextureViewDimension_Undefined;
 				if (p_us->source_shader && p_set_idx < (uint32_t)p_us->source_shader->bind_group_infos.size()) {
 					for (const auto &bge : p_us->source_shader->bind_group_infos[p_set_idx].entries) {
 						if (bge.layout_entry.binding == entry.binding &&
 								bge.layout_entry.texture.sampleType != WGPUTextureSampleType_BindingNotUsed) {
 							source_tex_sample = bge.layout_entry.texture.sampleType;
-							break;
-						}
-					}
-				}
-				// Source was Depth, target expects Float → bind the depth texture's
-				// float copy, or the fallback when it cannot have one.
-				if (source_tex_sample == WGPUTextureSampleType_Depth &&
-						target_tex_sample == WGPUTextureSampleType_Float) {
-					// A copy is only worth its per-frame refresh when the shader reads it.
-					WGTexture *bound = p_us->bound_textures.has(entry.binding) ? p_us->bound_textures[entry.binding] : nullptr;
-					WGPUTextureView depth_copy = target_reads ? _depth_float_copy_view(bound) : nullptr;
-					if (depth_copy) {
-						entry.textureView = depth_copy;
-					} else if (fallback_float_texture_view != nullptr) {
-						entry.textureView = fallback_float_texture_view;
-					}
-				}
-
-				// --- Texture view dimension adaptation ---
-				// If the target BGL expects a different dimension (e.g. 2D vs Cube),
-				// create a compatible view from the original texture.
-				WGPUTextureViewDimension target_dim = WGPUTextureViewDimension_Undefined;
-				for (const auto &bge : p_target_shader->bind_group_infos[p_set_idx].entries) {
-					if (bge.layout_entry.binding == entry.binding &&
-							bge.layout_entry.texture.viewDimension != WGPUTextureViewDimension_Undefined) {
-						target_dim = bge.layout_entry.texture.viewDimension;
-						break;
-					}
-				}
-				// The entry's view was made for the source layout, which may differ
-				// from the texture's own dimension: a binding the source shader does
-				// not use gets a 2D layout entry, so a 2D-array lightmap was bound
-				// through a 2D view there.
-				WGPUTextureViewDimension source_dim = WGPUTextureViewDimension_Undefined;
-				if (p_us->source_shader && p_set_idx < (uint32_t)p_us->source_shader->bind_group_infos.size()) {
-					for (const auto &bge : p_us->source_shader->bind_group_infos[p_set_idx].entries) {
-						if (bge.layout_entry.binding == entry.binding &&
-								bge.layout_entry.texture.viewDimension != WGPUTextureViewDimension_Undefined) {
 							source_dim = bge.layout_entry.texture.viewDimension;
 							break;
 						}
 					}
 				}
-				if (target_dim != WGPUTextureViewDimension_Undefined &&
-						p_us->bound_textures.has(entry.binding)) {
-					WGTexture *tex = p_us->bound_textures[entry.binding];
+				WGTexture *bound = p_us->bound_textures.has(entry.binding) ? p_us->bound_textures[entry.binding] : nullptr;
+				bool substituted_sample_fallback = false;
+				// Source was Depth (or bound texture is depth), target expects Float → bind
+				// the depth texture's float copy, or the fallback when it cannot have one.
+				if ((source_tex_sample == WGPUTextureSampleType_Depth || (bound && _is_depth_format(bound->format))) &&
+						target_tex_sample == WGPUTextureSampleType_Float) {
+					// A copy is only worth its per-frame refresh when the shader reads it.
+					WGPUTextureView depth_copy = target_reads ? _depth_float_copy_view(bound) : nullptr;
+					if (depth_copy) {
+						entry.textureView = depth_copy;
+					} else if (WGPUTextureView fb = _get_fallback_sampled_view(target_tex_sample, target_dim)) {
+						entry.textureView = fb;
+					}
+					substituted_sample_fallback = true;
+				} else if (bound && target_tex_sample != WGPUTextureSampleType_BindingNotUsed &&
+						(_is_int_sample_mismatch(bound->format, target_tex_sample) ||
+								(target_tex_sample == WGPUTextureSampleType_Float && !float32_filterable_supported && _is_float32_format(bound->format)))) {
+					if (WGPUTextureView fb = _get_fallback_sampled_view(target_tex_sample, target_dim)) {
+						entry.textureView = fb;
+					}
+					substituted_sample_fallback = true;
+				} else if (bound && target_tex_sample != WGPUTextureSampleType_BindingNotUsed && _is_fallback_sampled_view(entry.textureView)) {
+					// Source shader substituted a fallback (e.g. because this binding was
+					// unused there), but the bound texture is compatible with target_tex_sample.
+					entry.textureView = bound->sampled_view ? bound->sampled_view : bound->default_view;
+					source_dim = bound->view_dimension;
+				}
+
+				// --- Texture view dimension adaptation ---
+				// If the target BGL expects a different dimension (e.g. 2D vs Cube),
+				// create a compatible view from the original texture.
+				if (!substituted_sample_fallback && target_dim != WGPUTextureViewDimension_Undefined && bound) {
 					const WGPUTextureViewDimension current_dim =
-							source_dim != WGPUTextureViewDimension_Undefined ? source_dim : (tex ? tex->view_dimension : target_dim);
-					if (tex && current_dim != target_dim && target_dim == tex->view_dimension && tex->default_view &&
-							entry.textureView != fallback_float_texture_view && entry.textureView != fallback_cube_texture_view) {
-						entry.textureView = tex->default_view;
-					} else if (tex && current_dim != target_dim && tex->view_source) {
-						// A view's dimension must structurally match the real texture's
-						// own dimension (3D texture -> 3D view only; 2D texture -> never
-						// a 3D view) -- the same check applied in the general uniform-
-						// binding fixups (Task 9.5 Round 6) was missing here, in this
-						// separate "adapt a cached uniform set to a different but
-						// layout-compatible target shader" path. Found via a real Chrome
-						// run + a debug probe against scene_forward_clustered.glsl's
-						// voxel_gi_textures/sdfgi_occlusion_cascades/volumetric_fog_texture
-						// (all texture_3d<f32>, every variant checked agreed on that
-						// dimension) -- the mismatch this function reacts to must be
-						// coming from two *different* shader variants disagreeing on
-						// declared dimension for the same binding number in some case not
-						// caught by that check, which this substitution avoids crashing on
-						// regardless of the exact trigger. See webgpu_notes/TASKS.md Task
-						// 9.5 Round 11.
+							source_dim != WGPUTextureViewDimension_Undefined ? source_dim : bound->view_dimension;
+					if (current_dim != target_dim && target_dim == bound->view_dimension && bound->default_view &&
+							!_is_fallback_sampled_view(entry.textureView)) {
+						entry.textureView = bound->sampled_view ? bound->sampled_view : bound->default_view;
+					} else if (current_dim != target_dim && bound->view_source) {
 						bool dim_class_incompatible =
-								(tex->dimension == WGPUTextureDimension_3D && target_dim != WGPUTextureViewDimension_3D) ||
-								(tex->dimension != WGPUTextureDimension_3D && target_dim == WGPUTextureViewDimension_3D);
+								(bound->dimension == WGPUTextureDimension_3D && target_dim != WGPUTextureViewDimension_3D) ||
+								(bound->dimension != WGPUTextureDimension_3D && target_dim == WGPUTextureViewDimension_3D) ||
+								(target_dim == WGPUTextureViewDimension_Cube && bound->layers < 6);
 						if (dim_class_incompatible) {
-							if (target_dim == WGPUTextureViewDimension_Cube && fallback_cube_texture_view != nullptr) {
-								entry.textureView = fallback_cube_texture_view;
-							} else if (fallback_float_texture_view != nullptr) {
-								entry.textureView = fallback_float_texture_view;
+							if (WGPUTextureView fb = _get_fallback_sampled_view(target_tex_sample, target_dim)) {
+								entry.textureView = fb;
 							}
 						} else {
 							// Use slice base offsets so slice views don't
 							// silently remap to mip 0 / layer 0 of the parent.
 							WGPUTextureViewDescriptor vd = {};
-							vd.format = tex->format;
+							vd.format = bound->format;
 							vd.dimension = target_dim;
-							vd.baseMipLevel = tex->base_mipmap;
-							vd.mipLevelCount = tex->mipmaps;
-							vd.baseArrayLayer = tex->base_layer;
-							vd.arrayLayerCount = (target_dim == WGPUTextureViewDimension_2D) ? 1 : tex->layers;
+							vd.baseMipLevel = bound->base_mipmap;
+							vd.mipLevelCount = bound->mipmaps;
+							vd.baseArrayLayer = bound->base_layer;
+							vd.arrayLayerCount = (target_dim == WGPUTextureViewDimension_2D) ? 1 : bound->layers;
 							vd.aspect = WGPUTextureAspect_All;
-							WGPUTextureView fixed = wgpuTextureCreateView(tex->view_source, &vd);
+							WGPUTextureView fixed = wgpuTextureCreateView(bound->view_source, &vd);
 							if (fixed) {
 								entry.textureView = fixed;
 								p_us->temp_views.push_back(fixed);
@@ -7143,6 +7255,121 @@ static _FORCE_INLINE_ uint32_t _texture_copy_origin_z(const WGTexture *p_texture
 	return p_texture->dimension == WGPUTextureDimension_3D ? p_offset_z : p_layer;
 }
 
+void RenderingDeviceDriverWebGPU::_unpack_r4g4b4a4_copy(WGCommandBuffer *p_cmd, WGTexture *p_src, WGTexture *p_dst, const TextureCopyRegion &p_region, const WGPUExtent3D &p_extent) {
+	if (r4g4b4a4_unpack_pipeline == nullptr) {
+		static const char *code =
+				"@group(0) @binding(0) var src_tex: texture_3d<u32>;\n"
+				"@group(0) @binding(1) var dst_tex: texture_storage_3d<rgba8unorm, write>;\n"
+				"@compute @workgroup_size(4, 4, 4)\n"
+				"fn main(@builtin(global_invocation_id) id: vec3<u32>) {\n"
+				"  let dims = textureDimensions(dst_tex);\n"
+				"  if (any(id >= dims)) { return; }\n"
+				"  let v = textureLoad(src_tex, vec3<i32>(id), 0).r;\n"
+				"  let c = vec4<f32>(\n"
+				"    f32((v >> 12u) & 0xFu),\n"
+				"    f32((v >> 8u) & 0xFu),\n"
+				"    f32((v >> 4u) & 0xFu),\n"
+				"    f32(v & 0xFu)\n"
+				"  ) / 15.0;\n"
+				"  textureStore(dst_tex, vec3<i32>(id), c);\n"
+				"}\n";
+		WGPUShaderSourceWGSL wgsl = {};
+		wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+		wgsl.code = { code, WGPU_STRLEN };
+		WGPUShaderModuleDescriptor md = {};
+		md.nextInChain = &wgsl.chain;
+		md.label = { "r4g4b4a4_unpack", WGPU_STRLEN };
+		WGPUShaderModule module = wgpuDeviceCreateShaderModule(device, &md);
+		ERR_FAIL_NULL(module);
+
+		WGPUBindGroupLayoutEntry entries[2] = {};
+		entries[0].binding = 0;
+		entries[0].visibility = WGPUShaderStage_Compute;
+		entries[0].texture.sampleType = WGPUTextureSampleType_Uint;
+		entries[0].texture.viewDimension = WGPUTextureViewDimension_3D;
+		entries[0].texture.multisampled = false;
+
+		entries[1].binding = 1;
+		entries[1].visibility = WGPUShaderStage_Compute;
+		entries[1].storageTexture.access = WGPUStorageTextureAccess_WriteOnly;
+		entries[1].storageTexture.format = WGPUTextureFormat_RGBA8Unorm;
+		entries[1].storageTexture.viewDimension = WGPUTextureViewDimension_3D;
+
+		WGPUBindGroupLayoutDescriptor bgl_desc = {};
+		bgl_desc.entryCount = 2;
+		bgl_desc.entries = entries;
+		r4g4b4a4_unpack_bgl = wgpuDeviceCreateBindGroupLayout(device, &bgl_desc);
+
+		WGPUPipelineLayoutDescriptor pl_desc = {};
+		pl_desc.bindGroupLayoutCount = 1;
+		pl_desc.bindGroupLayouts = &r4g4b4a4_unpack_bgl;
+		WGPUPipelineLayout layout = wgpuDeviceCreatePipelineLayout(device, &pl_desc);
+
+		WGPUComputePipelineDescriptor cp_desc = {};
+		cp_desc.label = { "r4g4b4a4_unpack", WGPU_STRLEN };
+		cp_desc.layout = layout;
+		cp_desc.compute.module = module;
+		cp_desc.compute.entryPoint = { "main", WGPU_STRLEN };
+		r4g4b4a4_unpack_pipeline = wgpuDeviceCreateComputePipeline(device, &cp_desc);
+
+		wgpuPipelineLayoutRelease(layout);
+		wgpuShaderModuleRelease(module);
+		ERR_FAIL_NULL(r4g4b4a4_unpack_pipeline);
+	}
+
+	WGPUTextureViewDescriptor src_vd = {};
+	src_vd.format = p_src->format;
+	src_vd.dimension = WGPUTextureViewDimension_3D;
+	src_vd.baseMipLevel = p_region.src_subresources.mipmap;
+	src_vd.mipLevelCount = 1;
+	src_vd.baseArrayLayer = 0;
+	src_vd.arrayLayerCount = 1;
+	src_vd.aspect = WGPUTextureAspect_All;
+	WGPUTextureView src_view = wgpuTextureCreateView(p_src->gpu_handle(), &src_vd);
+
+	WGPUTextureViewDescriptor dst_vd = {};
+	dst_vd.format = p_dst->format;
+	dst_vd.dimension = WGPUTextureViewDimension_3D;
+	dst_vd.baseMipLevel = p_region.dst_subresources.mipmap;
+	dst_vd.mipLevelCount = 1;
+	dst_vd.baseArrayLayer = 0;
+	dst_vd.arrayLayerCount = 1;
+	dst_vd.aspect = WGPUTextureAspect_All;
+	WGPUTextureView dst_view = wgpuTextureCreateView(p_dst->gpu_handle(), &dst_vd);
+
+	if (src_view && dst_view) {
+		WGPUBindGroupEntry bg_entries[2] = {};
+		bg_entries[0].binding = 0;
+		bg_entries[0].textureView = src_view;
+		bg_entries[1].binding = 1;
+		bg_entries[1].textureView = dst_view;
+
+		WGPUBindGroupDescriptor bg_desc = {};
+		bg_desc.layout = r4g4b4a4_unpack_bgl;
+		bg_desc.entryCount = 2;
+		bg_desc.entries = bg_entries;
+		WGPUBindGroup bg = wgpuDeviceCreateBindGroup(device, &bg_desc);
+		if (bg) {
+			p_cmd->invalidate_bind_groups();
+			WGPUComputePassDescriptor pass_desc = {};
+			WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(p_cmd->encoder, &pass_desc);
+			wgpuComputePassEncoderSetPipeline(pass, r4g4b4a4_unpack_pipeline);
+			wgpuComputePassEncoderSetBindGroup(pass, 0, bg, 0, nullptr);
+			wgpuComputePassEncoderDispatchWorkgroups(pass, (p_extent.width + 3u) / 4u, (p_extent.height + 3u) / 4u, (p_extent.depthOrArrayLayers + 3u) / 4u);
+			wgpuComputePassEncoderEnd(pass);
+			wgpuComputePassEncoderRelease(pass);
+			wgpuBindGroupRelease(bg);
+		}
+	}
+
+	if (src_view) {
+		wgpuTextureViewRelease(src_view);
+	}
+	if (dst_view) {
+		wgpuTextureViewRelease(dst_view);
+	}
+}
+
 void RenderingDeviceDriverWebGPU::command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) {
 	WGCommandBuffer *cmd = (WGCommandBuffer *)(p_cmd_buffer.id);
 	WGTexture *src = (WGTexture *)(p_src_texture.id);
@@ -7170,9 +7397,52 @@ void RenderingDeviceDriverWebGPU::command_copy_texture(CommandBufferID p_cmd_buf
 			_texture_copy_origin_z(dst, region.dst_subresources.base_layer, (uint32_t)region.dst_offset.z) };
 		dst_copy.aspect = WGPUTextureAspect_All;
 
-		WGPUExtent3D extent = { (uint32_t)region.size.x, (uint32_t)region.size.y, (uint32_t)region.size.z };
+		const uint32_t copy_depth = (src->dimension == WGPUTextureDimension_3D)
+				? (uint32_t)region.size.z
+				: MAX(1u, region.src_subresources.layer_count);
+		WGPUExtent3D extent = { (uint32_t)region.size.x, (uint32_t)region.size.y, copy_depth };
 
-		wgpuCommandEncoderCopyTextureToTexture(cmd->encoder, &src_copy, &dst_copy, &extent);
+		if (src->format == dst->format) {
+			wgpuCommandEncoderCopyTextureToTexture(cmd->encoder, &src_copy, &dst_copy, &extent);
+		} else if ((src->format == WGPUTextureFormat_R32Uint || src->format == WGPUTextureFormat_R16Uint) &&
+				dst->rd_format == DATA_FORMAT_R4G4B4A4_UNORM_PACK16 &&
+				dst->format == WGPUTextureFormat_RGBA8Unorm &&
+				src->dimension == WGPUTextureDimension_3D && dst->dimension == WGPUTextureDimension_3D) {
+			_unpack_r4g4b4a4_copy(cmd, src, dst, region, extent);
+		} else {
+			// Cross-format bit-reinterpreting copy (e.g. R32Uint -> RGB9E5Ufloat):
+			// WebGPU rejects CopyTextureToTexture between different formats, so copy
+			// raw bytes through a reusable GPU scratch buffer.
+			const uint32_t src_bpp = wgpu_format_pixel_size(src->format);
+			const uint32_t dst_bpp = wgpu_format_pixel_size(dst->format);
+			if (src_bpp > 0 && src_bpp == dst_bpp) {
+				const uint32_t bytes_per_row = ((extent.width * src_bpp + 255u) / 256u) * 256u;
+				const uint64_t needed_size = (uint64_t)bytes_per_row * extent.height * extent.depthOrArrayLayers;
+				if (!reinterpret_copy_buffer || reinterpret_copy_buffer_size < needed_size) {
+					if (reinterpret_copy_buffer) {
+						// Earlier copies in this command encoder may still reference it.
+						wgpuBufferRelease(reinterpret_copy_buffer);
+					}
+					WGPUBufferDescriptor bd = {};
+					bd.label = { "reinterpret_copy_buffer", WGPU_STRLEN };
+					bd.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+					bd.size = needed_size;
+					reinterpret_copy_buffer = wgpuDeviceCreateBuffer(device, &bd);
+					reinterpret_copy_buffer_size = reinterpret_copy_buffer ? needed_size : 0;
+				}
+				ERR_CONTINUE_MSG(!reinterpret_copy_buffer, "WebGPU: failed to allocate scratch buffer for cross-format texture copy.");
+
+				WGPUTexelCopyBufferInfo buf_info = {};
+				buf_info.buffer = reinterpret_copy_buffer;
+				buf_info.layout.offset = 0;
+				buf_info.layout.bytesPerRow = bytes_per_row;
+				buf_info.layout.rowsPerImage = extent.height;
+				wgpuCommandEncoderCopyTextureToBuffer(cmd->encoder, &src_copy, &buf_info, &extent);
+				wgpuCommandEncoderCopyBufferToTexture(cmd->encoder, &buf_info, &dst_copy, &extent);
+			} else {
+				ERR_PRINT(vformat("WebGPU: command_copy_texture cannot copy between incompatible formats %d and %d.", (int)src->format, (int)dst->format));
+			}
+		}
 	}
 }
 
@@ -7289,6 +7559,7 @@ static uint32_t _wgpu_format_byte_size(WGPUTextureFormat p_format) {
 		case WGPUTextureFormat_BGRA8UnormSrgb:
 		case WGPUTextureFormat_RGB10A2Unorm:
 		case WGPUTextureFormat_RG11B10Ufloat:
+		case WGPUTextureFormat_RGB9E5Ufloat:
 			return 4;
 		case WGPUTextureFormat_RG32Float:
 		case WGPUTextureFormat_RG32Uint:
@@ -7475,47 +7746,103 @@ void RenderingDeviceDriverWebGPU::command_clear_color_texture(CommandBufferID p_
 
 		bool is_zero = (p_color.r == 0.0f && p_color.g == 0.0f && p_color.b == 0.0f && p_color.a == 0.0f);
 
-		// Encode one texel of the clear color.
-		uint8_t texel[16] = {};
-		if (!is_zero) {
-			_encode_clear_texel(tex->format, p_color, texel);
-		}
+		if (is_zero) {
+			// Record zero clears in command-buffer order via a reusable zero-initialized
+			// GPU buffer so clears between passes (e.g. SDFGI cascade voxelization) do
+			// not race ahead of earlier commands on the queue timeline.
+			for (uint32_t mip = p_subresources.base_mipmap; mip < p_subresources.base_mipmap + p_subresources.mipmap_count; mip++) {
+				const uint32_t w = MAX(1u, tex->width >> mip);
+				const uint32_t h = MAX(1u, tex->height >> mip);
+				const uint32_t bytes_per_row = ((w * bpp + 255u) / 256u) * 256u;
+				const uint64_t slice_size = (uint64_t)bytes_per_row * h;
+				if (!clear_zero_buffer || clear_zero_buffer_size < slice_size) {
+					if (clear_zero_buffer) {
+						wgpuBufferRelease(clear_zero_buffer);
+					}
+					WGPUBufferDescriptor bd = {};
+					bd.label = { "clear_zero_buffer", WGPU_STRLEN };
+					bd.usage = WGPUBufferUsage_CopySrc;
+					bd.size = slice_size;
+					clear_zero_buffer = wgpuDeviceCreateBuffer(device, &bd);
+					clear_zero_buffer_size = clear_zero_buffer ? slice_size : 0;
+				}
+				ERR_FAIL_NULL_MSG(clear_zero_buffer, "WebGPU: failed to allocate zero buffer for texture clear.");
 
-		for (uint32_t mip = p_subresources.base_mipmap; mip < p_subresources.base_mipmap + p_subresources.mipmap_count; mip++) {
-			for (uint32_t layer = p_subresources.base_layer; layer < p_subresources.base_layer + p_subresources.layer_count; layer++) {
-				uint32_t w = MAX(1u, tex->width >> mip);
-				uint32_t h = MAX(1u, tex->height >> mip);
-				uint32_t row_bytes = w * bpp;
+				WGPUTexelCopyBufferInfo src_buf = {};
+				src_buf.buffer = clear_zero_buffer;
+				src_buf.layout.offset = 0;
+				src_buf.layout.bytesPerRow = bytes_per_row;
+				src_buf.layout.rowsPerImage = h;
 
-				// Fill a CPU buffer with the clear texel pattern.
-				Vector<uint8_t> data;
-				data.resize(row_bytes * h);
-				uint8_t *ptr = data.ptrw();
+				WGPUTexelCopyTextureInfo dst = {};
+				dst.texture = tex->gpu_handle();
+				dst.mipLevel = mip;
+				dst.aspect = WGPUTextureAspect_All;
 
-				if (is_zero) {
-					memset(ptr, 0, data.size());
+				WGPUExtent3D extent = { w, h, 1 };
+				if (tex->dimension == WGPUTextureDimension_3D) {
+					const uint32_t d = MAX(1u, tex->depth >> mip);
+					for (uint32_t z = 0; z < d; z++) {
+						dst.origin = { 0, 0, z };
+						wgpuCommandEncoderCopyBufferToTexture(cmd->encoder, &src_buf, &dst, &extent);
+					}
 				} else {
+					for (uint32_t layer = p_subresources.base_layer; layer < p_subresources.base_layer + p_subresources.layer_count; layer++) {
+						dst.origin = { 0, 0, layer };
+						wgpuCommandEncoderCopyBufferToTexture(cmd->encoder, &src_buf, &dst, &extent);
+					}
+				}
+			}
+			WGPUTexture handle = tex->gpu_handle();
+			if (rw_shadow_copy_map.has(handle)) {
+				for (const RWShadowCopyTarget &target : rw_shadow_copy_map[handle]) {
+					_copy_texture_to_rw_shadow(cmd, target.source, target.shadow);
+				}
+			}
+		} else {
+			// Encode one texel of the clear color.
+			uint8_t texel[16] = {};
+			_encode_clear_texel(tex->format, p_color, texel);
+
+			for (uint32_t mip = p_subresources.base_mipmap; mip < p_subresources.base_mipmap + p_subresources.mipmap_count; mip++) {
+				for (uint32_t layer = p_subresources.base_layer; layer < p_subresources.base_layer + p_subresources.layer_count; layer++) {
+					uint32_t w = MAX(1u, tex->width >> mip);
+					uint32_t h = MAX(1u, tex->height >> mip);
+					uint32_t row_bytes = w * bpp;
+
+					// Fill a CPU buffer with the clear texel pattern.
+					Vector<uint8_t> data;
+					data.resize(row_bytes * h);
+					uint8_t *ptr = data.ptrw();
+
 					for (uint32_t y = 0; y < h; y++) {
 						for (uint32_t x = 0; x < w; x++) {
 							memcpy(ptr + y * row_bytes + x * bpp, texel, bpp);
 						}
 					}
+
+					WGPUTexelCopyTextureInfo dst = {};
+					dst.texture = tex->gpu_handle();
+					dst.mipLevel = mip;
+					dst.origin = { 0, 0, layer };
+					dst.aspect = WGPUTextureAspect_All;
+
+					WGPUTexelCopyBufferLayout layout = {};
+					layout.offset = 0;
+					layout.bytesPerRow = row_bytes;
+					layout.rowsPerImage = h;
+
+					WGPUExtent3D extent = { w, h, 1 };
+					if (tex->dimension == WGPUTextureDimension_3D) {
+						const uint32_t d = MAX(1u, tex->depth >> mip);
+						for (uint32_t z = 0; z < d; z++) {
+							dst.origin = { 0, 0, z };
+							wgpuQueueWriteTexture(queue, &dst, ptr, data.size(), &layout, &extent);
+						}
+					} else {
+						wgpuQueueWriteTexture(queue, &dst, ptr, data.size(), &layout, &extent);
+					}
 				}
-
-				WGPUTexelCopyTextureInfo dst = {};
-				dst.texture = tex->gpu_handle();
-				dst.mipLevel = mip;
-				dst.origin = { 0, 0, layer };
-				dst.aspect = WGPUTextureAspect_All;
-
-				WGPUTexelCopyBufferLayout layout = {};
-				layout.offset = 0;
-				layout.bytesPerRow = row_bytes;
-				layout.rowsPerImage = h;
-
-				WGPUExtent3D extent = { w, h, 1 };
-
-				wgpuQueueWriteTexture(queue, &dst, ptr, data.size(), &layout, &extent);
 			}
 		}
 	}
