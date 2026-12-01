@@ -177,6 +177,18 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	WGPUBindGroupLayout empty_bind_group_layout = nullptr;
 	WGPUBindGroup empty_bind_group = nullptr;
 
+	// Scratch buffer and unpack pipeline for cross-format texture copies
+	// (e.g., RenderingDevice's shared_fallback refreshing RGB9E5Ufloat or
+	// R4G4B4A4_UNORM_PACK16 sampled copies from R32Uint storage textures).
+	WGPUBuffer reinterpret_copy_buffer = nullptr;
+	uint64_t reinterpret_copy_buffer_size = 0;
+	// Zero-initialized GPU buffer for in-order zero clears of non-attachment textures.
+	WGPUBuffer clear_zero_buffer = nullptr;
+	uint64_t clear_zero_buffer_size = 0;
+	WGPUBindGroupLayout r4g4b4a4_unpack_bgl = nullptr;
+	WGPUComputePipeline r4g4b4a4_unpack_pipeline = nullptr;
+	void _unpack_r4g4b4a4_copy(WGCommandBuffer *p_cmd, WGTexture *p_src, WGTexture *p_dst, const TextureCopyRegion &p_region, const WGPUExtent3D &p_extent);
+
 	// WebGPU render passes and pipelines need an attachment; RD allows none
 	// (Forward+'s cluster render rasterizes into storage buffers only). Such
 	// passes get this R8 target, which pipelines without targets don't write.
@@ -219,6 +231,12 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	// bound when the texture in that slot isn't multisampled.
 	WGPUTexture fallback_ms_texture = nullptr;
 	WGPUTextureView fallback_ms_texture_view = nullptr;
+	// Lazy 1x1 sampled fallbacks keyed by (format << 8 | view_dimension) for
+	// integer, depth, 3D, or array slots when a bound texture is incompatible.
+	HashMap<uint64_t, WGPUTexture> fallback_sampled_textures;
+	HashMap<uint64_t, WGPUTextureView> fallback_sampled_views;
+	WGPUTextureView _get_fallback_sampled_view(WGPUTextureSampleType p_sample_type, WGPUTextureViewDimension p_dimension);
+	bool _is_fallback_sampled_view(WGPUTextureView p_view) const;
 
 	// --- Aliasing Stub Buffer ---
 	// Substituted for the second writable storage buffer binding when two
