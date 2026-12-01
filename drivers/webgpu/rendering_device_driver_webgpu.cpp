@@ -4225,6 +4225,17 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 	// or texture_depth_multisampled_* at this binding. Used so BGL entries set
 	// texture.multisampled=true to match sampler2DMS (GLSL) bindings.
 	HashMap<uint32_t, bool> wgsl_is_multisampled_texture;
+	// Maps (set_index << 16 | binding) → Uint/Sint for texture_*<u32> / <i32> (usampler / isampler).
+	HashMap<uint32_t, WGPUTextureSampleType> wgsl_int_sample_type;
+	auto sampled_type = [&](uint32_t k, bool is_ms, bool is_depth) -> WGPUTextureSampleType {
+		if (is_depth) {
+			return WGPUTextureSampleType_Depth;
+		}
+		if (wgsl_int_sample_type.has(k)) {
+			return wgsl_int_sample_type[k];
+		}
+		return is_ms ? WGPUTextureSampleType_UnfilterableFloat : WGPUTextureSampleType_Float;
+	};
 
 	// Depth alias bindings: Tint splits mixed-usage depth textures into two globals
 	// (one Depth at binding B, one Float alias at binding B+1). Track (set,B+1) pairs
@@ -4832,6 +4843,12 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 						uint32_t key = ((uint32_t)grp << 16) | (uint32_t)bnd;
 						wgsl_is_comparison_sampler[key] = true;
 					}
+					if (tp && strncmp(tp, "texture_storage", 15) != 0) {
+						const char *lt = strchr(tp, '<');
+						if (lt && lt < limit && (strncmp(lt + 1, "u32", 3) == 0 || strncmp(lt + 1, "i32", 3) == 0)) {
+							wgsl_int_sample_type[((uint32_t)grp << 16) | (uint32_t)bnd] = lt[1] == 'u' ? WGPUTextureSampleType_Uint : WGPUTextureSampleType_Sint;
+						}
+					}
 					if (tp) {
 						WGPUTextureViewDimension dim = WGPUTextureViewDimension_Undefined;
 						// Multisampled variants first (must precede plain texture_2d / texture_depth_2d).
@@ -5295,9 +5312,7 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 					bool is_depth = wgsl_is_depth_texture.has(k) && wgsl_is_depth_texture[k];
 					// Multisampled float textures must use UnfilterableFloat, not Float
 					// (filtering is illegal for MSAA textures in WebGPU).
-					entry.texture.sampleType = is_depth
-						? WGPUTextureSampleType_Depth
-						: (is_ms ? WGPUTextureSampleType_UnfilterableFloat : WGPUTextureSampleType_Float);
+					entry.texture.sampleType = sampled_type(k, is_ms, is_depth);
 					entry.texture.viewDimension = wgsl_tex_dims.has(k) ? wgsl_tex_dims[k] : WGPUTextureViewDimension_2D;
 					entry.texture.multisampled = is_ms;
 					bge.layout_entry = entry;
@@ -5323,9 +5338,7 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 					  bool is_depth = wgsl_is_depth_texture.has(k1) && wgsl_is_depth_texture[k1];
 					  // Multisampled float textures must use UnfilterableFloat
 					  // (filtering is illegal for MSAA textures in WebGPU).
-					  tex_entry.texture.sampleType = is_depth
-						  ? WGPUTextureSampleType_Depth
-						  : (is_ms ? WGPUTextureSampleType_UnfilterableFloat : WGPUTextureSampleType_Float);
+					  tex_entry.texture.sampleType = sampled_type(k1, is_ms, is_depth);
 					  tex_entry.texture.viewDimension = wgsl_tex_dims.has(k1) ? wgsl_tex_dims[k1] : WGPUTextureViewDimension_2D;
 					  tex_entry.texture.multisampled = is_ms;
 					  // MSAA texture bindings with UnfilterableFloat require a NonFiltering sampler —
@@ -5617,9 +5630,7 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 						{ uint32_t k = ((uint32_t)i << 16) | (pu.binding * 2 + 1);
 						  bool is_ms = wgsl_is_multisampled_texture.has(k) && wgsl_is_multisampled_texture[k];
 						  bool is_depth = wgsl_is_depth_texture.has(k) && wgsl_is_depth_texture[k];
-						  te.texture.sampleType = is_depth
-							  ? WGPUTextureSampleType_Depth
-							  : (is_ms ? WGPUTextureSampleType_UnfilterableFloat : WGPUTextureSampleType_Float);
+						  te.texture.sampleType = sampled_type(k, is_ms, is_depth);
 						  te.texture.viewDimension = wgsl_tex_dims.has(k) ? wgsl_tex_dims[k] : WGPUTextureViewDimension_2D;
 						  te.texture.multisampled = is_ms;
 						  if (is_ms && !is_depth) {
