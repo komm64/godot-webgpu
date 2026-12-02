@@ -4506,8 +4506,12 @@ Vector<uint8_t> lower_image_atomics_to_read_write(const Vector<uint8_t> &p_bytes
 
 	// The texels are read and written as 4-vectors; add the types that are missing.
 	HashMap<uint32_t, uint32_t> new_vec4; // Scalar type -> new vec4 type.
-	for (HashMap<uint32_t, TexelPtr>::Iterator E = texel_ptrs.begin(); E; ++E) {
-		TexelPtr &tp = E->value;
+	Vector<uint32_t> texel_ptr_ids;
+	for (const KeyValue<uint32_t, TexelPtr> &E : texel_ptrs) {
+		texel_ptr_ids.push_back(E.key);
+	}
+	for (uint32_t id : texel_ptr_ids) {
+		TexelPtr &tp = texel_ptrs[id];
 		const uint32_t scalar = img_types[tp.image_ty].sampled_ty;
 		if (const uint32_t *v = vec4_of.getptr(scalar)) {
 			tp.vec4_ty = *v;
