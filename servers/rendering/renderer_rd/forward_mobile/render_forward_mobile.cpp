@@ -2656,7 +2656,8 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 				RSE::PipelineSource pipeline_source = pipeline_key.ubershader ? RSE::PIPELINE_SOURCE_DRAW : RSE::PIPELINE_SOURCE_SPECIALIZATION;
 				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_hash, pipeline_key.ubershader == (ubershader_iterations - 1), pipeline_source);
 
-				if (pipeline_rd.is_valid()) {
+				// A pipeline still compiling (WebGPU compiles asynchronously) skips this draw.
+				if (pipeline_rd.is_valid() && RD::get_singleton()->render_pipeline_is_ready(pipeline_rd)) {
 					pipeline_valid = true;
 					prev_shader = shader;
 					prev_pipeline_hash = pipeline_hash;
