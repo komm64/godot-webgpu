@@ -125,6 +125,25 @@ Vector<uint8_t> rewrite_is_inf_nan(const Vector<uint8_t> &p_bytes);
 // Tint asserts std::isfinite on all float literal values.
 Vector<uint8_t> fix_nonfinite_literals(const Vector<uint8_t> &p_bytes);
 
+// Texture arrays (`texture3D sdf_cascades[8]`) become one variable per element
+// so a dynamic index reads the right element: element 0 keeps the array's
+// binding, element k (1 .. ARRAY_ELEMENTS_MAX - 1) moves to
+// array_element_binding(binding, k). Indexing turns into a switch over the
+// elements. Only TEXTURE uniforms (even bindings after split_combined_samplers)
+// are expanded, and only as many elements as fit p_texture_budget sampled
+// textures per stage; the rest keep the old single-element flattening.
+inline constexpr uint32_t ARRAY_ELEMENTS_MAX = 16;
+inline constexpr uint32_t ARRAY_ELEMENT_BINDING_BASE = 600;
+inline constexpr uint32_t DEFAULT_TEXTURE_BUDGET = 48;
+inline constexpr uint32_t array_element_binding(uint32_t p_binding, uint32_t p_index) {
+	return ARRAY_ELEMENT_BINDING_BASE + (p_binding / 2) * ARRAY_ELEMENTS_MAX + p_index;
+}
+Vector<uint8_t> expand_texture_arrays(const Vector<uint8_t> &p_bytes, uint32_t p_texture_budget);
+// Sampled textures a stage may use (maxSampledTexturesPerShaderStage), capped
+// at DEFAULT_TEXTURE_BUDGET. prepare_for_tint passes it to expand_texture_arrays.
+void set_texture_budget(uint32_t p_budget);
+uint32_t get_texture_budget();
+
 // Unwrap arrays of handle types (images, samplers, sampled images)
 // into single variables. Tint does not support arrays of handle types.
 // Rewrites pointer types, removes access chains, and updates loads.
