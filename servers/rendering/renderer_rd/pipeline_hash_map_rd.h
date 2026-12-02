@@ -57,18 +57,23 @@ private:
 	HashMap<uint32_t, WorkerThreadPool::TaskID> compilation_tasks;
 	Mutex local_mutex;
 
-	bool _add_new_pipelines_to_map() {
+	bool _add_new_pipelines_to_map(bool p_all = false) {
 		thread_local Vector<uint32_t> hashes_added;
 		hashes_added.clear();
 
 		{
 			MutexLock lock(compiled_queue_mutex);
-			for (const Pair<uint32_t, RID> &pair : compiled_queue) {
+			// A driver may still be finishing a pipeline after creating it; keep those queued until it's ready.
+			for (uint32_t i = 0; i < compiled_queue.size();) {
+				const Pair<uint32_t, RID> &pair = compiled_queue[i];
+				if (!p_all && pair.second.is_valid() && !RD::get_singleton()->render_pipeline_is_ready(pair.second)) {
+					i++;
+					continue;
+				}
 				hash_map[pair.first] = pair.second;
 				hashes_added.push_back(pair.first);
+				compiled_queue.remove_at_unordered(i);
 			}
-
-			compiled_queue.clear();
 		}
 
 		{
@@ -197,7 +202,7 @@ public:
 
 			if (p_wait_for_compilation) {
 				wait_for_pipeline(p_key_hash);
-				_add_new_pipelines_to_map();
+				_add_new_pipelines_to_map(true);
 
 				e = hash_map.find(p_key_hash);
 				if (e != nullptr) {
@@ -218,7 +223,7 @@ public:
 	// Delete all cached pipelines. Can stall if background compilation is in progress.
 	void clear_pipelines() {
 		_wait_for_all_pipelines();
-		_add_new_pipelines_to_map();
+		_add_new_pipelines_to_map(true);
 
 		for (KeyValue<uint32_t, RID> entry : hash_map) {
 			RD::get_singleton()->free_rid(entry.value);
