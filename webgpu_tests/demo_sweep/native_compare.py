@@ -4,7 +4,7 @@
 Runs on the output of sweep.py (its web/ and work/ folders). For each demo:
 - Web: the page runs with --fixed-fps 60, requestAnimationFrame is held after
   --frame callbacks, and the page is screenshotted (frame_shot.mjs).
-- Native: the imported project runs on the stock editor with the Mobile
+- Native: the imported project runs on the stock editor with the Forward+
   renderer, --fixed-fps 60 and Movie Maker, which writes every frame.
 The web page starts its main loop a few animation frames late, so the native
 frame closest to the web one within --search frames is used.
@@ -61,7 +61,7 @@ def web_frame(web_root: Path, name: str, frame: int, size: tuple[int, int], out_
 def native_frames(godot: str, project: Path, frames: int, movie_dir: Path, driver: str) -> list[Path]:
     movie_dir.mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        [godot, "--path", str(project), "--rendering-method", "mobile", "--rendering-driver", driver, "--position", "0,0",
+        [godot, "--path", str(project), "--rendering-method", "forward_plus", "--rendering-driver", driver, "--position", os.environ.get("NATIVE_POS", "0,0"),
             "--audio-driver", "Dummy", "--fixed-fps", "60", "--write-movie", str(movie_dir / "f.png"), "--quit-after", str(frames)],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
     return sorted(movie_dir.glob("f*.png"))
