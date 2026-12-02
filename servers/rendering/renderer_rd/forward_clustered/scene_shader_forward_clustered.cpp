@@ -691,15 +691,6 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		dynamic_buffers.push_back(ShaderRD::DynamicBuffer::encode(RenderForwardClustered::RENDER_PASS_UNIFORM_SET, 2));
 		shader.initialize(shader_versions, p_defines, Vector<RD::PipelineImmutableSampler>(), dynamic_buffers);
 
-		if (RD::get_singleton()->get_driver_workarounds().disable_ubershaders) {
-			// No pipeline uses the ubershader variants then, so don't compile them for every material.
-			for (int i = 0; i < shader_versions.size(); i++) {
-				if (strstr(shader_versions[i].text.get_data(), "#define UBERSHADER")) {
-					shader.set_variant_enabled(i, false);
-				}
-			}
-		}
-
 		if (RendererCompositorRD::get_singleton()->is_xr_enabled()) {
 			shader.enable_group(SHADER_GROUP_MULTIVIEW);
 		}

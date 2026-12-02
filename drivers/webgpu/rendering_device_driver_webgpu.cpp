@@ -3712,6 +3712,11 @@ RDD::CommandQueueID RenderingDeviceDriverWebGPU::command_queue_create(CommandQue
 }
 
 Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) {
+	for (WGPipelineWrapper *pw : pipelines_to_request) {
+		_render_pipeline_request(pw);
+	}
+	pipelines_to_request.clear();
+
 	// Submit all command buffers.
 	LocalVector<WGPUCommandBuffer> wgpu_cmd_buffers;
 	for (uint32_t i = 0; i < p_cmd_buffers.size(); i++) {
@@ -8303,6 +8308,7 @@ void RenderingDeviceDriverWebGPU::command_copy_texture_to_buffer(CommandBufferID
 void RenderingDeviceDriverWebGPU::pipeline_free(PipelineID p_pipeline) {
 	WGPipelineWrapper *pw = (WGPipelineWrapper *)(p_pipeline.id);
 	ERR_FAIL_NULL(pw);
+	pipelines_to_request.erase(pw);
 	delete pw->deferred;
 	pw->deferred = nullptr;
 	if (pw->type == WGPipelineWrapper::RENDER) {
@@ -9959,12 +9965,22 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
 		d.specialization_constants.push_back(p_specialization_constants[i]);
 	}
-	_render_pipeline_build(pw, p_vertex_format, p_render_primitive, p_rasterization_state, p_multisample_state, p_depth_stencil_state, p_blend_state, p_color_attachments, p_render_pass, p_render_subpass, p_specialization_constants, true);
+	pipelines_to_request.push_back(pw);
 	return PipelineID(pw);
 }
 
+void RenderingDeviceDriverWebGPU::_render_pipeline_request(WGPipelineWrapper *p_pipeline) {
+	if (!p_pipeline->deferred || p_pipeline->async_requested) {
+		return;
+	}
+	p_pipeline->async_requested = true;
+	const WGPipelineWrapper::Deferred &d = *p_pipeline->deferred;
+	_render_pipeline_build(p_pipeline, d.vertex_format, d.render_primitive, d.rasterization_state, d.multisample_state, d.depth_stencil_state, d.blend_state, d.color_attachments, d.render_pass, d.render_subpass, d.specialization_constants, true);
+}
+
 bool RenderingDeviceDriverWebGPU::render_pipeline_is_ready(PipelineID p_pipeline) {
-	const WGPipelineWrapper *pw = (const WGPipelineWrapper *)(p_pipeline.id);
+	WGPipelineWrapper *pw = (WGPipelineWrapper *)(p_pipeline.id);
+	_render_pipeline_request(pw);
 	// Binding it before createRenderPipelineAsync() resolves would build it again synchronously.
 	return !pw->deferred || pw->async_pending == 0;
 }
