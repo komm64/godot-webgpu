@@ -4411,6 +4411,196 @@ Vector<uint8_t> lower_image_atomics(const Vector<uint8_t> &p_bytes) {
 	return out;
 }
 
+// ---- lower_image_atomics_to_read_write ----
+
+Vector<uint8_t> lower_image_atomics_to_read_write(const Vector<uint8_t> &p_bytes) {
+	const int64_t len = p_bytes.size();
+	if (len < 20 || (len % 4) != 0) {
+		return p_bytes;
+	}
+	const uint8_t *data = p_bytes.ptr();
+	const uint32_t total_words = (uint32_t)(len / 4);
+
+	static constexpr uint16_t OP_IMAGE_TEXEL_POINTER = 60;
+	static constexpr uint16_t OP_COMPOSITE_CONSTRUCT = 80;
+	static constexpr uint16_t OP_COMPOSITE_EXTRACT = 81;
+	static constexpr uint16_t OP_IMAGE_READ = 98;
+	static constexpr uint16_t OP_IMAGE_WRITE = 99;
+	static constexpr uint16_t OP_IADD = 128;
+	static constexpr uint16_t OP_ISUB = 130;
+	static constexpr uint16_t OP_BITWISE_OR = 197;
+	static constexpr uint16_t OP_BITWISE_XOR = 198;
+	static constexpr uint16_t OP_BITWISE_AND = 199;
+	static constexpr uint16_t OP_ATOMIC_EXCHANGE = 229;
+	static constexpr uint16_t OP_ATOMIC_IADD = 234;
+	static constexpr uint16_t OP_ATOMIC_ISUB = 235;
+	static constexpr uint16_t OP_ATOMIC_AND = 240;
+	static constexpr uint16_t OP_ATOMIC_OR = 241;
+	static constexpr uint16_t OP_ATOMIC_XOR = 242;
+
+	struct TexelPtr {
+		uint32_t image_var = 0;
+		uint32_t coord = 0;
+		uint32_t image_ty = 0;
+		uint32_t vec4_ty = 0;
+	};
+	struct ImgType {
+		uint32_t sampled_ty = 0;
+		bool lowerable_2d = false;
+	};
+	HashMap<uint32_t, ImgType> img_types;
+	HashMap<uint32_t, uint32_t> uc_ptr_pointee;
+	HashMap<uint32_t, uint32_t> var_ptr_type;
+	HashMap<uint32_t, uint32_t> vec4_of; // Scalar type -> vec4 type.
+	HashMap<uint32_t, TexelPtr> texel_ptrs;
+	uint32_t bound = read_word(data, len, 3);
+
+	// Pass 1: find texel pointers into images lower_image_atomics() can't take, and check
+	// that each is only used by an atomic a read-modify-write can express.
+	uint32_t pos = 5;
+	while (pos < total_words) {
+		const uint32_t w0 = read_word(data, len, pos);
+		const uint32_t wc = w0 >> 16;
+		const uint16_t op = (uint16_t)(w0 & 0xFFFF);
+		if (wc == 0 || pos + wc > total_words) {
+			return p_bytes;
+		}
+		if (op == OP_TYPE_IMAGE && wc >= 9) {
+			ImgType it;
+			it.sampled_ty = read_word(data, len, pos + 2);
+			it.lowerable_2d = is_lowerable_atomic_image_2d(read_word(data, len, pos + 3), read_word(data, len, pos + 5), read_word(data, len, pos + 6), read_word(data, len, pos + 7), read_word(data, len, pos + 8));
+			img_types.insert(read_word(data, len, pos + 1), it);
+		} else if (op == OP_TYPE_VECTOR && wc == 4 && read_word(data, len, pos + 3) == 4) {
+			vec4_of.insert(read_word(data, len, pos + 2), read_word(data, len, pos + 1));
+		} else if (op == OP_TYPE_POINTER && wc == 4 && read_word(data, len, pos + 2) == SC_UNIFORM_CONSTANT) {
+			uc_ptr_pointee.insert(read_word(data, len, pos + 1), read_word(data, len, pos + 3));
+		} else if (op == OP_VARIABLE && wc >= 4) {
+			var_ptr_type.insert(read_word(data, len, pos + 2), read_word(data, len, pos + 1));
+		} else if (op == OP_IMAGE_TEXEL_POINTER && wc == 6) {
+			const uint32_t *ptr_ty = var_ptr_type.getptr(read_word(data, len, pos + 3));
+			const uint32_t *img_ty = ptr_ty ? uc_ptr_pointee.getptr(*ptr_ty) : nullptr;
+			const ImgType *it = img_ty ? img_types.getptr(*img_ty) : nullptr;
+			if (!it) {
+				return p_bytes;
+			}
+			if (!it->lowerable_2d) {
+				TexelPtr tp;
+				tp.image_var = read_word(data, len, pos + 3);
+				tp.coord = read_word(data, len, pos + 4);
+				tp.image_ty = *img_ty;
+				texel_ptrs.insert(read_word(data, len, pos + 2), tp);
+			}
+		} else if (!texel_ptrs.is_empty()) {
+			const bool rmw = wc == 7 && (op == OP_ATOMIC_EXCHANGE || op == OP_ATOMIC_IADD || op == OP_ATOMIC_ISUB || op == OP_ATOMIC_AND || op == OP_ATOMIC_OR || op == OP_ATOMIC_XOR);
+			for (uint32_t i = 1; i < wc; i++) {
+				if (texel_ptrs.has(read_word(data, len, pos + i)) && !(rmw && i == 3)) {
+					return p_bytes; // Another use; find_unsupported_feature() rejects it.
+				}
+			}
+		}
+		pos += wc;
+	}
+	if (texel_ptrs.is_empty()) {
+		return p_bytes;
+	}
+
+	// The texels are read and written as 4-vectors; add the types that are missing.
+	HashMap<uint32_t, uint32_t> new_vec4; // Scalar type -> new vec4 type.
+	Vector<uint32_t> texel_ptr_ids;
+	for (const KeyValue<uint32_t, TexelPtr> &E : texel_ptrs) {
+		texel_ptr_ids.push_back(E.key);
+	}
+	for (uint32_t id : texel_ptr_ids) {
+		TexelPtr &tp = texel_ptrs[id];
+		const uint32_t scalar = img_types[tp.image_ty].sampled_ty;
+		if (const uint32_t *v = vec4_of.getptr(scalar)) {
+			tp.vec4_ty = *v;
+		} else if (const uint32_t *v2 = new_vec4.getptr(scalar)) {
+			tp.vec4_ty = *v2;
+		} else {
+			tp.vec4_ty = bound++;
+			new_vec4.insert(scalar, tp.vec4_ty);
+		}
+	}
+
+	// Pass 2: rewrite each atomic as a read and a write, like the shaders' own
+	// NO_IMAGE_ATOMICS fallbacks (not atomic).
+	Vector<uint8_t> out;
+	append_bytes(out, data, 0, 20);
+	pos = 5;
+	while (pos < total_words) {
+		const uint32_t w0 = read_word(data, len, pos);
+		const uint32_t wc = w0 >> 16;
+		const uint16_t op = (uint16_t)(w0 & 0xFFFF);
+		if (op == OP_IMAGE_TEXEL_POINTER && wc == 6 && texel_ptrs.has(read_word(data, len, pos + 2))) {
+			pos += wc;
+			continue;
+		}
+		const TexelPtr *tp = (wc == 7 && op >= OP_ATOMIC_EXCHANGE && op <= OP_ATOMIC_XOR) ? texel_ptrs.getptr(read_word(data, len, pos + 3)) : nullptr;
+		if (!tp) {
+			append_bytes(out, data, (int64_t)pos * 4, (int64_t)wc * 4);
+			if (op == OP_TYPE_INT || op == OP_TYPE_FLOAT) {
+				if (const uint32_t *v = new_vec4.getptr(read_word(data, len, pos + 1))) {
+					push_word(out, (4u << 16) | OP_TYPE_VECTOR);
+					push_word(out, *v);
+					push_word(out, read_word(data, len, pos + 1));
+					push_word(out, 4);
+				}
+			}
+			pos += wc;
+			continue;
+		}
+		const uint32_t result_ty = read_word(data, len, pos + 1);
+		const uint32_t result_id = read_word(data, len, pos + 2);
+		const uint32_t value = read_word(data, len, pos + 6);
+		const uint32_t img = bound++;
+		const uint32_t texel = bound++;
+		const uint32_t updated = bound++;
+		const uint32_t texel_out = bound++;
+		push_word(out, (4u << 16) | OP_LOAD);
+		push_word(out, tp->image_ty);
+		push_word(out, img);
+		push_word(out, tp->image_var);
+		push_word(out, (5u << 16) | OP_IMAGE_READ);
+		push_word(out, tp->vec4_ty);
+		push_word(out, texel);
+		push_word(out, img);
+		push_word(out, tp->coord);
+		push_word(out, (5u << 16) | OP_COMPOSITE_EXTRACT);
+		push_word(out, result_ty);
+		push_word(out, result_id); // An atomic returns the previous value.
+		push_word(out, texel);
+		push_word(out, 0);
+		uint32_t new_value = value;
+		if (op != OP_ATOMIC_EXCHANGE) {
+			const uint16_t bin = op == OP_ATOMIC_IADD ? OP_IADD : op == OP_ATOMIC_ISUB ? OP_ISUB : op == OP_ATOMIC_AND ? OP_BITWISE_AND : op == OP_ATOMIC_OR ? OP_BITWISE_OR : OP_BITWISE_XOR;
+			push_word(out, (5u << 16) | bin);
+			push_word(out, result_ty);
+			push_word(out, updated);
+			push_word(out, result_id);
+			push_word(out, value);
+			new_value = updated;
+		}
+		push_word(out, (7u << 16) | OP_COMPOSITE_CONSTRUCT);
+		push_word(out, tp->vec4_ty);
+		push_word(out, texel_out);
+		for (int i = 0; i < 4; i++) {
+			push_word(out, new_value);
+		}
+		push_word(out, (4u << 16) | OP_IMAGE_WRITE);
+		push_word(out, img);
+		push_word(out, tp->coord);
+		push_word(out, texel_out);
+		pos += wc;
+	}
+	uint8_t *w = out.ptrw();
+	w[12] = (uint8_t)(bound & 0xFF);
+	w[13] = (uint8_t)((bound >> 8) & 0xFF);
+	w[14] = (uint8_t)((bound >> 16) & 0xFF);
+	w[15] = (uint8_t)((bound >> 24) & 0xFF);
+	return out;
+}
+
 // ---- find_unsupported_feature ----
 
 const char *find_unsupported_feature(const Vector<uint8_t> &p_bytes) {
