@@ -202,6 +202,15 @@ static bool parse_group_binding(const char *p, unsigned int &r_grp, unsigned int
 // read_write for every SSBO without NonWritable. Demote them to read in render
 // stages (same string length), except in fragment WGSL for bindings in
 // p_fragment_only, so fragment shaders can still write those.
+// Texture array elements past 0 that have their own binding (see
+// spirv_preprocess::expand_texture_arrays), for an array of p_length.
+static uint32_t _texture_array_extra_count(uint32_t p_binding, uint32_t p_length) {
+	if (p_length < 2 || spirv_preprocess::array_element_binding(p_binding, spirv_preprocess::ARRAY_ELEMENTS_MAX - 1) >= 1000) {
+		return 0;
+	}
+	return MIN(p_length, spirv_preprocess::ARRAY_ELEMENTS_MAX) - 1;
+}
+
 static void _demote_render_storage(char *p_wgsl, bool p_fragment, const LocalVector<uint32_t> &p_fragment_only) {
 	char *q = p_wgsl;
 	while ((q = strstr(q, "var<storage, read_write>")) != nullptr) {
@@ -483,6 +492,10 @@ static char *_spv_to_wgsl_cached(const uint8_t *p_spv_ptr, int p_spv_size) {
 	uint32_t hash_lo = hash_murmur3_buffer(p_spv_ptr, p_spv_size);
 	uint32_t hash_hi = hash_murmur3_buffer(p_spv_ptr, p_spv_size, 0x9E3779B9);
 	uint64_t spv_hash = ((uint64_t)hash_hi << 32) | hash_lo;
+	// The precompiled table assumes the default texture budget.
+	if (spirv_preprocess::get_texture_budget() != spirv_preprocess::DEFAULT_TEXTURE_BUDGET) {
+		spv_hash ^= 0x9E3779B97F4A7C15ULL * (spirv_preprocess::get_texture_budget() + 1);
+	}
 
 	// 1. Check in-memory cache (hits on repeated calls within same session).
 	const String *cached = _spv_to_wgsl_cache.getptr(spv_hash);
@@ -1165,6 +1178,9 @@ void RenderingDeviceDriverWebGPU::_check_capabilities() {
 	if (status != WGPUStatus_Success) {
 		WARN_PRINT("WebGPU: Failed to query device limits, using spec minimums.");
 	}
+	// Texture arrays expand into one binding per element up to this many
+	// sampled textures per stage (see spirv_preprocess::expand_texture_arrays).
+	spirv_preprocess::set_texture_budget(device_limits.maxSampledTexturesPerShaderStage);
 
 	// Check for timestamp query support.
 	// NOTE: Timestamp query readback is disabled for now. The async mapAsync
@@ -5394,6 +5410,8 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 		WGShader::BindGroupInfo &bgi = shader->bind_group_infos[set];
 		bgi.entries.resize(set_uniforms.size());
 
+		// Texture array elements past 0, added after the set's own entries.
+		LocalVector<WGShader::BindGroupEntry> array_elements;
 		uint32_t e_idx = 0;
 		for (int u_idx = 0; u_idx < set_uniforms.size(); u_idx++) {
 			const RenderingDeviceCommons::ShaderUniform &u = set_uniforms[u_idx];
@@ -5434,6 +5452,15 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 					entry.texture.multisampled = is_ms;
 					bge.layout_entry = entry;
 					bge.array_length = 1;
+					for (uint32_t elem = 1; elem <= _texture_array_extra_count(u.binding * 2, u.length); elem++) {
+						WGShader::BindGroupEntry extra = bge;
+						const uint32_t ek = ((uint32_t)set << 16) | spirv_preprocess::array_element_binding(u.binding * 2, elem);
+						extra.layout_entry.binding = ek & 0xFFFF;
+						extra.layout_entry.visibility = resolve_stage_visibility(ek, WGPUShaderStage_None);
+						extra.layout_entry.texture.sampleType = sampled_type(ek, is_ms, is_depth);
+						extra.layout_entry.texture.viewDimension = wgsl_tex_dims.has(ek) ? wgsl_tex_dims[ek] : entry.texture.viewDimension;
+						array_elements.push_back(extra);
+					}
 				} break;
 
 				case RDD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
@@ -5653,6 +5680,11 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 			entries.push_back(alias_entry);
 		}
 
+		for (const WGShader::BindGroupEntry &extra : array_elements) {
+			entries.push_back(extra.layout_entry);
+			bgi.entries.push_back(extra);
+		}
+
 		// Add BGL entries for read_write storage texture shadow read bindings.
 		// Each shadow is a sampled texture at (write_binding + 1), NOT a ReadOnly
 		// storage texture, because ReadOnly access requires the
@@ -5767,6 +5799,9 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 						// For all other types, just copy the existing bge.layout_entry.
 						merged_entries.push_back(shader->bind_group_infos[i].entries[u_idx2].layout_entry);
 					}
+				}
+				for (uint32_t e = pc_uniforms.size(); e < shader->bind_group_infos[i].entries.size(); e++) {
+					merged_entries.push_back(shader->bind_group_infos[i].entries[e].layout_entry); // Texture array elements.
 				}
 				// Add the PC ring-buffer entry: PUSH_CONSTANT_RING_BINDING, uniform, hasDynamicOffset=true.
 				// Safety: skip if any existing entry is already at PUSH_CONSTANT_RING_BINDING.
@@ -6126,94 +6161,98 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 
 			case UNIFORM_TYPE_TEXTURE:
 			case UNIFORM_TYPE_INPUT_ATTACHMENT: {
-				// Tint flattens binding arrays to single resources.
-				// Only provide the first texture for array bindings.
-				WGPUTextureViewDimension expected_dim = WGPUTextureViewDimension_Undefined;
-				WGPUTextureSampleType expected_sample = WGPUTextureSampleType_Undefined;
-				bool expected_reads = false;
-				if (p_set_index < (uint32_t)shader->bind_group_infos.size()) {
-					for (const auto &bge : shader->bind_group_infos[p_set_index].entries) {
-						if (bge.layout_entry.binding == uniform.binding * 2) {
-							expected_dim = bge.layout_entry.texture.viewDimension;
-							expected_sample = bge.layout_entry.texture.sampleType;
-							expected_reads = bge.layout_entry.visibility != WGPUShaderStage_None;
-							break;
+				// Element 0 of a texture array keeps the binding; the elements
+				// expand_texture_arrays gave their own variables follow.
+				const uint32_t elem_count = 1 + _texture_array_extra_count(uniform.binding * 2, uniform.ids.size());
+				for (uint32_t elem = 0; elem < elem_count; elem++) {
+					const uint32_t elem_binding = elem == 0 ? uniform.binding * 2 : spirv_preprocess::array_element_binding(uniform.binding * 2, elem);
+					WGPUTextureViewDimension expected_dim = WGPUTextureViewDimension_Undefined;
+					WGPUTextureSampleType expected_sample = WGPUTextureSampleType_Undefined;
+					bool expected_reads = false;
+					if (p_set_index < (uint32_t)shader->bind_group_infos.size()) {
+						for (const auto &bge : shader->bind_group_infos[p_set_index].entries) {
+							if (bge.layout_entry.binding == elem_binding) {
+								expected_dim = bge.layout_entry.texture.viewDimension;
+								expected_sample = bge.layout_entry.texture.sampleType;
+								expected_reads = bge.layout_entry.visibility != WGPUShaderStage_None;
+								break;
+							}
 						}
 					}
-				}
-				if (uniform.ids.size() > 0) {
-					WGTexture *tex = (WGTexture *)(uniform.ids[0].id);
-					if (tex != nullptr) {
-						WGPUBindGroupEntry entry = {};
-						entry.binding = uniform.binding * 2;
+					if (elem < uniform.ids.size()) {
+						WGTexture *tex = (WGTexture *)(uniform.ids[elem].id);
+						if (tex != nullptr) {
+							WGPUBindGroupEntry entry = {};
+							entry.binding = elem_binding;
 
-						// Fix depth/float mismatch: if layout expects Float but
-						// texture has a depth format (common with Godot's depth
-						// fallback textures), substitute a float fallback texture.
-						WGPUTextureView depth_copy = nullptr;
-						if (expected_sample == WGPUTextureSampleType_Float && _is_depth_format(tex->format) &&
-								expected_dim == WGPUTextureViewDimension_2D && expected_reads) {
-							depth_copy = _depth_float_copy_view(tex);
-						}
-						if (depth_copy) {
-							entry.textureView = depth_copy;
-						} else if (expected_sample == WGPUTextureSampleType_Float &&
-								_is_depth_format(tex->format)) {
-							entry.textureView = _get_fallback_sampled_view(expected_sample, expected_dim);
-						} else if (expected_sample == WGPUTextureSampleType_Float &&
-								!float32_filterable_supported &&
-								_is_float32_format(tex->format)) {
-							// R32Float/RG32Float/RGBA32Float textures are unfilterable
-							// without the float32-filterable feature (e.g., Android Chrome
-							// on Adreno). Substitute a filterable RGBA8 fallback to avoid
-							// validation errors. The texture data is lost but rendering
-							// continues without GPU errors.
-							entry.textureView = _get_fallback_sampled_view(expected_sample, expected_dim);
-						} else if (_is_int_sample_mismatch(tex->format, expected_sample)) {
-							// Integer/float sample-type mismatch (e.g., an unused utexture
-							// whose layout defaulted to Float, or a float fallback bound to
-							// a Uint/Sint slot). Substitute a matching fallback view.
-							entry.textureView = _get_fallback_sampled_view(expected_sample, expected_dim);
-						} else if (expected_dim != WGPUTextureViewDimension_Undefined &&
-								expected_dim != tex->view_dimension) {
-							// Fix dimension mismatch: if the layout expects a different dimension
-							// than the texture's default view (e.g., 2D vs Cube), create a
-							// compatible view or use a fallback texture.
-							bool dim_class_incompatible =
-									(expected_dim == WGPUTextureViewDimension_Cube && tex->layers < 6) ||
-									(tex->dimension == WGPUTextureDimension_3D && expected_dim != WGPUTextureViewDimension_3D) ||
-									(tex->dimension != WGPUTextureDimension_3D && expected_dim == WGPUTextureViewDimension_3D);
-							if (dim_class_incompatible) {
+							// Fix depth/float mismatch: if layout expects Float but
+							// texture has a depth format (common with Godot's depth
+							// fallback textures), substitute a float fallback texture.
+							WGPUTextureView depth_copy = nullptr;
+							if (expected_sample == WGPUTextureSampleType_Float && _is_depth_format(tex->format) &&
+									expected_dim == WGPUTextureViewDimension_2D && expected_reads) {
+								depth_copy = _depth_float_copy_view(tex);
+							}
+							if (depth_copy) {
+								entry.textureView = depth_copy;
+							} else if (expected_sample == WGPUTextureSampleType_Float &&
+									_is_depth_format(tex->format)) {
 								entry.textureView = _get_fallback_sampled_view(expected_sample, expected_dim);
-							} else if (tex->view_source != nullptr) {
-								// Use slice base offsets so slice views don't
-								// silently remap to mip 0 / layer 0 of the parent.
-								WGPUTextureViewDescriptor vd = {};
-								vd.format = tex->format;
-								vd.dimension = expected_dim;
-								vd.baseMipLevel = tex->base_mipmap;
-								vd.mipLevelCount = tex->mipmaps;
-								vd.baseArrayLayer = tex->base_layer;
-								vd.arrayLayerCount = (expected_dim == WGPUTextureViewDimension_2D) ? 1 : tex->layers;
-								vd.aspect = WGPUTextureAspect_All;
-								WGPUTextureView fixed_view = wgpuTextureCreateView(tex->view_source, &vd);
-								if (fixed_view) {
-									entry.textureView = fixed_view;
-									us->temp_views.push_back(fixed_view);
+							} else if (expected_sample == WGPUTextureSampleType_Float &&
+									!float32_filterable_supported &&
+									_is_float32_format(tex->format)) {
+								// R32Float/RG32Float/RGBA32Float textures are unfilterable
+								// without the float32-filterable feature (e.g., Android Chrome
+								// on Adreno). Substitute a filterable RGBA8 fallback to avoid
+								// validation errors. The texture data is lost but rendering
+								// continues without GPU errors.
+								entry.textureView = _get_fallback_sampled_view(expected_sample, expected_dim);
+							} else if (_is_int_sample_mismatch(tex->format, expected_sample)) {
+								// Integer/float sample-type mismatch (e.g., an unused utexture
+								// whose layout defaulted to Float, or a float fallback bound to
+								// a Uint/Sint slot). Substitute a matching fallback view.
+								entry.textureView = _get_fallback_sampled_view(expected_sample, expected_dim);
+							} else if (expected_dim != WGPUTextureViewDimension_Undefined &&
+									expected_dim != tex->view_dimension) {
+								// Fix dimension mismatch: if the layout expects a different dimension
+								// than the texture's default view (e.g., 2D vs Cube), create a
+								// compatible view or use a fallback texture.
+								bool dim_class_incompatible =
+										(expected_dim == WGPUTextureViewDimension_Cube && tex->layers < 6) ||
+										(tex->dimension == WGPUTextureDimension_3D && expected_dim != WGPUTextureViewDimension_3D) ||
+										(tex->dimension != WGPUTextureDimension_3D && expected_dim == WGPUTextureViewDimension_3D);
+								if (dim_class_incompatible) {
+									entry.textureView = _get_fallback_sampled_view(expected_sample, expected_dim);
+								} else if (tex->view_source != nullptr) {
+									// Use slice base offsets so slice views don't
+									// silently remap to mip 0 / layer 0 of the parent.
+									WGPUTextureViewDescriptor vd = {};
+									vd.format = tex->format;
+									vd.dimension = expected_dim;
+									vd.baseMipLevel = tex->base_mipmap;
+									vd.mipLevelCount = tex->mipmaps;
+									vd.baseArrayLayer = tex->base_layer;
+									vd.arrayLayerCount = (expected_dim == WGPUTextureViewDimension_2D) ? 1 : tex->layers;
+									vd.aspect = WGPUTextureAspect_All;
+									WGPUTextureView fixed_view = wgpuTextureCreateView(tex->view_source, &vd);
+									if (fixed_view) {
+										entry.textureView = fixed_view;
+										us->temp_views.push_back(fixed_view);
+									} else {
+										entry.textureView = tex->default_view;
+									}
 								} else {
 									entry.textureView = tex->default_view;
 								}
 							} else {
 								entry.textureView = tex->default_view;
 							}
-						} else {
-							entry.textureView = tex->default_view;
+							if (entry.textureView == tex->default_view && tex->sampled_view) {
+								entry.textureView = tex->sampled_view;
+							}
+							us->bound_textures[entry.binding] = tex;
+							entries.push_back(entry);
 						}
-						if (entry.textureView == tex->default_view && tex->sampled_view) {
-							entry.textureView = tex->sampled_view;
-						}
-						us->bound_textures[entry.binding] = tex;
-						entries.push_back(entry);
 					}
 				}
 			} break;

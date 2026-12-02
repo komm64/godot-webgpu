@@ -34,10 +34,12 @@
 #include "core/templates/hash_set.h"
 #include "core/templates/vector.h"
 
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include <spirv-tools/optimizer.hpp>
@@ -2613,6 +2615,306 @@ static bool collect_id_operand_words(const Vector<uint8_t> &p_bytes, HashSet<uin
 	return true;
 }
 
+// ---- expand_texture_arrays ----
+//
+// flatten_binding_arrays below turns `tex[i]` into `tex`, so every element
+// reads element 0 (SDFGI cascades, VoxelGI instances, lightmaps). Here texture
+// arrays become one variable per element first, using two SPIRV-Tools passes:
+// ReplaceDescArrayAccessUsingVarIndex turns a dynamic index into a switch with
+// a constant index per case, and DescriptorArrayScalarReplacement gives element
+// k its own variable at binding + k. Godot's bindings are doubled and packed,
+// so binding + k would collide: the arrays move to array_element_binding(b, 0)
+// for the passes and element 0 moves back to b afterwards. Handle arrays that
+// are not expanded lose their descriptor decorations during the passes (the
+// passes would expand them too) and get them back afterwards.
+
+static uint32_t texture_budget = DEFAULT_TEXTURE_BUDGET;
+
+void set_texture_budget(uint32_t p_budget) {
+	texture_budget = std::min<uint32_t>(p_budget, DEFAULT_TEXTURE_BUDGET);
+}
+
+uint32_t get_texture_budget() {
+	return texture_budget;
+}
+
+static Vector<uint8_t> run_optimizer_passes(const Vector<uint8_t> &p_bytes, const std::vector<spvtools::Optimizer::PassToken (*)()> &p_passes, std::string &r_error) {
+	std::vector<uint32_t> words((size_t)(p_bytes.size() / 4));
+	memcpy(words.data(), p_bytes.ptr(), (size_t)p_bytes.size());
+	spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_2);
+	optimizer.SetMessageConsumer([&r_error](spv_message_level_t p_level, const char *, const spv_position_t &, const char *p_message) {
+		if (p_level <= SPV_MSG_ERROR && r_error.empty() && p_message) {
+			r_error = p_message;
+		}
+	});
+	for (spvtools::Optimizer::PassToken (*create)() : p_passes) {
+		optimizer.RegisterPass(create());
+	}
+	std::vector<uint32_t> result;
+	spvtools::ValidatorOptions validator_options;
+	if (!optimizer.Run(words.data(), words.size(), &result, validator_options, /*skip_validation=*/true)) {
+		return Vector<uint8_t>();
+	}
+	Vector<uint8_t> out;
+	out.resize((int64_t)(result.size() * 4));
+	memcpy(out.ptrw(), result.data(), result.size() * 4);
+	return out;
+}
+
+Vector<uint8_t> expand_texture_arrays(const Vector<uint8_t> &p_bytes, uint32_t p_texture_budget) {
+	const uint8_t *data = p_bytes.ptr();
+	const int64_t len = p_bytes.size();
+	const uint32_t total_words = (uint32_t)(len / 4);
+	if (total_words < 5) {
+		return p_bytes;
+	}
+
+	HashSet<uint32_t> handle_types;
+	HashSet<uint32_t> textures; // OpTypeImage with Sampled == 1.
+	HashMap<uint32_t, uint32_t> constants; // id -> 32-bit value
+	HashMap<uint32_t, uint32_t> constant_types; // id -> int type
+	struct ArrayType {
+		uint32_t elem = 0;
+		uint32_t length_id = 0;
+		uint32_t length = 0;
+		uint32_t expand = 0; // Elements kept; below 2 = not expanded.
+		uint32_t vars = 0;
+	};
+	HashMap<uint32_t, ArrayType> arrays; // handle arrays
+	HashMap<uint32_t, uint32_t> pointers; // UniformConstant pointer -> pointee
+	struct Binding {
+		uint32_t set = UINT32_MAX;
+		uint32_t binding = UINT32_MAX;
+	};
+	HashMap<uint32_t, Binding> bindings;
+	std::vector<uint32_t> handle_vars; // UniformConstant variables of handle or handle array type
+	HashMap<uint32_t, uint32_t> var_types; // var -> pointee
+
+	uint32_t pos = 5;
+	while (pos < total_words) {
+		const uint32_t w0 = read_word(data, len, pos);
+		const uint32_t wc = w0 >> 16;
+		const uint16_t op = (uint16_t)(w0 & 0xFFFF);
+		if (wc == 0 || pos + wc > total_words) {
+			return p_bytes;
+		}
+		switch (op) {
+			case OP_TYPE_IMAGE:
+				if (wc >= 9) {
+					handle_types.insert(read_word(data, len, pos + 1));
+					if (read_word(data, len, pos + 7) == 1) {
+						textures.insert(read_word(data, len, pos + 1));
+					}
+				}
+				break;
+			case OP_TYPE_SAMPLER:
+			case OP_TYPE_SAMPLED_IMAGE:
+				handle_types.insert(read_word(data, len, pos + 1));
+				break;
+			case OP_CONSTANT:
+				if (wc == 4) {
+					constant_types[read_word(data, len, pos + 2)] = read_word(data, len, pos + 1);
+					constants[read_word(data, len, pos + 2)] = read_word(data, len, pos + 3);
+				}
+				break;
+			case OP_TYPE_ARRAY:
+				if (wc == 4 && handle_types.has(read_word(data, len, pos + 2))) {
+					ArrayType at;
+					at.elem = read_word(data, len, pos + 2);
+					at.length_id = read_word(data, len, pos + 3);
+					const uint32_t *n = constants.getptr(at.length_id);
+					at.length = n ? *n : 0;
+					arrays[read_word(data, len, pos + 1)] = at;
+				}
+				break;
+			case OP_TYPE_POINTER:
+				if (wc == 4 && read_word(data, len, pos + 2) == SC_UNIFORM_CONSTANT) {
+					pointers[read_word(data, len, pos + 1)] = read_word(data, len, pos + 3);
+				}
+				break;
+			case OP_VARIABLE:
+				if (wc >= 4 && read_word(data, len, pos + 3) == SC_UNIFORM_CONSTANT) {
+					const uint32_t *pointee = pointers.getptr(read_word(data, len, pos + 1));
+					if (pointee && (handle_types.has(*pointee) || arrays.has(*pointee))) {
+						handle_vars.push_back(read_word(data, len, pos + 2));
+						var_types[read_word(data, len, pos + 2)] = *pointee;
+					}
+				}
+				break;
+			case OP_DECORATE:
+				if (wc == 4) {
+					const uint32_t deco = read_word(data, len, pos + 2);
+					if (deco == DECO_BINDING) {
+						bindings[read_word(data, len, pos + 1)].binding = read_word(data, len, pos + 3);
+					} else if (deco == DECO_DESCRIPTOR_SET) {
+						bindings[read_word(data, len, pos + 1)].set = read_word(data, len, pos + 3);
+					}
+				}
+				break;
+			default:
+				break;
+		}
+		pos += wc;
+	}
+
+	// Pick the texture arrays to expand and count the textures already used.
+	uint32_t used = 0;
+	uint32_t wanted = 0;
+	HashSet<uint32_t> expand_vars;
+	for (uint32_t var : handle_vars) {
+		const uint32_t type = var_types[var];
+		if (textures.has(type)) {
+			used++;
+			continue;
+		}
+		ArrayType *at = arrays.getptr(type);
+		if (!at || !textures.has(at->elem)) {
+			continue;
+		}
+		used++; // Element 0.
+		const Binding *b = bindings.getptr(var);
+		if (!b || b->set == UINT32_MAX || b->binding == UINT32_MAX || (b->binding % 2) != 0 || at->length < 2 ||
+				array_element_binding(b->binding, ARRAY_ELEMENTS_MAX - 1) >= 1000) {
+			continue;
+		}
+		expand_vars.insert(var);
+		at->vars++;
+		wanted += std::min<uint32_t>(at->length, ARRAY_ELEMENTS_MAX) - 1;
+	}
+	if (expand_vars.is_empty()) {
+		return p_bytes;
+	}
+	const uint32_t room = p_texture_budget > used ? p_texture_budget - used : 0;
+	HashSet<uint32_t> kept_vars;
+	for (uint32_t var : handle_vars) {
+		if (!expand_vars.has(var)) {
+			continue;
+		}
+		ArrayType &at = arrays[var_types[var]];
+		const uint32_t full = std::min<uint32_t>(at.length, ARRAY_ELEMENTS_MAX);
+		at.expand = wanted <= room ? full : 1 + (full - 1) * room / wanted;
+		if (at.expand >= 2) {
+			kept_vars.insert(var);
+		}
+	}
+	expand_vars = kept_vars;
+	if (expand_vars.is_empty()) {
+		return p_bytes;
+	}
+
+	// Rewrite: shorter array lengths, moved bindings, and no descriptor
+	// decorations on the handle arrays that stay single.
+	uint32_t bound = read_word(data, len, 3);
+	Vector<uint8_t> out;
+	append_bytes(out, data, 0, 20);
+	pos = 5;
+	while (pos < total_words) {
+		const uint32_t w0 = read_word(data, len, pos);
+		const uint32_t wc = w0 >> 16;
+		const uint16_t op = (uint16_t)(w0 & 0xFFFF);
+		if (op == OP_TYPE_ARRAY && wc == 4) {
+			const ArrayType *at = arrays.getptr(read_word(data, len, pos + 1));
+			if (at && at->expand >= 2 && at->expand != at->length && constant_types.has(at->length_id)) {
+				const uint32_t length_id = bound++;
+				push_word(out, (4u << 16) | OP_CONSTANT);
+				push_word(out, constant_types[at->length_id]);
+				push_word(out, length_id);
+				push_word(out, at->expand);
+				push_word(out, w0);
+				push_word(out, read_word(data, len, pos + 1));
+				push_word(out, read_word(data, len, pos + 2));
+				push_word(out, length_id);
+				pos += wc;
+				continue;
+			}
+		}
+		if (op == OP_DECORATE && wc == 4) {
+			const uint32_t target = read_word(data, len, pos + 1);
+			const uint32_t deco = read_word(data, len, pos + 2);
+			if ((deco == DECO_BINDING || deco == DECO_DESCRIPTOR_SET) && var_types.has(target) && arrays.has(var_types[target])) {
+				if (!expand_vars.has(target)) {
+					pos += wc;
+					continue;
+				}
+				if (deco == DECO_BINDING) {
+					push_word(out, w0);
+					push_word(out, target);
+					push_word(out, deco);
+					push_word(out, array_element_binding(read_word(data, len, pos + 3), 0));
+					pos += wc;
+					continue;
+				}
+			}
+		}
+		append_bytes(out, data, (int64_t)pos * 4, (int64_t)wc * 4);
+		pos += wc;
+	}
+	((uint32_t *)out.ptrw())[3] = bound;
+
+	std::string error;
+	Vector<uint8_t> split = run_optimizer_passes(out, { spvtools::CreateReplaceDescArrayAccessUsingVarIndexPass,
+			// The old dynamic-index access chains stay behind unused; scalar replacement rejects them.
+			[]() { return spvtools::CreateAggressiveDCEPass(/*preserve_interface=*/true, /*preserve_spec_constants=*/true); },
+			spvtools::CreateDescriptorArrayScalarReplacementPass }, error);
+	if (split.is_empty()) {
+		fprintf(stderr, "WebGPU: expand_texture_arrays: SPIRV-Tools passes failed (%s); texture arrays read element 0.\n", error.c_str());
+		return p_bytes;
+	}
+
+	// Element 0 back to the array's binding; the stripped decorations back on
+	// the arrays that stay single (before the first OpDecorate).
+	const uint8_t *sdata = split.ptr();
+	const int64_t slen = split.size();
+	const uint32_t swords = (uint32_t)(slen / 4);
+	Vector<uint8_t> result;
+	append_bytes(result, sdata, 0, 20);
+	bool restored = false;
+	pos = 5;
+	while (pos < swords) {
+		const uint32_t w0 = read_word(sdata, slen, pos);
+		const uint32_t wc = w0 >> 16;
+		const uint16_t op = (uint16_t)(w0 & 0xFFFF);
+		if (wc == 0 || pos + wc > swords) {
+			return p_bytes;
+		}
+		if (op == OP_DECORATE && !restored) {
+			restored = true;
+			for (uint32_t var : handle_vars) {
+				if (!arrays.has(var_types[var]) || expand_vars.has(var) || !bindings.has(var)) {
+					continue;
+				}
+				const Binding &b = bindings[var];
+				if (b.set != UINT32_MAX) {
+					push_word(result, (4u << 16) | OP_DECORATE);
+					push_word(result, var);
+					push_word(result, DECO_DESCRIPTOR_SET);
+					push_word(result, b.set);
+				}
+				if (b.binding != UINT32_MAX) {
+					push_word(result, (4u << 16) | OP_DECORATE);
+					push_word(result, var);
+					push_word(result, DECO_BINDING);
+					push_word(result, b.binding);
+				}
+			}
+		}
+		if (op == OP_DECORATE && wc == 4 && read_word(sdata, slen, pos + 2) == DECO_BINDING) {
+			const uint32_t value = read_word(sdata, slen, pos + 3);
+			if (value >= ARRAY_ELEMENT_BINDING_BASE && (value - ARRAY_ELEMENT_BINDING_BASE) % ARRAY_ELEMENTS_MAX == 0) {
+				push_word(result, w0);
+				push_word(result, read_word(sdata, slen, pos + 1));
+				push_word(result, DECO_BINDING);
+				push_word(result, (value - ARRAY_ELEMENT_BINDING_BASE) / ARRAY_ELEMENTS_MAX * 2);
+				pos += wc;
+				continue;
+			}
+		}
+		append_bytes(result, sdata, (int64_t)pos * 4, (int64_t)wc * 4);
+		pos += wc;
+	}
+	return restored ? result : p_bytes;
+}
+
 // ---- flatten_binding_arrays ----
 //
 // Tint rejects OpTypeArray/OpTypeRuntimeArray of handle types (image, sampler,
@@ -4258,6 +4560,7 @@ Vector<uint8_t> prepare_for_tint(const Vector<uint8_t> &p_bytes, bool p_freeze_s
 	spv = lower_subgroup_ops(spv);
 	spv = strip_memory_barrier(spv);
 	spv = fix_nonfinite_literals(spv);
+	spv = expand_texture_arrays(spv, texture_budget);
 	spv = flatten_binding_arrays(spv);
 	spv = fix_unknown_storage_image_format(spv);
 	spv = lower_image_atomics(spv);
