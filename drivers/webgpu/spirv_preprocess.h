@@ -159,6 +159,9 @@ Vector<uint8_t> fix_unknown_storage_image_format(const Vector<uint8_t> &p_bytes)
 // so Tint can translate them to WGSL buffer atomics. The driver copies the
 // texture to/from a backing buffer around compute dispatches.
 Vector<uint8_t> lower_image_atomics(const Vector<uint8_t> &p_bytes);
+// Lowers atomics on images lower_image_atomics() can't take (e.g. 3D) to a texel read and
+// write, like the shaders' NO_IMAGE_ATOMICS fallbacks. Returns the input when another use remains.
+Vector<uint8_t> lower_image_atomics_to_read_write(const Vector<uint8_t> &p_bytes);
 
 // Infer read-only storage buffers by analyzing write operations.
 // Adds OpDecorate NonWritable to StorageBuffer variables that are never

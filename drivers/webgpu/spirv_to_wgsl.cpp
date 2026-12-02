@@ -51,6 +51,7 @@ char *webgpu_spirv_to_wgsl(const uint8_t *p_spv, int p_size, String *r_error) {
 	Vector<uint8_t> input;
 	input.resize(p_size);
 	memcpy(input.ptrw(), p_spv, p_size);
+	input = spirv_preprocess::lower_image_atomics_to_read_write(input);
 
 	if (const char *feature = spirv_preprocess::find_unsupported_feature(input)) {
 		if (r_error) {

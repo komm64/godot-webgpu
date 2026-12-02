@@ -5143,10 +5143,6 @@ RenderForwardClustered::RenderForwardClustered() {
 			defines += "\n#define SPECULAR_OCCLUSION_DISABLED\n";
 		}
 
-		if (!RD::get_singleton()->has_feature(RD::SUPPORTS_IMAGE_ATOMIC_32_BIT)) {
-			defines += "\n#define NO_IMAGE_ATOMICS\n";
-		}
-
 		{
 			//lightmaps
 			scene_state.max_lightmaps = MAX_LIGHTMAPS;
