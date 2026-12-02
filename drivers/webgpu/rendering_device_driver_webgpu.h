@@ -698,6 +698,7 @@ public:
 
 	/// Create a render pipeline. Handles SPIR-V → WGSL translation for specialization
 	/// constants and alpha-strip for BGRA8Unorm swap chain compatibility.
+	virtual bool render_pipeline_is_ready(PipelineID p_pipeline) override final;
 	virtual PipelineID render_pipeline_create(
 			ShaderID p_shader,
 			VertexFormatID p_vertex_format,

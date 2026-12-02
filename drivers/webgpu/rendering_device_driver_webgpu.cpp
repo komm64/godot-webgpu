@@ -9963,6 +9963,12 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	return PipelineID(pw);
 }
 
+bool RenderingDeviceDriverWebGPU::render_pipeline_is_ready(PipelineID p_pipeline) {
+	const WGPipelineWrapper *pw = (const WGPipelineWrapper *)(p_pipeline.id);
+	// Binding it before createRenderPipelineAsync() resolves would build it again synchronously.
+	return !pw->deferred || pw->async_pending == 0;
+}
+
 void RenderingDeviceDriverWebGPU::_render_pipeline_create_async(WGPipelineWrapper *p_pipeline, const WGPURenderPipelineDescriptor &p_desc, WGPURenderPipeline *r_handle) {
 	WGPUCreateRenderPipelineAsyncCallbackInfo cb = {};
 	cb.mode = WGPUCallbackMode_AllowSpontaneous;

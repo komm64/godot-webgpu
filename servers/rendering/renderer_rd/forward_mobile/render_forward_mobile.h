@@ -134,6 +134,7 @@ private:
 		bool force_wireframe = false;
 		Vector2 uv_offset;
 		SceneShaderForwardMobile::ShaderSpecialization base_specialization;
+		bool skip_unready_pipelines = false; // Draw a surface only once its pipeline has compiled.
 		float lod_distance_multiplier = 0.0;
 		float screen_mesh_lod_threshold = 0.0;
 		RD::FramebufferFormatID framebuffer_format = 0;

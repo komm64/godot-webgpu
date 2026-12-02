@@ -797,6 +797,8 @@ public:
 
 	// ----- PIPELINE -----
 
+	// False while a driver still compiles the pipeline in the background.
+	virtual bool render_pipeline_is_ready(PipelineID p_pipeline) { return true; }
 	virtual PipelineID render_pipeline_create(
 			ShaderID p_shader,
 			VertexFormatID p_vertex_format,
