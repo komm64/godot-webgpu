@@ -47,6 +47,8 @@
 
 #include "tint_wrapper.h"
 
+#include "platform/web/web_jspi.h"
+
 #include <cstdio>
 #include <webgpu/webgpu.h>
 #include <emscripten/emscripten.h>
@@ -10046,9 +10048,15 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_created(WGPUCreatePipelineAsy
 		delete pw;
 	}
 	_async_pipelines.driver->_render_pipeline_pump_async();
+	web_jspi_wake(); // A bind may be waiting for it.
 }
 
 bool RenderingDeviceDriverWebGPU::_pipeline_build(WGPipelineWrapper *p_pipeline) {
+	// Wait for the asynchronous creation where the browser can, rather than build it again synchronously.
+	while (p_pipeline->type == WGPipelineWrapper::RENDER && p_pipeline->async_pending > 0 && web_jspi_can_wait()) {
+		render_pipeline_is_ready(PipelineID(p_pipeline)); // Moves it to the front of the queue.
+		web_jspi_wait();
+	}
 	WGPipelineWrapper::Deferred *d = p_pipeline->deferred;
 	if (p_pipeline->type == WGPipelineWrapper::RENDER && p_pipeline->render_handle && (!p_pipeline->is_strip || p_pipeline->render_handle_u16)) {
 		p_pipeline->deferred = nullptr; // The asynchronous creation already finished.

@@ -486,3 +486,64 @@ const GodotPWA = {
 
 autoAddDeps(GodotPWA, '$GodotPWA');
 mergeInto(LibraryManager.library, GodotPWA);
+
+/*
+ * JavaScript Promise Integration (JSPI): lets the main loop wait for a
+ * promise without blocking the browser. Engine.instantiateWasm wraps
+ * godot_js_jspi_wait in WebAssembly.Suspending when the browser supports it.
+ */
+const GodotJSPI = {
+	$GodotJSPI__deps: ['$GodotRuntime'],
+	$GodotJSPI: {
+		running: false,
+		wake: null,
+	},
+
+	godot_js_jspi_main_loop_start__deps: ['godot_js_jspi_wait'],
+	godot_js_jspi_main_loop_start__sig: 'ii',
+	godot_js_jspi_main_loop_start: function (p_callback) {
+		if (!_godot_js_jspi_wait['godotSuspending']) { // eslint-disable-line no-undef
+			return 0;
+		}
+		const iterate = WebAssembly.promising(GodotRuntime.get_func(p_callback));
+		GodotJSPI.running = true;
+		function frame() {
+			if (!GodotJSPI.running) {
+				return;
+			}
+			// The next frame is requested only once this one has finished, waits included.
+			iterate().then(function () {
+				requestAnimationFrame(frame);
+			}, function (e) {
+				GodotJSPI.running = false;
+				GodotRuntime.error(e);
+			});
+		}
+		requestAnimationFrame(frame);
+		return 1;
+	},
+
+	godot_js_jspi_main_loop_stop__sig: 'v',
+	godot_js_jspi_main_loop_stop: function () {
+		GodotJSPI.running = false;
+	},
+
+	godot_js_jspi_wait__sig: 'v',
+	godot_js_jspi_wait: function () {
+		return new Promise(function (resolve) {
+			GodotJSPI.wake = resolve;
+		});
+	},
+
+	godot_js_jspi_wake__sig: 'v',
+	godot_js_jspi_wake: function () {
+		const wake = GodotJSPI.wake;
+		GodotJSPI.wake = null;
+		if (wake) {
+			wake();
+		}
+	},
+};
+
+autoAddDeps(GodotJSPI, '$GodotJSPI');
+mergeInto(LibraryManager.library, GodotJSPI);
