@@ -89,6 +89,7 @@ protected:
 
 	virtual void setup_render_buffer_data(Ref<RenderSceneBuffersRD> p_render_buffers) = 0;
 
+	bool unready_pipeline_skipped = false; // Set by _render_scene when it leaves out a surface whose pipeline is still compiling.
 	virtual void _render_scene(RenderDataRD *p_render_data, const Color &p_default_color) = 0;
 	virtual void _render_buffers_debug_draw(const RenderDataRD *p_render_data);
 
