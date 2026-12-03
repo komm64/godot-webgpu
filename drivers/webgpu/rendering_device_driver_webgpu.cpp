@@ -10013,9 +10013,6 @@ bool RenderingDeviceDriverWebGPU::_pipeline_build(WGPipelineWrapper *p_pipeline)
 bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pipeline, VertexFormatID p_vertex_format, RenderPrimitive p_render_primitive, const PipelineRasterizationState &p_rasterization_state, const PipelineMultisampleState &p_multisample_state, const PipelineDepthStencilState &p_depth_stencil_state, const PipelineColorBlendState &p_blend_state, VectorView<int32_t> p_color_attachments, RenderPassID p_render_pass, uint32_t p_render_subpass, VectorView<PipelineSpecializationConstant> p_specialization_constants, bool p_async) {
 	WGShader *shader = p_pipeline->shader;
 	ERR_FAIL_COND_V(!_shader_ensure_built(shader), false);
-	if (p_async && !shader->has_override_declarations && p_specialization_constants.size() > 0) {
-		return true; // Specialized modules would be translated twice; leave it to the bind.
-	}
 	if (!p_async) {
 		_creation_stats.render_pipelines++;
 	}
@@ -10470,6 +10467,12 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 			wgpuRenderPipelineRelease(pw->render_handle); // Only the Uint16 variant was missing.
 		}
 		pw->render_handle = pipeline;
+	}
+	// A synchronous build after an asynchronous one replaces its modules.
+	for (WGPUShaderModule m : { pw->specialized_modules[SHADER_STAGE_VERTEX], pw->specialized_modules[SHADER_STAGE_FRAGMENT] }) {
+		if (m) {
+			wgpuShaderModuleRelease(m);
+		}
 	}
 	pw->specialized_modules[SHADER_STAGE_VERTEX] = specialized_vertex;
 	pw->specialized_modules[SHADER_STAGE_FRAGMENT] = specialized_fragment;
