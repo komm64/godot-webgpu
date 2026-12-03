@@ -313,6 +313,7 @@ struct WGPipelineWrapper {
 	// the synchronous creation at first bind then finds the compiled shaders in
 	// the browser's cache. A result that arrives before the bind is used as is.
 	uint8_t async_pending = 0;
+	bool queued = false; // Waiting for a free asynchronous creation slot (counted in async_pending).
 	bool freed = false; // pipeline_free() ran while asynchronous results were pending.
 
 	WGPipelineWrapper() : render_handle(nullptr) {}
