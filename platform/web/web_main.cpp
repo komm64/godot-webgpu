@@ -31,6 +31,7 @@
 #include "display_server_web.h"
 #include "godot_js.h"
 #include "os_web.h"
+#include "web_jspi.h"
 
 #include "core/config/engine.h"
 #include "core/io/resource_loader.h"
@@ -57,6 +58,25 @@ static uint64_t target_ticks = 0;
 
 static bool main_started = false;
 static bool shutdown_complete = false;
+
+// JSPI: a frame run through WebAssembly.promising() may wait for a promise.
+static bool jspi_frame = false;
+static bool jspi_waiting = false;
+
+bool web_jspi_can_wait() {
+	// Not while a wait is pending: JavaScript may call into the engine meanwhile.
+	return jspi_frame && !jspi_waiting;
+}
+
+void web_jspi_wait() {
+	jspi_waiting = true;
+	godot_js_jspi_wait();
+	jspi_waiting = false;
+}
+
+void web_jspi_wake() {
+	godot_js_jspi_wake();
+}
 
 void exit_callback() {
 	if (!shutdown_complete) {
@@ -110,10 +130,17 @@ void main_loop_callback() {
 #endif
 
 	if (os->main_loop_iterate()) {
+		godot_js_jspi_main_loop_stop();
 		emscripten_cancel_main_loop(); // Cancel current loop and set the cleanup one.
 		emscripten_set_main_loop(exit_callback, -1, false);
 		godot_js_os_finish_async(cleanup_after_sync);
 	}
+}
+
+void jspi_main_loop_callback() {
+	jspi_frame = true;
+	main_loop_callback();
+	jspi_frame = false;
 }
 
 void print_web_header() {
@@ -178,7 +205,12 @@ extern EMSCRIPTEN_KEEPALIVE int godot_web_main(int argc, char *argv[]) {
 		SceneTree::get_singleton()->get_root()->emit_signal(SNAME("files_dropped"), ps);
 	}
 #endif
-	emscripten_set_main_loop(main_loop_callback, -1, false);
+#ifndef PROXY_TO_PTHREAD_ENABLED
+	if (!godot_js_jspi_main_loop_start(jspi_main_loop_callback))
+#endif
+	{
+		emscripten_set_main_loop(main_loop_callback, -1, false);
+	}
 	// Immediately run the first iteration.
 	// We are inside an animation frame, we want to immediately draw on the newly setup canvas.
 	main_loop_callback();
