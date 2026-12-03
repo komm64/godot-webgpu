@@ -10018,6 +10018,9 @@ bool RenderingDeviceDriverWebGPU::_pipeline_build(WGPipelineWrapper *p_pipeline)
 		delete d;
 		return true;
 	}
+	if (p_pipeline->type == WGPipelineWrapper::RENDER) { // DBG
+		print_line(vformat("[SYNCPIPE] %s requested=%d pending=%d strip=%d has_handle=%d spec=%d", p_pipeline->shader ? p_pipeline->shader->name : String("?"), (int)p_pipeline->async_requested, (int)p_pipeline->async_pending, (int)p_pipeline->is_strip, (int)(p_pipeline->render_handle != nullptr), (int)d->specialization_constants.size()));
+	}
 	p_pipeline->deferred = nullptr;
 	const bool ok = p_pipeline->type == WGPipelineWrapper::RENDER
 			? _render_pipeline_build(p_pipeline, d->vertex_format, d->render_primitive, d->rasterization_state, d->multisample_state, d->depth_stencil_state, d->blend_state, d->color_attachments, d->render_pass, d->render_subpass, d->specialization_constants)
