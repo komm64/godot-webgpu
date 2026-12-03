@@ -40,7 +40,6 @@
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
-#include "core/os/os.h"
 #include "core/templates/hash_map.h"
 #include "core/version.h"
 #include "core/templates/hashfuncs.h"
@@ -677,7 +676,9 @@ static struct {
 
 RenderingDeviceDriverWebGPU::RenderingDeviceDriverWebGPU(RenderingContextDriverWebGPU *p_context_driver) {
 	context_driver = p_context_driver;
-	const int cores = OS::get_singleton()->get_processor_count();
+	// The browser compiles pipelines on its own threads, sized by the real core count.
+	// OS::get_processor_count() is capped at 2 on the Web to limit engine threads.
+	const int cores = MAX(EM_ASM_INT({ return navigator.hardwareConcurrency || 1; }), 1);
 	const float ratio = GLOBAL_GET("threading/worker_pool/low_priority_thread_ratio");
 	_async_pipelines.driver = this;
 	_async_pipelines.max = CLAMP(int(cores * ratio), 1, MAX(cores - 1, 1));
