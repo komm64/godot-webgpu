@@ -854,8 +854,8 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	}
 	bool is_reflection_probe = p_render_data->reflection_probe.is_valid();
 	// Without ubershaders a surface whose pipeline is still compiling appears a few frames late
-	// instead of stalling the frame. Reflection probes render once, so they wait.
-	const bool skip_unready_pipelines = disable_ubershaders && !is_reflection_probe;
+	// instead of stalling the frame. A reflection probe that skipped one is rendered again.
+	const bool skip_unready_pipelines = disable_ubershaders;
 
 	RENDER_TIMESTAMP("Prepare 3D Scene");
 
@@ -2665,6 +2665,7 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 
 				if (pipeline_rd.is_valid()) {
 					if (p_params->skip_unready_pipelines && !RD::get_singleton()->render_pipeline_is_ready(pipeline_rd)) {
+						unready_pipeline_skipped = true;
 						break;
 					}
 					pipeline_valid = true;

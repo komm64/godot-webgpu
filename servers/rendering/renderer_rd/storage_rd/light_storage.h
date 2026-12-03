@@ -946,6 +946,7 @@ public:
 	virtual bool reflection_probe_has_atlas_index(RID p_instance) override;
 	virtual void reflection_probe_release_atlas_index(RID p_instance) override;
 	virtual bool reflection_probe_instance_needs_redraw(RID p_instance) override;
+	void reflection_probe_instance_mark_dirty(RID p_instance);
 	virtual bool reflection_probe_instance_has_reflection(RID p_instance) override;
 	virtual bool reflection_probe_instance_begin_render(RID p_instance, RID p_reflection_atlas) override;
 	virtual bool reflection_probe_instance_end_render(RID p_instance, RID p_reflection_atlas) override;
