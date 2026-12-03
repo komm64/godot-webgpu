@@ -40,6 +40,7 @@
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "core/os/os.h"
 #include "core/templates/hash_map.h"
 #include "core/version.h"
 #include "core/templates/hashfuncs.h"
@@ -663,8 +664,23 @@ static WGPUTextureSampleType _texture_sample_type_for_format(WGPUTextureFormat p
 // Constructor / Destructor
 // =============================================================================
 
+// The browser compiles asynchronous pipelines on worker threads above normal
+// priority, so too many at once take every core from the page's main thread.
+// Like native background pipeline compilation (low priority WorkerThreadPool
+// tasks), only a share of the cores compile at once; the rest wait in order.
+static struct {
+	RenderingDeviceDriverWebGPU *driver = nullptr;
+	uint32_t in_flight = 0;
+	uint32_t max = 1;
+	LocalVector<WGPipelineWrapper *> queue;
+} _async_pipelines;
+
 RenderingDeviceDriverWebGPU::RenderingDeviceDriverWebGPU(RenderingContextDriverWebGPU *p_context_driver) {
 	context_driver = p_context_driver;
+	const int cores = OS::get_singleton()->get_processor_count();
+	const float ratio = GLOBAL_GET("threading/worker_pool/low_priority_thread_ratio");
+	_async_pipelines.driver = this;
+	_async_pipelines.max = CLAMP(int(cores * ratio), 1, MAX(cores - 1, 1));
 }
 
 RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
@@ -9959,12 +9975,46 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
 		d.specialization_constants.push_back(p_specialization_constants[i]);
 	}
-	_render_pipeline_build(pw, p_vertex_format, p_render_primitive, p_rasterization_state, p_multisample_state, p_depth_stencil_state, p_blend_state, p_color_attachments, p_render_pass, p_render_subpass, p_specialization_constants, true);
+	_render_pipeline_request_async(pw);
 	return PipelineID(pw);
 }
 
+void RenderingDeviceDriverWebGPU::_render_pipeline_request_async(WGPipelineWrapper *p_pipeline) {
+	if (_async_pipelines.in_flight >= _async_pipelines.max) {
+		p_pipeline->queued = true;
+		p_pipeline->async_pending++; // Not ready yet, and kept alive until it leaves the queue.
+		_async_pipelines.queue.push_back(p_pipeline);
+		return;
+	}
+	const WGPipelineWrapper::Deferred &d = *p_pipeline->deferred;
+	_render_pipeline_build(p_pipeline, d.vertex_format, d.render_primitive, d.rasterization_state, d.multisample_state, d.depth_stencil_state, d.blend_state, d.color_attachments, d.render_pass, d.render_subpass, d.specialization_constants, true);
+}
+
+void RenderingDeviceDriverWebGPU::_render_pipeline_pump_async() {
+	while (_async_pipelines.in_flight < _async_pipelines.max && !_async_pipelines.queue.is_empty()) {
+		WGPipelineWrapper *pw = _async_pipelines.queue[0];
+		_async_pipelines.queue.remove_at(0);
+		pw->queued = false;
+		pw->async_pending--;
+		if (pw->freed) {
+			if (pw->async_pending == 0) {
+				delete pw;
+			}
+		} else if (pw->deferred) { // Not built synchronously by a bind meanwhile.
+			_render_pipeline_request_async(pw);
+		}
+	}
+}
+
 bool RenderingDeviceDriverWebGPU::render_pipeline_is_ready(PipelineID p_pipeline) {
-	const WGPipelineWrapper *pw = (const WGPipelineWrapper *)(p_pipeline.id);
+	WGPipelineWrapper *pw = (WGPipelineWrapper *)(p_pipeline.id);
+	if (pw->queued) { // A draw needs it now: compile it next, as native compiles it at high priority.
+		const int64_t i = _async_pipelines.queue.find(pw);
+		if (i > 0) {
+			_async_pipelines.queue.remove_at(i);
+			_async_pipelines.queue.insert(0, pw);
+		}
+	}
 	// Binding it before createRenderPipelineAsync() resolves would build it again synchronously.
 	return !pw->deferred || pw->async_pending == 0;
 }
@@ -9976,6 +10026,7 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_create_async(WGPipelineWrappe
 	cb.userdata1 = p_pipeline;
 	cb.userdata2 = r_handle;
 	p_pipeline->async_pending++;
+	_async_pipelines.in_flight++;
 	wgpuDeviceCreateRenderPipelineAsync(device, &p_desc, cb);
 }
 
@@ -9983,6 +10034,7 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_created(WGPUCreatePipelineAsy
 	WGPipelineWrapper *pw = (WGPipelineWrapper *)p_userdata1;
 	WGPURenderPipeline *slot = (WGPURenderPipeline *)p_userdata2;
 	pw->async_pending--;
+	_async_pipelines.in_flight--;
 	if (p_handle) {
 		if (!pw->freed && pw->deferred && !*slot) {
 			*slot = p_handle;
@@ -9993,6 +10045,7 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_created(WGPUCreatePipelineAsy
 	if (pw->freed && pw->async_pending == 0) {
 		delete pw;
 	}
+	_async_pipelines.driver->_render_pipeline_pump_async();
 }
 
 bool RenderingDeviceDriverWebGPU::_pipeline_build(WGPipelineWrapper *p_pipeline) {
