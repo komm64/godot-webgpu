@@ -663,8 +663,17 @@ static WGPUTextureSampleType _texture_sample_type_for_format(WGPUTextureFormat p
 // Constructor / Destructor
 // =============================================================================
 
+// The browser reuses a finished shader compile from its cache, but compiles
+// concurrent duplicates in full. Pipelines that differ only in state compile the
+// same shader code, so a duplicate starts once the first one has finished.
+static struct {
+	RenderingDeviceDriverWebGPU *driver = nullptr;
+	HashMap<uint32_t, LocalVector<WGPipelineWrapper *>> waiting; // Keys being compiled, with the pipelines waiting for them.
+} _same_shader;
+
 RenderingDeviceDriverWebGPU::RenderingDeviceDriverWebGPU(RenderingContextDriverWebGPU *p_context_driver) {
 	context_driver = p_context_driver;
+	_same_shader.driver = this;
 }
 
 RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
@@ -9959,8 +9968,50 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
 		d.specialization_constants.push_back(p_specialization_constants[i]);
 	}
-	_render_pipeline_build(pw, p_vertex_format, p_render_primitive, p_rasterization_state, p_multisample_state, p_depth_stencil_state, p_blend_state, p_color_attachments, p_render_pass, p_render_subpass, p_specialization_constants, true);
+	uint32_t key = hash_murmur3_one_64((uint64_t)shader);
+	for (const PipelineSpecializationConstant &sc : d.specialization_constants) {
+		key = hash_murmur3_one_32(sc.constant_id, key);
+		key = hash_murmur3_one_32(sc.int_value, key);
+	}
+	pw->compile_key = hash_fmix32(key);
+	_render_pipeline_request_async(pw);
 	return PipelineID(pw);
+}
+
+void RenderingDeviceDriverWebGPU::_render_pipeline_request_async(WGPipelineWrapper *p_pipeline) {
+	LocalVector<WGPipelineWrapper *> *waiting = _same_shader.waiting.getptr(p_pipeline->compile_key);
+	if (waiting) {
+		p_pipeline->async_pending++; // Not ready yet, and kept alive until it starts.
+		waiting->push_back(p_pipeline);
+		return;
+	}
+	_same_shader.waiting.insert(p_pipeline->compile_key, LocalVector<WGPipelineWrapper *>());
+	p_pipeline->compile_first = true;
+	const WGPipelineWrapper::Deferred &d = *p_pipeline->deferred;
+	_render_pipeline_build(p_pipeline, d.vertex_format, d.render_primitive, d.rasterization_state, d.multisample_state, d.depth_stencil_state, d.blend_state, d.color_attachments, d.render_pass, d.render_subpass, d.specialization_constants, true);
+	if (p_pipeline->async_pending == 0) {
+		_render_pipeline_compile_done(p_pipeline); // Nothing was started.
+	}
+}
+
+void RenderingDeviceDriverWebGPU::_render_pipeline_compile_done(WGPipelineWrapper *p_pipeline) {
+	p_pipeline->compile_first = false;
+	LocalVector<WGPipelineWrapper *> waiting;
+	if (LocalVector<WGPipelineWrapper *> *w = _same_shader.waiting.getptr(p_pipeline->compile_key)) {
+		waiting = *w;
+		_same_shader.waiting.erase(p_pipeline->compile_key);
+	}
+	for (WGPipelineWrapper *pw : waiting) {
+		pw->async_pending--;
+		if (pw->freed) {
+			if (pw->async_pending == 0) {
+				delete pw;
+			}
+		} else if (pw->deferred) { // Not built synchronously by a bind meanwhile.
+			const WGPipelineWrapper::Deferred &d = *pw->deferred;
+			_render_pipeline_build(pw, d.vertex_format, d.render_primitive, d.rasterization_state, d.multisample_state, d.depth_stencil_state, d.blend_state, d.color_attachments, d.render_pass, d.render_subpass, d.specialization_constants, true);
+		}
+	}
 }
 
 bool RenderingDeviceDriverWebGPU::render_pipeline_is_ready(PipelineID p_pipeline) {
@@ -9989,6 +10040,9 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_created(WGPUCreatePipelineAsy
 		} else {
 			wgpuRenderPipelineRelease(p_handle);
 		}
+	}
+	if (pw->compile_first && pw->async_pending == 0) {
+		_same_shader.driver->_render_pipeline_compile_done(pw);
 	}
 	if (pw->freed && pw->async_pending == 0) {
 		delete pw;

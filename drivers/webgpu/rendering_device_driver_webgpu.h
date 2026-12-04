@@ -315,6 +315,8 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	bool _pipeline_build(WGPipelineWrapper *p_pipeline);
 	bool _render_pipeline_build(WGPipelineWrapper *p_pipeline, VertexFormatID p_vertex_format, RenderPrimitive p_render_primitive, const PipelineRasterizationState &p_rasterization_state, const PipelineMultisampleState &p_multisample_state, const PipelineDepthStencilState &p_depth_stencil_state, const PipelineColorBlendState &p_blend_state, VectorView<int32_t> p_color_attachments, RenderPassID p_render_pass, uint32_t p_render_subpass, VectorView<PipelineSpecializationConstant> p_specialization_constants, bool p_async = false);
 	void _render_pipeline_create_async(WGPipelineWrapper *p_pipeline, const WGPURenderPipelineDescriptor &p_desc, WGPURenderPipeline *r_handle);
+	void _render_pipeline_request_async(WGPipelineWrapper *p_pipeline);
+	void _render_pipeline_compile_done(WGPipelineWrapper *p_pipeline);
 	static void _render_pipeline_created(WGPUCreatePipelineAsyncStatus p_status, WGPURenderPipeline p_handle, WGPUStringView p_message, void *p_userdata1, void *p_userdata2);
 	bool _compute_pipeline_build(WGPipelineWrapper *p_pipeline, VectorView<PipelineSpecializationConstant> p_specialization_constants);
 	WGPUShaderModule _create_module_with_spec_constants(const PackedByteArray &p_spirv, VectorView<PipelineSpecializationConstant> p_constants, ShaderStage p_stage, const WGShader *p_shader);
