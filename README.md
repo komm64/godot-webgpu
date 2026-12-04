@@ -29,7 +29,8 @@ No unrelated engine changes are included.
    (for example `buffer_map_ready()`). No `#ifdef WEBGPU_ENABLED` in shared
    code, since an editor built with `webgpu=yes` also runs other drivers.
 3. **Follow the Godot workflow.** Exporting, the shader baker and
-   `RDShaderFile` work as in upstream. No extra steps for users and no
+   `RDShaderFile` are used as in upstream (what a WebGPU bake stores may
+   differ, the steps do not). No extra steps for users and no
    WebGPU-only project settings unless upstream has a matching concept.
 4. **Implement the RD contract, not a subset.** An RD feature the driver
    cannot do natively is emulated in the driver (for example
@@ -107,6 +108,11 @@ shaders to WGSL at export time, so the browser skips Tint (3d/platformer:
 2.5 s of shader creation down to 0.3 s). Baked shaders are keyed by the
 engine commit, so an editor and a template from different commits fall back
 to translating in the browser.
+
+As in upstream, the baker bakes the shaders of exported materials (saved
+material resources and the materials in exported scenes). A material built
+in code, or a shader kept as a code string, is translated in the browser;
+saving one material that uses the shader as a resource gets it baked.
 
 Browsers without WebGPU support cannot run these exports.
 
