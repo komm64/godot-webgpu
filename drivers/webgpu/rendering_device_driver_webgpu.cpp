@@ -671,9 +671,46 @@ static struct {
 	HashMap<uint32_t, LocalVector<WGPipelineWrapper *>> waiting; // Keys being compiled, with the pipelines waiting for them.
 } _same_shader;
 
+static struct {
+	uint32_t in_flight = 0;
+	uint32_t max = 1;
+	LocalVector<WGPipelineWrapper *> queue;
+} _cap; // DBG
+
 RenderingDeviceDriverWebGPU::RenderingDeviceDriverWebGPU(RenderingContextDriverWebGPU *p_context_driver) {
 	context_driver = p_context_driver;
 	_same_shader.driver = this;
+	const int cores = MAX(EM_ASM_INT({ return navigator.hardwareConcurrency || 1; }), 1);
+	const int pcap = EM_ASM_INT({ const v = new URLSearchParams(location.search).get('pcap'); return v === null ? -1 : parseInt(v); }); // DBG
+	_cap.max = pcap > 0 ? pcap : (pcap == 0 ? 0x7fffffff : MAX(cores - 2, 1));
+	print_line(vformat("[PCAP] max=%d cores=%d", _cap.max, cores));
+}
+
+void RenderingDeviceDriverWebGPU::_render_pipeline_start(WGPipelineWrapper *p_pipeline) {
+	if (_cap.in_flight >= _cap.max) {
+		p_pipeline->queued = true;
+		p_pipeline->async_pending++;
+		_cap.queue.push_back(p_pipeline);
+		return;
+	}
+	const WGPipelineWrapper::Deferred &d = *p_pipeline->deferred;
+	_render_pipeline_build(p_pipeline, d.vertex_format, d.render_primitive, d.rasterization_state, d.multisample_state, d.depth_stencil_state, d.blend_state, d.color_attachments, d.render_pass, d.render_subpass, d.specialization_constants, true);
+}
+
+void RenderingDeviceDriverWebGPU::_render_pipeline_pump_async() {
+	while (_cap.in_flight < _cap.max && !_cap.queue.is_empty()) {
+		WGPipelineWrapper *pw = _cap.queue[0];
+		_cap.queue.remove_at(0);
+		pw->queued = false;
+		pw->async_pending--;
+		if (pw->freed) {
+			if (pw->async_pending == 0) {
+				delete pw;
+			}
+		} else if (pw->deferred) {
+			_render_pipeline_start(pw);
+		}
+	}
 }
 
 RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
@@ -9987,8 +10024,7 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_request_async(WGPipelineWrapp
 	}
 	_same_shader.waiting.insert(p_pipeline->compile_key, LocalVector<WGPipelineWrapper *>());
 	p_pipeline->compile_first = true;
-	const WGPipelineWrapper::Deferred &d = *p_pipeline->deferred;
-	_render_pipeline_build(p_pipeline, d.vertex_format, d.render_primitive, d.rasterization_state, d.multisample_state, d.depth_stencil_state, d.blend_state, d.color_attachments, d.render_pass, d.render_subpass, d.specialization_constants, true);
+	_render_pipeline_start(p_pipeline);
 	if (p_pipeline->async_pending == 0) {
 		_render_pipeline_compile_done(p_pipeline); // Nothing was started.
 	}
@@ -10008,14 +10044,20 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_compile_done(WGPipelineWrappe
 				delete pw;
 			}
 		} else if (pw->deferred) { // Not built synchronously by a bind meanwhile.
-			const WGPipelineWrapper::Deferred &d = *pw->deferred;
-			_render_pipeline_build(pw, d.vertex_format, d.render_primitive, d.rasterization_state, d.multisample_state, d.depth_stencil_state, d.blend_state, d.color_attachments, d.render_pass, d.render_subpass, d.specialization_constants, true);
+			_render_pipeline_start(pw);
 		}
 	}
 }
 
 bool RenderingDeviceDriverWebGPU::render_pipeline_is_ready(PipelineID p_pipeline) {
-	const WGPipelineWrapper *pw = (const WGPipelineWrapper *)(p_pipeline.id);
+	WGPipelineWrapper *pw = (WGPipelineWrapper *)(p_pipeline.id);
+	if (pw->queued) {
+		const int64_t i = _cap.queue.find(pw);
+		if (i > 0) {
+			_cap.queue.remove_at(i);
+			_cap.queue.insert(0, pw);
+		}
+	}
 	// Binding it before createRenderPipelineAsync() resolves would build it again synchronously.
 	return !pw->deferred || pw->async_pending == 0;
 }
@@ -10027,6 +10069,7 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_create_async(WGPipelineWrappe
 	cb.userdata1 = p_pipeline;
 	cb.userdata2 = r_handle;
 	p_pipeline->async_pending++;
+	_cap.in_flight++;
 	wgpuDeviceCreateRenderPipelineAsync(device, &p_desc, cb);
 }
 
@@ -10034,6 +10077,7 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_created(WGPUCreatePipelineAsy
 	WGPipelineWrapper *pw = (WGPipelineWrapper *)p_userdata1;
 	WGPURenderPipeline *slot = (WGPURenderPipeline *)p_userdata2;
 	pw->async_pending--;
+	_cap.in_flight--;
 	if (p_handle) {
 		if (!pw->freed && pw->deferred && !*slot) {
 			*slot = p_handle;
@@ -10047,6 +10091,7 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_created(WGPUCreatePipelineAsy
 	if (pw->freed && pw->async_pending == 0) {
 		delete pw;
 	}
+	_same_shader.driver->_render_pipeline_pump_async();
 }
 
 bool RenderingDeviceDriverWebGPU::_pipeline_build(WGPipelineWrapper *p_pipeline) {

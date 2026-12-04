@@ -316,6 +316,7 @@ struct WGPipelineWrapper {
 	bool freed = false; // pipeline_free() ran while asynchronous results were pending.
 	// Pipelines with the same shader code start one at a time (see _render_pipeline_request_async).
 	uint32_t compile_key = 0;
+	bool queued = false; // DBG cap queue
 	bool compile_first = false; // Its creation runs; others with the same key wait for it.
 
 	WGPipelineWrapper() : render_handle(nullptr) {}
