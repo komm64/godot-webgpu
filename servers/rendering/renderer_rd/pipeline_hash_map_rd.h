@@ -210,6 +210,8 @@ public:
 			} else {
 				return RID();
 			}
+		} else if (!p_wait_for_compilation && !RD::get_singleton()->render_pipeline_is_ready(e->value())) {
+			return RID(); // DBG: the browser still compiles it; use the ubershader meanwhile.
 		} else {
 			return e->value();
 		}

@@ -11181,7 +11181,7 @@ RenderingDeviceDriver::DriverWorkarounds RenderingDeviceDriverWebGPU::get_driver
 	// Pipelines are created on the calling thread here (see PipelineHashMapRD),
 	// so a draw never waits on a background compile and has no use for an
 	// ubershader; the browser takes 1-2 s to compile each of them.
-	workarounds.disable_ubershaders = true;
+	workarounds.disable_ubershaders = !EM_ASM_INT({ return new URLSearchParams(location.search).get('uber') === '1' ? 1 : 0; }); // DBG ?uber=1
 	// The GPUDevice belongs to the main JS thread; pthread workers can't use it.
 	workarounds.create_on_calling_thread = true;
 	return workarounds;

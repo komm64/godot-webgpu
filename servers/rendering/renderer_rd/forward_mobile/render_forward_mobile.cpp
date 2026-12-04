@@ -855,7 +855,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	bool is_reflection_probe = p_render_data->reflection_probe.is_valid();
 	// Without ubershaders a surface whose pipeline is still compiling appears a few frames late
 	// instead of stalling the frame. A reflection probe that skipped one is rendered again.
-	const bool skip_unready_pipelines = disable_ubershaders;
+	const bool skip_unready_pipelines = true; // DBG: also skip an unready ubershader.
 
 	RENDER_TIMESTAMP("Prepare 3D Scene");
 
