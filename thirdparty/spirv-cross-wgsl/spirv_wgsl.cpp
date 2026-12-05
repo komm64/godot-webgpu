@@ -1070,6 +1070,18 @@ string CompilerWGSL::image_format_to_wgsl(ImageFormat fmt) const
 		return "rg16sint";
 	case ImageFormatRg16f:
 		return "rg16float";
+	case ImageFormatR16:
+		return "r16unorm";
+	case ImageFormatR16Snorm:
+		return "r16snorm";
+	case ImageFormatRg16:
+		return "rg16unorm";
+	case ImageFormatRg16Snorm:
+		return "rg16snorm";
+	case ImageFormatRgba16:
+		return "rgba16unorm";
+	case ImageFormatRgba16Snorm:
+		return "rgba16snorm";
 	case ImageFormatRgb10A2:
 		return "rgb10a2unorm";
 	case ImageFormatRgb10a2ui:

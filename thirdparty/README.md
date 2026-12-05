@@ -1054,6 +1054,11 @@ Files extracted from upstream source:
 The WebGPU driver builds it in its own namespace (`SPIRV_CROSS_NAMESPACE_OVERRIDE`), so it does
 not clash with `thirdparty/spirv-cross` used by the Metal driver.
 
+Patches:
+
+- `0001-storage-16bit-norm-formats.patch` (Godot-specific): map the 16-bit unorm/snorm
+  storage image formats (`texture_formats_tier1`), as Tint does.
+
 
 ## spirv-headers
 

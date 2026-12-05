@@ -203,7 +203,7 @@ opts.Add(
     EnumVariable(
         "webgpu_wgsl_translator",
         "SPIR-V to WGSL translator of the WebGPU driver and the shader baker",
-        "tint",
+        "spirv_cross",
         ["tint", "spirv_cross"],
     )
 )

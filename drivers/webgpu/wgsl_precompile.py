@@ -40,7 +40,7 @@ def _relative_posix_path(path, root):
     return os.path.relpath(path, root).replace(os.sep, "/")
 
 
-def _wsl_precompile_command(script, output, glslang, translator="tint"):
+def _wsl_precompile_command(script, output, glslang, translator="spirv_cross"):
     arguments = (script, ".", output, glslang)
     if translator != "tint":
         arguments += (translator,)
@@ -765,7 +765,7 @@ def generate_precompiled_header(entries, output_path):
 # ---------------------------------------------------------------------------
 
 
-def precompile_wgsl(repo_root, output_path, glslang_path="glslangValidator", translator="tint"):
+def precompile_wgsl(repo_root, output_path, glslang_path="glslangValidator", translator="spirv_cross"):
     """Run the full GLSL → SPIR-V → WGSL precompilation pipeline.
 
     Args:
@@ -909,7 +909,7 @@ def build_wgsl_precompiled(target, source, env):
     if not build_script_arg.startswith("."):
         build_script_arg = "./" + build_script_arg
 
-    translator = env.get("webgpu_wgsl_translator", "tint")
+    translator = env.get("webgpu_wgsl_translator", "spirv_cross")
     print(f"[WGSL Precompile] Building the {translator} converter CLI...")
     host_env = _host_tool_environment()
     # Set TRANSLATOR on the bash command line: WSL does not forward Windows env vars.
