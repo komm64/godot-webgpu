@@ -4422,7 +4422,8 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 
 		// The code_compressed_bytes holds raw SPIR-V (no compression — code_decompressed_size == 0).
 		const PackedByteArray &spv_bytes = s.code_compressed_bytes;
-		if (spv_bytes.is_empty()) {
+		const CharString baked_wgsl = Ref<RenderingShaderContainerWebGPU>(p_shader_container)->get_stage_wgsl(i);
+		if (spv_bytes.is_empty() && (baked_wgsl.length() == 0 || spirv_preprocess::has_frozen_spec_constants(baked_wgsl.get_data()))) {
 			error_text = "WebGPU: empty SPIR-V for shader stage.";
 			break;
 		}
@@ -4437,7 +4438,6 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 		// Many shader stages share SPIR-V bytes; _spv_to_wgsl_cached looks up a
 		// process-lifetime cache before invoking Tint (see helper definition).
 		// Baked shaders carry their WGSL; others go through the cache and Tint.
-		const CharString baked_wgsl = Ref<RenderingShaderContainerWebGPU>(p_shader_container)->get_stage_wgsl(i);
 		char *wgsl_str = baked_wgsl.length() > 0 ? _malloc_wgsl(baked_wgsl) : _spv_to_wgsl_cached(spv_bytes.ptr(), (int)spv_bytes.size());
 		if (baked_wgsl.length() > 0) {
 			_spv_to_wgsl_baked_hits++;
@@ -4445,7 +4445,7 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 
 		// Stages translated with frozen specialization constants are translated
 		// again for each specialization; the others take them as WGSL overrides.
-		if (wgsl_str != nullptr && strncmp(wgsl_str, spirv_preprocess::FROZEN_SPEC_CONSTANTS_MARKER, strlen(spirv_preprocess::FROZEN_SPEC_CONSTANTS_MARKER)) == 0) {
+		if (wgsl_str != nullptr && spirv_preprocess::has_frozen_spec_constants(wgsl_str)) {
 			shader->stage_spirv[(int)s.shader_stage] = spv_bytes;
 		}
 

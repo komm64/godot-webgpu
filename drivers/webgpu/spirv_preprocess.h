@@ -33,6 +33,7 @@
 #include "core/templates/vector.h"
 
 #include <cstdint>
+#include <cstring>
 
 namespace spirv_preprocess {
 
@@ -273,5 +274,9 @@ Vector<uint8_t> prepare_for_tint(const Vector<uint8_t> &p_bytes, bool p_freeze_s
 // First line of WGSL translated with frozen specialization constants. The
 // driver translates such stages again for every specialization.
 inline constexpr char FROZEN_SPEC_CONSTANTS_MARKER[] = "// Specialization constants frozen to their defaults.\n";
+
+inline bool has_frozen_spec_constants(const char *p_wgsl) {
+	return std::strncmp(p_wgsl, FROZEN_SPEC_CONSTANTS_MARKER, sizeof(FROZEN_SPEC_CONSTANTS_MARKER) - 1) == 0;
+}
 
 } // namespace spirv_preprocess

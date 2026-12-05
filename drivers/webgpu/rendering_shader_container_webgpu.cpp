@@ -33,25 +33,11 @@
 #include "rendering_shader_container_webgpu.h"
 
 #ifdef WEBGPU_BAKE_WGSL
+#include "spirv_preprocess.h"
 #include "spirv_to_wgsl.h"
 
 #include <cstdlib>
 #endif
-
-// =========================================================================
-// SPIR-V Storage
-// =========================================================================
-//
-// Architecture decision (see copilot-instructions.md #6):
-//   GLSL → SPIR-V (glslang) → stored directly as WGPUShaderSourceSPIRV.
-//   Dawn's emdawnwebgpu port natively supports WGPUShaderSourceSPIRV;
-//   no WGSL/Tint translation step is needed.
-//
-// Push constant handling:
-//   Godot's push constants are emulated via a uniform buffer at a fixed
-//   bind group slot (default: group 3, binding 0).
-//   The bind group slot is recorded in HeaderData and used by the driver
-//   to create the pipeline layout and bind the ring buffer at draw time.
 
 bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p_shader) {
 	const uint32_t stage_count = p_shader.shader_stages.size();
@@ -60,7 +46,6 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 
 	for (uint32_t i = 0; i < stage_count; i++) {
 		const ReflectShaderStage &stage = p_shader.shader_stages[i];
-		// Store raw SPIR-V bytes directly — no translation.
 		Vector<uint8_t> spirv_bytes = stage.spirv_data();
 		shaders.write[i].shader_stage = stage.shader_stage;
 		shaders.write[i].code_compression_flags = 0; // No compression.
@@ -74,6 +59,9 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 		char *wgsl = webgpu_spirv_to_wgsl(spirv_bytes.ptr(), spirv_bytes.size(), &error);
 		if (wgsl) {
 			stage_wgsl[i] = CharString(wgsl);
+			if (stage_wgsl[i].length() > 0 && !spirv_preprocess::has_frozen_spec_constants(wgsl)) {
+				shaders.write[i].code_compressed_bytes.clear();
+			}
 			free(wgsl);
 		} else {
 			WARN_PRINT(vformat("WebGPU: SPIR-V to WGSL failed for '%s', left to the browser: %s", String(shader_name.get_data()), error));
