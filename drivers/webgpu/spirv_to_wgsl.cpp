@@ -32,14 +32,20 @@
 #include "spirv_to_wgsl.h"
 
 #include "spirv_preprocess.h"
+#ifdef WEBGPU_WGSL_SPIRV_CROSS
+#include "spirv_cross_wgsl_wrapper.h"
+#else
 #include "tint_wrapper.h"
+#endif
 
 #include <cstring>
 #include <vector>
 
 char *webgpu_spirv_to_wgsl(const uint8_t *p_spv, int p_size, String *r_error) {
+#ifndef WEBGPU_WGSL_SPIRV_CROSS
 	static const bool tint_initialized = (tint_wrapper_initialize(), true);
 	(void)tint_initialized;
+#endif
 
 	if (p_size < 20 || (p_size % 4) != 0) {
 		if (r_error) {
@@ -60,7 +66,7 @@ char *webgpu_spirv_to_wgsl(const uint8_t *p_spv, int p_size, String *r_error) {
 		return nullptr;
 	}
 
-	// Keep specialization constants as overrides when Tint accepts them;
+	// Keep specialization constants as overrides when the translator accepts them;
 	// otherwise translate again with their default values baked in.
 	const bool has_spec_constants = spirv_preprocess::has_spec_constants(input);
 	bool freeze = has_spec_constants && !spirv_preprocess::spec_constants_fit_overrides(input);
@@ -74,7 +80,11 @@ char *webgpu_spirv_to_wgsl(const uint8_t *p_spv, int p_size, String *r_error) {
 			free(error_msg);
 			error_msg = nullptr;
 		}
+#ifdef WEBGPU_WGSL_SPIRV_CROSS
+		out = spirv_cross_wgsl_spirv_to_wgsl(words.data(), words.size(), &error_msg);
+#else
 		out = tint_wrapper_spirv_to_wgsl(words.data(), words.size(), &error_msg);
+#endif
 		if (out != nullptr || freeze || !has_spec_constants) {
 			break;
 		}

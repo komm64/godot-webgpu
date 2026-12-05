@@ -40,8 +40,10 @@ def _relative_posix_path(path, root):
     return os.path.relpath(path, root).replace(os.sep, "/")
 
 
-def _wsl_precompile_command(script, output, glslang):
+def _wsl_precompile_command(script, output, glslang, translator="tint"):
     arguments = (script, ".", output, glslang)
+    if translator != "tint":
+        arguments += (translator,)
     return "exec python3 " + " ".join(shlex.quote(argument) for argument in arguments)
 
 
@@ -677,11 +679,11 @@ def compile_glsl_to_spirv(glsl_source, stage, glslang_path="glslangValidator"):
 
 
 def convert_spirv_batch(spv_files, tint_cli_path):
-    """Convert multiple SPIR-V files to WGSL using the Tint CLI tool.
+    """Convert multiple SPIR-V files to WGSL using the translator CLI tool.
 
     Args:
         spv_files: List of (key, spv_path) tuples.
-        tint_cli_path: Path to tint_convert_cli binary.
+        tint_cli_path: Path to the tint_convert_cli or spirv_cross_convert_cli binary.
 
     Returns:
         Dict mapping key to WGSL string (or None on failure).
@@ -698,11 +700,11 @@ def convert_spirv_batch(spv_files, tint_cli_path):
             timeout=120,
         )
     except FileNotFoundError:
-        print(f"[WGSL Precompile] ERROR: Tint CLI not found at: {tint_cli_path}", file=sys.stderr)
+        print(f"[WGSL Precompile] ERROR: translator CLI not found at: {tint_cli_path}", file=sys.stderr)
         sys.exit(1)
 
     if result.returncode != 0:
-        print(f"Tint batch conversion failed: {result.stderr}", file=sys.stderr)
+        print(f"Batch conversion failed: {result.stderr}", file=sys.stderr)
         return {}
 
     results = json.loads(result.stdout)
@@ -710,7 +712,7 @@ def convert_spirv_batch(spv_files, tint_cli_path):
     for key, path in spv_files:
         val = results.get(path)
         if isinstance(val, dict) and "error" in val:
-            print(f"  Tint error for {key}: {val['error']}", file=sys.stderr)
+            print(f"  Translation error for {key}: {val['error']}", file=sys.stderr)
             output[key] = None
         else:
             output[key] = val
@@ -763,22 +765,27 @@ def generate_precompiled_header(entries, output_path):
 # ---------------------------------------------------------------------------
 
 
-def precompile_wgsl(repo_root, output_path, glslang_path="glslangValidator"):
+def precompile_wgsl(repo_root, output_path, glslang_path="glslangValidator", translator="tint"):
     """Run the full GLSL → SPIR-V → WGSL precompilation pipeline.
 
     Args:
         repo_root: Path to the Godot repository root.
         output_path: Path to write wgsl_precompiled.gen.h.
         glslang_path: Path to glslangValidator binary.
+        translator: "tint" or "spirv_cross" (the engine's webgpu_wgsl_translator).
 
     Returns:
         Number of successfully precompiled entries.
     """
-    # Find the tint_convert_cli binary (built by build.sh → bin/tint_convert_cli).
-    tint_cli = os.path.join(repo_root, "bin", "tint_convert_cli")
+    # Find the CLI binary built by build.sh (bin/tint_convert_cli or bin/spirv_cross_convert_cli).
+    cli_name = "spirv_cross_convert_cli" if translator == "spirv_cross" else "tint_convert_cli"
+    tint_cli = os.path.join(repo_root, "bin", cli_name)
     if not os.path.isfile(tint_cli):
-        print("[WGSL Precompile] ERROR: bin/tint_convert_cli not found.", file=sys.stderr)
-        print("[WGSL Precompile] Run: ./drivers/webgpu/tint_cli/build.sh", file=sys.stderr)
+        print(f"[WGSL Precompile] ERROR: bin/{cli_name} not found.", file=sys.stderr)
+        if translator == "spirv_cross":
+            print("[WGSL Precompile] Run: TRANSLATOR=spirv_cross ./drivers/webgpu/tint_cli/build.sh", file=sys.stderr)
+        else:
+            print("[WGSL Precompile] Run: ./drivers/webgpu/tint_cli/build.sh", file=sys.stderr)
         sys.exit(1)
 
     # Without glslangValidator every shader fails identically and the template
@@ -867,7 +874,7 @@ def precompile_wgsl(repo_root, output_path, glslang_path="glslangValidator"):
     # Generate the output header.
     generate_precompiled_header(entries, output_path)
 
-    print(f"[WGSL Precompile] Results: {compiled} compiled, {failed_compile} glsl failures, {failed_convert} tint failures")
+    print(f"[WGSL Precompile] Results: {compiled} compiled, {failed_compile} glsl failures, {failed_convert} translation failures")
     print(f"[WGSL Precompile] Unique entries: {len(entries)} (from {total} total modules)")
     print(f"[WGSL Precompile] Output: {output_path}")
 
@@ -902,16 +909,21 @@ def build_wgsl_precompiled(target, source, env):
     if not build_script_arg.startswith("."):
         build_script_arg = "./" + build_script_arg
 
-    print("[WGSL Precompile] Building tint_convert_cli...")
+    translator = env.get("webgpu_wgsl_translator", "tint")
+    print(f"[WGSL Precompile] Building the {translator} converter CLI...")
     host_env = _host_tool_environment()
+    # Set TRANSLATOR on the bash command line: WSL does not forward Windows env vars.
+    build_command = ["bash", build_script_arg]
+    if translator == "spirv_cross":
+        build_command = ["env", "TRANSLATOR=spirv_cross"] + build_command
     result = subprocess.run(
-        ["bash", build_script_arg],
+        build_command,
         cwd=repo_root,
         env=host_env,
         timeout=2400,
     )
     if result.returncode != 0:
-        print("[WGSL Precompile] ERROR: tint_convert_cli build failed", file=sys.stderr)
+        print("[WGSL Precompile] ERROR: converter CLI build failed", file=sys.stderr)
         sys.exit(1)
 
     glslang = env.get("GLSLANG", "glslangValidator")
@@ -937,7 +949,7 @@ def build_wgsl_precompiled(target, source, env):
                 sys.exit(1)
             glslang_arg = path_result.stdout.strip()
 
-        command = _wsl_precompile_command(precompile_script, output_arg, glslang_arg)
+        command = _wsl_precompile_command(precompile_script, output_arg, glslang_arg, translator)
         result = subprocess.run(
             ["bash", "-lc", command],
             cwd=repo_root,
@@ -949,7 +961,7 @@ def build_wgsl_precompiled(target, source, env):
             sys.exit(1)
         return
 
-    precompile_wgsl(repo_root, output, glslang)
+    precompile_wgsl(repo_root, output, glslang, translator)
 
 
 # ---------------------------------------------------------------------------
@@ -966,8 +978,9 @@ if __name__ == "__main__":
         repo_root, "drivers", "webgpu", "wgsl_precompiled.gen.h"
     )
     glslang = sys.argv[3] if len(sys.argv) > 3 else "glslangValidator"
+    translator = sys.argv[4] if len(sys.argv) > 4 else "tint"
 
-    count = precompile_wgsl(repo_root, output, glslang)
+    count = precompile_wgsl(repo_root, output, glslang, translator)
     if count == 0:
         print("WARNING: No shaders were precompiled!", file=sys.stderr)
         sys.exit(1)
