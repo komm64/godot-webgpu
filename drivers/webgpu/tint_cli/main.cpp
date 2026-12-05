@@ -58,10 +58,19 @@ static std::string convert_spirv_to_wgsl(const std::vector<uint8_t> &p_spv_bytes
 	// overrides when Tint accepts them, otherwise freeze and mark the WGSL.
 	const bool has_spec_constants = spirv_preprocess::has_spec_constants(spv);
 	bool freeze = has_spec_constants && !spirv_preprocess::spec_constants_fit_overrides(spv);
-	std::string wgsl = convert_prepared(spirv_preprocess::prepare_for_tint(spv, freeze), r_error);
+	Vector<uint8_t> prepared = spirv_preprocess::prepare_for_tint(spv, freeze);
+	if (getenv("PREP_ONLY")) {
+		return "prep";
+	}
+	std::string wgsl = convert_prepared(prepared, r_error);
 	if (wgsl.empty() && !freeze && has_spec_constants) {
 		freeze = true;
-		wgsl = convert_prepared(spirv_preprocess::prepare_for_tint(spv, true), r_error);
+		prepared = spirv_preprocess::prepare_for_tint(spv, true);
+		wgsl = convert_prepared(prepared, r_error);
+	}
+	// Experiment: write the SPIR-V that Tint was given, for other translators.
+	if (const char *prep_out = getenv("PREP_OUT")) {
+		std::ofstream(prep_out, std::ios::binary).write((const char *)prepared.ptr(), prepared.size());
 	}
 	if (!wgsl.empty() && freeze) {
 		wgsl = spirv_preprocess::FROZEN_SPEC_CONSTANTS_MARKER + wgsl;
