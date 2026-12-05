@@ -43,6 +43,7 @@
 #include <vector>
 
 #include <spirv-tools/optimizer.hpp>
+#include <spirv/unified1/spirv.hpp11>
 
 namespace spirv_preprocess {
 
@@ -2638,7 +2639,7 @@ uint32_t get_texture_budget() {
 	return texture_budget;
 }
 
-static Vector<uint8_t> run_optimizer_passes(const Vector<uint8_t> &p_bytes, const std::vector<spvtools::Optimizer::PassToken (*)()> &p_passes, std::string &r_error) {
+static Vector<uint8_t> scalarize_descriptor_arrays(const Vector<uint8_t> &p_bytes, std::string &r_error) {
 	std::vector<uint32_t> words((size_t)(p_bytes.size() / 4));
 	memcpy(words.data(), p_bytes.ptr(), (size_t)p_bytes.size());
 	spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_2);
@@ -2647,9 +2648,10 @@ static Vector<uint8_t> run_optimizer_passes(const Vector<uint8_t> &p_bytes, cons
 			r_error = p_message;
 		}
 	});
-	for (spvtools::Optimizer::PassToken (*create)() : p_passes) {
-		optimizer.RegisterPass(create());
-	}
+	optimizer.RegisterPass(spvtools::CreateReplaceDescArrayAccessUsingVarIndexPass());
+	// The old dynamic-index access chains stay behind unused; scalar replacement rejects them.
+	optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(true, true));
+	optimizer.RegisterPass(spvtools::CreateDescriptorArrayScalarReplacementPass());
 	std::vector<uint32_t> result;
 	spvtools::ValidatorOptions validator_options;
 	if (!optimizer.Run(words.data(), words.size(), &result, validator_options, /*skip_validation=*/true)) {
@@ -2806,7 +2808,7 @@ Vector<uint8_t> expand_texture_arrays(const Vector<uint8_t> &p_bytes, uint32_t p
 	// decorations on the handle arrays that stay single.
 	uint32_t bound = read_word(data, len, 3);
 	Vector<uint8_t> out;
-	append_bytes(out, data, 0, 20);
+	uint32_t copy_from = 0;
 	pos = 5;
 	while (pos < total_words) {
 		const uint32_t w0 = read_word(data, len, pos);
@@ -2815,16 +2817,16 @@ Vector<uint8_t> expand_texture_arrays(const Vector<uint8_t> &p_bytes, uint32_t p
 		if (op == OP_TYPE_ARRAY && wc == 4) {
 			const ArrayType *at = arrays.getptr(read_word(data, len, pos + 1));
 			if (at && at->expand >= 2 && at->expand != at->length && constant_types.has(at->length_id)) {
+				append_bytes(out, data, (int64_t)copy_from * 4, (int64_t)(pos - copy_from) * 4);
 				const uint32_t length_id = bound++;
 				push_word(out, (4u << 16) | OP_CONSTANT);
 				push_word(out, constant_types[at->length_id]);
 				push_word(out, length_id);
 				push_word(out, at->expand);
-				push_word(out, w0);
-				push_word(out, read_word(data, len, pos + 1));
-				push_word(out, read_word(data, len, pos + 2));
+				append_bytes(out, data, (int64_t)pos * 4, 12);
 				push_word(out, length_id);
 				pos += wc;
+				copy_from = pos;
 				continue;
 			}
 		}
@@ -2833,29 +2835,27 @@ Vector<uint8_t> expand_texture_arrays(const Vector<uint8_t> &p_bytes, uint32_t p
 			const uint32_t deco = read_word(data, len, pos + 2);
 			if ((deco == DECO_BINDING || deco == DECO_DESCRIPTOR_SET) && var_types.has(target) && arrays.has(var_types[target])) {
 				if (!expand_vars.has(target)) {
+					append_bytes(out, data, (int64_t)copy_from * 4, (int64_t)(pos - copy_from) * 4);
 					pos += wc;
+					copy_from = pos;
 					continue;
 				}
 				if (deco == DECO_BINDING) {
-					push_word(out, w0);
-					push_word(out, target);
-					push_word(out, deco);
+					append_bytes(out, data, (int64_t)copy_from * 4, (int64_t)(pos - copy_from + 3) * 4);
 					push_word(out, array_element_binding(read_word(data, len, pos + 3), 0));
 					pos += wc;
+					copy_from = pos;
 					continue;
 				}
 			}
 		}
-		append_bytes(out, data, (int64_t)pos * 4, (int64_t)wc * 4);
 		pos += wc;
 	}
+	append_bytes(out, data, (int64_t)copy_from * 4, (int64_t)(pos - copy_from) * 4);
 	((uint32_t *)out.ptrw())[3] = bound;
 
 	std::string error;
-	Vector<uint8_t> split = run_optimizer_passes(out, { spvtools::CreateReplaceDescArrayAccessUsingVarIndexPass,
-			// The old dynamic-index access chains stay behind unused; scalar replacement rejects them.
-			[]() { return spvtools::CreateAggressiveDCEPass(/*preserve_interface=*/true, /*preserve_spec_constants=*/true); },
-			spvtools::CreateDescriptorArrayScalarReplacementPass }, error);
+	Vector<uint8_t> split = scalarize_descriptor_arrays(out, error);
 	if (split.is_empty()) {
 		fprintf(stderr, "WebGPU: expand_texture_arrays: SPIRV-Tools passes failed (%s); texture arrays read element 0.\n", error.c_str());
 		return p_bytes;
@@ -2867,7 +2867,7 @@ Vector<uint8_t> expand_texture_arrays(const Vector<uint8_t> &p_bytes, uint32_t p
 	const int64_t slen = split.size();
 	const uint32_t swords = (uint32_t)(slen / 4);
 	Vector<uint8_t> result;
-	append_bytes(result, sdata, 0, 20);
+	copy_from = 0;
 	bool restored = false;
 	pos = 5;
 	while (pos < swords) {
@@ -2878,6 +2878,8 @@ Vector<uint8_t> expand_texture_arrays(const Vector<uint8_t> &p_bytes, uint32_t p
 			return p_bytes;
 		}
 		if (op == OP_DECORATE && !restored) {
+			append_bytes(result, sdata, (int64_t)copy_from * 4, (int64_t)(pos - copy_from) * 4);
+			copy_from = pos;
 			restored = true;
 			for (uint32_t var : handle_vars) {
 				if (!arrays.has(var_types[var]) || expand_vars.has(var) || !bindings.has(var)) {
@@ -2901,18 +2903,20 @@ Vector<uint8_t> expand_texture_arrays(const Vector<uint8_t> &p_bytes, uint32_t p
 		if (op == OP_DECORATE && wc == 4 && read_word(sdata, slen, pos + 2) == DECO_BINDING) {
 			const uint32_t value = read_word(sdata, slen, pos + 3);
 			if (value >= ARRAY_ELEMENT_BINDING_BASE && (value - ARRAY_ELEMENT_BINDING_BASE) % ARRAY_ELEMENTS_MAX == 0) {
-				push_word(result, w0);
-				push_word(result, read_word(sdata, slen, pos + 1));
-				push_word(result, DECO_BINDING);
+				append_bytes(result, sdata, (int64_t)copy_from * 4, (int64_t)(pos - copy_from + 3) * 4);
 				push_word(result, (value - ARRAY_ELEMENT_BINDING_BASE) / ARRAY_ELEMENTS_MAX * 2);
 				pos += wc;
+				copy_from = pos;
 				continue;
 			}
 		}
-		append_bytes(result, sdata, (int64_t)pos * 4, (int64_t)wc * 4);
 		pos += wc;
 	}
-	return restored ? result : p_bytes;
+	if (!restored) {
+		return p_bytes;
+	}
+	append_bytes(result, sdata, (int64_t)copy_from * 4, (int64_t)(pos - copy_from) * 4);
+	return result;
 }
 
 // ---- flatten_binding_arrays ----
@@ -3756,6 +3760,418 @@ Vector<uint8_t> inline_opaque_functions(const Vector<uint8_t> &p_bytes) {
 	return out;
 }
 
+namespace {
+
+// A sufficient liveness proof for ordinary shader modules. The grammar
+// supplies the ID operands, so literals can never make a definition appear
+// live. Follow only dependencies that ADCE follows itself, and fall back if
+// any instruction or block cannot be proved live.
+struct DeadResourceCheck {
+	using Op = spv::Op;
+
+	struct Instruction {
+		const uint32_t *words;
+		uint32_t operand;
+		uint32_t block;
+		uint32_t next_store = 0;
+		bool live = false;
+	};
+
+	struct Block {
+		uint32_t label = 0;
+		uint32_t merge = 0;
+		uint32_t end = 0;
+		uint32_t function = 0;
+		uint32_t parent = 0;
+		uint32_t merge_block = 0;
+		uint32_t successors_begin = 0;
+		uint32_t successors_end = 0;
+		bool reachable = false;
+		bool visited = false;
+	};
+
+	std::vector<Instruction> instructions = { {} };
+	std::vector<uint32_t> operands;
+	std::vector<uint32_t> definitions;
+	std::vector<uint32_t> first_blocks;
+	std::vector<bool> has_calls;
+	std::vector<bool> is_entry;
+	std::vector<uint32_t> store_head;
+	std::vector<uint32_t> store_last_function;
+	std::vector<Block> blocks = { {} };
+	std::vector<uint32_t> successors;
+	std::vector<uint32_t> live;
+	std::vector<uint32_t> reachable;
+	std::vector<uint32_t> entries;
+	std::vector<uint32_t> names_and_decorations;
+	uint32_t current_block = 0;
+	uint32_t current_function = 0;
+
+	Op opcode(uint32_t p_inst) const {
+		return (Op)(instructions[p_inst].words[0] & 0xffff);
+	}
+
+	void mark(uint32_t p_inst) {
+		if (p_inst && !instructions[p_inst].live) {
+			instructions[p_inst].live = true;
+			live.push_back(p_inst);
+		}
+	}
+
+	void reach(uint32_t p_block) {
+		if (p_block && !blocks[p_block].reachable) {
+			blocks[p_block].reachable = true;
+			reachable.push_back(p_block);
+		}
+	}
+
+	// ADCE follows loads and stores through these direct pointer chains.
+	uint32_t base_variable(uint32_t p_pointer) const {
+		for (uint32_t inst = definitions[p_pointer]; inst;) {
+			switch (opcode(inst)) {
+				case Op::OpAccessChain:
+				case Op::OpInBoundsAccessChain:
+				case Op::OpCopyObject: {
+					const uint32_t base = definitions[instructions[inst].words[3]];
+					if (base >= inst) {
+						return 0;
+					}
+					inst = base;
+				} break;
+				case Op::OpVariable:
+				case Op::OpFunctionParameter:
+					return instructions[inst].words[2];
+				default:
+					return 0;
+			}
+		}
+		return 0;
+	}
+
+	void mark_stores(uint32_t p_pointer, uint32_t p_function) {
+		const uint32_t base = base_variable(p_pointer);
+		if (!store_head[base] || store_last_function[base] == p_function) {
+			return;
+		}
+		store_last_function[base] = p_function;
+		for (uint32_t store = store_head[base]; store; store = instructions[store].next_store) {
+			if (blocks[instructions[store].block].function == p_function) {
+				mark(store);
+			}
+		}
+	}
+
+	static spv_result_t parse(void *p_user, const spv_parsed_instruction_t *p_inst) {
+		return static_cast<DeadResourceCheck *>(p_user)->add(*p_inst) ? SPV_SUCCESS : SPV_REQUESTED_TERMINATION;
+	}
+
+	bool add(const spv_parsed_instruction_t &p_inst) {
+		const Op op = (Op)p_inst.opcode;
+		const uint32_t *words = p_inst.words;
+		switch (op) {
+			case Op::OpCapability:
+			case Op::OpExtension:
+			case Op::OpMemoryModel:
+			case Op::OpSource:
+			case Op::OpSourceContinued:
+			case Op::OpSourceExtension:
+			case Op::OpModuleProcessed:
+			case Op::OpMemberName:
+				return true;
+			case Op::OpName:
+			case Op::OpMemberDecorate:
+			case Op::OpDecorate:
+				names_and_decorations.push_back(words[1]);
+				if (op != Op::OpDecorate || p_inst.num_words != 4 || words[2] != DECO_BUILTIN || words[3] != (uint32_t)spv::BuiltIn::WorkgroupSize) {
+					return true;
+				}
+				break;
+			case Op::OpFunctionEnd:
+				if (current_block || !current_function || !first_blocks[current_function]) {
+					return false;
+				}
+				current_function = 0;
+				return true;
+			case Op::OpExtInstImport:
+				// Other sets can carry debug or non-semantic instructions that
+				// the optimizer handles separately during loading and emission.
+				if (strcmp((const char *)(words + 2), "GLSL.std.450") != 0) {
+					return false;
+				}
+				break;
+			default:
+				break;
+		}
+
+		const uint32_t index = (uint32_t)instructions.size();
+		if (p_inst.result_id) {
+			if (p_inst.result_id >= definitions.size() || definitions[p_inst.result_id]) {
+				return false;
+			}
+			definitions[p_inst.result_id] = index;
+		}
+		if (op == Op::OpLabel) {
+			if (!current_function || current_block) {
+				return false;
+			}
+			current_block = (uint32_t)blocks.size();
+			blocks.emplace_back();
+			blocks.back().label = index;
+			blocks.back().function = current_function;
+			if (!first_blocks[current_function]) {
+				first_blocks[current_function] = current_block;
+			}
+		}
+		const uint32_t operand_start = (uint32_t)operands.size();
+		for (uint16_t i = 0; i < p_inst.num_operands; i++) {
+			const auto &operand = p_inst.operands[i];
+			switch (operand.type) {
+				case SPV_OPERAND_TYPE_ID:
+				case SPV_OPERAND_TYPE_TYPE_ID:
+				case SPV_OPERAND_TYPE_SCOPE_ID:
+				case SPV_OPERAND_TYPE_MEMORY_SEMANTICS_ID: {
+					const uint32_t id = words[operand.offset];
+					if (id == 0 || id >= definitions.size()) {
+						return false;
+					}
+					operands.push_back(id);
+				} break;
+				default:
+					break;
+			}
+		}
+		instructions.push_back({ words, operand_start, current_block });
+		switch (op) {
+			case Op::OpFunction:
+				current_function = p_inst.result_id;
+				break;
+			case Op::OpEntryPoint:
+				entries.push_back(words[2]);
+				[[fallthrough]];
+			case Op::OpExecutionMode:
+			case Op::OpExecutionModeId:
+			case Op::OpDecorate: // WorkgroupSize, handled above.
+			case Op::OpFunctionParameter:
+			case Op::OpImageWrite:
+			case Op::OpAtomicStore:
+			case Op::OpControlBarrier:
+			case Op::OpMemoryBarrier:
+				mark(index);
+				break;
+			case Op::OpFunctionCall:
+				has_calls[current_function] = true;
+				mark(index);
+				break;
+			case Op::OpStore:
+				break;
+			case Op::OpLoopMerge:
+			case Op::OpSelectionMerge:
+				if (!current_block) {
+					return false;
+				}
+				blocks[current_block].merge = index;
+				break;
+			case Op::OpReturn:
+			case Op::OpReturnValue:
+			case Op::OpKill:
+			case Op::OpTerminateInvocation:
+				mark(index);
+				[[fallthrough]];
+			case Op::OpBranch:
+			case Op::OpBranchConditional:
+			case Op::OpSwitch:
+			case Op::OpUnreachable:
+				if (!current_block) {
+					return false;
+				}
+				blocks[current_block].end = index;
+				current_block = 0;
+				break;
+			default:
+				if (!p_inst.result_id) {
+					return false;
+				}
+				break;
+		}
+		return true;
+	}
+
+	bool all_live() {
+		instructions.push_back({ nullptr, (uint32_t)operands.size(), 0 });
+		for (uint32_t id : operands) {
+			if (!definitions[id]) {
+				return false;
+			}
+		}
+		for (uint32_t entry : entries) {
+			is_entry[entry] = true;
+			reach(first_blocks[entry]);
+		}
+		// Follow the CFG, including synthetic merge and continue edges, as
+		// ADCE's CFG cleanup does. Calls discover reachable functions.
+		for (size_t i = 0; i < reachable.size(); i++) {
+			const uint32_t b = reachable[i];
+			Block &block = blocks[b];
+			if (!block.end) {
+				return false;
+			}
+			for (uint32_t inst = block.label + 1; inst < block.end; inst++) {
+				if (opcode(inst) == Op::OpFunctionCall) {
+					reach(first_blocks[instructions[inst].words[3]]);
+				}
+				if (opcode(inst) == Op::OpStore) {
+					const uint32_t base = base_variable(instructions[inst].words[1]);
+					if (!base) {
+						return false;
+					}
+					uint32_t storage = UINT32_MAX;
+					if (opcode(definitions[base]) == Op::OpVariable) {
+						storage = instructions[definitions[base]].words[3];
+					}
+					const bool private_or_workgroup = storage == (uint32_t)spv::StorageClass::Private || storage == (uint32_t)spv::StorageClass::Workgroup;
+					if (storage == (uint32_t)spv::StorageClass::Function || (private_or_workgroup && is_entry[block.function] && !has_calls[block.function])) {
+						instructions[inst].next_store = store_head[base];
+						store_head[base] = inst;
+					} else {
+						mark(inst);
+					}
+				}
+			}
+			block.successors_begin = (uint32_t)successors.size();
+			if (block.merge) {
+				const uint32_t *merge = instructions[block.merge].words;
+				block.merge_block = instructions[definitions[merge[1]]].block;
+				successors.push_back(block.merge_block);
+				if (opcode(block.merge) == Op::OpLoopMerge) {
+					successors.push_back(instructions[definitions[merge[2]]].block);
+				}
+			}
+			const Op end = opcode(block.end);
+			if (end == Op::OpBranch || end == Op::OpBranchConditional || end == Op::OpSwitch) {
+				const uint32_t first = instructions[block.end].operand + (end != Op::OpBranch);
+				for (uint32_t j = first; j < instructions[block.end + 1].operand; j++) {
+					successors.push_back(instructions[definitions[operands[j]]].block);
+				}
+			}
+			block.successors_end = (uint32_t)successors.size();
+			for (uint32_t j = block.successors_begin; j < block.successors_end; j++) {
+				reach(successors[j]);
+			}
+		}
+		if (reachable.size() + 1 != blocks.size()) {
+			return false;
+		}
+		// Structured order visits the merge and continue targets first in
+		// the DFS, then reverses postorder to recover construct nesting.
+		for (uint32_t first : first_blocks) {
+			if (!first) {
+				continue;
+			}
+			mark(blocks[first].label);
+			std::vector<std::pair<uint32_t, uint32_t>> stack = { { first, blocks[first].successors_begin } };
+			std::vector<uint32_t> order;
+			blocks[first].visited = true;
+			while (!stack.empty()) {
+				auto &[block, next] = stack.back();
+				if (next == blocks[block].successors_end) {
+					order.push_back(block);
+					stack.pop_back();
+				} else {
+					const uint32_t target = successors[next++];
+					if (!target || blocks[target].function != blocks[first].function) {
+						return false;
+					}
+					if (!blocks[target].visited) {
+						blocks[target].visited = true;
+						stack.emplace_back(target, blocks[target].successors_begin);
+					}
+				}
+			}
+			std::vector<uint32_t> constructs = { 0 };
+			for (auto block = order.rbegin(); block != order.rend(); ++block) {
+				if (*block == blocks[constructs.back()].merge_block) {
+					constructs.pop_back();
+				}
+				blocks[*block].parent = constructs.back();
+				if (blocks[*block].merge) {
+					constructs.push_back(*block);
+				}
+			}
+			if (constructs.size() != 1) {
+				return false;
+			}
+		}
+
+		for (size_t i = 0; i < live.size(); i++) {
+			const uint32_t index = live[i];
+			const Instruction &inst = instructions[index];
+			for (uint32_t j = inst.operand; j < instructions[index + 1].operand; j++) {
+				mark(definitions[operands[j]]);
+			}
+			if (!inst.block) {
+				continue;
+			}
+			const Block &block = blocks[inst.block];
+			mark(block.label);
+			if (!block.merge) {
+				mark(block.end);
+			} else if (opcode(block.merge) == Op::OpLoopMerge && index != block.label) {
+				mark(block.merge);
+				mark(block.end);
+			} else {
+				mark(definitions[instructions[block.merge].words[1]]);
+			}
+			// ADCE keeps the enclosing construct of live blocks. For loop
+			// headers its rule differs, so let the loop's own body prove it.
+			if ((!block.merge || opcode(block.merge) != Op::OpLoopMerge) && block.parent) {
+				const Block &parent = blocks[block.parent];
+				mark(parent.merge);
+				mark(parent.end);
+			}
+			if (opcode(index) == Op::OpLoad) {
+				mark_stores(inst.words[3], block.function);
+			} else if (opcode(index) == Op::OpFunctionCall) {
+				for (uint32_t j = inst.operand + 2; j < instructions[index + 1].operand; j++) {
+					mark_stores(operands[j], block.function);
+				}
+			}
+		}
+		for (uint32_t id : names_and_decorations) {
+			if (id >= definitions.size() || !instructions[definitions[id]].live) {
+				return false;
+			}
+		}
+		for (uint32_t i = 1; i + 1 < instructions.size(); i++) {
+			if (!instructions[i].live && opcode(i) != Op::OpExtInstImport && opcode(i) != Op::OpString) {
+				return false;
+			}
+		}
+		return !entries.empty();
+	}
+};
+
+} // namespace
+
+static bool dead_resource_pass_is_noop(const std::vector<uint32_t> &p_words) {
+	const uint32_t bound = p_words[3];
+	if (p_words[0] != 0x07230203 || bound == 0 || bound > p_words.size()) {
+		return false;
+	}
+	DeadResourceCheck check;
+	check.instructions.reserve(p_words.size() / 4);
+	check.operands.reserve(p_words.size() / 2);
+	check.definitions.resize(bound);
+	check.first_blocks.resize(bound);
+	check.has_calls.resize(bound);
+	check.is_entry.resize(bound);
+	check.store_head.resize(bound);
+	check.store_last_function.resize(bound);
+	spv_context context = spvContextCreate(SPV_ENV_VULKAN_1_2);
+	const spv_result_t parsed = spvBinaryParse(context, &check, p_words.data(), p_words.size(), nullptr, DeadResourceCheck::parse, nullptr);
+	spvContextDestroy(context);
+	return parsed == SPV_SUCCESS && check.all_live();
+}
+
 Vector<uint8_t> eliminate_dead_resources(const Vector<uint8_t> &p_bytes) {
 	const int64_t len = p_bytes.size();
 	if (len < 20 || (len % 4) != 0) {
@@ -3765,10 +4181,13 @@ Vector<uint8_t> eliminate_dead_resources(const Vector<uint8_t> &p_bytes) {
 	const size_t word_count = (size_t)(len / 4);
 	std::vector<uint32_t> words(word_count);
 	memcpy(words.data(), p_bytes.ptr(), (size_t)len);
+	if (dead_resource_pass_is_noop(words)) {
+		return p_bytes;
+	}
 
 	spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_2);
 	optimizer.SetMessageConsumer([](spv_message_level_t, const char *, const spv_position_t &, const char *) {});
-	optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(/*preserve_interface=*/true, /*preserve_spec_constants=*/true));
+	optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(/*preserve_interface=*/true, /*remove_outputs=*/true));
 
 	std::vector<uint32_t> result;
 	spvtools::ValidatorOptions validator_options;
