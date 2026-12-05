@@ -699,13 +699,43 @@ env_tint.Prepend(
 )
 
 tint_obj = []
-env_tint.add_source_files(tint_obj, tint_sources)
+use_spirv_cross = env["webgpu_wgsl_translator"] == "spirv_cross"
+if not use_spirv_cross:
+    env_tint.add_source_files(tint_obj, tint_sources)
 
 # Compile tint_wrapper.cpp in the Tint C++20 environment so that Tint's
 # headers (which use std::span, C++20 concepts, etc.) never leak into the
 # main Godot driver build (C++17).
 env_tint_wrapper = env_tint.Clone()
-env_tint_wrapper.add_source_files(tint_obj, ["#drivers/webgpu/tint_wrapper.cpp"])
+if not use_spirv_cross:
+    env_tint_wrapper.add_source_files(tint_obj, ["#drivers/webgpu/tint_wrapper.cpp"])
+
+# =============================================================================
+# Thirdparty: spirv-cross-wgsl (alternative SPIR-V -> WGSL translator)
+# =============================================================================
+
+# spirv-cross throws exceptions (caught by the wrapper), so these files are
+# built with exceptions enabled even though the rest of Godot is not.
+if use_spirv_cross:
+    env_spirv_cross = env_webgpu.Clone()
+    env_spirv_cross.disable_warnings()
+    env_spirv_cross.Append(CPPDEFINES=[("SPIRV_CROSS_NAMESPACE_OVERRIDE", "spirv_cross_wgsl")])
+    env_spirv_cross.Append(CXXFLAGS=["/std:c++17" if env.msvc else "-std=c++17"])
+    if env.msvc:
+        env_spirv_cross.Append(CXXFLAGS=["/EHsc"])
+        env_spirv_cross["CPPDEFINES"] = [d for d in env_spirv_cross["CPPDEFINES"] if d != ("_HAS_EXCEPTIONS", 0)]
+    else:
+        env_spirv_cross["CXXFLAGS"] = [f for f in env_spirv_cross["CXXFLAGS"] if f != "-fno-exceptions"]
+        if env["platform"] == "web":
+            # Wasm exceptions for these files only; the link needs the flag too
+            # so that a throw inside spirv-cross reaches the wrapper's catch.
+            env_spirv_cross.Append(CCFLAGS=["-fwasm-exceptions"])
+            env.Append(LINKFLAGS=["-fwasm-exceptions"])
+        else:
+            env_spirv_cross.Append(CXXFLAGS=["-fexceptions"])
+    env_spirv_cross.add_source_files(tint_obj, Glob("#thirdparty/spirv-cross-wgsl/*.cpp"))
+    env_spirv_cross.add_source_files(tint_obj, ["#drivers/webgpu/spirv_cross_wgsl_wrapper.cpp"])
+    env_webgpu.Append(CPPDEFINES=["WEBGPU_WGSL_SPIRV_CROSS"])
 
 # =============================================================================
 # WebGPU driver sources
@@ -737,10 +767,10 @@ env_webgpu.Prepend(
     ]
 )
 
-# Exclude tint_wrapper.cpp from the driver glob — it's compiled above in
-# the Tint C++20 environment instead.
+# Exclude both translator wrappers from the driver glob — they are compiled
+# above in their own environments instead.
 webgpu_sources = Glob("#drivers/webgpu/*.cpp")
-webgpu_sources = [f for f in webgpu_sources if "tint_wrapper" not in str(f)]
+webgpu_sources = [f for f in webgpu_sources if "tint_wrapper" not in str(f) and "spirv_cross_wgsl_wrapper" not in str(f)]
 env_webgpu.add_source_files(env.drivers_sources, webgpu_sources)
 
 # Add thirdparty objects to the driver.

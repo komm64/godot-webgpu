@@ -10,7 +10,11 @@
 //   tint_convert_cli --batch <file1.spv> <file2.spv>  # batch → JSON to stdout
 
 #include "../spirv_preprocess.h"
+#ifdef WEBGPU_WGSL_SPIRV_CROSS
+#include "../spirv_cross_wgsl_wrapper.h"
+#else
 #include "../tint_wrapper.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +41,21 @@ static std::vector<uint8_t> read_file(const char *p_path) {
 	f.seekg(0);
 	f.read(reinterpret_cast<char *>(buf.data()), size);
 	return buf;
+}
+
+// Translator selection: Tint by default, spirv-cross-wgsl with WEBGPU_WGSL_SPIRV_CROSS.
+static void translator_initialize() {
+#ifndef WEBGPU_WGSL_SPIRV_CROSS
+	tint_wrapper_initialize();
+#endif
+}
+
+static char *translator_spirv_to_wgsl(const uint32_t *p_words, size_t p_word_count, char **r_error) {
+#ifdef WEBGPU_WGSL_SPIRV_CROSS
+	return spirv_cross_wgsl_spirv_to_wgsl(p_words, p_word_count, r_error);
+#else
+	return tint_wrapper_spirv_to_wgsl(p_words, p_word_count, r_error);
+#endif
 }
 
 static std::string convert_prepared(Vector<uint8_t> spv, std::string &r_error);
@@ -88,7 +107,7 @@ static std::string convert_prepared(Vector<uint8_t> spv, std::string &r_error) {
 	const uint32_t *words = reinterpret_cast<const uint32_t *>(spv.ptr());
 
 	char *error_msg = nullptr;
-	char *wgsl = tint_wrapper_spirv_to_wgsl(words, word_count, &error_msg);
+	char *wgsl = translator_spirv_to_wgsl(words, word_count, &error_msg);
 	if (!wgsl) {
 		r_error = error_msg ? error_msg : "Tint conversion failed (unknown error)";
 		free(error_msg);
@@ -214,7 +233,7 @@ int main(int argc, char *argv[]) {
 		return 1;
 	}
 
-	tint_wrapper_initialize();
+	translator_initialize();
 
 	bool batch_mode = (strcmp(argv[1], "--batch") == 0);
 

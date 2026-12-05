@@ -6,6 +6,10 @@
 #   ./drivers/webgpu/tint_cli/build.sh --clean   # Remove build artifacts and rebuild
 #
 # Output: bin/tint_convert_cli
+#
+# Environment:
+#   TRANSLATOR=tint (default)       Translate with Tint -> bin/tint_convert_cli
+#   TRANSLATOR=spirv_cross          Translate with spirv-cross-wgsl -> bin/spirv_cross_convert_cli
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -18,6 +22,18 @@ SPIRV_TOOLS_DIR="thirdparty/spirv-tools"
 SPIRV_HEADERS_DIR="thirdparty/spirv-headers"
 BUILD_DIR="drivers/webgpu/tint_cli/.build"
 SHIM_DIR="drivers/webgpu/tint_cli"
+
+TRANSLATOR="${TRANSLATOR:-tint}"
+SPIRV_CROSS_WGSL_DIR="thirdparty/spirv-cross-wgsl"
+CLI_DIR="$BUILD_DIR/cli"
+CLI_NAME="tint_convert_cli"
+if [[ "$TRANSLATOR" == "spirv_cross" ]]; then
+    CLI_DIR="$BUILD_DIR/cli_spirv_cross"
+    CLI_NAME="spirv_cross_convert_cli"
+elif [[ "$TRANSLATOR" != "tint" ]]; then
+    echo "Unknown TRANSLATOR '$TRANSLATOR' (expected 'tint' or 'spirv_cross')" >&2
+    exit 1
+fi
 
 JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 CXX="${CXX:-c++}"
@@ -33,7 +49,7 @@ if [[ "$CLEAN" == true ]]; then
     rm -rf "$BUILD_DIR"
 fi
 
-mkdir -p "$BUILD_DIR/spirv_tools" "$BUILD_DIR/tint" "$BUILD_DIR/cli"
+mkdir -p "$BUILD_DIR/spirv_tools" "$BUILD_DIR/tint" "$CLI_DIR"
 
 # Common flags.
 WARNINGS="-w"  # Suppress warnings from thirdparty code.
@@ -152,12 +168,26 @@ echo "  ${#SPIRV_TOOLS_OBJS[@]} objects"
 # ─────────────────────────────────────────────────────────────────────────────
 # 2. Compile Tint
 # ─────────────────────────────────────────────────────────────────────────────
+TINT_OBJS=()
+SPIRV_CROSS_OBJS=()
+if [[ "$TRANSLATOR" == "spirv_cross" ]]; then
+    echo "[2/4] Compiling spirv-cross-wgsl..."
+    for src in "$SPIRV_CROSS_WGSL_DIR"/*.cpp; do
+        obj="$BUILD_DIR/spirv_cross_wgsl/$(basename "${src%.cpp}").o"
+        SPIRV_CROSS_OBJS+=("$obj")
+        compile_one "$src" "$obj" "c++17" -fexceptions -DSPIRV_CROSS_NAMESPACE_OVERRIDE=spirv_cross_wgsl &
+        if (( $(jobs -r | wc -l) >= JOBS )); then
+            wait -n 2>/dev/null || true
+        fi
+    done
+    wait
+    echo "  ${#SPIRV_CROSS_OBJS[@]} objects"
+else
 echo "[2/4] Compiling Tint..."
 
 # Collect Tint source files from the SCsub list.
 # Rather than duplicating the full 400-line list, find all .cc files that match
 # the SCsub pattern (excluding test files, benchmarks, fuzzers).
-TINT_OBJS=()
 while IFS= read -r src; do
     objname="${src#$TINT_DIR/}"
     objname="${objname%.cc}.o"
@@ -223,6 +253,7 @@ done
 
 wait
 echo "  ${#TINT_OBJS[@]} objects"
+fi
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 3. Compile CLI sources (spirv_preprocess.cpp + tint_wrapper.cpp + main.cpp)
@@ -232,43 +263,60 @@ echo "[3/4] Compiling CLI sources..."
 # spirv_preprocess.cpp — compiled with shim include path (before repo root so
 # the shim core/templates/ is found instead of Godot's).
 compile_one "drivers/webgpu/spirv_preprocess.cpp" \
-    "$BUILD_DIR/cli/spirv_preprocess.o" \
+    "$CLI_DIR/spirv_preprocess.o" \
     "c++17" \
     -I"$SHIM_DIR" \
     "${SPIRV_TOOLS_INCLUDES[@]}" &
 
+if [[ "$TRANSLATOR" == "spirv_cross" ]]; then
+    # spirv_cross_wgsl_wrapper.cpp — C++17 with exceptions and the namespace override.
+    compile_one "drivers/webgpu/spirv_cross_wgsl_wrapper.cpp" \
+        "$CLI_DIR/translator_wrapper.o" \
+        "c++17" \
+        -fexceptions -DSPIRV_CROSS_NAMESPACE_OVERRIDE=spirv_cross_wgsl \
+        -I"." -I"drivers/webgpu/" &
+
+    compile_one "drivers/webgpu/tint_cli/main.cpp" \
+        "$CLI_DIR/main.o" \
+        "c++17" \
+        -DWEBGPU_WGSL_SPIRV_CROSS \
+        -I"$SHIM_DIR" \
+        -I"drivers/webgpu/" \
+        "${SPIRV_TOOLS_INCLUDES[@]}" &
+else
 # tint_wrapper.cpp — compiled with Tint C++20 environment.
 compile_one "drivers/webgpu/tint_wrapper.cpp" \
-    "$BUILD_DIR/cli/tint_wrapper.o" \
+    "$CLI_DIR/translator_wrapper.o" \
     "c++20" \
     "${TINT_INCLUDES[@]}" "${TINT_DEFINES[@]}" \
     -I"drivers/webgpu/" &
 
 # main.cpp — compiled with shim + Tint includes.
 compile_one "drivers/webgpu/tint_cli/main.cpp" \
-    "$BUILD_DIR/cli/main.o" \
+    "$CLI_DIR/main.o" \
     "c++20" \
     -I"$SHIM_DIR" \
     -I"drivers/webgpu/" \
     "${TINT_INCLUDES[@]}" "${TINT_DEFINES[@]}" &
+fi
 
 wait
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 4. Link
 # ─────────────────────────────────────────────────────────────────────────────
-echo "[4/4] Linking tint_convert_cli..."
+echo "[4/4] Linking $CLI_NAME..."
 
 # Filter to only .o files that were successfully compiled.
-LINK_OBJS=("$BUILD_DIR/cli/main.o" "$BUILD_DIR/cli/spirv_preprocess.o" "$BUILD_DIR/cli/tint_wrapper.o")
-for obj in "${SPIRV_TOOLS_OBJS[@]}" "${TINT_OBJS[@]}"; do
+LINK_OBJS=("$CLI_DIR/main.o" "$CLI_DIR/spirv_preprocess.o" "$CLI_DIR/translator_wrapper.o")
+for obj in "${SPIRV_TOOLS_OBJS[@]}" "${TINT_OBJS[@]}" "${SPIRV_CROSS_OBJS[@]}"; do
     [[ -f "$obj" ]] && LINK_OBJS+=("$obj")
 done
 
 echo "  Linking ${#LINK_OBJS[@]} objects..."
 
 mkdir -p bin
-$CXX -o bin/tint_convert_cli "${LINK_OBJS[@]}" -O2
+$CXX -o "bin/$CLI_NAME" "${LINK_OBJS[@]}" -O2
 
 echo ""
-echo "Built: bin/tint_convert_cli ($(du -h bin/tint_convert_cli | cut -f1))"
+echo "Built: bin/$CLI_NAME ($(du -h "bin/$CLI_NAME" | cut -f1))"
