@@ -3606,6 +3606,79 @@ Vector<uint8_t> strip_writeonly_storage_decoration(const Vector<uint8_t> &p_byte
 
 // ---- inline_opaque_functions ----
 
+// Collect function signatures that take or return an opaque type, matching
+// InlineOpaquePass::IsOpaqueType for types declared in dependency order.
+static bool collect_opaque_function_types(const std::vector<uint32_t> &p_words, HashSet<uint32_t> &r_opaque_types, bool &r_has_forward_pointer) {
+	static constexpr uint16_t OP_TYPE_STRUCT = 30;
+	static constexpr uint16_t OP_TYPE_FORWARD_POINTER = 39;
+	HashSet<uint32_t> opaque;
+	for (size_t pos = 5; pos < p_words.size();) {
+		const uint32_t wc = p_words[pos] >> 16;
+		const uint16_t op = (uint16_t)(p_words[pos] & 0xFFFF);
+		if (wc == 0 || pos + wc > p_words.size()) {
+			return false;
+		}
+		switch (op) {
+			case OP_TYPE_IMAGE:
+			case OP_TYPE_SAMPLER:
+			case OP_TYPE_SAMPLED_IMAGE:
+				if (wc < 2) {
+					return false;
+				}
+				opaque.insert(p_words[pos + 1]);
+				break;
+			case OP_TYPE_FORWARD_POINTER:
+				r_has_forward_pointer = true;
+				break;
+			case OP_TYPE_POINTER:
+				if (wc == 4 && opaque.has(p_words[pos + 3])) {
+					opaque.insert(p_words[pos + 1]);
+				}
+				break;
+			case OP_TYPE_STRUCT:
+				for (uint32_t i = 2; i < wc; i++) {
+					if (opaque.has(p_words[pos + i])) {
+						opaque.insert(p_words[pos + 1]);
+						break;
+					}
+				}
+				break;
+			case OP_TYPE_FUNCTION:
+				for (uint32_t i = 2; i < wc; i++) {
+					if (opaque.has(p_words[pos + i])) {
+						r_opaque_types.insert(p_words[pos + 1]);
+						break;
+					}
+				}
+				break;
+			case OP_FUNCTION:
+				return true; // All types come before the first function.
+		}
+		pos += wc;
+	}
+	return true;
+}
+
+static void restrict_inlining_to_opaque_functions(std::vector<uint32_t> &r_words, const HashSet<uint32_t> &p_opaque_types, HashMap<uint32_t, uint32_t> &r_controls) {
+	static constexpr uint32_t FUNCTION_INLINE = 1;
+	static constexpr uint32_t FUNCTION_DONT_INLINE = 2;
+	for (size_t pos = 5; pos < r_words.size();) {
+		const uint32_t wc = r_words[pos] >> 16;
+		const uint16_t op = (uint16_t)(r_words[pos] & 0xFFFF);
+		if (wc == 0 || pos + wc > r_words.size()) {
+			return; // The optimizer still handles malformed input.
+		}
+		if (op == OP_FUNCTION && wc == 5 && !p_opaque_types.has(r_words[pos + 4])) {
+			uint32_t &control = r_words[pos + 3];
+			if ((control & FUNCTION_DONT_INLINE) == 0) {
+				r_controls.insert(r_words[pos + 2], control);
+				control = (control & ~FUNCTION_INLINE) | FUNCTION_DONT_INLINE;
+			}
+		}
+		pos += wc;
+	}
+}
+
 Vector<uint8_t> inline_opaque_functions(const Vector<uint8_t> &p_bytes) {
 	const int64_t len = p_bytes.size();
 	if (len < 20 || (len % 4) != 0) {
@@ -3615,6 +3688,12 @@ Vector<uint8_t> inline_opaque_functions(const Vector<uint8_t> &p_bytes) {
 	const size_t word_count = (size_t)(len / 4);
 	std::vector<uint32_t> words(word_count);
 	memcpy(words.data(), p_bytes.ptr(), (size_t)len);
+	HashSet<uint32_t> opaque_types;
+	bool has_forward_pointer = false;
+	const bool classified = collect_opaque_function_types(words, opaque_types, has_forward_pointer);
+	if (classified && opaque_types.is_empty()) {
+		return p_bytes;
+	}
 
 	// SPV_ENV_VULKAN_1_2 (SPIR-V up to 1.5) rather than SPV_ENV_VULKAN_1_0
 	// (SPIR-V up to 1.0-1.3 depending on extensions): Godot's *internal*
@@ -3627,7 +3706,17 @@ Vector<uint8_t> inline_opaque_functions(const Vector<uint8_t> &p_bytes) {
 	// version than Godot's own compiler settings request.
 	spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_2);
 	optimizer.SetMessageConsumer([](spv_message_level_t, const char *, const spv_position_t &, const char *) {});
-	optimizer.RegisterPass(spvtools::CreateInlineOpaquePass());
+	HashMap<uint32_t, uint32_t> original_controls;
+	if (classified && !has_forward_pointer) {
+		// A call's argument and result types match its callee's signature.
+		// Both passes use the same inliner and visit calls in the same order.
+		// Selecting callees up front avoids rebuilding def-use analysis after
+		// each inline just to test the next call's operand types.
+		restrict_inlining_to_opaque_functions(words, opaque_types, original_controls);
+		optimizer.RegisterPass(spvtools::CreateInlineExhaustivePass());
+	} else {
+		optimizer.RegisterPass(spvtools::CreateInlineOpaquePass());
+	}
 
 	// Skip the optimizer's own re-validation entirely rather than just
 	// picking a newer fixed target env: we already trust this is well-formed
@@ -3647,6 +3736,18 @@ Vector<uint8_t> inline_opaque_functions(const Vector<uint8_t> &p_bytes) {
 		fprintf(stderr, "WebGPU: inline_opaque_functions: SPIRV-Tools optimizer pass failed; falling back to "
 						 "un-inlined SPIR-V. Texture-parameter helper functions in this shader may crash Tint.\n");
 		return p_bytes;
+	}
+
+	// The inliner retains function definitions and their result IDs.
+	if (!original_controls.is_empty()) {
+		for (size_t pos = 5; pos < result.size(); pos += result[pos] >> 16) {
+			if ((result[pos] & 0xFFFF) == OP_FUNCTION) {
+				const uint32_t *control = original_controls.getptr(result[pos + 2]);
+				if (control) {
+					result[pos + 3] = *control;
+				}
+			}
+		}
 	}
 
 	Vector<uint8_t> out;
