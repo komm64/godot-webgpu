@@ -3606,6 +3606,52 @@ Vector<uint8_t> strip_writeonly_storage_decoration(const Vector<uint8_t> &p_byte
 
 // ---- inline_opaque_functions ----
 
+// Whether a function type takes or returns an opaque type, as
+// InlineOpaquePass::IsOpaqueType sees it. Without one, no call has opaque
+// arguments or result and the pass changes nothing.
+static bool has_opaque_function_type(const std::vector<uint32_t> &p_words) {
+	static constexpr uint16_t OP_TYPE_STRUCT = 30;
+	HashSet<uint32_t> opaque;
+	for (size_t pos = 5; pos < p_words.size();) {
+		const uint32_t wc = p_words[pos] >> 16;
+		const uint16_t op = (uint16_t)(p_words[pos] & 0xFFFF);
+		if (wc == 0 || pos + wc > p_words.size()) {
+			return true; // Malformed: let the optimizer decide.
+		}
+		switch (op) {
+			case OP_TYPE_IMAGE:
+			case OP_TYPE_SAMPLER:
+			case OP_TYPE_SAMPLED_IMAGE:
+				opaque.insert(p_words[pos + 1]);
+				break;
+			case OP_TYPE_POINTER:
+				if (wc == 4 && opaque.has(p_words[pos + 3])) {
+					opaque.insert(p_words[pos + 1]);
+				}
+				break;
+			case OP_TYPE_STRUCT:
+				for (uint32_t i = 2; i < wc; i++) {
+					if (opaque.has(p_words[pos + i])) {
+						opaque.insert(p_words[pos + 1]);
+						break;
+					}
+				}
+				break;
+			case OP_TYPE_FUNCTION:
+				for (uint32_t i = 2; i < wc; i++) {
+					if (opaque.has(p_words[pos + i])) {
+						return true;
+					}
+				}
+				break;
+			case OP_FUNCTION:
+				return false; // All types come before the first function.
+		}
+		pos += wc;
+	}
+	return false;
+}
+
 Vector<uint8_t> inline_opaque_functions(const Vector<uint8_t> &p_bytes) {
 	const int64_t len = p_bytes.size();
 	if (len < 20 || (len % 4) != 0) {
@@ -3615,6 +3661,9 @@ Vector<uint8_t> inline_opaque_functions(const Vector<uint8_t> &p_bytes) {
 	const size_t word_count = (size_t)(len / 4);
 	std::vector<uint32_t> words(word_count);
 	memcpy(words.data(), p_bytes.ptr(), (size_t)len);
+	if (!has_opaque_function_type(words)) {
+		return p_bytes;
+	}
 
 	// SPV_ENV_VULKAN_1_2 (SPIR-V up to 1.5) rather than SPV_ENV_VULKAN_1_0
 	// (SPIR-V up to 1.0-1.3 depending on extensions): Godot's *internal*
