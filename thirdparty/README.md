@@ -1038,6 +1038,23 @@ Versions of this SDK do not have to match the `vulkan` section, as this SDK is r
 to generate Metal source from Vulkan SPIR-V.
 
 
+## spirv-cross-wgsl
+
+- Upstream: https://github.com/Ludicon/spirv-cross-wgsl
+- Version: git (1eefa79, 2026)
+- License: Apache 2.0
+
+Files extracted from upstream source:
+
+- The core files (`spirv_cfg`, `spirv_common`, `spirv_cross`, `spirv_cross_containers`,
+  `spirv_cross_error_handling`, `spirv_cross_parsed_ir`, `spirv_parser`), `spirv_glsl`,
+  `spirv_wgsl`, `spirv.hpp`, `GLSL.std.450.h`, `NonSemanticShaderDebugInfo100.h`
+- `LICENSE` and `LICENSES/`
+
+The WebGPU driver builds it in its own namespace (`SPIRV_CROSS_NAMESPACE_OVERRIDE`), so it does
+not clash with `thirdparty/spirv-cross` used by the Metal driver.
+
+
 ## spirv-headers
 
 - Upstream: https://github.com/KhronosGroup/SPIRV-Headers
