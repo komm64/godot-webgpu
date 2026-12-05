@@ -831,8 +831,10 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 // =============================================================================
 
 Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t p_frame_count) {
+#ifndef WEBGPU_WGSL_SPIRV_CROSS
 	// Initialize Tint shader compiler (SPIR-V → WGSL).
 	tint_wrapper_initialize();
+#endif
 
 	device = context_driver->get_device();
 	queue = context_driver->get_queue();
