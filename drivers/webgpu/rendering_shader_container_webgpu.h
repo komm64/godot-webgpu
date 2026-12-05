@@ -40,7 +40,7 @@ class RenderingShaderContainerWebGPU : public RenderingShaderContainer {
 public:
 	// Format identifier for WebGPU shader containers.
 	static constexpr uint32_t FORMAT_WEBGPU = 0x57475055; // "WGPU"
-	static constexpr uint32_t FORMAT_VERSION = 2; // 2: per-stage WGSL.
+	static constexpr uint32_t FORMAT_VERSION = 3; // 3: stages with baked WGSL may omit SPIR-V.
 	static constexpr uint32_t NO_PUSH_CONSTANTS = UINT32_MAX;
 	static constexpr uint32_t HEADER_FLAG_HAS_WGSL = 1; // Each stage is followed by its WGSL.
 
@@ -61,9 +61,7 @@ protected:
 	virtual uint32_t _format() const override { return FORMAT_WEBGPU; }
 	virtual uint32_t _format_version() const override { return FORMAT_VERSION; }
 
-	/// Called by set_code_from_spirv() — stores raw SPIR-V bytes per stage.
-	/// Dawn's WebGPU implementation supports WGPUShaderSourceSPIRV natively;
-	/// no WGSL/Tint translation step is needed.
+	// Keep SPIR-V for stages that need runtime translation or specialization.
 	virtual bool _set_code_from_spirv(const ReflectShader &p_shader) override;
 
 	// Serialization overrides for extra header data.
