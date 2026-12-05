@@ -854,9 +854,7 @@ bool RenderingShaderContainer::from_bytes(const PackedByteArray &p_bytes) {
 		shader.code_compression_flags = header.code_compression_flags;
 		shader.code_decompressed_size = header.code_decompressed_size;
 		shader.code_compressed_bytes.resize(header.code_compressed_size);
-		if (header.code_compressed_size > 0) {
-			memcpy(shader.code_compressed_bytes.ptrw(), &bytes_ptr[bytes_offset], header.code_compressed_size);
-		}
+		memcpy(shader.code_compressed_bytes.ptrw(), &bytes_ptr[bytes_offset], header.code_compressed_size);
 		bytes_offset = aligned_to(bytes_offset + header.code_compressed_size, alignment);
 		bytes_offset += _from_bytes_shader_extra_data(&bytes_ptr[bytes_offset], i);
 	}
@@ -954,9 +952,7 @@ PackedByteArray RenderingShaderContainer::to_bytes() const {
 		header.code_compression_flags = shader.code_compression_flags;
 		header.code_decompressed_size = shader.code_decompressed_size;
 		bytes_offset += sizeof(ShaderHeader);
-		if (header.code_compressed_size > 0) {
-			memcpy(&bytes.ptrw()[bytes_offset], shader.code_compressed_bytes.ptr(), shader.code_compressed_bytes.size());
-		}
+		memcpy(&bytes.ptrw()[bytes_offset], shader.code_compressed_bytes.ptr(), shader.code_compressed_bytes.size());
 		bytes_offset = aligned_to(bytes_offset + shader.code_compressed_bytes.size(), alignment);
 		bytes_offset += _to_bytes_shader_extra_data(&bytes_ptr[bytes_offset], i);
 	}
