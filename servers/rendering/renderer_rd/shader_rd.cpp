@@ -424,7 +424,9 @@ void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
 	ERR_FAIL_COND(shader_data.is_empty());
 
 	{
-		p_data.version->variants.write[variant] = RD::get_singleton()->shader_create_from_bytecode_with_samplers(shader_data, p_data.version->variants[variant], immutable_samplers);
+		if (!RD::get_singleton()->get_driver_workarounds().create_on_calling_thread) {
+			p_data.version->variants.write[variant] = RD::get_singleton()->shader_create_from_bytecode_with_samplers(shader_data, p_data.version->variants[variant], immutable_samplers);
+		}
 		p_data.version->variant_data.write[variant] = shader_data;
 	}
 }
@@ -739,13 +741,6 @@ void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
 	compile_data.version = p_version;
 	compile_data.group = p_group;
 
-	if (RD::get_singleton()->get_driver_workarounds().create_on_calling_thread) {
-		for (uint32_t i = 0; i < group_to_variant_map[p_group].size(); i++) {
-			_compile_variant(i, compile_data);
-		}
-		p_version->group_compilation_tasks.write[p_group] = -1;
-		return;
-	}
 	WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &ShaderRD::_compile_variant, compile_data, group_to_variant_map[p_group].size(), -1, true, SNAME("ShaderCompilation"));
 	p_version->group_compilation_tasks.write[p_group] = group_task;
 }
@@ -755,10 +750,19 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 		return;
 	}
 	WorkerThreadPool::GroupID group_task = p_version->group_compilation_tasks[p_group];
-	if (group_task != -1) {
-		WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
-	}
+	WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
 	p_version->group_compilation_tasks.write[p_group] = 0;
+
+	if (RD::get_singleton()->get_driver_workarounds().create_on_calling_thread) {
+		// Workers built the shader containers; create the device shaders on the calling thread.
+		for (uint32_t i = 0; i < group_to_variant_map[p_group].size(); i++) {
+			int variant_id = group_to_variant_map[p_group][i];
+			if (!variants_enabled[variant_id] || p_version->variant_data[variant_id].is_empty()) {
+				continue;
+			}
+			p_version->variants.write[variant_id] = RD::get_singleton()->shader_create_from_bytecode_with_samplers(p_version->variant_data[variant_id], p_version->variants[variant_id], immutable_samplers);
+		}
+	}
 
 	bool all_valid = true;
 
@@ -795,6 +799,36 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 #endif
 
 	p_version->valid = true;
+}
+
+void ShaderRD::_compile_version_start_if_dirty(Version *p_version) {
+	if (!p_version->dirty) {
+		return;
+	}
+	_initialize_version(p_version);
+	for (int i = 0; i < group_enabled.size(); i++) {
+		if (!group_enabled[i]) {
+			_allocate_placeholders(p_version, i);
+			continue;
+		}
+		_compile_version_start(p_version, i);
+	}
+}
+
+bool ShaderRD::version_is_compiled(RID p_version, int p_variant) {
+	ERR_FAIL_INDEX_V(p_variant, variant_defines.size(), true);
+	Version *version = version_owner.get_or_null(p_version);
+	ERR_FAIL_NULL_V(version, true);
+
+	MutexLock lock(*version->mutex);
+	_compile_version_start_if_dirty(version);
+	const uint32_t group = variant_to_group[p_variant];
+	const WorkerThreadPool::GroupID group_task = version->group_compilation_tasks[group];
+	if (group_task != 0 && !WorkerThreadPool::get_singleton()->is_group_task_completed(group_task)) {
+		return false;
+	}
+	_compile_version_end(version, group);
+	return version->valid;
 }
 
 void ShaderRD::_compile_ensure_finished(Version *p_version) {
@@ -878,23 +912,27 @@ void ShaderRD::version_set_raytracing_code(RID p_version, const HashMap<String, 
 	_version_set(version, p_code, p_custom_defines);
 }
 
+bool ShaderRD::version_is_compiling(RID p_version) {
+	Version *version = version_owner.get_or_null(p_version);
+	ERR_FAIL_NULL_V(version, false);
+
+	MutexLock lock(*version->mutex);
+	_compile_version_start_if_dirty(version);
+	for (const WorkerThreadPool::GroupID group_task : version->group_compilation_tasks) {
+		if (group_task != 0 && !WorkerThreadPool::get_singleton()->is_group_task_completed(group_task)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool ShaderRD::version_is_valid(RID p_version) {
 	Version *version = version_owner.get_or_null(p_version);
 	ERR_FAIL_NULL_V(version, false);
 
 	MutexLock lock(*version->mutex);
 
-	if (version->dirty) {
-		_initialize_version(version);
-		for (int i = 0; i < group_enabled.size(); i++) {
-			if (!group_enabled[i]) {
-				_allocate_placeholders(version, i);
-				continue;
-			}
-			_compile_version_start(version, i);
-		}
-	}
-
+	_compile_version_start_if_dirty(version);
 	_compile_ensure_finished(version);
 
 	return version->valid;

@@ -537,6 +537,10 @@ RID SceneShaderForwardClustered::ShaderData::get_shader_variant(PipelineVersion 
 	return _get_shader_variant(_get_shader_version(p_pipeline_version, p_color_pass_flags, p_ubershader));
 }
 
+bool SceneShaderForwardClustered::ShaderData::is_shader_variant_compiled(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const {
+	return !version.is_valid() || SceneShaderForwardClustered::singleton->shader.version_is_compiled(version, _get_shader_version(p_pipeline_version, p_color_pass_flags, p_ubershader));
+}
+
 uint64_t SceneShaderForwardClustered::ShaderData::get_vertex_input_mask(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) {
 	// Vertex input masks require knowledge of the shader. Since querying the shader can be expensive due to high contention and the necessary mutex, we cache the result instead.
 	uint16_t shader_version = _get_shader_version(p_pipeline_version, p_color_pass_flags, p_ubershader);
@@ -555,6 +559,10 @@ uint64_t SceneShaderForwardClustered::ShaderData::get_vertex_input_mask(Pipeline
 bool SceneShaderForwardClustered::ShaderData::is_valid() const {
 	if (version.is_valid()) {
 		ERR_FAIL_NULL_V(SceneShaderForwardClustered::singleton, false);
+		// Renderers that skip unready pipelines also skip surfaces whose shader is still compiling.
+		if (RD::get_singleton()->get_driver_workarounds().disable_ubershaders && SceneShaderForwardClustered::singleton->shader.version_is_compiling(version)) {
+			return true;
+		}
 		return SceneShaderForwardClustered::singleton->shader.version_is_valid(version);
 	} else {
 		return false;
@@ -593,6 +601,10 @@ void SceneShaderForwardClustered::MaterialData::set_next_pass(RID p_pass) {
 
 bool SceneShaderForwardClustered::MaterialData::update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty) {
 	if (shader_data->version.is_valid()) {
+		waiting_for_shader = RD::get_singleton()->get_driver_workarounds().disable_ubershaders && SceneShaderForwardClustered::singleton->shader.version_is_compiling(shader_data->version);
+		if (waiting_for_shader) {
+			return false;
+		}
 		RID shader_rid = SceneShaderForwardClustered::singleton->shader.version_get_shader(shader_data->version, 0);
 
 		MutexLock lock(SceneShaderForwardClustered::singleton_mutex);

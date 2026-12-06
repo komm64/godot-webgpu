@@ -2438,6 +2438,10 @@ void MaterialStorage::_update_queued_materials() {
 
 		if (material->data) {
 			uniforms_changed = material->data->update_parameters(material->params, material->uniform_dirty, material->texture_dirty);
+			if (material->data->waiting_for_shader) {
+				_material_queue_update(material, false, false); // Try again next frame.
+				continue;
+			}
 		}
 		material->texture_dirty = false;
 		material->uniform_dirty = false;

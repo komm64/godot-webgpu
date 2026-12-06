@@ -40,6 +40,7 @@
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "core/os/mutex.h"
 #include "core/templates/hash_map.h"
 #include "core/version.h"
 #include "core/templates/hashfuncs.h"
@@ -381,6 +382,7 @@ static WGPUBindGroupLayoutEntry _depth_nearest_sampler_layout_entry(uint32_t p_b
 // distinct shaders, so unbounded growth is fine in practice.
 // Uses a 64-bit key (two MurmurHash3 passes with different seeds) to avoid
 // birthday-paradox collisions that a 32-bit hash would risk at ~1k entries.
+static Mutex _spv_to_wgsl_cache_mutex;
 static HashMap<uint64_t, String> _spv_to_wgsl_cache;
 static uint32_t _spv_to_wgsl_cache_hits = 0;
 static uint32_t _spv_to_wgsl_cache_misses = 0;
@@ -427,10 +429,10 @@ static const char *_lookup_precompiled_wgsl(uint64_t p_spv_hash) {
 
 // Run SPIR-V preprocessing passes and translate to WGSL via Tint.
 // Returns a malloc'd null-terminated WGSL string, or nullptr on failure.
-static char *_translate_spirv_to_wgsl(const uint8_t *p_spv_ptr, int p_spv_size) {
+static char *_translate_spirv_to_wgsl(const uint8_t *p_spv_ptr, int p_spv_size, bool p_report_errors) {
 	String error;
 	char *out = webgpu_spirv_to_wgsl(p_spv_ptr, p_spv_size, &error);
-	if (!out) {
+	if (!out && p_report_errors) {
 		error = error.replace("\n", " | ");
 		if (error.length() > 1500) {
 			error = error.left(1500) + "... [truncated]";
@@ -447,7 +449,8 @@ static uint32_t _spv_to_wgsl_baked_hits = 0;
 // the web), so a repeat visit skips Tint. Keyed by build, since the WGSL depends
 // on this driver's SPIR-V preprocessing and the bundled Tint. Empty when the
 // shader cache is disabled or the folder cannot be created.
-static const String &_wgsl_disk_cache_dir() {
+static String _wgsl_disk_cache_dir() {
+	MutexLock lock(_spv_to_wgsl_cache_mutex);
 	static String dir;
 	static bool initialized = false;
 	if (initialized) {
@@ -486,7 +489,7 @@ static char *_malloc_wgsl(const CharString &p_wgsl) {
 	return out;
 }
 
-static char *_spv_to_wgsl_cached(const uint8_t *p_spv_ptr, int p_spv_size) {
+static char *_spv_to_wgsl_cached(const uint8_t *p_spv_ptr, int p_spv_size, bool p_report_errors = true) {
 	uint32_t hash_lo = hash_murmur3_buffer(p_spv_ptr, p_spv_size);
 	uint32_t hash_hi = hash_murmur3_buffer(p_spv_ptr, p_spv_size, 0x9E3779B9);
 	uint64_t spv_hash = ((uint64_t)hash_hi << 32) | hash_lo;
@@ -496,62 +499,79 @@ static char *_spv_to_wgsl_cached(const uint8_t *p_spv_ptr, int p_spv_size) {
 	}
 
 	// 1. Check in-memory cache (hits on repeated calls within same session).
-	const String *cached = _spv_to_wgsl_cache.getptr(spv_hash);
-	if (cached) {
-		_spv_to_wgsl_cache_hits++;
-		CharString cs = cached->utf8();
-		size_t len = (size_t)cs.length() + 1;
-		char *out = (char *)malloc(len);
-		if (!out) return nullptr;
-		memcpy(out, cs.get_data(), len);
-		return out;
+	{
+		MutexLock lock(_spv_to_wgsl_cache_mutex);
+		const String *cached = _spv_to_wgsl_cache.getptr(spv_hash);
+		if (cached) {
+			_spv_to_wgsl_cache_hits++;
+			return _malloc_wgsl(cached->utf8());
+		}
 	}
 
 	// 2. Check build-time precompiled table (eliminates runtime translation for ubershaders).
 	const char *precompiled = _lookup_precompiled_wgsl(spv_hash);
 	if (precompiled) {
-		_spv_to_wgsl_precompiled_hits++;
+		uint32_t precompiled_hits = 0;
+		{
+			MutexLock lock(_spv_to_wgsl_cache_mutex);
+			_spv_to_wgsl_precompiled_hits++;
+			precompiled_hits = _spv_to_wgsl_precompiled_hits;
+			_spv_to_wgsl_cache[spv_hash] = String(precompiled);
+		}
 		WEBGPU_DIAG({
 			if ($0 <= 5 || ($0 % 50) === 0) {
 				console.log('[SHADER] Precompiled WGSL hit #' + $0);
 			}
-		}, _spv_to_wgsl_precompiled_hits);
+		}, precompiled_hits);
 		size_t len = strlen(precompiled) + 1;
 		char *out = (char *)malloc(len);
 		if (!out) return nullptr;
 		memcpy(out, precompiled, len);
-		_spv_to_wgsl_cache[spv_hash] = String(precompiled);
 		return out;
 	}
 
 	// 3. Check the persistent cache from an earlier run of this build.
-	const String &disk_dir = _wgsl_disk_cache_dir();
+	const String disk_dir = _wgsl_disk_cache_dir();
 	const String disk_path = disk_dir.is_empty() ? String() : disk_dir.path_join(String::num_uint64(spv_hash, 16) + ".wgsl");
 	if (!disk_path.is_empty() && FileAccess::exists(disk_path)) {
 		String wgsl = FileAccess::get_file_as_string(disk_path);
 		if (!wgsl.is_empty()) {
-			_spv_to_wgsl_disk_hits++;
-			_spv_to_wgsl_cache[spv_hash] = wgsl;
+			{
+				MutexLock lock(_spv_to_wgsl_cache_mutex);
+				_spv_to_wgsl_disk_hits++;
+				_spv_to_wgsl_cache[spv_hash] = wgsl;
+			}
 			return _malloc_wgsl(wgsl.utf8());
 		}
 	}
 
 	// 4. Fall back to Tint (for specialized shaders and shaders not in the table).
-	_spv_to_wgsl_cache_misses++;
-
 	const double tint_start = emscripten_get_now();
-	char *wgsl_str = _translate_spirv_to_wgsl(p_spv_ptr, p_spv_size);
+	char *wgsl_str = _translate_spirv_to_wgsl(p_spv_ptr, p_spv_size, p_report_errors);
 	const double tint_ms = emscripten_get_now() - tint_start;
-	_creation_stats.tint_ms += tint_ms;
+
+	bool write_disk = false;
+	uint32_t precompiled_hits = 0;
+	uint32_t cache_hits = 0;
+	uint32_t cache_misses = 0;
+	{
+		MutexLock lock(_spv_to_wgsl_cache_mutex);
+		_spv_to_wgsl_cache_misses++;
+		_creation_stats.tint_ms += tint_ms;
+		if (wgsl_str && !_spv_to_wgsl_cache.has(spv_hash)) {
+			_spv_to_wgsl_cache[spv_hash] = String(wgsl_str);
+			write_disk = !disk_path.is_empty();
+		}
+		precompiled_hits = _spv_to_wgsl_precompiled_hits;
+		cache_hits = _spv_to_wgsl_cache_hits;
+		cache_misses = _spv_to_wgsl_cache_misses;
+	}
 	print_verbose(vformat("WebGPU: Tint translated SPIR-V %016x (%d bytes) in %.1f ms", spv_hash, p_spv_size, tint_ms));
 
-	if (wgsl_str) {
-		_spv_to_wgsl_cache[spv_hash] = String(wgsl_str);
-		if (!disk_path.is_empty()) {
-			Ref<FileAccess> f = FileAccess::open(disk_path, FileAccess::WRITE);
-			if (f.is_valid()) {
-				f->store_buffer((const uint8_t *)wgsl_str, strlen(wgsl_str));
-			}
+	if (write_disk) {
+		Ref<FileAccess> f = FileAccess::open(disk_path, FileAccess::WRITE);
+		if (f.is_valid()) {
+			f->store_buffer((const uint8_t *)wgsl_str, strlen(wgsl_str));
 		}
 	}
 
@@ -559,9 +579,14 @@ static char *_spv_to_wgsl_cached(const uint8_t *p_spv_ptr, int p_spv_size) {
 		if ($2 <= 5 || ($2 % 50) === 0) {
 			console.log('[SHADER] WGSL stats: precompiled_hits=' + $0 + ' cache_hits=' + $1 + ' tint_misses=' + $2);
 		}
-	}, _spv_to_wgsl_precompiled_hits, _spv_to_wgsl_cache_hits, _spv_to_wgsl_cache_misses);
+	}, precompiled_hits, cache_hits, cache_misses);
 
 	return wgsl_str;
+}
+
+char *webgpu_spirv_to_wgsl_cached(const uint8_t *p_spv, int p_size) {
+	// Containers translate every variant, used or not; a failure is reported when the driver translates it again for use.
+	return _spv_to_wgsl_cached(p_spv, p_size, false);
 }
 
 // =============================================================================
@@ -10979,11 +11004,22 @@ void RenderingDeviceDriverWebGPU::begin_segment(uint32_t p_frame_index, uint32_t
 				perf.ring_overflows / f, perf.depth_copies, f, perf.set_pipeline_calls,
 				perf.gap_bind_group_calls, perf.bind_groups_created, perf.bind_group_cache_misses);
 		const WGCreationStats &cs = _creation_stats;
+		double tint_ms = 0;
+		uint32_t cache_misses = 0;
+		uint32_t precompiled_hits = 0;
+		uint32_t disk_hits = 0;
+		{
+			MutexLock lock(_spv_to_wgsl_cache_mutex);
+			tint_ms = cs.tint_ms;
+			cache_misses = _spv_to_wgsl_cache_misses;
+			precompiled_hits = _spv_to_wgsl_precompiled_hits;
+			disk_hits = _spv_to_wgsl_disk_hits;
+		}
 		EM_ASM({
 			console.log('[PERF] create: shaders=' + $0 + '/' + $12 + '/' + $1.toFixed(0) + 'ms tint=' + $2 + '/' + $3.toFixed(0) + 'ms baked=' + $13 + ' precompiled=' + $4 + ' disk=' + $11 +
 				' spec_modules=' + $5 + '/' + $6.toFixed(0) + 'ms render_pipelines=' + $7 + '/' + $8.toFixed(0) + 'ms compute_pipelines=' + $9 + '/' + $10.toFixed(0) + 'ms at=' + performance.now().toFixed(0));
-		}, cs.shaders, cs.shader_ms, _spv_to_wgsl_cache_misses, cs.tint_ms, _spv_to_wgsl_precompiled_hits,
-				cs.spec_modules, cs.spec_ms, cs.render_pipelines, cs.render_pipeline_ms, cs.compute_pipelines, cs.compute_pipeline_ms, _spv_to_wgsl_disk_hits, cs.shaders_requested, _spv_to_wgsl_baked_hits);
+		}, cs.shaders, cs.shader_ms, cache_misses, tint_ms, precompiled_hits,
+				cs.spec_modules, cs.spec_ms, cs.render_pipelines, cs.render_pipeline_ms, cs.compute_pipelines, cs.compute_pipeline_ms, disk_hits, cs.shaders_requested, _spv_to_wgsl_baked_hits);
 		perf.reset();
 		perf.frames_since_log = 0;
 		perf.last_log_time = now;

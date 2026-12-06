@@ -39,3 +39,10 @@
 // Returns a malloc'd null-terminated string (caller frees), or nullptr with
 // r_error set.
 char *webgpu_spirv_to_wgsl(const uint8_t *p_spv, int p_size, String *r_error);
+
+#ifdef WEBGPU_ENABLED
+// Cached SPIR-V to WGSL translation provided by the WebGPU driver (precompiled
+// table, in-memory cache, persistent disk cache). Thread-safe.
+// Returns a malloc'd null-terminated string (caller frees), or nullptr on failure.
+char *webgpu_spirv_to_wgsl_cached(const uint8_t *p_spv, int p_size);
+#endif

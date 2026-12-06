@@ -52,8 +52,8 @@ public:
 
 protected:
 	HeaderData header_data;
-	// WGSL per stage (same order as shaders). Filled only when the editor bakes
-	// shaders; the web driver translates the SPIR-V itself when it is empty.
+	// WGSL per stage (same order as shaders). Filled when baking or translating
+	// at runtime; the web driver translates the SPIR-V itself when it is empty.
 	LocalVector<CharString> stage_wgsl;
 
 	// --- RenderingShaderContainer overrides ---
