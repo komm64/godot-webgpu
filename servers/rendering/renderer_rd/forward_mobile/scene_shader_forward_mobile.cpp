@@ -517,7 +517,10 @@ bool SceneShaderForwardMobile::ShaderData::is_valid() const {
 		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
 		ERR_FAIL_NULL_V(SceneShaderForwardMobile::singleton, false);
 		// Renderers that skip unready pipelines also skip surfaces whose shader is still compiling.
-		return SceneShaderForwardMobile::singleton->shader.version_is_valid(version, !RD::get_singleton()->get_driver_workarounds().disable_ubershaders);
+		if (RD::get_singleton()->get_driver_workarounds().disable_ubershaders && SceneShaderForwardMobile::singleton->shader.version_is_compiling(version)) {
+			return true;
+		}
+		return SceneShaderForwardMobile::singleton->shader.version_is_valid(version);
 	} else {
 		return false;
 	}
@@ -556,6 +559,10 @@ void SceneShaderForwardMobile::MaterialData::set_next_pass(RID p_pass) {
 
 bool SceneShaderForwardMobile::MaterialData::update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty) {
 	if (shader_data->version.is_valid()) {
+		waiting_for_shader = RD::get_singleton()->get_driver_workarounds().disable_ubershaders && SceneShaderForwardMobile::singleton->shader.version_is_compiling(shader_data->version);
+		if (waiting_for_shader) {
+			return false;
+		}
 		RID base_shader = SceneShaderForwardMobile::singleton->shader.version_get_shader(shader_data->version, (SceneShaderForwardMobile::singleton->use_fp16 ? SHADER_VERSION_MAX * 2 : 0));
 		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
 		return update_parameters_uniform_set(p_parameters, p_uniform_dirty, p_textures_dirty, shader_data->uniforms, shader_data->ubo_offsets.ptr(), shader_data->texture_uniforms, shader_data->default_texture_params, shader_data->ubo_size, uniform_set, base_shader, RenderForwardMobile::MATERIAL_UNIFORM_SET, true, true);

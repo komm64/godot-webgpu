@@ -223,8 +223,10 @@ public:
 	// so version_get_shader() would wait, or when the compilation failed.
 	bool version_is_compiled(RID p_version, int p_variant);
 
-	// With p_wait false, a version still compiling counts as valid.
-	bool version_is_valid(RID p_version, bool p_wait = true);
+	// Starts compiling the version if needed; true while a worker thread compiles it.
+	bool version_is_compiling(RID p_version);
+
+	bool version_is_valid(RID p_version);
 
 	bool version_free(RID p_version);
 

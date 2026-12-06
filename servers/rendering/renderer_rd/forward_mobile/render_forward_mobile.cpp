@@ -2639,7 +2639,7 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 		uint32_t ubershader_iterations = (disable_ubershaders ? 1 : 2);
 		bool pipeline_valid = false;
 		while (pipeline_key.ubershader < ubershader_iterations) {
-			if (p_params->skip_unready_pipelines && !shader->is_shader_variant_compiled(pipeline_key.version, pipeline_key.ubershader)) {
+			if (p_params->skip_unready_pipelines && (surf->material->waiting_for_shader || !shader->is_shader_variant_compiled(pipeline_key.version, pipeline_key.ubershader))) {
 				unready_pipeline_skipped = true;
 				break; // The shader is still compiling on a worker thread.
 			}
