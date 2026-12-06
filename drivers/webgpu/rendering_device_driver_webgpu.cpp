@@ -10747,7 +10747,8 @@ RDD::QueryPoolID RenderingDeviceDriverWebGPU::timestamp_query_pool_create(uint32
 	// Create query set.
 	WGPUQuerySetDescriptor qs_desc = {};
 	qs_desc.type = WGPUQueryType_Timestamp;
-	qs_desc.count = p_query_count;
+	// One spare slot past count takes the end-of-pass write of command_timestamp_write.
+	qs_desc.count = p_query_count + 1;
 	pool->handle = wgpuDeviceCreateQuerySet(device, &qs_desc);
 	if (!pool->handle) {
 		WARN_PRINT("WebGPU: Failed to create timestamp query set, falling back to dummy timestamps.");
@@ -10901,7 +10902,9 @@ void RenderingDeviceDriverWebGPU::command_timestamp_write(CommandBufferID p_cmd_
 	WGPUPassTimestampWrites ts_writes = {};
 	ts_writes.querySet = pool->handle;
 	ts_writes.beginningOfPassWriteIndex = p_index;
-	ts_writes.endOfPassWriteIndex = WGPU_QUERY_SET_INDEX_UNDEFINED;
+	// emdawnwebgpu passes WGPU_QUERY_SET_INDEX_UNDEFINED through as 0xFFFFFFFF, which
+	// browsers reject, so the end write goes to the spare slot that is never resolved.
+	ts_writes.endOfPassWriteIndex = pool->count;
 	WGPUComputePassDescriptor pass_desc = {};
 	pass_desc.timestampWrites = &ts_writes;
 	WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(cmd->encoder, &pass_desc);
