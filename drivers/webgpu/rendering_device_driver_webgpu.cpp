@@ -1202,18 +1202,9 @@ void RenderingDeviceDriverWebGPU::_check_capabilities() {
 	// sampled textures per stage (see spirv_preprocess::expand_texture_arrays).
 	spirv_preprocess::set_texture_budget(device_limits.maxSampledTexturesPerShaderStage);
 
-	// Check for timestamp query support.
-	// NOTE: Timestamp query readback is disabled for now. The async mapAsync
-	// on the readback buffer can get permanently stuck in "mapping pending" state
-	// when frames are slow (emdawnwebgpu does not reliably cancel pending maps via
-	// wgpuBufferUnmap). This causes "buffer used in submit while mapped" validation
-	// errors that corrupt rendering. GPU timestamp profiling is sacrificed — the
-	// profiler reports "gpu=N/A" — but rendering correctness is preserved.
-	// TODO: Re-enable once emdawnwebgpu properly implements unmap-cancels-pending-map.
-	timestamp_supported = false;
-	if (wgpuDeviceHasFeature(device, WGPUFeatureName_TimestampQuery)) {
-		print_verbose("WebGPU: Timestamp query feature is available (readback disabled due to buffer mapping issue).");
-	}
+	// Timestamp queries: engine.js requests timestamp-query when the adapter has it.
+	// Results are read back asynchronously, so the profiler shows values a few frames old.
+	timestamp_supported = wgpuDeviceHasFeature(device, WGPUFeatureName_TimestampQuery);
 
 	// float32-filterable: required for linear sampling of R32Float / RG32Float / RGBA32Float.
 	// Forward Mobile's HDR post-processing path samples 32F render targets with linear
@@ -10903,10 +10894,19 @@ void RenderingDeviceDriverWebGPU::command_timestamp_write(CommandBufferID p_cmd_
 	WGCommandBuffer *cmd = (WGCommandBuffer *)(p_cmd_buffer.id);
 	ERR_FAIL_NULL(cmd);
 
-	// wgpuCommandEncoderWriteTimestamp requires no active render/compute pass.
+	// Browsers have no GPUCommandEncoder.writeTimestamp; timestamps are only
+	// written at pass boundaries. Record this one with an empty compute pass.
 	cmd->end_active_encoder();
 
-	wgpuCommandEncoderWriteTimestamp(cmd->encoder, pool->handle, p_index);
+	WGPUPassTimestampWrites ts_writes = {};
+	ts_writes.querySet = pool->handle;
+	ts_writes.beginningOfPassWriteIndex = p_index;
+	ts_writes.endOfPassWriteIndex = WGPU_QUERY_SET_INDEX_UNDEFINED;
+	WGPUComputePassDescriptor pass_desc = {};
+	pass_desc.timestampWrites = &ts_writes;
+	WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(cmd->encoder, &pass_desc);
+	wgpuComputePassEncoderEnd(pass);
+	wgpuComputePassEncoderRelease(pass);
 
 	// Track this pool so we resolve it in command_buffer_end.
 	bool already_tracked = false;
