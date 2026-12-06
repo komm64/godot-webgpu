@@ -1106,10 +1106,8 @@ Files extracted from upstream source:
 - `generated/` folder (pre-generated from upstream build)
 - `LICENSE`
 
-Required by Tint for SPIR-V parsing and validation. Also used directly by the WebGPU
-backend's `inline_opaque_functions` SPIR-V preprocessing pass (`drivers/webgpu/spirv_preprocess.cpp`),
-via `spvtools::Optimizer` + `CreateInlineOpaquePass()`, to work around a Tint SPIR-V reader bug —
-see `webgpu_notes/TASKS.md` Task 8.2. Version pinned by Dawn DEPS.
+Used by the WebGPU backend's `inline_opaque_functions` SPIR-V preprocessing pass
+(`drivers/webgpu/spirv_preprocess.cpp`), via `spvtools::Optimizer` + `CreateInlineOpaquePass()`.
 
 
 ## swappy-frame-pacing
@@ -1123,33 +1121,6 @@ Files extracted from upstream source:
 - `include/common/`
 - `include/swappy/{swappy_common.h,swappyVk.h}`
 - `LICENSE`
-
-
-## tint
-
-- Upstream: https://dawn.googlesource.com/dawn (src/tint/)
-- Version: git (db49a5496374b1f7284e0b9c8f2964c01d4bb20a, 2026)
-- License: BSD-3-Clause
-
-Files extracted from upstream source:
-
-- `src/tint/` folder (extracted via `extract_tint.sh`)
-- `LICENSE`
-
-Patches:
-
-- `0001-skip-block-layout-validation.patch` — `SetSkipBlockLayout(true)` for Godot UBO layout
-- `0002-allow-struct-member-size-mismatch.patch` — `kAllowStructMemberSizeMismatch` for specialization constants
-- `0003-decompose-strided-array-stride-guard.patch` — Skip padding when stride < element size
-- `0004-accept-non-constant-point-size.patch` — Accept non-constant `point_size` stores
-- `0005-size-emission-and-capability.patch` — `@size` emission guard for specialization constants
-- `0006-remove-abseil-dependency.patch` — Replace `absl::from_chars` with `std::from_chars`
-- `0007-support-spirv-1-4-target-env.patch` — Bump the reader's hardcoded SPIR-V validation target env from `SPV_ENV_VULKAN_1_1` (≤1.3) to `SPV_ENV_VULKAN_1_2` (≤1.5); defense-in-depth, not required by this fork's actual (SPIR-V 1.3-targeting) WebGPU pipeline — see `webgpu_notes/TASKS.md` Task 8.6
-- `0008-handle-phony-texture-usages.patch` — Handle `Phony` instructions when converting texture/sampler resource usages, needed only if SPIR-V 1.4 input is ever encountered
-- `0009-allow-phony-instructions-capability.patch` — Add `kAllowPhonyInstructions` to the reader's final IR validation capability set, same SPIR-V 1.4 defense-in-depth as 0007/0008
-
-Used for SPIR-V to WGSL translation in the WebGPU rendering backend.
-Requires spirv-tools and spirv-headers.
 
 
 ## thorvg

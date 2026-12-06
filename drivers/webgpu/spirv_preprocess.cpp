@@ -3732,7 +3732,7 @@ Vector<uint8_t> inline_opaque_functions(const Vector<uint8_t> &p_bytes) {
 		// back: a silent no-op here means inlining didn't happen and the
 		// Tint crash this pass exists to prevent can resurface invisibly.
 		// fprintf rather than WARN_PRINT: this file is also compiled standalone
-		// for tint_cli against shim core/templates/ headers with no error_macros.h.
+		// for wgsl_cli against shim core/templates/ headers with no error_macros.h.
 		fprintf(stderr, "WebGPU: inline_opaque_functions: SPIRV-Tools optimizer pass failed; falling back to "
 						 "un-inlined SPIR-V. Texture-parameter helper functions in this shader may crash Tint.\n");
 		return p_bytes;
@@ -3774,7 +3774,7 @@ Vector<uint8_t> eliminate_dead_resources(const Vector<uint8_t> &p_bytes) {
 	spvtools::ValidatorOptions validator_options;
 	if (!optimizer.Run(words.data(), words.size(), &result, validator_options, /*skip_validation=*/true)) {
 		// fprintf rather than WARN_PRINT: this file is also compiled standalone
-		// for tint_cli against shim core/templates/ headers with no error_macros.h.
+		// for wgsl_cli against shim core/templates/ headers with no error_macros.h.
 		fprintf(stderr, "WebGPU: eliminate_dead_resources: SPIRV-Tools optimizer pass failed; falling back to "
 						 "unmodified SPIR-V. Per-stage bind group visibility may be overly broad.\n");
 		return p_bytes;

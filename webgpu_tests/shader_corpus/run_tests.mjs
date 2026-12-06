@@ -1,12 +1,12 @@
 /**
  * Shader Corpus Test: SPIR-V → WGSL Validation
  *
- * Validates that all test SPIR-V files convert to valid WGSL using the Tint CLI.
- * Tint is the C++ SPIR-V→WGSL translator compiled into the Godot engine binary.
- * This test uses a standalone Tint CLI (tint_convert_cli) for offline validation.
+ * Validates that all test SPIR-V files convert to valid WGSL using the spirv-cross-wgsl CLI.
+ * spirv-cross-wgsl is the C++ SPIR-V→WGSL translator compiled into the Godot engine binary.
+ * This test uses a standalone CLI (spirv_cross_convert_cli) for offline validation.
  *
- * If tint_convert_cli is not found, the test prints a warning and exits
- * successfully — runtime Tint (linked into the engine WASM) handles all
+ * If spirv_cross_convert_cli is not found, the test prints a warning and exits
+ * successfully — runtime spirv-cross-wgsl (linked into the engine WASM) handles all
  * conversion at runtime, so the offline test is a bonus, not a gate.
  *
  * Usage: node run_tests.mjs
@@ -26,19 +26,19 @@ const REPO_ROOT = join(__dirname, '..', '..');
 const FIXTURES_DIR = join(__dirname, 'fixtures');
 const RESULTS_DIR = join(__dirname, 'results');
 
-// Search for tint_convert_cli in standard locations.
-function findTintCli() {
+// Search for spirv_cross_convert_cli in standard locations.
+function findWgslCli() {
     const candidates = [
-        join(REPO_ROOT, 'bin', 'tint_convert_cli'),
-        join(REPO_ROOT, 'drivers', 'webgpu', 'tint_convert_cli'),
+        join(REPO_ROOT, 'bin', 'spirv_cross_convert_cli'),
+        join(REPO_ROOT, 'drivers', 'webgpu', 'spirv_cross_convert_cli'),
     ];
     for (const c of candidates) {
         if (existsSync(c)) return c;
     }
     // Try PATH
     try {
-        execFileSync('which', ['tint_convert_cli'], { encoding: 'utf-8' });
-        return 'tint_convert_cli';
+        execFileSync('which', ['spirv_cross_convert_cli'], { encoding: 'utf-8' });
+        return 'spirv_cross_convert_cli';
     } catch {
         return null;
     }
@@ -51,16 +51,16 @@ function runTests() {
     console.log('║     Shader Corpus Test: SPIR-V → WGSL Validation        ║');
     console.log('╚══════════════════════════════════════════════════════════╝\n');
 
-    const tintCli = findTintCli();
-    if (!tintCli) {
-        console.log('NOTE: tint_convert_cli not found — skipping offline SPIR-V→WGSL validation.');
-        console.log('      Runtime Tint (linked into the engine WASM) handles all conversion.');
-        console.log('      To enable this test, build the tint_convert_cli tool.\n');
-        console.log('PASS (skipped — no Tint CLI available)\n');
+    const wgslCli = findWgslCli();
+    if (!wgslCli) {
+        console.log('NOTE: spirv_cross_convert_cli not found — skipping offline SPIR-V→WGSL validation.');
+        console.log('      Runtime spirv-cross-wgsl (linked into the engine WASM) handles all conversion.');
+        console.log('      To enable this test, build the spirv_cross_convert_cli tool.\n');
+        console.log('PASS (skipped — no WGSL CLI available)\n');
         process.exit(0);
     }
 
-    console.log(`Using Tint CLI: ${tintCli}\n`);
+    console.log(`Using WGSL CLI: ${wgslCli}\n`);
 
     // Find all .spv files
     mkdirSync(RESULTS_DIR, { recursive: true });
@@ -85,7 +85,7 @@ function runTests() {
 
         const startTime = performance.now();
         try {
-            const wgsl = execFileSync(tintCli, [spvPath], {
+            const wgsl = execFileSync(wgslCli, [spvPath], {
                 encoding: 'utf-8',
                 timeout: 30000,
             });
@@ -137,7 +137,7 @@ function runTests() {
     // Write results JSON
     const report = {
         timestamp: new Date().toISOString(),
-        converter: 'tint',
+        converter: 'spirv-cross-wgsl',
         total_tests: spvFiles.length,
         passed,
         failed,

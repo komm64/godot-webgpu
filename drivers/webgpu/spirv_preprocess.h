@@ -265,7 +265,7 @@ bool has_spec_constants(const Vector<uint8_t> &p_bytes);
 bool spec_constants_fit_overrides(const Vector<uint8_t> &p_bytes);
 
 // Run every pass above, in order, to turn glslang SPIR-V into input Tint
-// accepts. The driver and the tint_cli precompile tool both use this.
+// accepts. The driver and the wgsl_cli precompile tool both use this.
 // Specialization constants are kept for Tint to turn into WGSL overrides, so
 // pipelines can set them without translating the shader again, unless
 // p_freeze_spec_constants bakes in their default values instead.

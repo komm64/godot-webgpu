@@ -6,8 +6,8 @@ Automated tests for the Godot WebGPU rendering backend. Validates the full shade
 
 | Test | What it validates | Runtime | Needs engine build? |
 |------|------------------|---------|---------------------|
-| [Shader Corpus](shader_corpus/) | SPIR-V → WGSL conversion via Tint CLI | ~1s | No (needs Tint CLI) |
-| [SPIR-V Validation](shader_corpus/validate_spirv_dump.mjs) | ALL engine-compiled SPIR-V through Tint | ~5s | Yes (editor) |
+| [Shader Corpus](shader_corpus/) | SPIR-V → WGSL conversion via spirv-cross-wgsl CLI | ~1s | No (needs WGSL CLI) |
+| [SPIR-V Validation](shader_corpus/validate_spirv_dump.mjs) | ALL engine-compiled SPIR-V through spirv-cross-wgsl | ~5s | Yes (editor) |
 | [Smoke Test](test_project/smoke_test.mjs) | Full runtime in headless Chrome — no shader errors, no device lost | ~60s | Yes (editor + web template) |
 | [Scene Smoketest](scene_smoketest/) | 18 demo/benchmark scenes across Chrome, Firefox, and Safari | ~8min | Yes (pre-exported) |
 | [Resource Lifecycle](resource_lifecycle/) | Rapid create/destroy of buffers, textures, pipelines | ~30s | No (standalone) |
@@ -20,7 +20,7 @@ The WebGPU shader pipeline is:
 ```
 GLSL → SPIR-V (glslang, at editor build time)
      → 7 binary rewriting passes (C++ spirv_preprocess, at runtime)
-     → WGSL (Tint C++ library, linked into engine, at runtime)
+     → WGSL (spirv-cross-wgsl C++ library, linked into engine, at runtime)
      → GPU (browser's WebGPU implementation)
 ```
 
@@ -45,17 +45,17 @@ The SPIR-V preprocessing passes (C++):
 
 ### 1. Shader Corpus (fast, no build needed)
 
-Tests 9 hand-crafted GLSL fixtures through the Tint CLI (if available):
+Tests 9 hand-crafted GLSL fixtures through the spirv-cross-wgsl CLI (if available):
 
 ```bash
 cd webgpu_tests/shader_corpus
 ./compile_fixtures.sh    # GLSL → SPIR-V (requires glslangValidator)
-node run_tests.mjs       # SPIR-V → WGSL validation (skips gracefully if no Tint CLI)
+node run_tests.mjs       # SPIR-V → WGSL validation (skips gracefully if no WGSL CLI)
 ```
 
 ### 2. SPIR-V Dump Validation (requires editor build)
 
-Validates all 300+ engine-compiled shaders through Tint offline:
+Validates all 300+ engine-compiled shaders through spirv-cross-wgsl offline:
 
 ```bash
 # Build the editor (macOS example)
