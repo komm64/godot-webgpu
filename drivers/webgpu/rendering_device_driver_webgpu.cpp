@@ -1202,18 +1202,9 @@ void RenderingDeviceDriverWebGPU::_check_capabilities() {
 	// sampled textures per stage (see spirv_preprocess::expand_texture_arrays).
 	spirv_preprocess::set_texture_budget(device_limits.maxSampledTexturesPerShaderStage);
 
-	// Check for timestamp query support.
-	// NOTE: Timestamp query readback is disabled for now. The async mapAsync
-	// on the readback buffer can get permanently stuck in "mapping pending" state
-	// when frames are slow (emdawnwebgpu does not reliably cancel pending maps via
-	// wgpuBufferUnmap). This causes "buffer used in submit while mapped" validation
-	// errors that corrupt rendering. GPU timestamp profiling is sacrificed — the
-	// profiler reports "gpu=N/A" — but rendering correctness is preserved.
-	// TODO: Re-enable once emdawnwebgpu properly implements unmap-cancels-pending-map.
-	timestamp_supported = false;
-	if (wgpuDeviceHasFeature(device, WGPUFeatureName_TimestampQuery)) {
-		print_verbose("WebGPU: Timestamp query feature is available (readback disabled due to buffer mapping issue).");
-	}
+	// Timestamp queries: engine.js requests timestamp-query when the adapter has it.
+	// Results are read back asynchronously, so the profiler shows values a few frames old.
+	timestamp_supported = wgpuDeviceHasFeature(device, WGPUFeatureName_TimestampQuery);
 
 	// float32-filterable: required for linear sampling of R32Float / RG32Float / RGBA32Float.
 	// Forward Mobile's HDR post-processing path samples 32F render targets with linear
@@ -3932,8 +3923,7 @@ void RenderingDeviceDriverWebGPU::command_buffer_end(CommandBufferID p_cmd_buffe
 
 		// Ensure the readback buffer is in Unmapped state before encoding a copy to it.
 		// The previous frame's mapAsync may still be pending if the GPU hasn't completed.
-		// emdawnwebgpu does not reliably cancel pending maps via wgpuBufferUnmap, so we
-		// check the actual state and skip this frame's resolve+copy if the buffer is stuck.
+		// If it is, skip this frame's resolve+copy; the results stay a frame older.
 		WGPUBufferMapState map_state = wgpuBufferGetMapState(pool->readback_buffer);
 		if (map_state != WGPUBufferMapState_Unmapped) {
 			// Try to drain pending callbacks first.
@@ -3943,16 +3933,9 @@ void RenderingDeviceDriverWebGPU::command_buffer_end(CommandBufferID p_cmd_buffe
 			}
 			map_state = wgpuBufferGetMapState(pool->readback_buffer);
 
+			// Do not unmap a pending map: its abort races the next mapAsync in
+			// emdawnwebgpu and leaves the buffer mapped for good. Skip this frame.
 			if (map_state != WGPUBufferMapState_Unmapped) {
-				wgpuBufferUnmap(pool->readback_buffer);
-				if (inst) {
-					wgpuInstanceProcessEvents(inst);
-				}
-				map_state = wgpuBufferGetMapState(pool->readback_buffer);
-			}
-
-			if (map_state != WGPUBufferMapState_Unmapped) {
-				// Buffer is permanently stuck — skip resolve+copy to avoid validation error.
 				pool->readback_pending = false;
 				continue;
 			}
@@ -10756,7 +10739,8 @@ RDD::QueryPoolID RenderingDeviceDriverWebGPU::timestamp_query_pool_create(uint32
 	// Create query set.
 	WGPUQuerySetDescriptor qs_desc = {};
 	qs_desc.type = WGPUQueryType_Timestamp;
-	qs_desc.count = p_query_count;
+	// One spare slot past count takes the end-of-pass write of command_timestamp_write.
+	qs_desc.count = p_query_count + 1;
 	pool->handle = wgpuDeviceCreateQuerySet(device, &qs_desc);
 	if (!pool->handle) {
 		WARN_PRINT("WebGPU: Failed to create timestamp query set, falling back to dummy timestamps.");
@@ -10903,10 +10887,21 @@ void RenderingDeviceDriverWebGPU::command_timestamp_write(CommandBufferID p_cmd_
 	WGCommandBuffer *cmd = (WGCommandBuffer *)(p_cmd_buffer.id);
 	ERR_FAIL_NULL(cmd);
 
-	// wgpuCommandEncoderWriteTimestamp requires no active render/compute pass.
+	// Browsers have no GPUCommandEncoder.writeTimestamp; timestamps are only
+	// written at pass boundaries. Record this one with an empty compute pass.
 	cmd->end_active_encoder();
 
-	wgpuCommandEncoderWriteTimestamp(cmd->encoder, pool->handle, p_index);
+	WGPUPassTimestampWrites ts_writes = {};
+	ts_writes.querySet = pool->handle;
+	ts_writes.beginningOfPassWriteIndex = p_index;
+	// emdawnwebgpu passes WGPU_QUERY_SET_INDEX_UNDEFINED through as 0xFFFFFFFF, which
+	// browsers reject, so the end write goes to the spare slot that is never resolved.
+	ts_writes.endOfPassWriteIndex = pool->count;
+	WGPUComputePassDescriptor pass_desc = {};
+	pass_desc.timestampWrites = &ts_writes;
+	WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(cmd->encoder, &pass_desc);
+	wgpuComputePassEncoderEnd(pass);
+	wgpuComputePassEncoderRelease(pass);
 
 	// Track this pool so we resolve it in command_buffer_end.
 	bool already_tracked = false;
