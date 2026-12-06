@@ -429,10 +429,10 @@ static const char *_lookup_precompiled_wgsl(uint64_t p_spv_hash) {
 
 // Run SPIR-V preprocessing passes and translate to WGSL via Tint.
 // Returns a malloc'd null-terminated WGSL string, or nullptr on failure.
-static char *_translate_spirv_to_wgsl(const uint8_t *p_spv_ptr, int p_spv_size) {
+static char *_translate_spirv_to_wgsl(const uint8_t *p_spv_ptr, int p_spv_size, bool p_report_errors) {
 	String error;
 	char *out = webgpu_spirv_to_wgsl(p_spv_ptr, p_spv_size, &error);
-	if (!out) {
+	if (!out && p_report_errors) {
 		error = error.replace("\n", " | ");
 		if (error.length() > 1500) {
 			error = error.left(1500) + "... [truncated]";
@@ -489,7 +489,7 @@ static char *_malloc_wgsl(const CharString &p_wgsl) {
 	return out;
 }
 
-static char *_spv_to_wgsl_cached(const uint8_t *p_spv_ptr, int p_spv_size) {
+static char *_spv_to_wgsl_cached(const uint8_t *p_spv_ptr, int p_spv_size, bool p_report_errors = true) {
 	uint32_t hash_lo = hash_murmur3_buffer(p_spv_ptr, p_spv_size);
 	uint32_t hash_hi = hash_murmur3_buffer(p_spv_ptr, p_spv_size, 0x9E3779B9);
 	uint64_t spv_hash = ((uint64_t)hash_hi << 32) | hash_lo;
@@ -547,7 +547,7 @@ static char *_spv_to_wgsl_cached(const uint8_t *p_spv_ptr, int p_spv_size) {
 
 	// 4. Fall back to Tint (for specialized shaders and shaders not in the table).
 	const double tint_start = emscripten_get_now();
-	char *wgsl_str = _translate_spirv_to_wgsl(p_spv_ptr, p_spv_size);
+	char *wgsl_str = _translate_spirv_to_wgsl(p_spv_ptr, p_spv_size, p_report_errors);
 	const double tint_ms = emscripten_get_now() - tint_start;
 
 	bool write_disk = false;
@@ -585,7 +585,8 @@ static char *_spv_to_wgsl_cached(const uint8_t *p_spv_ptr, int p_spv_size) {
 }
 
 char *webgpu_spirv_to_wgsl_cached(const uint8_t *p_spv, int p_size) {
-	return _spv_to_wgsl_cached(p_spv, p_size);
+	// Containers translate every variant, used or not; a failure is reported when the driver translates it again for use.
+	return _spv_to_wgsl_cached(p_spv, p_size, false);
 }
 
 // =============================================================================
@@ -1200,7 +1201,6 @@ void RenderingDeviceDriverWebGPU::_check_capabilities() {
 	// Texture arrays expand into one binding per element up to this many
 	// sampled textures per stage (see spirv_preprocess::expand_texture_arrays).
 	spirv_preprocess::set_texture_budget(device_limits.maxSampledTexturesPerShaderStage);
-	_wgsl_disk_cache_dir();
 
 	// Check for timestamp query support.
 	// NOTE: Timestamp query readback is disabled for now. The async mapAsync

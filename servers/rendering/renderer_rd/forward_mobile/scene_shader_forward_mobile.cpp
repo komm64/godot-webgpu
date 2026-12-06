@@ -516,7 +516,8 @@ bool SceneShaderForwardMobile::ShaderData::is_valid() const {
 	if (version.is_valid()) {
 		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
 		ERR_FAIL_NULL_V(SceneShaderForwardMobile::singleton, false);
-		return SceneShaderForwardMobile::singleton->shader.version_is_valid(version);
+		// Renderers that skip unready pipelines also skip surfaces whose shader is still compiling.
+		return SceneShaderForwardMobile::singleton->shader.version_is_valid(version, !RD::get_singleton()->get_driver_workarounds().disable_ubershaders);
 	} else {
 		return false;
 	}

@@ -220,10 +220,11 @@ public:
 	}
 
 	// Starts compiling the version if needed; false while the group of p_variant is still compiling,
-	// so version_get_shader() would wait.
+	// so version_get_shader() would wait, or when the compilation failed.
 	bool version_is_compiled(RID p_version, int p_variant);
 
-	bool version_is_valid(RID p_version);
+	// With p_wait false, a version still compiling counts as valid.
+	bool version_is_valid(RID p_version, bool p_wait = true);
 
 	bool version_free(RID p_version);
 

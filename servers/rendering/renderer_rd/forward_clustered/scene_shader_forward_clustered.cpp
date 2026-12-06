@@ -559,7 +559,8 @@ uint64_t SceneShaderForwardClustered::ShaderData::get_vertex_input_mask(Pipeline
 bool SceneShaderForwardClustered::ShaderData::is_valid() const {
 	if (version.is_valid()) {
 		ERR_FAIL_NULL_V(SceneShaderForwardClustered::singleton, false);
-		return SceneShaderForwardClustered::singleton->shader.version_is_valid(version);
+		// Renderers that skip unready pipelines also skip surfaces whose shader is still compiling.
+		return SceneShaderForwardClustered::singleton->shader.version_is_valid(version, !RD::get_singleton()->get_driver_workarounds().disable_ubershaders);
 	} else {
 		return false;
 	}
