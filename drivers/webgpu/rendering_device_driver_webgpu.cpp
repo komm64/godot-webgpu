@@ -3923,8 +3923,7 @@ void RenderingDeviceDriverWebGPU::command_buffer_end(CommandBufferID p_cmd_buffe
 
 		// Ensure the readback buffer is in Unmapped state before encoding a copy to it.
 		// The previous frame's mapAsync may still be pending if the GPU hasn't completed.
-		// emdawnwebgpu does not reliably cancel pending maps via wgpuBufferUnmap, so we
-		// check the actual state and skip this frame's resolve+copy if the buffer is stuck.
+		// If it is, skip this frame's resolve+copy; the results stay a frame older.
 		WGPUBufferMapState map_state = wgpuBufferGetMapState(pool->readback_buffer);
 		if (map_state != WGPUBufferMapState_Unmapped) {
 			// Try to drain pending callbacks first.
@@ -3934,16 +3933,9 @@ void RenderingDeviceDriverWebGPU::command_buffer_end(CommandBufferID p_cmd_buffe
 			}
 			map_state = wgpuBufferGetMapState(pool->readback_buffer);
 
+			// Do not unmap a pending map: its abort races the next mapAsync in
+			// emdawnwebgpu and leaves the buffer mapped for good. Skip this frame.
 			if (map_state != WGPUBufferMapState_Unmapped) {
-				wgpuBufferUnmap(pool->readback_buffer);
-				if (inst) {
-					wgpuInstanceProcessEvents(inst);
-				}
-				map_state = wgpuBufferGetMapState(pool->readback_buffer);
-			}
-
-			if (map_state != WGPUBufferMapState_Unmapped) {
-				// Buffer is permanently stuck — skip resolve+copy to avoid validation error.
 				pool->readback_pending = false;
 				continue;
 			}
