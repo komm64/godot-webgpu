@@ -57,9 +57,12 @@ No unrelated engine changes are included.
 - Godot Engine is developed by the
   [Godot Engine contributors](https://github.com/godotengine/godot).
 
-On top of that, this fork adds fixes found while shipping web apps on
-WebGPU, such as eager texture destruction to avoid VRAM growth,
-written-range buffer flushes, storage texture shadow syncing,
+On top of that, this fork replaces Tint with `spirv-cross-wgsl` and adds
+fixes and features found while shipping web apps on WebGPU, including
+Forward+ support (SDFGI, FSR2, SSR, SSAO/SSIL, TAA), WGSL-only shader
+baking, off-thread shader compilation and async pipeline creation, GPU
+timestamps (`timestampWrites`), eager texture destruction to avoid VRAM
+growth, written-range buffer flushes, storage texture shadow syncing,
 threaded-rendering fixes and Windows build support.
 
 ## Maintenance
@@ -96,11 +99,16 @@ to download after brotli).
 
 ## Using it
 
-Export from a stock Godot 4.7 editor with the custom web template built
-above. Use the Mobile renderer (`rendering/renderer/rendering_method.web =
-"mobile"`). The page needs `renderingDriver: "webgpu"` in `GODOT_CONFIG`.
-This fork's export plugin sets it when you export with an editor built from
-this branch. With a stock editor, add it to the exported `index.html`.
+Download a prebuilt web export template (and matching Windows editor) from
+[Releases](https://github.com/komm64/godot-webgpu/releases), or build your
+own as above. Export with either the Forward+ or Mobile renderer
+(`rendering/renderer/rendering_method.web = "forward_plus"` or `"mobile"`).
+Forward+ runs on adapters that support at least 48 sampled textures per
+stage (most desktop GPUs) and falls back to Mobile below that.
+
+The page needs `renderingDriver: "webgpu"` in `GODOT_CONFIG`. This fork's
+export plugin sets it when you export with an editor built from this branch.
+With a stock Godot 4.7 editor, add it to the exported `index.html`.
 
 For faster loading, export with the editor from the same Release and enable
 `shader_baker/enabled` in the export preset. The editor then translates the
