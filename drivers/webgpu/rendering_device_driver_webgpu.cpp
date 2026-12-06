@@ -511,7 +511,7 @@ static char *_spv_to_wgsl_cached(const uint8_t *p_spv_ptr, int p_spv_size, bool 
 	// 2. Check build-time precompiled table (eliminates runtime translation for ubershaders).
 	const char *precompiled = _lookup_precompiled_wgsl(spv_hash);
 	if (precompiled) {
-		uint32_t precompiled_hits = 0;
+		[[maybe_unused]] uint32_t precompiled_hits = 0;
 		{
 			MutexLock lock(_spv_to_wgsl_cache_mutex);
 			_spv_to_wgsl_precompiled_hits++;
@@ -551,9 +551,9 @@ static char *_spv_to_wgsl_cached(const uint8_t *p_spv_ptr, int p_spv_size, bool 
 	const double tint_ms = emscripten_get_now() - tint_start;
 
 	bool write_disk = false;
-	uint32_t precompiled_hits = 0;
-	uint32_t cache_hits = 0;
-	uint32_t cache_misses = 0;
+	[[maybe_unused]] uint32_t precompiled_hits = 0;
+	[[maybe_unused]] uint32_t cache_hits = 0;
+	[[maybe_unused]] uint32_t cache_misses = 0;
 	{
 		MutexLock lock(_spv_to_wgsl_cache_mutex);
 		_spv_to_wgsl_cache_misses++;
