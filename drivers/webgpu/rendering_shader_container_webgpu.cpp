@@ -32,7 +32,7 @@
 
 #include "rendering_shader_container_webgpu.h"
 
-#ifdef WEBGPU_BAKE_WGSL
+#if defined(WEBGPU_BAKE_WGSL) || defined(WEBGPU_ENABLED)
 #include "spirv_preprocess.h"
 #include "spirv_to_wgsl.h"
 
@@ -52,20 +52,28 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 		shaders.write[i].code_decompressed_size = 0; // 0 = not compressed (use raw bytes).
 		shaders.write[i].code_compressed_bytes = spirv_bytes;
 
-#ifdef WEBGPU_BAKE_WGSL
+#if defined(WEBGPU_BAKE_WGSL) || defined(WEBGPU_ENABLED)
 		header_data.flags |= HEADER_FLAG_HAS_WGSL;
+#ifdef WEBGPU_BAKE_WGSL
 		// Baking: translate now so the browser skips Tint for this stage.
 		String error;
 		char *wgsl = webgpu_spirv_to_wgsl(spirv_bytes.ptr(), spirv_bytes.size(), &error);
+#else
+		// Runtime: translate here so ShaderRD workers run it off the device thread.
+		char *wgsl = webgpu_spirv_to_wgsl_cached(spirv_bytes.ptr(), spirv_bytes.size());
+#endif
 		if (wgsl) {
 			stage_wgsl[i] = CharString(wgsl);
 			if (stage_wgsl[i].length() > 0 && !spirv_preprocess::has_frozen_spec_constants(wgsl)) {
 				shaders.write[i].code_compressed_bytes.clear();
 			}
 			free(wgsl);
-		} else {
+		}
+#ifdef WEBGPU_BAKE_WGSL
+		else {
 			WARN_PRINT(vformat("WebGPU: SPIR-V to WGSL failed for '%s', left to the browser: %s", String(shader_name.get_data()), error));
 		}
+#endif
 #endif
 	}
 

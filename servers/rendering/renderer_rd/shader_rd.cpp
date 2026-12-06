@@ -424,7 +424,9 @@ void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
 	ERR_FAIL_COND(shader_data.is_empty());
 
 	{
-		p_data.version->variants.write[variant] = RD::get_singleton()->shader_create_from_bytecode_with_samplers(shader_data, p_data.version->variants[variant], immutable_samplers);
+		if (!RD::get_singleton()->get_driver_workarounds().create_on_calling_thread) {
+			p_data.version->variants.write[variant] = RD::get_singleton()->shader_create_from_bytecode_with_samplers(shader_data, p_data.version->variants[variant], immutable_samplers);
+		}
 		p_data.version->variant_data.write[variant] = shader_data;
 	}
 }
@@ -739,13 +741,6 @@ void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
 	compile_data.version = p_version;
 	compile_data.group = p_group;
 
-	if (RD::get_singleton()->get_driver_workarounds().create_on_calling_thread) {
-		for (uint32_t i = 0; i < group_to_variant_map[p_group].size(); i++) {
-			_compile_variant(i, compile_data);
-		}
-		p_version->group_compilation_tasks.write[p_group] = -1;
-		return;
-	}
 	WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &ShaderRD::_compile_variant, compile_data, group_to_variant_map[p_group].size(), -1, true, SNAME("ShaderCompilation"));
 	p_version->group_compilation_tasks.write[p_group] = group_task;
 }
@@ -755,10 +750,19 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 		return;
 	}
 	WorkerThreadPool::GroupID group_task = p_version->group_compilation_tasks[p_group];
-	if (group_task != -1) {
-		WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
-	}
+	WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
 	p_version->group_compilation_tasks.write[p_group] = 0;
+
+	if (RD::get_singleton()->get_driver_workarounds().create_on_calling_thread) {
+		// Workers built the shader containers; create the device shaders on the calling thread.
+		for (uint32_t i = 0; i < group_to_variant_map[p_group].size(); i++) {
+			int variant_id = group_to_variant_map[p_group][i];
+			if (!variants_enabled[variant_id] || p_version->variant_data[variant_id].is_empty()) {
+				continue;
+			}
+			p_version->variants.write[variant_id] = RD::get_singleton()->shader_create_from_bytecode_with_samplers(p_version->variant_data[variant_id], p_version->variants[variant_id], immutable_samplers);
+		}
+	}
 
 	bool all_valid = true;
 
