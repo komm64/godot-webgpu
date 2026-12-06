@@ -205,7 +205,7 @@ const Engine = (function () {
 				// If WebGPU rendering is requested, pre-initialize a GPUDevice
 				// before the WASM module starts (the C++ side expects it in
 				// Module.preinitializedWebGPUDevice).
-				// SPIR-V→WGSL conversion is handled by Tint, compiled directly
+				// SPIR-V→WGSL conversion is handled by spirv-cross-wgsl, compiled directly
 				// into the engine WASM — no separate translator module needed.
 				let webgpuReady = Promise.resolve();
 				if (me.config.renderingDriver === 'webgpu' && !me.config.preinitializedWebGPUDevice) {

@@ -7,7 +7,7 @@
 /**************************************************************************/
 /* Thin wrapper around spirv-cross-wgsl (SPIR-V to WGSL backend of a      */
 /* SPIRV-Cross fork) so that Godot driver code never includes             */
-/* spirv-cross headers directly.  Same contract as tint_wrapper.h.        */
+/* spirv-cross headers directly.                                          */
 /**************************************************************************/
 
 #ifndef SPIRV_CROSS_WGSL_WRAPPER_H

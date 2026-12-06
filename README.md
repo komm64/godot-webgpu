@@ -74,14 +74,14 @@ projects move to them.
 Requirements:
 - Emscripten 4.0.10 or newer
 - `glslangValidator`
-- A host C++ compiler, used to build `bin/tint_convert_cli` (the build-time
+- A host C++ compiler, used to build `bin/spirv_cross_convert_cli` (the build-time
   SPIR-V → WGSL precompiler)
 
 ```sh
 scons platform=web target=template_release webgpu=yes dlink_enabled=yes threads=no opengl3=no
 ```
 
-The build compiles `drivers/webgpu/tint_cli` first, then precompiles the
+The build compiles `drivers/webgpu/wgsl_cli` first, then precompiles the
 engine shaders to WGSL. On Windows it uses WSL's `bash`, or Git Bash with
 LLVM `clang++`.
 
@@ -104,7 +104,7 @@ this branch. With a stock editor, add it to the exported `index.html`.
 
 For faster loading, export with the editor from the same Release and enable
 `shader_baker/enabled` in the export preset. The editor then translates the
-shaders to WGSL at export time, so the browser skips Tint (3d/platformer:
+shaders to WGSL at export time, so the browser skips runtime WGSL translation (3d/platformer:
 2.5 s of shader creation down to 0.3 s). Baked shaders are keyed by the
 engine commit, so an editor and a template from different commits fall back
 to translating in the browser.
@@ -120,7 +120,7 @@ Browsers without WebGPU support cannot run these exports.
 
 MIT, like Godot. See [LICENSE.txt](LICENSE.txt) and
 [COPYRIGHT.txt](COPYRIGHT.txt) for the third-party components, including
-Tint (BSD-3-Clause) and SPIRV-Tools (Apache-2.0).
+spirv-cross-wgsl (Apache-2.0) and SPIRV-Tools (Apache-2.0).
 
 The upstream Godot README is at
 [godotengine/godot](https://github.com/godotengine/godot#readme).

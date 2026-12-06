@@ -609,11 +609,6 @@ Comment: ThorVG
 Copyright: 2020-2026, The ThorVG Project
 License: Expat
 
-Files: thirdparty/tint/*
-Comment: Tint (from Dawn)
-Copyright: 2017-2026, The Dawn & Tint Authors
-License: BSD-3-clause
-
 Files: thirdparty/tinyexr/*
 Comment: TinyEXR
 Copyright: 2014-2021, Syoyo Fujita

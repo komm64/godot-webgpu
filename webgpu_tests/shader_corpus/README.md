@@ -46,4 +46,4 @@ node run_tests.mjs
 
 - **glslangValidator** — For compiling GLSL fixtures to SPIR-V (`brew install glslang`)
 - **Node.js 18+** — For running the test harness
-- **tint_convert_cli** — Standalone Tint CLI (optional; tests skip gracefully if not available)
+- **spirv_cross_convert_cli** — Standalone spirv-cross-wgsl CLI (optional; tests skip gracefully if not available)

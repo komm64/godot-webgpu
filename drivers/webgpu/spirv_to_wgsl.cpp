@@ -32,21 +32,12 @@
 #include "spirv_to_wgsl.h"
 
 #include "spirv_preprocess.h"
-#ifdef WEBGPU_WGSL_SPIRV_CROSS
 #include "spirv_cross_wgsl_wrapper.h"
-#else
-#include "tint_wrapper.h"
-#endif
 
 #include <cstring>
 #include <vector>
 
 char *webgpu_spirv_to_wgsl(const uint8_t *p_spv, int p_size, String *r_error) {
-#ifndef WEBGPU_WGSL_SPIRV_CROSS
-	static const bool tint_initialized = (tint_wrapper_initialize(), true);
-	(void)tint_initialized;
-#endif
-
 	if (p_size < 20 || (p_size % 4) != 0) {
 		if (r_error) {
 			*r_error = "invalid SPIR-V size";
@@ -80,11 +71,7 @@ char *webgpu_spirv_to_wgsl(const uint8_t *p_spv, int p_size, String *r_error) {
 			free(error_msg);
 			error_msg = nullptr;
 		}
-#ifdef WEBGPU_WGSL_SPIRV_CROSS
 		out = spirv_cross_wgsl_spirv_to_wgsl(words.data(), words.size(), &error_msg);
-#else
-		out = tint_wrapper_spirv_to_wgsl(words.data(), words.size(), &error_msg);
-#endif
 		if (out != nullptr || freeze || !has_spec_constants) {
 			break;
 		}

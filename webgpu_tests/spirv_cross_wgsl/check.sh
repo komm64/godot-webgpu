@@ -10,7 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$REPO_ROOT"
 
-TRANSLATOR=spirv_cross bash ./drivers/webgpu/tint_cli/build.sh || { echo "Build failed" >&2; exit 1; }
+bash ./drivers/webgpu/wgsl_cli/build.sh || { echo "Build failed" >&2; exit 1; }
 
 CLI="bin/spirv_cross_convert_cli"
 FIXTURES="webgpu_tests/shader_corpus/fixtures"

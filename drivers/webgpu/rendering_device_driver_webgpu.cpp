@@ -44,8 +44,6 @@
 #include "core/version.h"
 #include "core/templates/hashfuncs.h"
 
-#include "tint_wrapper.h"
-
 #include <cstdio>
 #include <webgpu/webgpu.h>
 #include <emscripten/emscripten.h>
@@ -831,11 +829,6 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 // =============================================================================
 
 Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t p_frame_count) {
-#ifndef WEBGPU_WGSL_SPIRV_CROSS
-	// Initialize Tint shader compiler (SPIR-V → WGSL).
-	tint_wrapper_initialize();
-#endif
-
 	device = context_driver->get_device();
 	queue = context_driver->get_queue();
 	ERR_FAIL_COND_V(device == nullptr, ERR_CANT_CREATE);

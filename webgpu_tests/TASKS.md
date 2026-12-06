@@ -56,10 +56,10 @@
 
 ### 3. Fuzz testing (SPIR-V preprocessing) — DONE
 
-3 C++ fuzz targets in `drivers/webgpu/tint_cli/fuzz/`:
+3 C++ fuzz targets in `drivers/webgpu/wgsl_cli/fuzz/`:
 
-- [x] `spirv_to_wgsl` — full pipeline (all 12 preprocessing passes + Tint SPIR-V reader + WGSL writer)
-- [x] `preprocess_passes` — all 12 SPIR-V rewriting passes chained, no Tint parsing
+- [x] `spirv_to_wgsl` — full pipeline (all 14 preprocessing passes + spirv-cross-wgsl)
+- [x] `preprocess_passes` — all 14 SPIR-V rewriting passes chained, no WGSL translation
 - [x] `split_samplers` — most complex pass in isolation
 - [x] Seeded corpus from engine shader fixtures
 - [x] CI job runs fuzz targets on every push/PR
