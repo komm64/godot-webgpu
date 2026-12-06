@@ -105,6 +105,7 @@ private:
 	void _compile_version_start(Version *p_version, int p_group);
 	void _compile_version_end(Version *p_version, int p_group);
 	void _compile_ensure_finished(Version *p_version);
+	void _compile_version_start_if_dirty(Version *p_version);
 	void _allocate_placeholders(Version *p_version, int p_group);
 
 	RID_Owner<Version, true> version_owner;
@@ -204,16 +205,7 @@ public:
 
 		MutexLock lock(*version->mutex);
 
-		if (version->dirty) {
-			_initialize_version(version);
-			for (int i = 0; i < group_enabled.size(); i++) {
-				if (!group_enabled[i]) {
-					_allocate_placeholders(version, i);
-					continue;
-				}
-				_compile_version_start(version, i);
-			}
-		}
+		_compile_version_start_if_dirty(version);
 
 		uint32_t group = variant_to_group[p_variant];
 		if (version->group_compilation_tasks[group] != 0) {
@@ -226,6 +218,10 @@ public:
 
 		return version->variants[p_variant];
 	}
+
+	// Starts compiling the version if needed; false while the group of p_variant is still compiling,
+	// so version_get_shader() would wait.
+	bool version_is_compiled(RID p_version, int p_variant);
 
 	bool version_is_valid(RID p_version);
 

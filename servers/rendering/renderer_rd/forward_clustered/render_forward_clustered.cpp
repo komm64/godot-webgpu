@@ -496,6 +496,11 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		const uint32_t ubershader_iterations = disable_ubershaders ? 1 : 2;
 		bool pipeline_valid = false;
 		while (pipeline_key.ubershader < ubershader_iterations) {
+			if (p_params->skip_unready_pipelines && !shader->is_shader_variant_compiled(pipeline_key.version, pipeline_key.color_pass_flags, pipeline_key.ubershader)) {
+				unready_pipeline_skipped = true;
+				break; // The shader is still compiling on a worker thread.
+			}
+
 			// Skeleton and blend shape.
 			RD::VertexFormatID vertex_format = -1;
 			bool pipeline_motion_vectors = pipeline_key.color_pass_flags & SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS;

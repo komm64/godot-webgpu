@@ -801,6 +801,31 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 	p_version->valid = true;
 }
 
+void ShaderRD::_compile_version_start_if_dirty(Version *p_version) {
+	if (!p_version->dirty) {
+		return;
+	}
+	_initialize_version(p_version);
+	for (int i = 0; i < group_enabled.size(); i++) {
+		if (!group_enabled[i]) {
+			_allocate_placeholders(p_version, i);
+			continue;
+		}
+		_compile_version_start(p_version, i);
+	}
+}
+
+bool ShaderRD::version_is_compiled(RID p_version, int p_variant) {
+	ERR_FAIL_INDEX_V(p_variant, variant_defines.size(), true);
+	Version *version = version_owner.get_or_null(p_version);
+	ERR_FAIL_NULL_V(version, true);
+
+	MutexLock lock(*version->mutex);
+	_compile_version_start_if_dirty(version);
+	const WorkerThreadPool::GroupID group_task = version->group_compilation_tasks[variant_to_group[p_variant]];
+	return group_task == 0 || WorkerThreadPool::get_singleton()->is_group_task_completed(group_task);
+}
+
 void ShaderRD::_compile_ensure_finished(Version *p_version) {
 	// Wait for compilation of existing groups if necessary.
 	for (int i = 0; i < group_enabled.size(); i++) {

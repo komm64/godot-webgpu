@@ -2639,6 +2639,11 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 		uint32_t ubershader_iterations = (disable_ubershaders ? 1 : 2);
 		bool pipeline_valid = false;
 		while (pipeline_key.ubershader < ubershader_iterations) {
+			if (p_params->skip_unready_pipelines && !shader->is_shader_variant_compiled(pipeline_key.version, pipeline_key.ubershader)) {
+				unready_pipeline_skipped = true;
+				break; // The shader is still compiling on a worker thread.
+			}
+
 			// Skeleton and blend shape.
 			uint64_t input_mask = shader->get_vertex_input_mask(pipeline_key.version, pipeline_key.ubershader);
 			if (surf->owner->mesh_instance.is_valid()) {

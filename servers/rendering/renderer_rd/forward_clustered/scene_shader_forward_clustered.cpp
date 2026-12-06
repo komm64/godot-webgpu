@@ -537,6 +537,10 @@ RID SceneShaderForwardClustered::ShaderData::get_shader_variant(PipelineVersion 
 	return _get_shader_variant(_get_shader_version(p_pipeline_version, p_color_pass_flags, p_ubershader));
 }
 
+bool SceneShaderForwardClustered::ShaderData::is_shader_variant_compiled(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const {
+	return !version.is_valid() || SceneShaderForwardClustered::singleton->shader.version_is_compiled(version, _get_shader_version(p_pipeline_version, p_color_pass_flags, p_ubershader));
+}
+
 uint64_t SceneShaderForwardClustered::ShaderData::get_vertex_input_mask(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) {
 	// Vertex input masks require knowledge of the shader. Since querying the shader can be expensive due to high contention and the necessary mutex, we cache the result instead.
 	uint16_t shader_version = _get_shader_version(p_pipeline_version, p_color_pass_flags, p_ubershader);

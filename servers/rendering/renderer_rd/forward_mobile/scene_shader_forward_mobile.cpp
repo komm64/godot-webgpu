@@ -488,6 +488,14 @@ RID SceneShaderForwardMobile::ShaderData::get_shader_variant(ShaderVersion p_sha
 	}
 }
 
+bool SceneShaderForwardMobile::ShaderData::is_shader_variant_compiled(ShaderVersion p_shader_version, bool p_ubershader) const {
+	if (!version.is_valid()) {
+		return true;
+	}
+	MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
+	return SceneShaderForwardMobile::singleton->shader.version_is_compiled(version, p_shader_version + (SceneShaderForwardMobile::singleton->use_fp16 ? SHADER_VERSION_MAX * 2 : 0) + (p_ubershader ? SHADER_VERSION_MAX : 0));
+}
+
 uint64_t SceneShaderForwardMobile::ShaderData::get_vertex_input_mask(ShaderVersion p_shader_version, bool p_ubershader) {
 	// Vertex input masks require knowledge of the shader. Since querying the shader can be expensive due to high contention and the necessary mutex, we cache the result instead.
 	// It is intentional for the range of the input masks to be different than the versions available in the shaders as it'll only ever use the regular variants or the FP16 ones.
