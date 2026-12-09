@@ -3806,6 +3806,7 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 				wgpuTextureRelease(sc->current_texture);
 				sc->current_texture = nullptr;
 			}
+			_swapchain_texture_held = false;
 		}
 	}
 
@@ -4029,6 +4030,7 @@ Error RenderingDeviceDriverWebGPU::swap_chain_resize(CommandQueueID p_cmd_queue,
 	if (sc->configured) {
 		wgpuSurfaceUnconfigure(sc->surface);
 		sc->configured = false;
+		_swapchain_texture_held = false;
 	}
 
 	WGPUSurfaceConfiguration config = {};
@@ -4076,6 +4078,7 @@ RDD::FramebufferID RenderingDeviceDriverWebGPU::swap_chain_acquire_framebuffer(C
 		wgpuTextureRelease(sc->current_texture);
 		sc->current_texture = nullptr;
 	}
+	_swapchain_texture_held = false;
 
 	// Acquire the next swap chain texture.
 	WGPUSurfaceTexture surface_texture = {};
@@ -4106,6 +4109,7 @@ RDD::FramebufferID RenderingDeviceDriverWebGPU::swap_chain_acquire_framebuffer(C
 	}
 
 	sc->current_texture = surface_texture.texture;
+	_swapchain_texture_held = true;
 
 	// Get actual surface texture dimensions. On web, wgpuSurfaceConfigure may be called
 	// with OS physical-pixel dimensions (e.g. 1152×648 on HiDPI), but the browser canvas
@@ -4183,6 +4187,7 @@ void RenderingDeviceDriverWebGPU::swap_chain_free(SwapChainID p_swap_chain) {
 	if (sc->current_texture) {
 		wgpuTextureRelease(sc->current_texture);
 	}
+	_swapchain_texture_held = false;
 	if (sc->render_pass) {
 		delete sc->render_pass;
 	}
@@ -10070,8 +10075,11 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_created(WGPUCreatePipelineAsy
 
 bool RenderingDeviceDriverWebGPU::_pipeline_build(WGPipelineWrapper *p_pipeline) {
 	// Where the browser can run the main loop through a promise (JSPI), wait for
-	// the asynchronous creation instead of compiling it again synchronously.
-	while (p_pipeline->deferred && p_pipeline->async_pending > 0 && web_jspi_can_wait()) {
+	// the asynchronous creation instead of compiling it again synchronously --
+	// but not while the frame holds a swap chain texture: the browser may drop it
+	// when it composites a frame meanwhile, and the commands recorded against it
+	// would then reference a destroyed texture.
+	while (p_pipeline->deferred && p_pipeline->async_pending > 0 && !_swapchain_texture_held && web_jspi_can_wait()) {
 		_pipeline_bump_async_priority(p_pipeline); // A bind needs it now: compile it next.
 		web_jspi_wait();
 	}

@@ -322,6 +322,11 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	void _compute_pipeline_create_async(WGPipelineWrapper *p_pipeline, const WGPUComputePipelineDescriptor &p_desc);
 	static void _compute_pipeline_created(WGPUCreatePipelineAsyncStatus p_status, WGPUComputePipeline p_handle, WGPUStringView p_message, void *p_userdata1, void *p_userdata2);
 	bool _compute_pipeline_build(WGPipelineWrapper *p_pipeline, VectorView<PipelineSpecializationConstant> p_specialization_constants, bool p_async = false);
+	// True between acquiring a swap chain texture and presenting it. The browser
+	// destroys the canvas texture when a frame is composited while it is held
+	// (using it in a submit afterwards is a validation error), so the main loop
+	// must not suspend on a pipeline promise in between: it compiles synchronously.
+	bool _swapchain_texture_held = false;
 	WGPUShaderModule _create_module_with_spec_constants(const PackedByteArray &p_spirv, VectorView<PipelineSpecializationConstant> p_constants, ShaderStage p_stage, const WGShader *p_shader);
 
 public:
