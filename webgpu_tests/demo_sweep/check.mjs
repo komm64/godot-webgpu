@@ -414,18 +414,37 @@ async function main() {
 
     // The canvas image read in the page (see INIT_SCRIPT) is the screenshot.
     // A canvas of one color counts as an error: nothing was drawn.
+    //
+    // The grab copies whatever the canvas holds at the next submission, and a
+    // frame can be submitted in parts (a shadow or clear pass first, the scene
+    // later), so ask for several grabs and keep the most varied one. A demo
+    // that really draws nothing stays uniform on every grab and still fails.
     let canvas = null;
     try {
-      await cdp.send('Runtime.evaluate', { expression: 'window.__sweep.grabWanted = true' }, 15000);
-      // Reading the texture back can take seconds on a software driver.
-      for (let i = 0; i < 30 && !(canvas && (canvas.png || canvas.error)); i++) {
-        await sleep(500);
-        const res = await cdp.send(
+      for (let attempt = 0; attempt < 6; attempt++) {
+        await cdp.send(
           'Runtime.evaluate',
-          { expression: 'window.__sweep.canvas || null', returnByValue: true },
+          { expression: 'window.__sweep.canvas = null; window.__sweep.grabWanted = true' },
           15000
         );
-        canvas = res.result ? res.result.value : null;
+        let got = null;
+        // Reading the texture back can take seconds on a software driver.
+        for (let i = 0; i < 10 && !got; i++) {
+          await sleep(400);
+          const res = await cdp.send(
+            'Runtime.evaluate',
+            { expression: 'window.__sweep.canvas || null', returnByValue: true },
+            15000
+          );
+          got = res.result ? res.result.value : null;
+        }
+        if (!got) continue;
+        if (got.error) {
+          if (!canvas) canvas = got;
+          continue;
+        }
+        if (!canvas || !canvas.png || got.sd > canvas.sd) canvas = got;
+        if (got.sd >= 0.5) break;
       }
     } catch (err) {
       canvas = null;
@@ -449,7 +468,7 @@ async function main() {
       fs.mkdirSync(path.dirname(args.shot), { recursive: true });
       fs.writeFileSync(args.shot, Buffer.from(canvas.png.split(',')[1], 'base64'));
       shotWritten = args.shot;
-      if (canvas.sd < 0.5) jsErrors.push('Canvas is blank (one color) after the run');
+      if (canvas.sd < 0.5) jsErrors.push(`Canvas is blank (one color) after the run (sd=${canvas.sd.toFixed(2)})`);
     }
 
     if (!shotWritten) try {
