@@ -71,7 +71,7 @@ jobs:
             --template "$(ls template/*.zip | head -1)" \
             --demos /tmp/demos --out /tmp/sweep \
             --chrome "$(command -v google-chrome)" \
-            --seconds 5 --max-seconds 240 \
+            --seconds 10 --max-seconds 240 \
             --filter 2d/platformer --filter 2d/dodge_the_creeps --filter 2d/particles \
             --filter 2d/lights_and_shadows --filter 2d/screen_space_shaders --filter gui/control_gallery \
             --filter 3d/platformer --filter 3d/squash_the_creeps --filter 3d/lights_and_shadows \
@@ -131,7 +131,7 @@ jobs:
             --godot "/tmp/godot/Godot.app/Contents/MacOS/Godot" \
             --template "$(ls template/*.zip | head -1)" \
             --demos /tmp/demos --out /tmp/sweep \
-            --seconds 5 --max-seconds 240 \
+            --seconds 10 --max-seconds 240 \
             --filter 2d/particles --filter gui/control_gallery \
             --filter 3d/platformer --filter 3d/squash_the_creeps \
             --filter 3d/lights_and_shadows
