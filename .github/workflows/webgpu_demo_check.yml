@@ -191,7 +191,16 @@ jobs:
           python3 -m http.server 8000 -d /tmp/probe > /dev/null 2>&1 &
           sleep 1
           python3 webgpu_tests/demo_sweep/probe_webgpu_safari.py --url http://127.0.0.1:8000/
+          echo 'import Metal; let d = MTLCreateSystemDefaultDevice(); print("Metal:", d?.name ?? "nil", "apple7:", d?.supportsFamily(.apple7) ?? false, "mac2:", d?.supportsFamily(.mac2) ?? false)' > /tmp/metal.swift
+          swift /tmp/metal.swift || true
+          udid=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print(next(x['udid'] for k in sorted(d, reverse=True) if 'iOS' in k for x in d[k] if x['name'].startswith('iPad')))")
+          echo "iPad simulator: $udid"
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl spawn "$udid" defaults write com.apple.mobilesafari WebDriverEnabled -bool true || true
+          xcrun simctl spawn "$udid" defaults write com.apple.mobilesafari RemoteAutomationEnabled -bool true || true
           python3 webgpu_tests/demo_sweep/probe_webgpu_safari.py --url http://127.0.0.1:8000/ --ios-sim iPad
+          xcrun simctl io "$udid" screenshot /tmp/ipad-sim.png || true
 
       - name: Run demos
         run: |
