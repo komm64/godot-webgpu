@@ -140,11 +140,66 @@ jobs:
         if: always()
         run: test -f /tmp/sweep/summary.md && cat /tmp/sweep/summary.md >> "$GITHUB_STEP_SUMMARY" || true
 
+  # Same demos in Safari through safaridriver. Safari is a second WebGPU stack
+  # (WebKit, Metal) and fails differently from Chrome: the iPad black-screen
+  # class of bug only shows here. check_safari.py reads an in-page probe and
+  # screenshots the window, since Safari exposes no CDP console.
+  demos-macos-safari:
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download template
+        uses: actions/download-artifact@v4
+        with:
+          name: komm64-webgpu-web-template_release-nodlink
+          path: template
+
+      - name: Download Godot editor and demos
+        run: |
+          curl -sSLo /tmp/godot.zip "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_macos.universal.zip"
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          xattr -dr com.apple.quarantine /tmp/godot/Godot.app || true
+          git init -q /tmp/demos
+          git -C /tmp/demos fetch -q --depth 1 https://github.com/godotengine/godot-demo-projects.git "$DEMOS_COMMIT"
+          git -C /tmp/demos checkout -q FETCH_HEAD
+
+      - name: Enable Safari automation
+        run: sudo safaridriver --enable
+
+      - name: Start safaridriver
+        run: |
+          safaridriver -p 4444 > /tmp/safaridriver.log 2>&1 &
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:4444/status > /dev/null; then exit 0; fi
+            sleep 1
+          done
+          cat /tmp/safaridriver.log
+          exit 1
+
+      - name: Run demos
+        run: |
+          python3 webgpu_tests/demo_sweep/sweep.py --strict --browser safari \
+            --godot "/tmp/godot/Godot.app/Contents/MacOS/Godot" \
+            --template "$(ls template/*.zip | head -1)" \
+            --demos /tmp/demos --out /tmp/sweep \
+            --seconds 10 --max-seconds 240 \
+            --filter 2d/particles --filter gui/control_gallery \
+            --filter 3d/platformer --filter 3d/squash_the_creeps \
+            --filter 3d/lights_and_shadows
+
+      - name: Summary
+        if: always()
+        run: test -f /tmp/sweep/summary.md && cat /tmp/sweep/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: demo-check-macos
+          name: demo-check-macos-safari
           path: |
             /tmp/sweep/summary.md
             /tmp/sweep/results.json
