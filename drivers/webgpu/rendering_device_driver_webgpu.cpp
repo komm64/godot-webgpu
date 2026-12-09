@@ -1130,6 +1130,29 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 				}, function(err) {
 					var msg = (err && err.message) ? err.message : String(err);
 					console.error('[JS-PCREATE-ASYNC-FAIL#' + myId + '] label="' + label + '" | ' + msg.substring(0, 2000));
+					// Dump what the failing pipeline was built from: the layout as
+					// group/binding/visibility/type and each stage's resource declarations
+					// (full WGSL for the first failure only).
+					var plyt = desc.layout && desc.layout._diagBgls;
+					if (plyt) {
+						for (var g = 0; g < plyt.length; g++) {
+							var es = (plyt[g] && plyt[g]._diagEntries) || [];
+							console.error('[JS-PFAIL-LAYOUT#' + myId + '] group ' + g + (plyt[g] ? '' : ' null') + ': ' + es.map(function(e) {
+								var t = e.buffer ? 'buf:' + (e.buffer.type || 'uniform') + (e.buffer.hasDynamicOffset ? ':dyn' : '') : e.sampler ? 'smp:' + (e.sampler.type || 'filtering') : e.texture ? 'tex:' + (e.texture.sampleType || 'float') + ':' + (e.texture.viewDimension || '2d') + (e.texture.multisampled ? ':ms' : '') : e.storageTexture ? 'stex:' + e.storageTexture.format + ':' + (e.storageTexture.access || 'write-only') : '?';
+								return e.binding + 'v' + e.visibility + ' ' + t;
+							}).join(', '));
+						}
+					} else {
+						console.error('[JS-PFAIL-LAYOUT#' + myId + '] layout=' + (desc.layout === 'auto' ? 'auto' : 'untracked'));
+					}
+					[['vs', desc.vertex], ['fs', desc.fragment]].forEach(function(st) {
+						var code = st[1] && st[1].module && st[1].module._diagCode;
+						if (!code) return;
+						var decls = code.split('\n').filter(function(l) { return /@group|override|^fn |^@(vertex|fragment)/.test(l); });
+						console.error('[JS-PFAIL-' + st[0] + '#' + myId + '] entry=' + st[1].entryPoint + ' constants=' + JSON.stringify(st[1].constants || {}) + '\n' + decls.join('\n'));
+						if (!d._diagFullDumped) console.error('[JS-PFAIL-' + st[0] + '-FULL#' + myId + ']\n' + code);
+					});
+					d._diagFullDumped = true;
 				});
 				// Log every ENTER so we can correlate JS IDs with Godot pipe#N.
 				console.log('[JS-PCREATE-ENTER#' + myId + '] label="' + label + '"');
@@ -1147,6 +1170,7 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 				var label = (desc && desc.label) || '(unlabeled)';
 				d.pushErrorScope('validation');
 				var mod = origCreateMod(desc);
+				if (mod) mod._diagCode = desc.code;
 				d.popErrorScope().then(function(err) {
 					if (err) {
 						console.error('[JS-SMCREATE-FAIL#' + myId + '] label="' + label + '" | ' + err.message.substring(0, 2000));
@@ -1175,6 +1199,7 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 				var label = (desc && desc.label) || '(unlabeled)';
 				d.pushErrorScope('validation');
 				var layout = origBGL(desc);
+				if (layout) layout._diagEntries = desc.entries;
 				d.popErrorScope().then(function(err) {
 					if (err) {
 						console.error('[JS-BGL-FAIL] label="' + label + '" | ' + err.message.substring(0, 2000));
@@ -1191,6 +1216,7 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 				var label = (desc && desc.label) || '(unlabeled)';
 				d.pushErrorScope('validation');
 				var layout = origPLYT(desc);
+				if (layout) layout._diagBgls = desc.bindGroupLayouts;
 				d.popErrorScope().then(function(err) {
 					if (err) {
 						console.error('[JS-PLYT-FAIL] label="' + label + '" | ' + err.message.substring(0, 2000));
