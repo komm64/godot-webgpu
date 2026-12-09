@@ -36,6 +36,12 @@ const INIT_SCRIPT = `(() => {
   // it as black. So the canvas texture is copied on the GPU right after each
   // queue submission of the frame that asked for it, and read back; the last
   // submission of the frame, which draws to the canvas, wins.
+  //
+  // A submission between frames (the engine flushing mid-frame, or presenting
+  // and reacquiring) can arrive after the texture the last getCurrentTexture()
+  // returned was released; copying it would be a validation error. The copy is
+  // submitted inside a validation error scope, and on error the grab is just
+  // retried on a later submission.
   if (typeof GPUCanvasContext !== 'undefined') {
     const C = GPUCanvasContext.prototype;
     const origConfigure = C.configure;
@@ -60,35 +66,42 @@ const INIT_SCRIPT = `(() => {
           const buf = dev.createBuffer({ size: bpr * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
           const enc = dev.createCommandEncoder();
           enc.copyTextureToBuffer({ texture: t }, { buffer: buf, bytesPerRow: bpr }, [w, h]);
+          dev.pushErrorScope('validation');
           origSubmit.call(this, [enc.finish()]);
-          const bgra = String(t.format).startsWith('bgra');
-          const id = (sweep.grabId = (sweep.grabId || 0) + 1);
-          buf.mapAsync(GPUMapMode.READ).then(() => {
-            const src = new Uint8Array(buf.getMappedRange());
-            const img = new ImageData(w, h);
-            let s = 0, s2 = 0, n = 0;
-            for (let y = 0; y < h; y++) {
-              for (let x = 0; x < w; x++) {
-                const i = y * bpr + x * 4, o = (y * w + x) * 4;
-                img.data[o] = src[i + (bgra ? 2 : 0)];
-                img.data[o + 1] = src[i + 1];
-                img.data[o + 2] = src[i + (bgra ? 0 : 2)];
-                img.data[o + 3] = 255;
-                if ((x + y) % 7 === 0) {
-                  const l = (src[i] + src[i + 1] + src[i + 2]) / 3;
-                  s += l; s2 += l * l; n++;
+          dev.popErrorScope().then((err) => {
+            if (err) {
+              buf.destroy();
+              return; // The texture was released meanwhile; a later submission grabs it.
+            }
+            const bgra = String(t.format).startsWith('bgra');
+            const id = (sweep.grabId = (sweep.grabId || 0) + 1);
+            buf.mapAsync(GPUMapMode.READ).then(() => {
+              const src = new Uint8Array(buf.getMappedRange());
+              const img = new ImageData(w, h);
+              let s = 0, s2 = 0, n = 0;
+              for (let y = 0; y < h; y++) {
+                for (let x = 0; x < w; x++) {
+                  const i = y * bpr + x * 4, o = (y * w + x) * 4;
+                  img.data[o] = src[i + (bgra ? 2 : 0)];
+                  img.data[o + 1] = src[i + 1];
+                  img.data[o + 2] = src[i + (bgra ? 0 : 2)];
+                  img.data[o + 3] = 255;
+                  if ((x + y) % 7 === 0) {
+                    const l = (src[i] + src[i + 1] + src[i + 2]) / 3;
+                    s += l; s2 += l * l; n++;
+                  }
                 }
               }
-            }
-            buf.unmap();
-            buf.destroy();
-            if (id !== sweep.grabId) return; // a later submission of the frame replaced it
-            const o = document.createElement('canvas');
-            o.width = w;
-            o.height = h;
-            o.getContext('2d').putImageData(img, 0, 0);
-            const m = s / n;
-            sweep.canvas = { sd: Math.sqrt(Math.max(0, s2 / n - m * m)), png: o.toDataURL('image/png') };
+              buf.unmap();
+              buf.destroy();
+              if (id !== sweep.grabId) return; // a later submission of the frame replaced it
+              const o = document.createElement('canvas');
+              o.width = w;
+              o.height = h;
+              o.getContext('2d').putImageData(img, 0, 0);
+              const m = s / n;
+              sweep.canvas = { sd: Math.sqrt(Math.max(0, s2 / n - m * m)), png: o.toDataURL('image/png') };
+            }, (e) => { sweep.canvas = { error: String(e) }; });
           }, (e) => { sweep.canvas = { error: String(e) }; });
         } catch (e) {
           sweep.canvas = { error: String(e) };
