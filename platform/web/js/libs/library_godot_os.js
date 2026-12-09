@@ -529,6 +529,9 @@ const GodotJSPI = {
 	},
 
 	godot_js_jspi_wait__sig: 'v',
+	// The import name is minified in production builds without dynamic linking,
+	// so Engine.instantiateWasm finds the function by this tag instead.
+	godot_js_jspi_wait__postset: '_godot_js_jspi_wait["godotJspiWait"] = true;',
 	godot_js_jspi_wait: function () {
 		return new Promise(function (resolve) {
 			GodotJSPI.wake = resolve;
