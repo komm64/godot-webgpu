@@ -47,7 +47,7 @@ means the page is one color (blank).
 
 Safari must already be running with automation enabled
 (`sudo safaridriver --enable`) and a `safaridriver` listening on
-`--webdriver-port`. If the image's Safari has no WebGPU, the run reports it as a
+`--webdriver-port`. If Safari has no WebGPU, the run reports it as a
 failure rather than silently passing.
 
 ## Outputs
@@ -85,4 +85,6 @@ Exits with code `1` if any demo regressed (or, with `--strict`, failed), or `0` 
 
 `.github/workflows/webgpu_demo_check.yml` runs on pull requests to `4.7` that touch the renderer, the WebGPU driver, or the web platform. It builds a nothreads template without dlink, exports 10 demos with the stock Godot editor of the same version, and runs them in headless Chrome on Mesa's lavapipe (Vulkan on the CPU) with `--strict`. The summary is shown on the run page, and screenshots are uploaded as an artifact.
 
-Two more jobs run a smaller demo set on `macos-latest`: `demos-macos` in Chrome on Metal, and `demos-macos-safari` in Safari through `safaridriver` (WebKit's WebGPU stack, including the iPad-style black-frame class of bug).
+One more job, `demos-macos`, runs a smaller demo set in Chrome on Metal on `macos-latest`.
+
+There is no Safari job: GitHub's macOS runners expose an "Apple Paravirtual device" GPU without the `apple7` Metal family, and Safari's `requestAdapter()` returns null there, both in macOS Safari and in the iOS Simulator. Run `--browser safari` on a Mac with a real GPU instead. `probe_webgpu_safari.py` checks whether Safari gets an adapter (`--ios-sim iPad` for a booted iPad simulator).
