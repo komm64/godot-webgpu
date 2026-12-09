@@ -29,6 +29,10 @@ const c = document.querySelector('canvas');
 return {
   ready: true,
   frames: s.frames || 0,
+  rafCalls: s.rafCalls || 0,
+  log: (s.log || []).slice(-40),
+  visibility: document.visibilityState,
+  status: (document.getElementById('status-notice') || {}).innerText || '',
   firstFrame: s.firstFrame === null ? null : s.firstFrame,
   gpu: (s.gpu || []).slice(0, 8),
   js: (s.js || []).slice(0, 8),
@@ -219,6 +223,11 @@ def main() -> int:
             result["first_errors"].insert(0, "navigator.gpu is unavailable in this Safari")
         if result["frames"] == 0:
             result["first_errors"].insert(0, "the page never drew a frame")
+            hints = [f"rAF calls={state.get('rafCalls')} visibility={state.get('visibility')}"]
+            if state.get("status"):
+                hints.append(f"status: {state['status']}")
+            hints += list(state.get("log") or [])[-2:]
+            result["first_errors"][1:1] = [str(h)[:300] for h in hints]
         if not state.get("canvas"):
             result["first_errors"].insert(0, "no canvas element")
 
@@ -226,6 +235,7 @@ def main() -> int:
         shot_path = pathlib.Path(args.shot)
         shot_path.parent.mkdir(parents=True, exist_ok=True)
         shot_path.write_bytes(png)
+        shot_path.with_suffix(".state.json").write_text(json.dumps(state, indent=1), encoding="utf-8")
         sd, _w, _h = png_sd(png)
         result["sd"] = round(sd, 3)
         result["shot"] = str(shot_path)
@@ -234,7 +244,7 @@ def main() -> int:
             result["first_errors"].append(
                 f"Viewport is blank (one color) after the run (sd={sd:.2f})"
             )
-        result["first_errors"] = result["first_errors"][:5]
+        result["first_errors"] = result["first_errors"][:8]
     except Exception as exc:  # noqa: BLE001 - the runner turns any failure into JSON
         result["js_errors"] = max(1, int(result["js_errors"]))
         result["first_errors"] = [f"{type(exc).__name__}: {exc}"[:300]]

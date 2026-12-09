@@ -44,12 +44,21 @@ EXTRA_MIME_TYPES = {
 # check_safari.py to read through WebDriver.
 SAFARI_HOOK = """<script>
 (() => {
-  const s = { gpu: [], js: [], frames: 0, firstFrame: null };
+  const s = { gpu: [], js: [], log: [], frames: 0, rafCalls: 0, firstFrame: null };
   window.__sweep = s;
   const t0 = performance.now();
+  for (const level of ['log', 'info', 'warn', 'error']) {
+    const orig = console[level];
+    console[level] = function (...a) {
+      s.log.push(level + ': ' + a.map(String).join(' ').slice(0, 300));
+      if (s.log.length > 60) s.log.shift();
+      return orig.apply(console, a);
+    };
+  }
   const raf = window.requestAnimationFrame;
   if (raf) {
     window.requestAnimationFrame = function (cb) {
+      s.rafCalls++;
       return raf.call(window, function (ts) {
         s.frames++;
         if (s.firstFrame === null) s.firstFrame = performance.now() - t0;
