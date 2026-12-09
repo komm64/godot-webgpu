@@ -308,11 +308,12 @@ struct WGPipelineWrapper {
 		LocalVector<RenderingDeviceDriver::PipelineSpecializationConstant> specialization_constants;
 	};
 	Deferred *deferred = nullptr;
-	// A render pipeline is also created asynchronously as soon as it is
-	// requested: the browser compiles those on worker threads, in parallel, and
-	// the synchronous creation at first bind then finds the compiled shaders in
-	// the browser's cache. A result that arrives before the bind is used as is.
+	// A pipeline is also created asynchronously as soon as it is requested: the
+	// browser compiles those on worker threads, in parallel, and the bind then
+	// waits for that creation instead of compiling it again. A result that
+	// arrives before the bind is used as is.
 	uint8_t async_pending = 0;
+	bool queued = false; // Waiting for a free asynchronous creation slot (counted in async_pending).
 	bool freed = false; // pipeline_free() ran while asynchronous results were pending.
 
 	WGPipelineWrapper() : render_handle(nullptr) {}

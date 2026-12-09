@@ -319,6 +319,12 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 			// WebGPU: pass pre-initialized device if provided (for emscripten_webgpu_get_device()).
 			...(this.preinitializedWebGPUDevice ? { 'preinitializedWebGPUDevice': this.preinitializedWebGPUDevice } : {}),
 			'instantiateWasm': function (imports, onSuccess) {
+				// JSPI: the engine waits on promises where the browser supports it.
+				const wait = imports['env']['godot_js_jspi_wait'];
+				if (wait && typeof (WebAssembly.Suspending) === 'function' && typeof (WebAssembly.promising) === 'function') {
+					wait['godotSuspending'] = true;
+					imports['env']['godot_js_jspi_wait'] = new WebAssembly.Suspending(wait);
+				}
 				function done(result) {
 					onSuccess(result['instance'], result['module']);
 				}
