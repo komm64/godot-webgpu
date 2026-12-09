@@ -63,12 +63,9 @@ class WebDriver:
             raise RuntimeError(f"WebDriver {method} {path}: {value}")
         return value if isinstance(value, dict) else {"value": value}
 
-    def start(self) -> None:
-        value = self._call(
-            "POST",
-            "/session",
-            {"capabilities": {"alwaysMatch": {"browserName": "safari"}}},
-        )
+    def start(self, extra_caps: dict | None = None) -> None:
+        caps = {"browserName": "safari", **(extra_caps or {})}
+        value = self._call("POST", "/session", {"capabilities": {"alwaysMatch": caps}})
         self.session = value.get("sessionId")
         if not self.session:
             raise RuntimeError(f"no sessionId in {value}")

@@ -180,6 +180,19 @@ jobs:
           cat /tmp/safaridriver.log
           exit 1
 
+      - name: Probe WebGPU adapters (macOS Safari, iOS Simulator)
+        continue-on-error: true
+        run: |
+          system_profiler SPDisplaysDataType | sed -n '1,25p'
+          sw_vers
+          defaults read /Applications/Safari.app/Contents/Info CFBundleShortVersionString
+          xcrun simctl list runtimes | head -10
+          mkdir -p /tmp/probe && echo '<!doctype html><title>probe</title>' > /tmp/probe/index.html
+          python3 -m http.server 8000 -d /tmp/probe > /dev/null 2>&1 &
+          sleep 1
+          python3 webgpu_tests/demo_sweep/probe_webgpu_safari.py --url http://127.0.0.1:8000/
+          python3 webgpu_tests/demo_sweep/probe_webgpu_safari.py --url http://127.0.0.1:8000/ --ios-sim iPad
+
       - name: Run demos
         run: |
           python3 webgpu_tests/demo_sweep/sweep.py --strict --browser safari \
