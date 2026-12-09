@@ -4327,14 +4327,19 @@ bool RenderingDeviceDriverWebGPU::_shader_ensure_built(WGShader *p_shader) {
 }
 
 // Moves the push constant ring's declaration from group 3 to p_group (one
-// digit, see _shader_build) in a WGSL string, in place.
+// digit, see _shader_build) in a WGSL string, in place. Tint writes the
+// numbers with a "u" suffix, spirv-cross without; a miss leaves the shader on
+// group 3 while the layout has the ring in p_group, which WebKit rejects
+// ("Shader is incompatible with layout pipeline").
 static void _move_push_constant_group(char *p_wgsl, uint32_t p_group) {
-	static const char decl[] = "@group(3u) @binding(120u)"; // PUSH_CONSTANT_RING_BINDING
+	static const char *const decls[] = { "@group(3u) @binding(120u)", "@group(3) @binding(120)" }; // PUSH_CONSTANT_RING_BINDING
 	if (p_wgsl == nullptr || p_group == 3 || p_group > 9) {
 		return;
 	}
-	for (char *q = strstr(p_wgsl, decl); q != nullptr; q = strstr(q + 1, decl)) {
-		q[7] = char('0' + p_group);
+	for (const char *decl : decls) {
+		for (char *q = strstr(p_wgsl, decl); q != nullptr; q = strstr(q + 1, decl)) {
+			q[7] = char('0' + p_group);
+		}
 	}
 }
 
