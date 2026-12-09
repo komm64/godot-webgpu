@@ -177,6 +177,20 @@ def patch_index_html(index_html: Path) -> None:
     index_html.write_text(patched, encoding="utf-8")
 
 
+def run_godot_step_retry(cmd: list[str]) -> tuple[int, list[str]]:
+    """Run a step, retrying once when the editor was killed by a signal.
+
+    The stock editor aborts on import now and then (SIGABRT, rc -6) without a
+    reproducible cause, so one retry keeps CI from failing on the flake.
+    """
+    rc, logs = run_godot_step(cmd)
+    if rc < 0:
+        logs.append(f"editor exited with signal {-rc}; retrying once")
+        rc_retry, retry_logs = run_godot_step(cmd)
+        return rc_retry, logs + retry_logs
+    return rc, logs
+
+
 def run_godot_step(cmd: list[str]) -> tuple[int, list[str]]:
     try:
         proc = subprocess.run(
@@ -224,7 +238,7 @@ def export_demo(
     index_abs = win_abs_path(index_html)
 
     all_logs: list[str] = []
-    rc, import_logs = run_godot_step([godot_abs, "--headless", "--path", work_abs, "--import"])
+    rc, import_logs = run_godot_step_retry([godot_abs, "--headless", "--path", work_abs, "--import"])
     all_logs.extend(import_logs)
 
     if rc == 0:
@@ -249,7 +263,7 @@ def export_demo(
                 "Web",
                 index_abs,
             ]
-        rc, export_logs = run_godot_step(export_cmd)
+        rc, export_logs = run_godot_step_retry(export_cmd)
         all_logs.extend(export_logs)
 
     if rc == 0 and not index_html.is_file():
@@ -313,14 +327,16 @@ def start_http_server(
 # Windows uses the real GPU. Linux CI runners have none, so Chrome renders with
 # Mesa's lavapipe (Vulkan on the CPU, package mesa-vulkan-drivers). Chrome's
 # bundled SwiftShader loses the WebGPU device when the page is composited.
+# macOS renders WebGPU through Metal and needs no flags.
 # SWEEP_GPU_FLAGS (space-separated) replaces them.
-GPU_FLAGS = (
-    os.environ["SWEEP_GPU_FLAGS"].split()
-    if os.environ.get("SWEEP_GPU_FLAGS")
-    else ["--enable-features=Vulkan", "--use-angle=d3d11"]
-    if sys.platform == "win32"
-    else ["--enable-features=Vulkan", "--use-angle=vulkan", "--use-vulkan=native"]
-)
+if os.environ.get("SWEEP_GPU_FLAGS"):
+    GPU_FLAGS = os.environ["SWEEP_GPU_FLAGS"].split()
+elif sys.platform == "win32":
+    GPU_FLAGS = ["--enable-features=Vulkan", "--use-angle=d3d11"]
+elif sys.platform == "darwin":
+    GPU_FLAGS = []
+else:
+    GPU_FLAGS = ["--enable-features=Vulkan", "--use-angle=vulkan", "--use-vulkan=native"]
 
 
 def launch_chrome(chrome_exe: str, cdp_port: int, profile_dir: Path) -> subprocess.Popen:
