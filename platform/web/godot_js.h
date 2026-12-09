@@ -57,6 +57,10 @@ extern int godot_js_os_thread_pool_size_get();
 extern int godot_js_os_has_feature(const char *p_ftr);
 extern int godot_js_pwa_cb(void (*p_callback)());
 extern int godot_js_pwa_update();
+extern int godot_js_jspi_main_loop_start(void (*p_callback)());
+extern void godot_js_jspi_main_loop_stop();
+extern void godot_js_jspi_wait();
+extern void godot_js_jspi_wake();
 
 // Input
 extern void godot_js_input_mouse_button_cb(int (*p_callback)(int p_pressed, int p_button, double p_x, double p_y, int p_modifiers));

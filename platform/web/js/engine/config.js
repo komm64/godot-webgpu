@@ -319,6 +319,25 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 			// WebGPU: pass pre-initialized device if provided (for emscripten_webgpu_get_device()).
 			...(this.preinitializedWebGPUDevice ? { 'preinitializedWebGPUDevice': this.preinitializedWebGPUDevice } : {}),
 			'instantiateWasm': function (imports, onSuccess) {
+				// JSPI: the engine waits on promises where the browser supports it.
+				// Emscripten minifies the module and import names in production builds
+				// without dynamic linking ('env' becomes a one-letter module), so look
+				// for the tagged function instead of assuming the 'env' module.
+				if (typeof (WebAssembly.Suspending) === 'function' && typeof (WebAssembly.promising) === 'function') {
+					for (const moduleName in imports) {
+						const module = imports[moduleName];
+						if (!module) {
+							continue;
+						}
+						for (const importName in module) {
+							const wait = module[importName];
+							if (typeof (wait) === 'function' && wait['godotJspiWait']) {
+								wait['godotSuspending'] = true;
+								module[importName] = new WebAssembly.Suspending(wait);
+							}
+						}
+					}
+				}
 				function done(result) {
 					onSuccess(result['instance'], result['module']);
 				}

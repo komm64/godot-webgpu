@@ -314,9 +314,19 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	_FORCE_INLINE_ bool _pipeline_ensure_built(WGPipelineWrapper *p_pipeline) { return !p_pipeline->deferred || _pipeline_build(p_pipeline); }
 	bool _pipeline_build(WGPipelineWrapper *p_pipeline);
 	bool _render_pipeline_build(WGPipelineWrapper *p_pipeline, VertexFormatID p_vertex_format, RenderPrimitive p_render_primitive, const PipelineRasterizationState &p_rasterization_state, const PipelineMultisampleState &p_multisample_state, const PipelineDepthStencilState &p_depth_stencil_state, const PipelineColorBlendState &p_blend_state, VectorView<int32_t> p_color_attachments, RenderPassID p_render_pass, uint32_t p_render_subpass, VectorView<PipelineSpecializationConstant> p_specialization_constants, bool p_async = false);
+	void _pipeline_request_async(WGPipelineWrapper *p_pipeline);
+	void _pipeline_bump_async_priority(WGPipelineWrapper *p_pipeline);
+	void _pipeline_pump_async();
 	void _render_pipeline_create_async(WGPipelineWrapper *p_pipeline, const WGPURenderPipelineDescriptor &p_desc, WGPURenderPipeline *r_handle);
 	static void _render_pipeline_created(WGPUCreatePipelineAsyncStatus p_status, WGPURenderPipeline p_handle, WGPUStringView p_message, void *p_userdata1, void *p_userdata2);
-	bool _compute_pipeline_build(WGPipelineWrapper *p_pipeline, VectorView<PipelineSpecializationConstant> p_specialization_constants);
+	void _compute_pipeline_create_async(WGPipelineWrapper *p_pipeline, const WGPUComputePipelineDescriptor &p_desc);
+	static void _compute_pipeline_created(WGPUCreatePipelineAsyncStatus p_status, WGPUComputePipeline p_handle, WGPUStringView p_message, void *p_userdata1, void *p_userdata2);
+	bool _compute_pipeline_build(WGPipelineWrapper *p_pipeline, VectorView<PipelineSpecializationConstant> p_specialization_constants, bool p_async = false);
+	// True between acquiring a swap chain texture and presenting it. The browser
+	// destroys the canvas texture when a frame is composited while it is held
+	// (using it in a submit afterwards is a validation error), so the main loop
+	// must not suspend on a pipeline promise in between: it compiles synchronously.
+	bool _swapchain_texture_held = false;
 	WGPUShaderModule _create_module_with_spec_constants(const PackedByteArray &p_spirv, VectorView<PipelineSpecializationConstant> p_constants, ShaderStage p_stage, const WGShader *p_shader);
 
 public:
