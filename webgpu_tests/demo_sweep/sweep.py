@@ -313,14 +313,16 @@ def start_http_server(
 # Windows uses the real GPU. Linux CI runners have none, so Chrome renders with
 # Mesa's lavapipe (Vulkan on the CPU, package mesa-vulkan-drivers). Chrome's
 # bundled SwiftShader loses the WebGPU device when the page is composited.
+# macOS renders WebGPU through Metal and needs no flags.
 # SWEEP_GPU_FLAGS (space-separated) replaces them.
-GPU_FLAGS = (
-    os.environ["SWEEP_GPU_FLAGS"].split()
-    if os.environ.get("SWEEP_GPU_FLAGS")
-    else ["--enable-features=Vulkan", "--use-angle=d3d11"]
-    if sys.platform == "win32"
-    else ["--enable-features=Vulkan", "--use-angle=vulkan", "--use-vulkan=native"]
-)
+if os.environ.get("SWEEP_GPU_FLAGS"):
+    GPU_FLAGS = os.environ["SWEEP_GPU_FLAGS"].split()
+elif sys.platform == "win32":
+    GPU_FLAGS = ["--enable-features=Vulkan", "--use-angle=d3d11"]
+elif sys.platform == "darwin":
+    GPU_FLAGS = []
+else:
+    GPU_FLAGS = ["--enable-features=Vulkan", "--use-angle=vulkan", "--use-vulkan=native"]
 
 
 def launch_chrome(chrome_exe: str, cdp_port: int, profile_dir: Path) -> subprocess.Popen:

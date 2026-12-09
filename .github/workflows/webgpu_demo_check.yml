@@ -92,3 +92,62 @@ jobs:
             /tmp/sweep/shots/
           if-no-files-found: ignore
           retention-days: 14
+
+  # Same sweep in Chrome on Metal (the macOS WebGPU backend). Covers the Apple
+  # GPU path that lavapipe cannot: Metal-specific validation errors and blank
+  # frames show up only here.
+  demos-macos:
+    needs: build
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download template
+        uses: actions/download-artifact@v4
+        with:
+          name: komm64-webgpu-web-template_release-nodlink
+          path: template
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Download Godot editor and demos
+        run: |
+          curl -sSLo /tmp/godot.zip "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_macos.universal.zip"
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          xattr -dr com.apple.quarantine /tmp/godot/Godot.app || true
+          test -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" || brew install --cask google-chrome
+          git init -q /tmp/demos
+          git -C /tmp/demos fetch -q --depth 1 https://github.com/godotengine/godot-demo-projects.git "$DEMOS_COMMIT"
+          git -C /tmp/demos checkout -q FETCH_HEAD
+
+      - name: Run demos
+        run: |
+          python3 webgpu_tests/demo_sweep/sweep.py --strict \
+            --godot "/tmp/godot/Godot.app/Contents/MacOS/Godot" \
+            --template "$(ls template/*.zip | head -1)" \
+            --demos /tmp/demos --out /tmp/sweep \
+            --seconds 5 --max-seconds 240 \
+            --filter 2d/particles --filter gui/control_gallery \
+            --filter 3d/platformer --filter 3d/squash_the_creeps \
+            --filter 3d/lights_and_shadows
+
+      - name: Summary
+        if: always()
+        run: test -f /tmp/sweep/summary.md && cat /tmp/sweep/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-check-macos
+          path: |
+            /tmp/sweep/summary.md
+            /tmp/sweep/results.json
+            /tmp/sweep/shots/
+          if-no-files-found: ignore
+          retention-days: 14
