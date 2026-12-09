@@ -1090,12 +1090,13 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 	// kick off a parallel createRenderPipelineAsync() to catch validation errors
 	// that the error-scope path misses (Dawn may defer validation past popErrorScope).
 	//
-	// Gated behind WEBGPU_VERBOSE because the parallel async pipeline creation
+	// Opt-in because the parallel async pipeline creation
 	// doubles every render-pipeline compile, and the per-module getCompilationInfo()
 	// forces a sync compile path. On shiny_gen with ~383 shaders, leaving these on
-	// adds ~12s to startup. Re-enable by uncommenting #define WEBGPU_VERBOSE above.
-#ifdef WEBGPU_VERBOSE
+	// adds ~12s to startup. Off by default; turn it on per page load with the
+	// URL query "?webgpu_diag" (no rebuild needed, e.g. on a phone).
 	MAIN_THREAD_EM_ASM({
+		if (typeof location === 'undefined' || !/[?&]webgpu_diag(=|&|$)/.test(location.search)) return;
 		var d = Module['preinitializedWebGPUDevice'];
 		if (!d) { console.error('[DIAG-PATCH] preinitializedWebGPUDevice missing'); return; }
 
@@ -1129,6 +1130,29 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 				}, function(err) {
 					var msg = (err && err.message) ? err.message : String(err);
 					console.error('[JS-PCREATE-ASYNC-FAIL#' + myId + '] label="' + label + '" | ' + msg.substring(0, 2000));
+					// Dump what the failing pipeline was built from: the layout as
+					// group/binding/visibility/type and each stage's resource declarations
+					// (full WGSL for the first failure only).
+					var plyt = desc.layout && desc.layout._diagBgls;
+					if (plyt) {
+						for (var g = 0; g < plyt.length; g++) {
+							var es = (plyt[g] && plyt[g]._diagEntries) || [];
+							console.error('[JS-PFAIL-LAYOUT#' + myId + '] group ' + g + (plyt[g] ? '' : ' null') + ': ' + es.map(function(e) {
+								var t = e.buffer ? 'buf:' + (e.buffer.type || 'uniform') + (e.buffer.hasDynamicOffset ? ':dyn' : '') : e.sampler ? 'smp:' + (e.sampler.type || 'filtering') : e.texture ? 'tex:' + (e.texture.sampleType || 'float') + ':' + (e.texture.viewDimension || '2d') + (e.texture.multisampled ? ':ms' : '') : e.storageTexture ? 'stex:' + e.storageTexture.format + ':' + (e.storageTexture.access || 'write-only') : '?';
+								return e.binding + 'v' + e.visibility + ' ' + t;
+							}).join(', '));
+						}
+					} else {
+						console.error('[JS-PFAIL-LAYOUT#' + myId + '] layout=' + (desc.layout === 'auto' ? 'auto' : 'untracked'));
+					}
+					[['vs', desc.vertex], ['fs', desc.fragment]].forEach(function(st) {
+						var code = st[1] && st[1].module && st[1].module._diagCode;
+						if (!code) return;
+						var decls = code.split('\n').filter(function(l) { return /@group|override|^fn |^@(vertex|fragment)/.test(l); });
+						console.error('[JS-PFAIL-' + st[0] + '#' + myId + '] entry=' + st[1].entryPoint + ' constants=' + JSON.stringify(st[1].constants || {}) + '\n' + decls.join('\n'));
+						if (!d._diagFullDumped) console.error('[JS-PFAIL-' + st[0] + '-FULL#' + myId + ']\n' + code);
+					});
+					d._diagFullDumped = true;
 				});
 				// Log every ENTER so we can correlate JS IDs with Godot pipe#N.
 				console.log('[JS-PCREATE-ENTER#' + myId + '] label="' + label + '"');
@@ -1146,6 +1170,7 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 				var label = (desc && desc.label) || '(unlabeled)';
 				d.pushErrorScope('validation');
 				var mod = origCreateMod(desc);
+				if (mod) mod._diagCode = desc.code;
 				d.popErrorScope().then(function(err) {
 					if (err) {
 						console.error('[JS-SMCREATE-FAIL#' + myId + '] label="' + label + '" | ' + err.message.substring(0, 2000));
@@ -1174,6 +1199,7 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 				var label = (desc && desc.label) || '(unlabeled)';
 				d.pushErrorScope('validation');
 				var layout = origBGL(desc);
+				if (layout) layout._diagEntries = desc.entries;
 				d.popErrorScope().then(function(err) {
 					if (err) {
 						console.error('[JS-BGL-FAIL] label="' + label + '" | ' + err.message.substring(0, 2000));
@@ -1190,6 +1216,7 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 				var label = (desc && desc.label) || '(unlabeled)';
 				d.pushErrorScope('validation');
 				var layout = origPLYT(desc);
+				if (layout) layout._diagBgls = desc.bindGroupLayouts;
 				d.popErrorScope().then(function(err) {
 					if (err) {
 						console.error('[JS-PLYT-FAIL] label="' + label + '" | ' + err.message.substring(0, 2000));
@@ -1200,7 +1227,6 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 			d._plytPatched = true;
 		}
 	});
-#endif // WEBGPU_VERBOSE
 
 	return OK;
 }
@@ -4301,14 +4327,19 @@ bool RenderingDeviceDriverWebGPU::_shader_ensure_built(WGShader *p_shader) {
 }
 
 // Moves the push constant ring's declaration from group 3 to p_group (one
-// digit, see _shader_build) in a WGSL string, in place.
+// digit, see _shader_build) in a WGSL string, in place. Tint writes the
+// numbers with a "u" suffix, spirv-cross without; a miss leaves the shader on
+// group 3 while the layout has the ring in p_group, which WebKit rejects
+// ("Shader is incompatible with layout pipeline").
 static void _move_push_constant_group(char *p_wgsl, uint32_t p_group) {
-	static const char decl[] = "@group(3u) @binding(120u)"; // PUSH_CONSTANT_RING_BINDING
+	static const char *const decls[] = { "@group(3u) @binding(120u)", "@group(3) @binding(120)" }; // PUSH_CONSTANT_RING_BINDING
 	if (p_wgsl == nullptr || p_group == 3 || p_group > 9) {
 		return;
 	}
-	for (char *q = strstr(p_wgsl, decl); q != nullptr; q = strstr(q + 1, decl)) {
-		q[7] = char('0' + p_group);
+	for (const char *decl : decls) {
+		for (char *q = strstr(p_wgsl, decl); q != nullptr; q = strstr(q + 1, decl)) {
+			q[7] = char('0' + p_group);
+		}
 	}
 }
 
