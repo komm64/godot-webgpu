@@ -91,6 +91,8 @@ public:
 	virtual uint32_t surface_get_height(SurfaceID p_surface) const override final;
 	virtual void surface_set_needs_resize(SurfaceID p_surface, bool p_needs_resize) override final;
 	virtual bool surface_get_needs_resize(SurfaceID p_surface) const override final;
+	// True while any canvas was resized and not yet reconfigured.
+	bool any_surface_needs_resize() const;
 	virtual void surface_destroy(SurfaceID p_surface) override final;
 	virtual bool is_debug_utils_enabled() const override final;
 

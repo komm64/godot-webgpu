@@ -327,6 +327,9 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	// (using it in a submit afterwards is a validation error), so the main loop
 	// must not suspend on a pipeline promise in between: it compiles synchronously.
 	bool _swapchain_texture_held = false;
+	// True from a swap chain (re)configure until its first present: the canvas is
+	// blank meanwhile, so the main loop must not suspend either.
+	bool _swapchain_unpresented = true;
 	WGPUShaderModule _create_module_with_spec_constants(const PackedByteArray &p_spirv, VectorView<PipelineSpecializationConstant> p_constants, ShaderStage p_stage, const WGShader *p_shader);
 
 public:

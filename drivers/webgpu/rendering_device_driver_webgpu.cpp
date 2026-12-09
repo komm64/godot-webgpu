@@ -3831,6 +3831,7 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 			if (sc->current_texture) {
 				wgpuTextureRelease(sc->current_texture);
 				sc->current_texture = nullptr;
+				_swapchain_unpresented = false; // This frame reaches the canvas.
 			}
 			_swapchain_texture_held = false;
 		}
@@ -4074,6 +4075,7 @@ Error RenderingDeviceDriverWebGPU::swap_chain_resize(CommandQueueID p_cmd_queue,
 	sc->width = width;
 	sc->height = height;
 	sc->configured = true;
+	_swapchain_unpresented = true;
 	// Clear the needs_resize flag so swap_chain_acquire_framebuffer doesn't
 	context_driver->surface_set_needs_resize(sc->surface_id, false);
 	return OK;
@@ -10109,8 +10111,11 @@ bool RenderingDeviceDriverWebGPU::_pipeline_build(WGPipelineWrapper *p_pipeline)
 	// the asynchronous creation instead of compiling it again synchronously --
 	// but not while the frame holds a swap chain texture: the browser may drop it
 	// when it composites a frame meanwhile, and the commands recorded against it
-	// would then reference a destroyed texture.
-	while (p_pipeline->deferred && p_pipeline->async_pending > 0 && !_swapchain_texture_held && web_jspi_can_wait()) {
+	// would then reference a destroyed texture. Nor while a canvas was resized
+	// and not presented since: resizing clears the canvas, so the browser would
+	// composite it blank (black, or on Safari the old frame stretched) meanwhile.
+	while (p_pipeline->deferred && p_pipeline->async_pending > 0 && !_swapchain_texture_held &&
+			!_swapchain_unpresented && !context_driver->any_surface_needs_resize() && web_jspi_can_wait()) {
 		_pipeline_bump_async_priority(p_pipeline); // A bind needs it now: compile it next.
 		web_jspi_wait();
 	}

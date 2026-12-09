@@ -231,6 +231,15 @@ void RenderingContextDriverWebGPU::surface_set_needs_resize(SurfaceID p_surface,
 	surfaces[p_surface].needs_resize = p_needs_resize;
 }
 
+bool RenderingContextDriverWebGPU::any_surface_needs_resize() const {
+	for (const KeyValue<SurfaceID, Surface> &E : surfaces) {
+		if (E.value.needs_resize) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool RenderingContextDriverWebGPU::surface_get_needs_resize(SurfaceID p_surface) const {
 	ERR_FAIL_COND_V(!surfaces.has(p_surface), false);
 	return surfaces[p_surface].needs_resize;
