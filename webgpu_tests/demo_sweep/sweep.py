@@ -39,6 +39,60 @@ EXTRA_MIME_TYPES = {
     ".ico": "image/x-icon",
 }
 
+# Safari has no CDP, so the page carries its own probe: frame count, WebGPU
+# validation errors and uncaught exceptions go into window.__sweep for
+# check_safari.py to read through WebDriver.
+SAFARI_HOOK = """<script>
+(() => {
+  const s = { gpu: [], js: [], log: [], frames: 0, rafCalls: 0, firstFrame: null };
+  window.__sweep = s;
+  const t0 = performance.now();
+  for (const level of ['log', 'info', 'warn', 'error']) {
+    const orig = console[level];
+    console[level] = function (...a) {
+      s.log.push(level + ': ' + a.map(String).join(' ').slice(0, 300));
+      if (s.log.length > 60) s.log.shift();
+      return orig.apply(console, a);
+    };
+  }
+  const raf = window.requestAnimationFrame;
+  if (raf) {
+    window.requestAnimationFrame = function (cb) {
+      s.rafCalls++;
+      return raf.call(window, function (ts) {
+        s.frames++;
+        if (s.firstFrame === null) s.firstFrame = performance.now() - t0;
+        return cb(ts);
+      });
+    };
+  }
+  window.addEventListener('error', (e) => s.js.push(String((e && e.message) || e).slice(0, 300)));
+  window.addEventListener('unhandledrejection', (e) => s.js.push(String((e && e.reason) || e).slice(0, 300)));
+  if (navigator.gpu && typeof navigator.gpu.requestAdapter === 'function') {
+    const origRequestAdapter = navigator.gpu.requestAdapter.bind(navigator.gpu);
+    navigator.gpu.requestAdapter = async function (...args) {
+      const adapter = await origRequestAdapter(...args);
+      if (adapter && typeof adapter.requestDevice === 'function' && !adapter.__sweepWrapped) {
+        adapter.__sweepWrapped = true;
+        const origRequestDevice = adapter.requestDevice.bind(adapter);
+        adapter.requestDevice = async function (...dArgs) {
+          const device = await origRequestDevice(...dArgs);
+          if (device && !device.__sweepWrapped) {
+            device.__sweepWrapped = true;
+            device.addEventListener('uncapturederror', (e) => {
+              s.gpu.push(String(e && e.error ? (e.error.message ?? e.error) : e).slice(0, 300));
+            });
+          }
+          return device;
+        };
+      }
+      return adapter;
+    };
+  }
+})();
+</script>
+"""
+
 
 def default_chrome_path() -> str:
     if sys.platform == "win32":
@@ -177,6 +231,13 @@ def patch_index_html(index_html: Path) -> None:
     index_html.write_text(patched, encoding="utf-8")
 
 
+def inject_safari_hook(index_html: Path) -> None:
+    html = index_html.read_text(encoding="utf-8", errors="replace")
+    match = re.search(r"<head[^>]*>", html, re.IGNORECASE)
+    at = match.end() if match else 0
+    index_html.write_text(html[:at] + "\n" + SAFARI_HOOK + html[at:], encoding="utf-8")
+
+
 def run_godot_step_retry(cmd: list[str]) -> tuple[int, list[str]]:
     """Run a step, retrying once when the editor was killed by a signal.
 
@@ -219,6 +280,7 @@ def export_demo(
     template_abs: str,
     out_dir: Path,
     bake: bool = False,
+    safari_hook: bool = False,
 ) -> dict:
     work_dir = out_dir / "work" / name
     web_dir = out_dir / "web" / name
@@ -272,6 +334,8 @@ def export_demo(
 
     if rc == 0:
         patch_index_html(index_html)
+        if safari_hook:
+            inject_safari_hook(index_html)
         return {"name": name, "export_ok": True, "export_rc": 0}
 
     tail = all_logs[-20:]
@@ -410,6 +474,25 @@ def stop_chrome(proc: subprocess.Popen | None) -> None:
             proc.wait(timeout=5)
 
 
+def map_check_json(data: dict, out_dir: Path) -> dict:
+    shot_rel: str | None = None
+    if data.get("shot") and Path(data["shot"]).is_file():
+        shot_rel = os.path.relpath(data["shot"], out_dir).replace("\\", "/")
+
+    return {
+        "first_frame_ms": data.get("first_frame_ms"),
+        "frames": int(data.get("frames") or 0),
+        "gpu_errors": int(data.get("gpu_errors") or 0),
+        "js_errors": int(data.get("js_errors") or 0),
+        "env_errors": int(data.get("env_errors") or 0),
+        "warnings": int(data.get("warnings") or 0),
+        "first_errors": list(data.get("first_errors") or [])[:5],
+        "shot": shot_rel,
+        "perf": data.get("perf"),
+        "create": list(data.get("create") or []),
+    }
+
+
 def run_check(
     check_mjs: Path,
     cdp_port: int,
@@ -484,22 +567,84 @@ def run_check(
             "create": [],
         }
 
-    shot_rel: str | None = None
-    if data.get("shot") and Path(data["shot"]).is_file():
-        shot_rel = os.path.relpath(data["shot"], out_dir).replace("\\", "/")
+    return map_check_json(data, out_dir)
 
-    return {
-        "first_frame_ms": data.get("first_frame_ms"),
-        "frames": int(data.get("frames") or 0),
-        "gpu_errors": int(data.get("gpu_errors") or 0),
-        "js_errors": int(data.get("js_errors") or 0),
-        "env_errors": int(data.get("env_errors") or 0),
-        "warnings": int(data.get("warnings") or 0),
-        "first_errors": list(data.get("first_errors") or [])[:5],
-        "shot": shot_rel,
-        "perf": data.get("perf"),
-        "create": list(data.get("create") or []),
-    }
+
+def run_safari_check(
+    check_py: Path,
+    webdriver_port: int,
+    url: str,
+    seconds: float,
+    max_seconds: float,
+    shot_path: Path,
+    out_dir: Path,
+) -> dict:
+    cmd = [
+        sys.executable,
+        str(check_py),
+        "--port",
+        str(webdriver_port),
+        "--url",
+        url,
+        "--seconds",
+        str(seconds),
+        "--max-seconds",
+        str(max_seconds),
+        "--shot",
+        str(shot_path),
+    ]
+    timeout_sec = int(max(seconds, max_seconds)) + 120
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "first_frame_ms": None,
+            "frames": 0,
+            "gpu_errors": 0,
+            "js_errors": 1,
+            "first_errors": [f"check_safari.py timed out after {timeout_sec}s"],
+            "shot": None,
+            "perf": None,
+            "create": [],
+        }
+
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if proc.returncode != 0 or not lines:
+        err = (proc.stderr.strip() or f"check_safari.py exited with rc={proc.returncode}")[:300]
+        return {
+            "first_frame_ms": None,
+            "frames": 0,
+            "gpu_errors": 0,
+            "js_errors": 1,
+            "first_errors": [err],
+            "shot": None,
+            "perf": None,
+            "create": [],
+        }
+
+    try:
+        data = json.loads(lines[-1])
+    except json.JSONDecodeError as exc:
+        return {
+            "first_frame_ms": None,
+            "frames": 0,
+            "gpu_errors": 0,
+            "js_errors": 1,
+            "first_errors": [f"Invalid JSON from check_safari.py: {exc}"],
+            "shot": None,
+            "perf": None,
+            "create": [],
+        }
+
+    return map_check_json(data, out_dir)
 
 
 def compare_results(
@@ -654,6 +799,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=8860, help="Local HTTP server port (default: 8860).")
     parser.add_argument("--cdp-port", type=int, default=9360, help="Chrome DevTools port (default: 9360).")
     parser.add_argument(
+        "--browser",
+        choices=("chrome", "safari"),
+        default="chrome",
+        help="Browser that runs the demos (default: chrome). safari drives a running safaridriver.",
+    )
+    parser.add_argument(
+        "--webdriver-port",
+        type=int,
+        default=4444,
+        help="safaridriver port used with --browser safari (default: 4444).",
+    )
+    parser.add_argument(
         "--seconds", type=float, default=15, help="Seconds to run each demo after its first frame (default: 15)."
     )
     parser.add_argument(
@@ -694,6 +851,8 @@ def main(argv: list[str] | None = None) -> int:
     shots_dir = out_dir / "shots"
     profile_dir = out_dir / "chrome-profile"
     check_mjs = Path(__file__).resolve().parent / "check.mjs"
+    check_safari_py = Path(__file__).resolve().parent / "check_safari.py"
+    safari = args.browser == "safari"
 
     if not demos_dir.is_dir():
         print(f"ERROR: --demos directory not found: {demos_dir}", file=sys.stderr)
@@ -724,13 +883,13 @@ def main(argv: list[str] | None = None) -> int:
         for name, rel, src_dir in demos_to_export:
             print(f"[export] {rel} -> {name}", flush=True)
             export_results[name] = export_demo(
-                name, src_dir, godot_abs, template_abs, out_dir, bake=args.bake
+                name, src_dir, godot_abs, template_abs, out_dir, bake=args.bake, safari_hook=safari
             )
     else:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             futs = {
                 pool.submit(
-                    export_demo, name, src_dir, godot_abs, template_abs, out_dir, args.bake
+                    export_demo, name, src_dir, godot_abs, template_abs, out_dir, args.bake, safari
                 ): (name, rel)
                 for name, rel, src_dir in demos_to_export
             }
@@ -749,7 +908,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if exported_names:
             server, _ = start_http_server(web_root, args.port)
-            chrome_proc = launch_chrome(args.chrome, args.cdp_port, profile_dir)
+            if not safari:
+                chrome_proc = launch_chrome(args.chrome, args.cdp_port, profile_dir)
 
         for name, _, _ in demos:
             if name in skipped:
@@ -766,7 +926,16 @@ def main(argv: list[str] | None = None) -> int:
                 entry_name = name if repeat == 1 else f"{name}#{visit}"
                 shot_path = shots_dir / (f"{name}.png" if repeat == 1 else f"{name}_{visit}.png")
                 print(f"[run] {entry_name} ({args.seconds}s)", flush=True)
-                check = run_check(check_mjs, args.cdp_port, url, args.seconds, args.max_seconds, shot_path, out_dir)
+                if safari:
+                    check = run_safari_check(
+                        check_safari_py, args.webdriver_port, url, args.seconds,
+                        args.max_seconds, shot_path, out_dir,
+                    )
+                else:
+                    check = run_check(
+                        check_mjs, args.cdp_port, url, args.seconds, args.max_seconds,
+                        shot_path, out_dir,
+                    )
                 results.append(
                     {
                         "name": entry_name,

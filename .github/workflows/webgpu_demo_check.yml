@@ -139,15 +139,3 @@ jobs:
       - name: Summary
         if: always()
         run: test -f /tmp/sweep/summary.md && cat /tmp/sweep/summary.md >> "$GITHUB_STEP_SUMMARY" || true
-
-      - name: Upload results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: demo-check-macos
-          path: |
-            /tmp/sweep/summary.md
-            /tmp/sweep/results.json
-            /tmp/sweep/shots/
-          if-no-files-found: ignore
-          retention-days: 14

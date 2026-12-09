@@ -32,6 +32,23 @@ Key options:
 - `--seconds <N>`: Run time per demo after its first frame, before capturing metrics and screenshot (default `15`).
 - `--max-seconds <N>`: Longest wait for a demo that is still loading or compiling shaders and has not drawn a frame (default `120`). Pipeline creation is synchronous, so a demo with many materials can take about a minute to draw on a low-end GPU.
 - `--chrome <path>`: Chrome executable (Windows default: `C:/Program Files/Google/Chrome/Application/chrome.exe`).
+- `--browser {chrome,safari}`: Which browser runs the demos (default `chrome`).
+- `--webdriver-port <port>`: Port of a running `safaridriver` for `--browser safari` (default `4444`).
+
+## Safari
+
+Safari exposes no DevTools protocol, so `--browser safari` behaves differently:
+`check_safari.py` talks to `safaridriver` over W3C WebDriver, reads a small probe
+script (`window.__sweep`) that is injected into the exported `index.html`, and
+screenshots the viewport. The probe counts frames and records WebGPU
+`uncapturederror` events and uncaught exceptions. The screenshot's pixel
+standard deviation is checked the same way as Chrome's canvas grab: `sd < 0.5`
+means the page is one color (blank).
+
+Safari must already be running with automation enabled
+(`sudo safaridriver --enable`) and a `safaridriver` listening on
+`--webdriver-port`. If Safari has no WebGPU, the run reports it as a
+failure rather than silently passing.
 
 ## Outputs
 
@@ -67,3 +84,7 @@ Exits with code `1` if any demo regressed (or, with `--strict`, failed), or `0` 
 ## CI
 
 `.github/workflows/webgpu_demo_check.yml` runs on pull requests to `4.7` that touch the renderer, the WebGPU driver, or the web platform. It builds a nothreads template without dlink, exports 10 demos with the stock Godot editor of the same version, and runs them in headless Chrome on Mesa's lavapipe (Vulkan on the CPU) with `--strict`. The summary is shown on the run page, and screenshots are uploaded as an artifact.
+
+One more job, `demos-macos`, runs a smaller demo set in Chrome on Metal on `macos-latest`.
+
+There is no Safari job: GitHub's macOS runners expose an "Apple Paravirtual device" GPU without the `apple7` Metal family, and Safari's `requestAdapter()` returns null there, both in macOS Safari and in the iOS Simulator. Run `--browser safari` on a Mac with a real GPU instead. `probe_webgpu_safari.py` checks whether Safari gets an adapter (`--ios-sim iPad` for a booted iPad simulator).
