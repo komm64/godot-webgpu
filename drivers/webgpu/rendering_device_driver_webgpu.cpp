@@ -1090,12 +1090,13 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 	// kick off a parallel createRenderPipelineAsync() to catch validation errors
 	// that the error-scope path misses (Dawn may defer validation past popErrorScope).
 	//
-	// Gated behind WEBGPU_VERBOSE because the parallel async pipeline creation
+	// Opt-in because the parallel async pipeline creation
 	// doubles every render-pipeline compile, and the per-module getCompilationInfo()
 	// forces a sync compile path. On shiny_gen with ~383 shaders, leaving these on
-	// adds ~12s to startup. Re-enable by uncommenting #define WEBGPU_VERBOSE above.
-#ifdef WEBGPU_VERBOSE
+	// adds ~12s to startup. Off by default; turn it on per page load with the
+	// URL query "?webgpu_diag" (no rebuild needed, e.g. on a phone).
 	MAIN_THREAD_EM_ASM({
+		if (typeof location === 'undefined' || !/[?&]webgpu_diag(=|&|$)/.test(location.search)) return;
 		var d = Module['preinitializedWebGPUDevice'];
 		if (!d) { console.error('[DIAG-PATCH] preinitializedWebGPUDevice missing'); return; }
 
@@ -1200,7 +1201,6 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 			d._plytPatched = true;
 		}
 	});
-#endif // WEBGPU_VERBOSE
 
 	return OK;
 }
