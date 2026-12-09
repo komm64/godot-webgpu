@@ -323,8 +323,14 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 				// Emscripten minifies the module and import names in production builds
 				// without dynamic linking ('env' becomes a one-letter module), so look
 				// for the tagged function instead of assuming the 'env' module.
+				// GOT.mem/GOT.func only exist with dynamic linking. They are proxies
+				// that record a GOT entry on every property read, which would make
+				// Emscripten resolve every import symbol, so leave them alone.
 				if (typeof (WebAssembly.Suspending) === 'function' && typeof (WebAssembly.promising) === 'function') {
 					for (const moduleName in imports) {
+						if (moduleName === 'GOT.mem' || moduleName === 'GOT.func') {
+							continue;
+						}
 						const module = imports[moduleName];
 						if (!module) {
 							continue;
