@@ -1,12 +1,13 @@
 // Score math for the web bench. Pure module (no DOM). WebGPU only.
 
-export const SCENES = ["sprites2d", "city3d", "particles3d"];
+export const SCENES = ["sprites2d", "forest3d", "crowd3d", "city3d"];
 
 // Calibrated reference workloads: score_n equal to REF_N gives a scene score of 1000.
 export const REF_N = Object.freeze({
-  sprites2d: 2000,
-  city3d: 400,
-  particles3d: 50000,
+  sprites2d: 24000,
+  forest3d: 1400000,
+  crowd3d: 1000,
+  city3d: 2700,
 });
 
 /**

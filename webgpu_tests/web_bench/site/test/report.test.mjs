@@ -162,7 +162,7 @@ test("buildReport normalizes runs with missing steps, engine info and restarts",
 test("buildReport keeps the restart count of an interrupted run", () => {
   const report = buildReport(
     baseState({
-      runs: [{ scene: "particles3d", driver: "webgpu", status: "interrupted", restarts: 3, score_n: 0 }],
+      runs: [{ scene: "crowd3d", driver: "webgpu", status: "interrupted", restarts: 3, score_n: 0 }],
     }),
   );
   assert.equal(report.runs[0].status, "interrupted");

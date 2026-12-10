@@ -13,7 +13,7 @@ import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SCENES = ["sprites2d", "city3d", "particles3d"];
+const SCENES = ["sprites2d", "forest3d", "crowd3d", "city3d"];
 const TIMEOUT_MS = 90_000;
 const projectDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const godot = process.env.GODOT || "C:/tools/komm64-godot/godot.exe";

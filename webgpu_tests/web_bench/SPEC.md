@@ -49,7 +49,8 @@ Make the scenes look attractive (this is a showcase), not test patterns.
 |---|---|---|---|---|
 | `sprites2d` | 2D: many textured sprites (procedural ImageTexture, e.g. soft glowing orbs / shapes in varied hues) moving along flow-field-like paths over a gradient background | sprite count (Sprite2D nodes) | 240 | 120 |
 | `city3d` | 3D: procedural night city of boxes with emissive windows, directional + a few omni lights, fog, slowly orbiting camera | building count (individual MeshInstance3D, not MultiMesh, so draw calls scale) | 48 | 24 |
-| `particles3d` | 3D: GPUParticles3D fountains / swirls with colored emissive quads, glow on | total particle amount across emitters | 8000 | 2000 |
+| `forest3d` | 3D: lake shore at sunset with terrain, water and instanced trees / grass / rocks | vegetation instance count | 16000 | 800 |
+| `crowd3d` | 3D: plaza with procedural skinned people | people count | 64 | 6 |
 
 ### Ramp
 
@@ -117,7 +118,7 @@ and is not committed.
    skipped; the results page says "This browser has no WebGPU." and the
    consent/report flow still works (the report is sent with `complete: false`
    and the capability data, which is still useful).
-4. Runs: for each scene in `["sprites2d","city3d","particles3d"]`, one WebGPU
+4. Runs: for each scene in `["sprites2d","forest3d","crowd3d","city3d"]`, one WebGPU
    run in a fresh full-size iframe `runner.html?scene=<id>` (remove the
    previous iframe first). The runner always starts the engine with
    `--rendering-driver webgpu --rendering-method forward_plus` and forwards
@@ -144,9 +145,10 @@ and is not committed.
 
 ### Score (`score.js`)
 
-- `SCENES = ["sprites2d", "city3d", "particles3d"]` is the single scene list
+- `SCENES = ["sprites2d", "forest3d", "crowd3d", "city3d"]` is the single scene list
   used by the plan, the score and the results table.
-- `REF_N = {sprites2d: 2000, city3d: 400, particles3d: 50000}` (calibrated later).
+- `REF_N = {sprites2d: 24000, forest3d: 1400000, crowd3d: 1000, city3d: 2700}`
+  (calibrated so the reference PC, RTX 2060 / Chrome, scores about 1000 per scene).
 - Scene score = `round(1000 * score_n / REF_N[scene])`, failed / unsupported = 0.
 - Total score = geometric mean of the scene scores (0 if any scene failed:
   report 0), rounded.

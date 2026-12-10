@@ -8,7 +8,7 @@ test("planRuns runs WebGPU once per scene", () => {
 
   assert.deepEqual(
     plan.map((item) => item.scene),
-    ["sprites2d", "city3d", "particles3d"],
+    ["sprites2d", "forest3d", "crowd3d", "city3d"],
   );
   assert.ok(plan.every((item) => item.driver === "webgpu"));
   assert.ok(plan.every((item) => item.skip === false));
@@ -18,7 +18,7 @@ test("planRuns runs WebGPU once per scene", () => {
 test("planRuns marks every run unsupported and skipped without an adapter", () => {
   const plan = planRuns(false);
 
-  assert.equal(plan.length, 3);
+  assert.equal(plan.length, 4);
   for (const item of plan) {
     assert.equal(item.driver, "webgpu");
     assert.equal(item.skip, true);

@@ -6,11 +6,10 @@ extends Node
 ## web export the same messages are posted to `window.parent`.
 
 # --- Workload per scene -----------------------------------------------------
-const SCENE_IDS: Array[String] = ["sprites2d", "city3d", "particles3d", "crowd3d", "forest3d"]
+const SCENE_IDS: Array[String] = ["sprites2d", "forest3d", "crowd3d", "city3d"]
 const SCENE_PATHS := {
 	"sprites2d": "res://scenes/sprites2d.tscn",
 	"city3d": "res://scenes/city3d.tscn",
-	"particles3d": "res://scenes/particles3d.tscn",
 	"crowd3d": "res://scenes/crowd3d.tscn",
 	"forest3d": "res://scenes/forest3d.tscn",
 }
