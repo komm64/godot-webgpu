@@ -406,6 +406,9 @@ public:
 		bool has_data = false;          ///< True after first successful readback.
 		bool cancelled = false;         ///< Source freed while map pending; callback will clean up.
 	};
+	// Waits (JSPI) for a texture readback map; true when its data is ready.
+	bool _readback_wait(ReadbackEntry *p_entry);
+
 	HashMap<uint64_t, ReadbackEntry *> _readback_cache; ///< Keyed by source buffer/texture pointer.
 	/// Async map callback — copies GPU data to shadow buffer.
 	static void _readback_map_cb(WGPUMapAsyncStatus p_status, WGPUStringView p_message, void *p_userdata1, void *p_userdata2);

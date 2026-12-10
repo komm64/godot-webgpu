@@ -1956,6 +1956,7 @@ void RenderingDeviceDriverWebGPU::_readback_map_cb(WGPUMapAsyncStatus p_status, 
 	}
 	entry->map_pending = false;
 	entry->map_complete = true;
+	web_jspi_wake(); // texture_get_data may be waiting for it.
 }
 
 bool RenderingDeviceDriverWebGPU::buffer_get_data_direct(BufferID p_buffer, uint64_t p_offset, uint64_t p_size, Vector<uint8_t> &r_data) {
@@ -2924,7 +2925,7 @@ Vector<uint8_t> RenderingDeviceDriverWebGPU::texture_get_data(TextureID p_textur
 		// mapAsync — wgpuBufferMapAsync on an already-pending buffer is a
 		// validation error. Return empty to signal "not ready" — callers must
 		// handle this (null Image) rather than receiving misleading zeros.
-		return Vector<uint8_t>();
+		return _readback_wait(entry) ? texture_get_data(p_texture, p_layer) : Vector<uint8_t>();
 	}
 
 	// Reaching here means: either a brand-new entry, or an existing entry
@@ -2961,9 +2962,26 @@ Vector<uint8_t> RenderingDeviceDriverWebGPU::texture_get_data(TextureID p_textur
 	cb.userdata1 = entry;
 	wgpuBufferMapAsync(entry->staging, WGPUMapMode_Read, 0, entry->size, cb);
 
+	// Where the main loop runs through a promise (JSPI), wait for the map so the
+	// caller gets the data now, as on other drivers (Texture2D.get_image() is
+	// often called once, for example to build a texture array). Not while the
+	// frame holds a swap chain texture or a resized canvas is unpresented; see
+	// _pipeline_build().
+	if (_readback_wait(entry)) {
+		return texture_get_data(p_texture, p_layer); // Returns the mapped data.
+	}
+
 	// Return empty on first call — signals "not ready" to the caller.
 	// Data will be available on the next call after frame_post_draw.
 	return Vector<uint8_t>();
+}
+
+bool RenderingDeviceDriverWebGPU::_readback_wait(ReadbackEntry *p_entry) {
+	while (!p_entry->map_complete && !_swapchain_texture_held && !_swapchain_unpresented &&
+			!context_driver->any_surface_needs_resize() && web_jspi_can_wait()) {
+		web_jspi_wait();
+	}
+	return p_entry->map_complete && p_entry->has_data;
 }
 
 BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_supported_by_format(DataFormat p_format, bool p_cpu_readable) {
