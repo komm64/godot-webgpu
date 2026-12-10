@@ -29,6 +29,7 @@ function baseState(overrides = {}) {
         driver: "webgpu",
         status: "ok",
         boot_ms: 123.6,
+        prep_ms: 4321.2,
         score_n: 1000,
         scene_score: 500,
         steps: [{ n: 2000, ms: 16.6, good: true }],
@@ -90,6 +91,7 @@ test("buildReport returns every section-4 field", () => {
     driver: "webgpu",
     status: "ok",
     boot_ms: 124,
+    prep_ms: 4321,
     score_n: 1000,
     scene_score: 500,
     steps: [{ n: 2000, ms: 16.6, good: true }],
@@ -147,6 +149,7 @@ test("buildReport normalizes runs with missing steps and engine info", () => {
   assert.deepEqual(report.runs[0], {
     scene: "city3d",
     driver: "webgl2",
+    prep_ms: 0,
     status: "hang",
     boot_ms: 60001,
     score_n: 0,

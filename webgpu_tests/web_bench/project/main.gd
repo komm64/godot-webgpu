@@ -41,6 +41,11 @@ const TARGET_MS := 33.4
 const GROWTH := 1.6
 const SEARCH_STEPS := 3
 const SCENE_LIMIT_S := 20.0
+# Prep: wait until no frame exceeds PREP_SPIKE_MS for WARMUP_S (shader and
+# pipeline compiles settle), capped at PREP_LIMIT_S. Not part of the score;
+# reported as a "prep" event so cold vs cached caches stay visible.
+const PREP_SPIKE_MS := 100.0
+const PREP_LIMIT_S := 60.0
 
 # `--bench-fast` (headless tests only): a few short steps per scene.
 const FAST_WARMUP_S := 0.1
@@ -67,6 +72,7 @@ var _warmup_us := 0
 var _measure_us := 0
 var _settle_us := 0
 var _limit_us := 0
+var _stable_since_usec := 0
 
 var _n := 0
 var _n0 := 0
@@ -123,9 +129,12 @@ func _process(_delta: float) -> void:
 	var scene_elapsed := now - _scene_start_usec
 	match _phase:
 		Phase.WARMUP:
-			if scene_elapsed >= _limit_us:
-				_finish_scene()
-			elif scene_elapsed >= _warmup_us:
+			if frame_ms > PREP_SPIKE_MS:
+				_stable_since_usec = now
+			if now - _stable_since_usec >= _warmup_us or scene_elapsed >= int(PREP_LIMIT_S * 1_000_000.0):
+				_emit(_scene_id, "prep", {"ms": int(float(scene_elapsed) / 1000.0)})
+				# The scene time limit counts from the end of prep.
+				_scene_start_usec = now
 				_begin_measure(now)
 		Phase.SETTLE:
 			if scene_elapsed >= _limit_us:
@@ -168,6 +177,7 @@ func _start_scene(index: int) -> void:
 	_scene_start_usec = Time.get_ticks_usec()
 	_phase = Phase.WARMUP
 	_phase_start_usec = _scene_start_usec
+	_stable_since_usec = _scene_start_usec
 	_send_ready_next_frame(_scene_id)
 
 

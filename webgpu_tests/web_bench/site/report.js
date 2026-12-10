@@ -40,6 +40,7 @@ function buildRuns(runs) {
     driver: text(run.driver),
     status: text(run.status),
     boot_ms: Math.max(0, Math.round(number(run.boot_ms))),
+    prep_ms: Math.max(0, Math.round(number(run.prep_ms))),
     score_n: number(run.score_n),
     scene_score: number(run.scene_score),
     steps: (Array.isArray(run.steps) ? run.steps : []).map((step) => ({

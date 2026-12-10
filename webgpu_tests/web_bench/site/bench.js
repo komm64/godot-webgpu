@@ -8,7 +8,8 @@ import { buildReport, sendReport, beaconReport } from "./report.js";
 const MOCK = typeof location !== "undefined" && new URLSearchParams(location.search).get("mock") === "1";
 
 const READY_TIMEOUT_MS = 60_000;
-const IDLE_TIMEOUT_MS = 15_000;
+// A cold shader compile can block the page for many seconds without a beat.
+const IDLE_TIMEOUT_MS = 60_000;
 const MAX_LOGS = 50;
 const MAX_LOG_CHARS = 500;
 
@@ -166,6 +167,7 @@ function makeRun(item) {
     driver: item.driver,
     status: "hang",
     boot_ms: 0,
+    prep_ms: 0,
     score_n: 0,
     scene_score: 0,
     steps: [],
@@ -251,6 +253,9 @@ function runOne(item, index, total) {
           setHudLive(`n ${step.n} · ${fps.toFixed(1)} fps`);
           break;
         }
+        case "prep":
+          result.prep_ms = Math.max(0, Math.round(Number(msg.ms) || 0));
+          break;
         case "beat":
           break;
         case "done":

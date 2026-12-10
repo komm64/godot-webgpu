@@ -48,7 +48,9 @@ time gets too slow. Make them look attractive (this is a showcase), not test pat
 
 Same algorithm for every scene and backend:
 
-1. Build the scene at `n0` (per scene constant). Warm up 1.0 s (ignore frames).
+1. Build the scene at `n0` (per scene constant). Prep: wait until no frame is
+   over 100 ms for 1.0 s (cold shader/pipeline compiles settle), at most 60 s.
+   Send `prep`; the 20 s scene limit starts here. Prep time is not scored.
 2. Measure for 1.0 s: collect frame deltas, take the median `ms`.
 3. If `ms <= 33.4` (30 fps): record step as good, `n = ceil(n * 1.6)`, go to 2
    (after 0.3 s settle following the change).
@@ -69,6 +71,7 @@ On desktop, `print("WGB|" + JSON.stringify(msg))`. All messages have
 |---|---|---|
 | `ready` | `driver` (OS rendering driver name), `method`, `adapter` (`RenderingServer.get_video_adapter_name()`), `vendor`, `api` (`get_video_adapter_api_version()`) | first frame drawn |
 | `step` | `n`, `ms`, `good` (bool) | after each measurement |
+| `prep` | `ms` (prep duration) | prep done, measuring starts |
 | `beat` | — | every 1 s (hang detection) |
 | `done` | `score_n`, `steps` (array of `{n, ms, good}`), `draw_calls` (last), `fps_at_score` | finished |
 | `error` | `msg` | push_error / unexpected state |
@@ -106,7 +109,7 @@ and is not committed.
    `console.error` / `console.warn` lines (first 50, each cut to 500 chars) and
    `error` / `unhandledrejection` events as `{wgb:1, ev:"log", level, msg}`.
    Boot time = runner start to `ready`.
-   A run fails if no `ready` in 60 s, or no message in 15 s after `ready`
+   A run fails if no `ready` in 60 s, or no message in 60 s after `ready`
    (`status: "hang"`), or an engine error crashes it (`status: "crash"`).
    Show live progress: current scene, backend, current `n`, fps.
 5. Results: overall WebGPU score, WebGL2 score, "WebGPU is x.x× faster" (or
@@ -191,7 +194,7 @@ Routes:
              "limits": {...}, "features": ["..."]},
   "webgl": {"renderer": "<UNMASKED_RENDERER_WEBGL or RENDERER>", "vendor": "..."},
   "runs": [{"scene":"sprites2d","driver":"webgpu","status":"ok|hang|crash|unsupported",
-            "boot_ms": 0, "score_n": 0, "scene_score": 0, "steps": [], "engine": {"adapter":"","api":""}}],
+            "boot_ms": 0, "prep_ms": 0, "score_n": 0, "scene_score": 0, "steps": [], "engine": {"adapter":"","api":""}}],
   "scores": {"webgpu": 0, "webgl": 0, "ratio": 1.0},
   "logs": [{"driver":"webgpu","scene":"city3d","level":"error","msg":"..."}]
 }
