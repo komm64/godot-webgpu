@@ -27,7 +27,6 @@
     import { GAME_DIR } from "./config.js";
 
     const params = new URLSearchParams(location.search);
-    const driver = params.get("driver") === "webgl2" ? "webgl2" : "webgpu";
     const scene = params.get("scene") || "sprites2d";
     const mock = params.get("mock") === "1";
     const startedAt = performance.now();
@@ -54,7 +53,7 @@
     function postLog(level, message) {
       if (logsSent >= 50) return;
       logsSent += 1;
-      emit("log", { driver, level: level === "warn" ? "warn" : "error", msg: String(message).slice(0, 500) });
+      emit("log", { driver: "webgpu", level: level === "warn" ? "warn" : "error", msg: String(message).slice(0, 500) });
     }
 
     function formatArg(value) {
@@ -96,14 +95,14 @@
     // Mock run: no Godot export needed. ready -> steps with growing n -> done (~3 s).
     function runMock() {
       emit("ready", {
-        driver: driver === "webgpu" ? "webgpu" : "opengl3",
-        method: driver === "webgpu" ? "mobile" : "gl_compatibility",
-        adapter: driver === "webgpu" ? "Mock WebGPU adapter" : "Mock WebGL2 renderer",
+        driver: "webgpu",
+        method: "forward_plus",
+        adapter: "Mock WebGPU adapter",
         vendor: "Mock",
         api: "mock-1",
       });
 
-      const seed = [...scene].reduce((sum, char) => sum + char.charCodeAt(0), 0) + (driver === "webgl2" ? 37 : 0);
+      const seed = [...scene].reduce((sum, char) => sum + char.charCodeAt(0), 0);
       const steps = [];
       let n = 120 + (seed % 60);
       let index = 0;
@@ -111,7 +110,7 @@
       const beat = setInterval(() => emit("beat"), 1000);
       const timer = setInterval(() => {
         index += 1;
-        const ms = 9 + ((seed + index * 7) % 21) + (driver === "webgl2" ? 5 : 0);
+        const ms = 9 + ((seed + index * 7) % 21);
         const good = index < 5;
         steps.push({ n, ms, good });
         emit("step", { n, ms, good });
@@ -133,20 +132,19 @@
     }
 
     async function runEngine() {
-      await loadScript(`${GAME_DIR}${driver}/index.js`);
-
-      const backendArgs =
-        driver === "webgpu"
-          ? ["--rendering-driver", "webgpu", "--rendering-method", "mobile"]
-          : ["--rendering-driver", "opengl3", "--rendering-method", "gl_compatibility"];
+      await loadScript(`${GAME_DIR}webgpu/index.js`);
 
       const config = {
-        executable: `${GAME_DIR}${driver}/index`,
-        mainPack: `${GAME_DIR}${driver}/index.pck`,
+        executable: `${GAME_DIR}webgpu/index`,
+        mainPack: `${GAME_DIR}webgpu/index.pck`,
         canvas: document.getElementById("canvas"),
         canvasResizePolicy: 2,
-        renderingDriver: driver === "webgpu" ? "webgpu" : "opengl3",
-        args: [...backendArgs, "++", `--bench-scene=${scene}`],
+        renderingDriver: "webgpu",
+        args: [
+          "--rendering-driver", "webgpu",
+          "--rendering-method", "forward_plus",
+          "++", `--bench-scene=${scene}`,
+        ],
       };
 
       const engine = new Engine(config);

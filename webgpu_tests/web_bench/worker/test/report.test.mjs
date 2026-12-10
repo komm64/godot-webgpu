@@ -2,9 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import worker from "../src/index.js";
-import { makeEnv, makeReport, postReport, expectOkReport } from "./helpers.mjs";
+import { makeEnv, makeReport, makeReportV1, postReport, expectOkReport } from "./helpers.mjs";
 
-test("POST /report stores one complete row", async () => {
+test("POST /report stores one complete v2 row", async () => {
   const env = makeEnv();
   const report = makeReport({ id: "abc-1" });
   const payload = await expectOkReport(worker, env, report);
@@ -21,11 +21,25 @@ test("POST /report stores one complete row", async () => {
   assert.equal(row.os, "Windows");
   assert.equal(row.gpu_key, "apple m1");
   assert.equal(row.webgpu_score, 900);
-  assert.equal(row.webgl_score, 700);
-  assert.equal(row.ratio, 1.3);
-  assert.equal(JSON.parse(row.runs_json).length, 1);
+  assert.equal(row.webgl_score, null);
+  assert.equal(row.ratio, null);
+  const runs = JSON.parse(row.runs_json);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].prep_ms, 3400);
+  assert.equal(runs[0].restarts, 0);
   assert.equal(JSON.parse(row.env_json).dpr, 2);
   assert.equal(JSON.parse(row.adapter_json).adapter.description, "Apple M1");
+});
+
+test("POST /report still accepts and stores a v1 report", async () => {
+  const env = makeEnv();
+  await expectOkReport(worker, env, makeReportV1({ id: "legacy-1" }));
+
+  const row = env.DB.rows[0];
+  assert.equal(row.id, "legacy-1");
+  assert.equal(row.webgpu_score, 900);
+  assert.equal(row.webgl_score, 700);
+  assert.equal(row.ratio, 1.3);
 });
 
 test("unknown fields in the body are not stored", async () => {
@@ -74,14 +88,18 @@ test("invalid JSON is rejected", async () => {
   assert.equal(env.DB.rows.length, 0);
 });
 
-test("wrong report version is rejected", async () => {
+test("only report versions 1 and 2 are accepted", async () => {
   const env = makeEnv();
-  for (const v of [0, 2, "1", undefined]) {
+  for (const v of [1, 2]) {
+    const response = await postReport(worker, env, v === 1 ? makeReportV1() : makeReport());
+    assert.equal(response.status, 200, `v=${v}`);
+  }
+  for (const v of [0, 3, "2", null, undefined]) {
     const response = await postReport(worker, env, { ...makeReport(), v });
     assert.equal(response.status, 400, `v=${v}`);
     assert.match((await response.json()).error, /version/i);
   }
-  assert.equal(env.DB.rows.length, 0);
+  assert.equal(env.DB.rows.length, 2);
 });
 
 test("missing and invalid fields are rejected", async () => {
@@ -104,6 +122,19 @@ test("missing and invalid fields are rejected", async () => {
   assert.equal(env.DB.rows.length, 0);
 });
 
+test("v2 does not require webgl, v1 still does", async () => {
+  const env = makeEnv();
+  const v2 = makeReport();
+  assert.equal("webgl" in v2, false);
+  assert.equal((await postReport(worker, env, v2)).status, 200);
+
+  const v1 = makeReportV1();
+  delete v1.webgl;
+  const response = await postReport(worker, env, v1);
+  assert.equal(response.status, 400);
+  assert.ok((await response.json()).fields.includes("webgl"));
+});
+
 test("strings are capped: UA 512, log line 500, at most 50 logs", async () => {
   const env = makeEnv();
   const logs = Array.from({ length: 60 }, (_, index) => ({
@@ -124,13 +155,13 @@ test("strings are capped: UA 512, log line 500, at most 50 logs", async () => {
 
 test("scores of 0 are kept as failures, non-numbers become null", async () => {
   const env = makeEnv();
-  await expectOkReport(worker, env, makeReport({ scores: { webgpu: 0, webgl: 123.4, ratio: 1.25 } }));
+  await expectOkReport(worker, env, makeReport({ scores: { webgpu: 0 } }));
   const row = env.DB.rows[0];
   assert.equal(row.webgpu_score, 0);
-  assert.equal(row.webgl_score, 123);
-  assert.equal(row.ratio, 1.25);
+  assert.equal(row.webgl_score, null);
+  assert.equal(row.ratio, null);
 
-  await expectOkReport(worker, env, makeReport({ scores: { webgpu: "x", webgl: null, ratio: "y" } }));
+  await expectOkReport(worker, env, makeReport({ scores: { webgpu: "x" } }));
   const second = env.DB.rows[1];
   assert.equal(second.webgpu_score, null);
   assert.equal(second.webgl_score, null);

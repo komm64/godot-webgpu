@@ -60,13 +60,13 @@ test("POST /report replies with CORS headers for an allowed origin", async () =>
   assert.equal(response.headers.get("Access-Control-Allow-Origin"), "https://bench.test");
 });
 
-test("GET /stats aggregates complete reports by gpu and browser", async () => {
+test("GET /stats aggregates complete reports by gpu and browser (WebGPU only)", async () => {
   const env = makeEnv();
   const seed = [
-    { scores: { webgpu: 100, webgl: 80, ratio: 1.25 } },
-    { scores: { webgpu: 300, webgl: 120, ratio: 2.5 } },
-    { scores: { webgpu: 200, webgl: 100, ratio: 2.0 } },
-    { ua: FIREFOX_UA, scores: { webgpu: 0, webgl: 150, ratio: 0 } },
+    { scores: { webgpu: 100 } },
+    { scores: { webgpu: 300 } },
+    { scores: { webgpu: 200 } },
+    { ua: FIREFOX_UA, scores: { webgpu: 0 } },
   ];
   for (const entry of seed) {
     await expectOkReport(worker, env, makeReport(entry));
@@ -78,7 +78,7 @@ test("GET /stats aggregates complete reports by gpu and browser", async () => {
 
   const stats = await response.json();
   assert.equal(stats.total, 4);
-  assert.deepEqual(stats.failures, { webgpu: 1, webgl: 0 });
+  assert.deepEqual(stats.failures, { webgpu: 1 });
 
   assert.equal(stats.groups.length, 2);
   assert.deepEqual(stats.groups[0], {
@@ -86,35 +86,33 @@ test("GET /stats aggregates complete reports by gpu and browser", async () => {
     browser: "Chrome",
     count: 3,
     webgpu: 200,
-    webgl: 100,
-    ratio: 2,
   });
   assert.deepEqual(stats.groups[1], {
     gpu: "apple m1",
     browser: "Firefox",
     count: 1,
     webgpu: null,
-    webgl: 150,
-    ratio: null,
   });
+  assert.equal("webgl" in stats.groups[0], false);
+  assert.equal("ratio" in stats.groups[0], false);
 
   assert.deepEqual(stats.browsers, [
-    { browser: "Chrome", count: 3, webgpu_failures: 0, webgl_failures: 0 },
-    { browser: "Firefox", count: 1, webgpu_failures: 1, webgl_failures: 0 },
+    { browser: "Chrome", count: 3, webgpu_failures: 0 },
+    { browser: "Firefox", count: 1, webgpu_failures: 1 },
   ]);
 });
 
 test("GET /stats ignores incomplete reports", async () => {
   const env = makeEnv();
-  await expectOkReport(worker, env, makeReport({ scores: { webgpu: 500, webgl: 400, ratio: 1.25 } }));
-  await expectOkReport(worker, env, makeReport({ complete: false, scores: { webgpu: 10, webgl: 10, ratio: 1 } }));
+  await expectOkReport(worker, env, makeReport({ scores: { webgpu: 500 } }));
+  await expectOkReport(worker, env, makeReport({ complete: false, scores: { webgpu: 10 } }));
 
   const stats = await (await worker.fetch(request("/stats"), env)).json();
   assert.equal(stats.total, 1);
   assert.equal(stats.groups[0].webgpu, 500);
 });
 
-test("GET /s renders OG tags and escapes query values", async () => {
+test("GET /s renders the v1 WebGPU vs WebGL2 OG tags and escapes values", async () => {
   const env = makeEnv();
   const device = "<script>alert(1)</script>";
   const response = await worker.fetch(
@@ -133,10 +131,34 @@ test("GET /s renders OG tags and escapes query values", async () => {
   assert.equal(html.includes("<script>alert(1)</script>"), false);
 });
 
+test("GET /s renders the v2 single-score OG card without l", async () => {
+  const env = makeEnv();
+  const response = await worker.fetch(
+    request(`/s?g=630&d=${encodeURIComponent("Apple M1")}&b=Chrome&v=2`),
+    env
+  );
+  assert.equal(response.status, 200);
+
+  const html = await response.text();
+  assert.match(html, /property="og:title" content="WebGPU 630 — Apple M1"/);
+  assert.match(html, /property="og:description" content="Apple M1 \(Chrome\) in the Godot WebGPU browser benchmark\."/);
+  assert.equal(html.includes("vs WebGL2"), false);
+  assert.match(html, /http-equiv="refresh"/);
+});
+
 test("GET /s shows the generic card for non-numeric scores", async () => {
   const env = makeEnv();
-  for (const query of ["g=abc&l=700", "g=900&l=<x>", "g=-1&l=700", "l=700"]) {
-    const html = await (await worker.fetch(request(`/s?${query}&d=Apple%20M1&v=1`), env)).text();
+  const queries = [
+    "g=abc&l=700&v=1",
+    "g=900&l=<x>&v=1",
+    "g=-1&l=700&v=1",
+    "l=700&v=1",
+    "g=abc&v=2",
+    "g=<x>&v=2",
+    "g=-1&v=2",
+  ];
+  for (const query of queries) {
+    const html = await (await worker.fetch(request(`/s?${query}&d=Apple%20M1`), env)).text();
     assert.match(html, /<title>Godot WebGPU benchmark<\/title>/, query);
     assert.equal(html.includes("WebGPU abc"), false, query);
     assert.match(html, /http-equiv="refresh"/, query);
@@ -148,7 +170,7 @@ test("GET /s shows the generic card for non-numeric scores", async () => {
 test("GET /s caps device and browser lengths", async () => {
   const env = makeEnv();
   const html = await (
-    await worker.fetch(request(`/s?g=1&l=2&d=${"d".repeat(100)}&b=${"b".repeat(100)}&v=1`), env)
+    await worker.fetch(request(`/s?g=1&d=${"d".repeat(100)}&b=${"b".repeat(100)}&v=2`), env)
   ).text();
   assert.equal(html.includes("d".repeat(61)), false);
   assert.equal(html.includes("b".repeat(41)), false);

@@ -12,26 +12,10 @@ const SCENE_PATHS := {
 	"city3d": "res://scenes/city3d.tscn",
 	"particles3d": "res://scenes/particles3d.tscn",
 }
-const N0 := {
-	"sprites2d": 240,
-	"city3d": 48,
-	"particles3d": 8000,
-}
-const N_MAX := {
-	"sprites2d": 24000,
-	"city3d": 2400,
-	"particles3d": 250000,
-}
-const N0_FAST := {
-	"sprites2d": 120,
-	"city3d": 24,
-	"particles3d": 2000,
-}
-const N_MAX_FAST := {
-	"sprites2d": 360,
-	"city3d": 72,
-	"particles3d": 6000,
-}
+# Workload sizes come from the scene scripts (bench_n0 / bench_n0_fast).
+# Only a safety cap remains: the ramp grows until a step is bad or the scene
+# time limit is reached.
+const N_SAFETY := 4_000_000
 
 # --- Ramp timing and thresholds --------------------------------------------
 const WARMUP_S := 1.0
@@ -151,8 +135,6 @@ func _process(_delta: float) -> void:
 func _start_scene(index: int) -> void:
 	_run_index = index
 	_scene_id = _runs[index]
-	_n0 = int((N0_FAST if _fast else N0)[_scene_id])
-	_n_max = int((N_MAX_FAST if _fast else N_MAX)[_scene_id])
 	_warmup_us = int((FAST_WARMUP_S if _fast else WARMUP_S) * 1_000_000.0)
 	_measure_us = int((FAST_MEASURE_S if _fast else MEASURE_S) * 1_000_000.0)
 	_settle_us = int((FAST_SETTLE_S if _fast else SETTLE_S) * 1_000_000.0)
@@ -173,6 +155,14 @@ func _start_scene(index: int) -> void:
 		return
 	_holder = packed.instantiate()
 	add_child(_holder)
+	if not _holder.has_method("set_workload") \
+			or not _holder.has_method("bench_n0") \
+			or not _holder.has_method("bench_n0_fast"):
+		_emit(_scene_id, "error", {"msg": "scene API missing in " + path})
+		_finish_scene()
+		return
+	_n0 = int(_holder.call("bench_n0_fast" if _fast else "bench_n0"))
+	_n_max = N_SAFETY
 	_set_workload(_n0)
 	_scene_start_usec = Time.get_ticks_usec()
 	_phase = Phase.WARMUP

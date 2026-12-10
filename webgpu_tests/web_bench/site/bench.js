@@ -1,7 +1,8 @@
-// Orchestration and DOM for the web bench. planRuns is pure and unit-tested.
+// Orchestration and DOM for the web bench. planRuns and visibilityAction are
+// pure and unit-tested.
 
 import { REPORT_URL, SHARE_URL } from "./config.js";
-import { SCENES, DRIVERS, sceneScore, summarize } from "./score.js";
+import { SCENES, sceneScore, summarize } from "./score.js";
 import { shareText, shareUrl, intentUrls } from "./share.js";
 import { buildReport, sendReport, beaconReport } from "./report.js";
 
@@ -13,20 +14,31 @@ const IDLE_TIMEOUT_MS = 60_000;
 const MAX_LOGS = 50;
 const MAX_LOG_CHARS = 500;
 
+/** A scene is rerun from scratch at most this many times after going hidden. */
+export const MAX_RESTARTS = 3;
+
 /**
- * The run plan depends only on WebGPU availability: for each scene run WebGPU
- * then WebGL2. When there is no adapter the WebGPU entries are marked
- * unsupported and skipped. The consent choice is never an input.
+ * The run plan depends only on WebGPU availability: one WebGPU run per scene.
+ * Without an adapter every entry is marked unsupported and skipped. The
+ * consent choice is never an input.
  */
 export function planRuns(gpuAvailable) {
-  const plan = [];
-  for (const scene of SCENES) {
-    for (const driver of DRIVERS) {
-      const skip = driver === "webgpu" && !gpuAvailable;
-      plan.push({ scene, driver, skip, status: skip ? "unsupported" : "pending" });
-    }
-  }
-  return plan;
+  return SCENES.map((scene) => ({
+    scene,
+    driver: "webgpu",
+    skip: !gpuAvailable,
+    status: gpuAvailable ? "pending" : "unsupported",
+  }));
+}
+
+/**
+ * What to do when the visibility changes during a run. Pure.
+ * Hidden with restarts left: abort the run and rerun it later ("pause").
+ * Hidden with all restarts used: the run stays "interrupted".
+ */
+export function visibilityAction(hidden, restarts) {
+  if (!hidden) return "resume";
+  return restarts < MAX_RESTARTS ? "pause" : "interrupted";
 }
 
 const state = {
@@ -53,34 +65,12 @@ function emptyCaps() {
     adapter: { vendor: "", architecture: "", device: "", description: "" },
     limits: {},
     features: [],
-    webgl: { renderer: "", vendor: "" },
     env: { dpr: 0, screen: [0, 0], cores: 0, memory_gb: 0, lang: "" },
   };
 }
 
-function detectWebGL() {
-  const out = { renderer: "", vendor: "" };
-  try {
-    const canvas = document.createElement("canvas");
-    const gl = canvas.getContext("webgl2");
-    if (gl) {
-      const ext = gl.getExtension("WEBGL_debug_renderer_info");
-      out.renderer =
-        (ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)) || "";
-      out.vendor =
-        (ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR)) || "";
-      const lose = gl.getExtension("WEBGL_lose_context");
-      if (lose) lose.loseContext();
-    }
-  } catch (error) {
-    // No WebGL2: the WebGL2 runs will fail on their own.
-  }
-  return out;
-}
-
 async function detectCapabilities() {
   const caps = emptyCaps();
-  caps.webgl = detectWebGL();
   caps.env = {
     dpr: window.devicePixelRatio || 1,
     screen: [screen.width || 0, screen.height || 0],
@@ -120,15 +110,13 @@ async function detectCapabilities() {
   return caps;
 }
 
-/** Short GPU name: adapter description, else vendor + architecture, else WebGL renderer. */
+/** Short GPU name: adapter description, else vendor + architecture. */
 function deviceName(caps) {
   if (!caps) return "";
   const adapter = caps.adapter || {};
-  const fromAdapter = [adapter.description, [adapter.vendor, adapter.architecture].filter(Boolean).join(" ")]
-    .map((value) => String(value || "").replace(/\s+/g, " ").trim())
-    .find(Boolean);
-  if (fromAdapter) return fromAdapter;
-  return String((caps.webgl && caps.webgl.renderer) || "").replace(/\s+/g, " ").trim();
+  return String(adapter.description || [adapter.vendor, adapter.architecture].filter(Boolean).join(" "))
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function browserName(ua) {
@@ -168,6 +156,7 @@ function makeRun(item) {
     status: "hang",
     boot_ms: 0,
     prep_ms: 0,
+    restarts: 0,
     score_n: 0,
     scene_score: 0,
     steps: [],
@@ -185,12 +174,15 @@ function addLog(item, level, msg) {
   });
 }
 
-function runOne(item, index, total) {
-  const result = makeRun(item);
+/**
+ * One attempt at one scene. Resolves with "ok", "hang", "crash", "pause" or
+ * "interrupted"; the run object receives everything the engine reported.
+ */
+function runOne(item, run, index, total, restarts) {
   setHud(index, total, item);
   if (item.skip) {
-    result.status = "unsupported";
-    return Promise.resolve(result);
+    run.status = "unsupported";
+    return Promise.resolve("unsupported");
   }
 
   return new Promise((resolve) => {
@@ -199,10 +191,9 @@ function runOne(item, index, total) {
 
     const iframe = document.createElement("iframe");
     iframe.className = "runner";
-    iframe.title = `${item.driver} ${item.scene}`;
+    iframe.title = `webgpu ${item.scene}`;
     iframe.src =
-      `runner.html?driver=${encodeURIComponent(item.driver)}&scene=${encodeURIComponent(item.scene)}` +
-      (MOCK ? "&mock=1" : "");
+      `runner.html?scene=${encodeURIComponent(item.scene)}` + (MOCK ? "&mock=1" : "");
 
     const startedAt = performance.now();
     let ready = false;
@@ -217,18 +208,26 @@ function runOne(item, index, total) {
       clearTimeout(bootTimer);
       if (idleTimer) clearTimeout(idleTimer);
       window.removeEventListener("message", onMessage);
-      result.status = status;
-      if (!result.boot_ms) {
-        result.boot_ms = Math.max(0, Math.round(performance.now() - startedAt));
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      run.status = status;
+      if (status === "ok" || status === "hang" || status === "crash") {
+        if (!run.boot_ms) {
+          run.boot_ms = Math.max(0, Math.round(performance.now() - startedAt));
+        }
       }
       iframe.remove();
-      resolve(result);
+      resolve(status);
     }
 
     function alive() {
       if (!ready) return;
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(() => finish("hang"), IDLE_TIMEOUT_MS);
+    }
+
+    function onVisibilityChange() {
+      if (!document.hidden) return;
+      finish(visibilityAction(true, restarts));
     }
 
     function onMessage(event) {
@@ -242,26 +241,26 @@ function runOne(item, index, total) {
       switch (msg.ev) {
         case "ready":
           ready = true;
-          result.boot_ms = Math.max(0, Math.round(performance.now() - startedAt));
-          result.engine = { adapter: msg.adapter || "", api: msg.api || "" };
+          run.boot_ms = Math.max(0, Math.round(performance.now() - startedAt));
+          run.engine = { adapter: msg.adapter || "", api: msg.api || "" };
           alive();
           break;
         case "step": {
           const step = { n: msg.n, ms: msg.ms, good: Boolean(msg.good) };
-          result.steps.push(step);
+          run.steps.push(step);
           const fps = msg.ms > 0 ? 1000 / msg.ms : 0;
           setHudLive(`n ${step.n} · ${fps.toFixed(1)} fps`);
           break;
         }
         case "prep":
-          result.prep_ms = Math.max(0, Math.round(Number(msg.ms) || 0));
+          run.prep_ms = Math.max(0, Math.round(Number(msg.ms) || 0));
           break;
         case "beat":
           break;
         case "done":
-          result.score_n = Number(msg.score_n) || 0;
+          run.score_n = Number(msg.score_n) || 0;
           if (Array.isArray(msg.steps)) {
-            result.steps = msg.steps.map((step) => ({
+            run.steps = msg.steps.map((step) => ({
               n: Number(step.n) || 0,
               ms: Number(step.ms) || 0,
               good: Boolean(step.good),
@@ -282,7 +281,37 @@ function runOne(item, index, total) {
     }
 
     window.addEventListener("message", onMessage);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     stage.append(iframe);
+  });
+}
+
+/** Run one scene, rerunning it from scratch after each visible pause. */
+async function runScene(item, index, total) {
+  let restarts = 0;
+  for (;;) {
+    const run = makeRun(item);
+    const status = await runOne(item, run, index, total, restarts);
+    run.restarts = restarts;
+    if (status !== "pause") {
+      run.scene_score = status === "ok" ? sceneScore(run.scene, run.score_n) : 0;
+      return run;
+    }
+    setHudLive("Keep this tab in front — paused");
+    await waitVisible();
+    restarts += 1;
+  }
+}
+
+function waitVisible() {
+  if (!document.hidden) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onChange = () => {
+      if (document.hidden) return;
+      document.removeEventListener("visibilitychange", onChange);
+      resolve();
+    };
+    document.addEventListener("visibilitychange", onChange);
   });
 }
 
@@ -291,18 +320,13 @@ function runOne(item, index, total) {
 
 function setHud(index, total, item) {
   if (!dom) return;
-  const label = `${index + 1}/${total} · ${driverLabel(item.driver)} · ${item.scene}`;
-  dom.hudTitle.textContent = item.skip ? `${label} — skipped (no WebGPU)` : label;
+  dom.hudTitle.textContent = `${index + 1}/${total} · WebGPU · ${item.scene}`;
   dom.hudLive.textContent = item.skip ? "" : "starting…";
   dom.hudFill.style.width = `${Math.round((index / total) * 100)}%`;
 }
 
 function setHudLive(text) {
   if (dom) dom.hudLive.textContent = text;
-}
-
-function driverLabel(driver) {
-  return driver === "webgl2" ? "WebGL2" : "WebGPU";
 }
 
 function show(element) {
@@ -322,7 +346,7 @@ async function runAll() {
   state.ua = navigator.userAgent || "";
   state.id = newId();
 
-  setHud(0, 1, { driver: "webgpu", scene: "detecting", skip: false });
+  setHud(0, 1, { scene: "detecting", skip: false });
   dom.hudTitle.textContent = "Checking WebGPU…";
   dom.hudLive.textContent = "";
 
@@ -331,13 +355,14 @@ async function runAll() {
   const plan = planRuns(state.caps.gpuAvailable);
   for (let index = 0; index < plan.length; index++) {
     const item = plan[index];
-    const run = await runOne(item, index, plan.length);
-    run.scene_score = run.status === "ok" ? sceneScore(run.scene, run.score_n) : 0;
+    const run = await runScene(item, index, plan.length);
     state.runs.push(run);
     dom.hudFill.style.width = `${Math.round(((index + 1) / plan.length) * 100)}%`;
   }
 
-  state.complete = true;
+  // Without WebGPU nothing ran: the report is still useful as an incomplete
+  // record of the capabilities.
+  state.complete = state.caps.gpuAvailable;
   state.scores = summarize(state.runs);
   showResults();
 }
@@ -372,15 +397,8 @@ function currentReport(complete) {
       limits: caps.limits,
       features: caps.features,
     },
-    webgl: caps.webgl,
     runs: state.runs,
-    scores: state.scores
-      ? {
-          webgpu: state.scores.webgpu.score,
-          webgl: state.scores.webgl.score,
-          ratio: state.scores.ratio,
-        }
-      : { webgpu: 0, webgl: 0, ratio: null },
+    scores: { webgpu: state.scores ? state.scores.total.score : 0 },
     logs: state.logs,
   });
 }
@@ -390,7 +408,7 @@ async function sendReportNow() {
   state.sent = true;
   dom.sendStatus.textContent = "Sending results…";
   try {
-    await sendReport(REPORT_URL, currentReport(true));
+    await sendReport(REPORT_URL, currentReport(state.complete));
     dom.sendStatus.textContent = "Sent, thank you. ";
     const link = document.createElement("a");
     link.href = `${SHARE_URL}/stats`;
@@ -407,24 +425,15 @@ function showResults() {
 
   const scores = state.scores;
   const caps = state.caps;
-  const gpu = scores.webgpu.score;
-  const gl = scores.webgl.score;
 
-  dom.scoreGpu.textContent = String(gpu);
-  dom.scoreGl.textContent = String(gl);
+  dom.scoreGpu.textContent = String(scores.total.score);
   dom.deviceLine.textContent = [deviceName(caps), browserName(state.ua), osName(state.ua)]
     .filter(Boolean)
     .join(" · ");
 
-  if (scores.ratio == null) {
-    dom.ratioLine.textContent = caps.gpuAvailable
-      ? "The scores could not be compared."
-      : "WebGPU is not available in this browser.";
-  } else if (scores.ratio >= 1) {
-    dom.ratioLine.textContent = `WebGPU is ${scores.ratio.toFixed(1)}× faster than WebGL2.`;
-  } else {
-    dom.ratioLine.textContent = `WebGPU is ${(1 / scores.ratio).toFixed(1)}× slower than WebGL2.`;
-  }
+  dom.resultNote.textContent = caps.gpuAvailable
+    ? "The total score is the geometric mean of the three scene scores."
+    : "This browser has no WebGPU.";
 
   dom.tableBody.replaceChildren();
   for (const row of scores.scenes) {
@@ -432,13 +441,10 @@ function showResults() {
     const name = document.createElement("th");
     name.scope = "row";
     name.textContent = row.scene;
-    const gpuCell = document.createElement("td");
-    gpuCell.textContent = String(row.webgpu.score);
-    if (row.webgpu.status !== "ok") gpuCell.title = row.webgpu.status;
-    const glCell = document.createElement("td");
-    glCell.textContent = String(row.webgl.score);
-    if (row.webgl.status !== "ok") glCell.title = row.webgl.status;
-    tr.append(name, gpuCell, glCell);
+    const scoreCell = document.createElement("td");
+    scoreCell.textContent = String(row.score);
+    if (row.status !== "ok") scoreCell.title = row.status;
+    tr.append(name, scoreCell);
     dom.tableBody.append(tr);
   }
 
@@ -456,13 +462,12 @@ function showResults() {
 
 function sharePayload() {
   const caps = state.caps || emptyCaps();
-  const scores = state.scores || { webgpu: { score: 0 }, webgl: { score: 0 }, ratio: null };
+  const scores = state.scores || { total: { score: 0 } };
   const device = deviceName(caps);
-  const gpu = scores.webgpu.score;
-  const gl = scores.webgl.score;
+  const gpu = scores.total.score;
   return {
-    text: shareText({ device, gpu, gl, ratio: scores.ratio }),
-    url: shareUrl({ gpu, gl, device, browser: browserName(state.ua) }),
+    text: shareText({ device, gpu }),
+    url: shareUrl({ gpu, device, browser: browserName(state.ua) }),
   };
 }
 
@@ -529,8 +534,7 @@ function boot() {
     consent: byId("consent"),
     deviceLine: byId("device-line"),
     scoreGpu: byId("score-webgpu"),
-    scoreGl: byId("score-webgl"),
-    ratioLine: byId("ratio-line"),
+    resultNote: byId("result-note"),
     tableBody: document.querySelector("#scene-table tbody"),
     shareX: byId("share-x"),
     shareBsky: byId("share-bsky"),
@@ -558,7 +562,7 @@ function boot() {
       state.complete = true;
       hide(dom.running);
       show(dom.results);
-      dom.ratioLine.textContent = "The benchmark could not start.";
+      dom.resultNote.textContent = "The benchmark could not start.";
       dom.sendStatus.textContent = String((error && error.message) || error);
     });
   });

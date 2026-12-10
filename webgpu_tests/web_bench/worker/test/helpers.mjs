@@ -15,7 +15,7 @@ export function makeEnv(overrides = {}) {
 
 export function makeReport(overrides = {}) {
   return {
-    v: 1,
+    v: 2,
     id: `id-${Math.random().toString(16).slice(2)}`,
     build: "test",
     complete: true,
@@ -28,21 +28,33 @@ export function makeReport(overrides = {}) {
       limits: { maxTextureDimension2D: 8192 },
       features: [],
     },
-    webgl: { renderer: "ANGLE (Apple, Apple M1, OpenGL 4.1)", vendor: "Apple" },
     runs: [
       {
         scene: "sprites2d",
         driver: "webgpu",
         status: "ok",
         boot_ms: 1200,
+        prep_ms: 3400,
+        restarts: 0,
         score_n: 2100,
         scene_score: 1050,
         steps: [{ n: 2100, ms: 30.1, good: true }],
         engine: { adapter: "Apple M1", api: "Metal" },
       },
     ],
-    scores: { webgpu: 900, webgl: 700, ratio: 1.3 },
+    scores: { webgpu: 900 },
     logs: [],
+    ...overrides,
+  };
+}
+
+/** Legacy v1 report (WebGPU vs WebGL2) that /report still accepts. */
+export function makeReportV1(overrides = {}) {
+  return {
+    ...makeReport(),
+    v: 1,
+    webgl: { renderer: "ANGLE (Apple, Apple M1, OpenGL 4.1)", vendor: "Apple" },
+    scores: { webgpu: 900, webgl: 700, ratio: 1.3 },
     ...overrides,
   };
 }

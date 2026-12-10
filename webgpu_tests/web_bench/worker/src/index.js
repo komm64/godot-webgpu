@@ -72,7 +72,10 @@ async function handleReport(request, env, cors) {
     return json({ ok: false, error: "invalid json" }, 400, cors);
   }
   if (!isObject(body)) return json({ ok: false, error: "invalid json" }, 400, cors);
-  if (body.v !== 1) return json({ ok: false, error: "unsupported version" }, 400, cors);
+  // v2 is WebGPU only; v1 (WebGPU vs WebGL2) is still accepted.
+  if (body.v !== 1 && body.v !== 2) {
+    return json({ ok: false, error: "unsupported version" }, 400, cors);
+  }
 
   const bad = invalidFields(body);
   if (bad.length) {
@@ -121,7 +124,8 @@ function invalidFields(body) {
   if (typeof body.complete !== "boolean") bad.push("complete");
   if (!Number.isFinite(body.consent_version)) bad.push("consent_version");
   if (typeof body.ua !== "string") bad.push("ua");
-  for (const key of ["env", "webgpu", "webgl", "scores"]) {
+  const required = body.v === 1 ? ["env", "webgpu", "webgl", "scores"] : ["env", "webgpu", "scores"];
+  for (const key of required) {
     if (!isObject(body[key])) bad.push(key);
   }
   if (!Array.isArray(body.runs)) bad.push("runs");
@@ -207,12 +211,13 @@ export function parseOS(ua) {
 // --- stats ---------------------------------------------------------------
 
 // Pure: takes rows as stored in D1 (complete reports) and returns the /stats body.
+// Only the WebGPU score is aggregated; the old webgl_score / ratio columns stay
+// in the schema (nullable) but are ignored.
 export function aggregate(rows) {
   const complete = (Array.isArray(rows) ? rows : []).filter((row) => Number(row.complete) === 1);
   const groups = new Map();
   const browsers = new Map();
   let webgpuFailures = 0;
-  let webglFailures = 0;
 
   for (const row of complete) {
     const browser = browserFamily(row.browser);
@@ -220,12 +225,12 @@ export function aggregate(rows) {
 
     let group = groups.get(browser + "\u0000" + gpu);
     if (!group) {
-      group = { gpu, browser, count: 0, webgpu: [], webgl: [], ratio: [] };
+      group = { gpu, browser, count: 0, webgpu: [] };
       groups.set(browser + "\u0000" + gpu, group);
     }
     let summary = browsers.get(browser);
     if (!summary) {
-      summary = { browser, count: 0, webgpu_failures: 0, webgl_failures: 0 };
+      summary = { browser, count: 0, webgpu_failures: 0 };
       browsers.set(browser, summary);
     }
 
@@ -233,22 +238,12 @@ export function aggregate(rows) {
     summary.count += 1;
 
     const webgpu = positiveNumber(row.webgpu_score);
-    const webgl = positiveNumber(row.webgl_score);
-    const ratio = positiveNumber(row.ratio);
-
     if (webgpu === null) {
       webgpuFailures += 1;
       summary.webgpu_failures += 1;
     } else {
       group.webgpu.push(webgpu);
     }
-    if (webgl === null) {
-      webglFailures += 1;
-      summary.webgl_failures += 1;
-    } else {
-      group.webgl.push(webgl);
-    }
-    if (webgpu !== null && webgl !== null && ratio !== null) group.ratio.push(ratio);
   }
 
   const groupList = [...groups.values()]
@@ -257,8 +252,6 @@ export function aggregate(rows) {
       browser: group.browser,
       count: group.count,
       webgpu: round(median(group.webgpu), 1),
-      webgl: round(median(group.webgl), 1),
-      ratio: round(median(group.ratio), 2),
     }))
     .sort((a, b) => b.count - a.count || compareStrings(a.gpu, b.gpu));
 
@@ -267,7 +260,7 @@ export function aggregate(rows) {
 
   return {
     total: complete.length,
-    failures: { webgpu: webgpuFailures, webgl: webglFailures },
+    failures: { webgpu: webgpuFailures },
     groups: groupList,
     browsers: browserList,
   };
@@ -276,7 +269,7 @@ export function aggregate(rows) {
 async function handleStats(env, cors) {
   let rows;
   try {
-    const result = await env.DB.prepare("SELECT complete, browser, gpu_key, webgpu_score, webgl_score, ratio FROM reports WHERE complete = 1").all();
+    const result = await env.DB.prepare("SELECT complete, browser, gpu_key, webgpu_score FROM reports WHERE complete = 1").all();
     rows = result?.results || [];
   } catch {
     return json({ ok: false, error: "storage failed" }, 500, cors);
@@ -321,18 +314,24 @@ function handleShare(url, env, cors) {
 
 function shareHtml(url, env) {
   const site = siteUrl(env);
+  // v2 (the current share URL) carries a single WebGPU score; v1 still has
+  // the WebGPU vs WebGL2 pair.
+  const version = url.searchParams.get("v") === "1" ? 1 : 2;
   const gpu = scoreParam(url.searchParams.get("g"));
   const gl = scoreParam(url.searchParams.get("l"));
   const device = capStr((url.searchParams.get("d") || "").trim(), SHARE_D_MAX);
   const browser = capStr((url.searchParams.get("b") || "").trim(), SHARE_B_MAX);
-  const numeric = gpu !== null && gl !== null;
+  const numeric = version === 1 ? gpu !== null && gl !== null : gpu !== null;
 
-  const title = numeric
-    ? `WebGPU ${gpu} vs WebGL2 ${gl} — ${device || "a device"}`
-    : "Godot WebGPU benchmark";
-  const description = numeric
-    ? `${device || "A device"}${browser ? ` (${browser})` : ""} in the Godot WebGPU vs WebGL2 browser benchmark.`
-    : "Results from the Godot WebGPU vs WebGL2 browser benchmark.";
+  let title = "Godot WebGPU benchmark";
+  let description = "Results from the Godot WebGPU browser benchmark.";
+  if (numeric && version === 1) {
+    title = `WebGPU ${gpu} vs WebGL2 ${gl} — ${device || "a device"}`;
+    description = `${device || "A device"}${browser ? ` (${browser})` : ""} in the Godot WebGPU vs WebGL2 browser benchmark.`;
+  } else if (numeric) {
+    title = `WebGPU ${gpu} — ${device || "a device"}`;
+    description = `${device || "A device"}${browser ? ` (${browser})` : ""} in the Godot WebGPU browser benchmark.`;
+  }
 
   return `<!doctype html>
 <html lang="en">

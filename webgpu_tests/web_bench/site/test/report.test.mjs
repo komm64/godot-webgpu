@@ -22,7 +22,6 @@ function baseState(overrides = {}) {
       },
       features: ["timestamp-query"],
     },
-    webgl: { renderer: "ANGLE (NVIDIA)", vendor: "Google Inc." },
     runs: [
       {
         scene: "sprites2d",
@@ -30,19 +29,20 @@ function baseState(overrides = {}) {
         status: "ok",
         boot_ms: 123.6,
         prep_ms: 4321.2,
+        restarts: 1,
         score_n: 1000,
         scene_score: 500,
         steps: [{ n: 2000, ms: 16.6, good: true }],
         engine: { adapter: "RTX 4090", api: "1.0" },
       },
     ],
-    scores: { webgpu: 500, webgl: 250, ratio: 2 },
+    scores: { webgpu: 500 },
     logs: [{ driver: "webgpu", scene: "sprites2d", level: "error", msg: "boom" }],
     ...overrides,
   };
 }
 
-test("buildReport returns every section-4 field", () => {
+test("buildReport returns every section-4 v2 field", () => {
   const report = buildReport(baseState());
 
   assert.deepEqual(Object.keys(report).sort(), [
@@ -56,11 +56,10 @@ test("buildReport returns every section-4 field", () => {
     "scores",
     "ua",
     "v",
-    "webgl",
     "webgpu",
   ]);
 
-  assert.equal(report.v, 1);
+  assert.equal(report.v, 2);
   assert.equal(report.id, "11111111-2222-3333-4444-555555555555");
   assert.equal(report.build, BUILD);
   assert.equal(report.complete, true);
@@ -84,7 +83,8 @@ test("buildReport returns every section-4 field", () => {
   });
   assert.deepEqual(report.webgpu.features, ["timestamp-query"]);
 
-  assert.deepEqual(report.webgl, { renderer: "ANGLE (NVIDIA)", vendor: "Google Inc." });
+  assert.equal("webgl" in report, false);
+  assert.deepEqual(report.scores, { webgpu: 500 });
   assert.equal(report.runs.length, 1);
   assert.deepEqual(report.runs[0], {
     scene: "sprites2d",
@@ -92,12 +92,12 @@ test("buildReport returns every section-4 field", () => {
     status: "ok",
     boot_ms: 124,
     prep_ms: 4321,
+    restarts: 1,
     score_n: 1000,
     scene_score: 500,
     steps: [{ n: 2000, ms: 16.6, good: true }],
     engine: { adapter: "RTX 4090", api: "1.0" },
   });
-  assert.deepEqual(report.scores, { webgpu: 500, webgl: 250, ratio: 2 });
   assert.deepEqual(report.logs, [{ driver: "webgpu", scene: "sprites2d", level: "error", msg: "boom" }]);
   assert.ok(!("consent" in report));
 });
@@ -135,26 +135,36 @@ test("buildReport handles partial state", () => {
   assert.deepEqual(report.webgpu.limits, {});
   assert.deepEqual(report.runs, []);
   assert.deepEqual(report.logs, []);
-  assert.equal(report.scores.ratio, null);
-  assert.equal(report.scores.webgpu, 0);
+  assert.deepEqual(report.scores, { webgpu: 0 });
 });
 
-test("buildReport normalizes runs with missing steps and engine info", () => {
+test("buildReport normalizes runs with missing steps, engine info and restarts", () => {
   const report = buildReport(
     baseState({
-      runs: [{ scene: "city3d", driver: "webgl2", status: "hang", boot_ms: 60001.4, score_n: 0, scene_score: 0 }],
+      runs: [{ scene: "city3d", driver: "webgpu", status: "hang", boot_ms: 60001.4, score_n: 0, scene_score: 0 }],
     }),
   );
 
   assert.deepEqual(report.runs[0], {
     scene: "city3d",
-    driver: "webgl2",
-    prep_ms: 0,
+    driver: "webgpu",
     status: "hang",
     boot_ms: 60001,
+    prep_ms: 0,
+    restarts: 0,
     score_n: 0,
     scene_score: 0,
     steps: [],
     engine: { adapter: "", api: "" },
   });
+});
+
+test("buildReport keeps the restart count of an interrupted run", () => {
+  const report = buildReport(
+    baseState({
+      runs: [{ scene: "particles3d", driver: "webgpu", status: "interrupted", restarts: 3, score_n: 0 }],
+    }),
+  );
+  assert.equal(report.runs[0].status, "interrupted");
+  assert.equal(report.runs[0].restarts, 3);
 });

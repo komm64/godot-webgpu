@@ -51,6 +51,14 @@ func _process(delta: float) -> void:
 	_camera.look_at(Vector3(0.0, 2.4, 0.0), Vector3.UP)
 
 
+func bench_n0() -> int:
+	return 8000
+
+
+func bench_n0_fast() -> int:
+	return 2000
+
+
 func _make_emitter(index: int, color: Color, orb: Texture2D) -> void:
 	var angle := TAU * float(index) / float(EMITTERS)
 	var base := Vector3(cos(angle) * RING_RADIUS, 0.0, sin(angle) * RING_RADIUS)

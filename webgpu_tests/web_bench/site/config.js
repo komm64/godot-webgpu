@@ -6,7 +6,7 @@ export const REPORT_URL = "https://webgpu-bench.example/report";
 // Base URL of the public site (share pages live at SHARE_URL + "/s", stats at "/stats").
 export const SHARE_URL = "https://webgpu-bench.example";
 
-// Godot exports: GAME_DIR + "webgpu/" and GAME_DIR + "webgl2/".
+// Godot WebGPU export: GAME_DIR + "webgpu/".
 export const GAME_DIR = "game/";
 
 export const BUILD = "dev";

@@ -1,7 +1,6 @@
-// Score math for the web bench. Pure module (no DOM).
+// Score math for the web bench. Pure module (no DOM). WebGPU only.
 
 export const SCENES = ["sprites2d", "city3d", "particles3d"];
-export const DRIVERS = ["webgpu", "webgl2"];
 
 // Calibrated reference workloads: score_n equal to REF_N gives a scene score of 1000.
 export const REF_N = Object.freeze({
@@ -23,10 +22,10 @@ export function sceneScore(scene, scoreN) {
 }
 
 /**
- * Backend score = rounded geometric mean of its scene scores.
- * Any failed scene (score 0) makes the whole backend score 0.
+ * Total score = rounded geometric mean of the scene scores.
+ * Any failed scene (score 0) makes the total 0.
  */
-export function backendScore(sceneScores) {
+export function totalScore(sceneScores) {
   if (!Array.isArray(sceneScores) || sceneScores.length === 0) {
     return 0;
   }
@@ -37,43 +36,27 @@ export function backendScore(sceneScores) {
   return Math.round(Math.exp(meanLog));
 }
 
-/** WebGPU / WebGL2 score ratio with one decimal; null when either score is 0. */
-export function ratio(webgpu, webgl) {
-  if (!Number.isFinite(webgpu) || !Number.isFinite(webgl) || webgpu <= 0 || webgl <= 0) {
-    return null;
-  }
-  return Math.round((webgpu / webgl) * 10) / 10;
-}
-
 /**
  * Summarize raw runs (objects with scene, driver, status, score_n) into:
- *   { scenes: [{ scene, webgpu: {status, score_n, score}, webgl: {...} }],
- *     webgpu: { score, failed }, webgl: { score, failed }, ratio }
+ *   { scenes: [{ scene, status, score_n, score }], total: { score, failed } }
  */
 export function summarize(runs) {
   const list = Array.isArray(runs) ? runs : [];
   const scenes = SCENES.map((scene) => {
-    const row = { scene };
-    for (const driver of DRIVERS) {
-      const run = list.find((entry) => entry.scene === scene && entry.driver === driver);
-      const ok = Boolean(run) && run.status === "ok";
-      const scoreN = ok && Number.isFinite(run.score_n) ? run.score_n : 0;
-      const key = driver === "webgl2" ? "webgl" : "webgpu";
-      row[key] = {
-        status: run ? run.status : "missing",
-        score_n: scoreN,
-        score: sceneScore(scene, scoreN),
-      };
-    }
-    return row;
+    const run = list.find((entry) => entry.scene === scene);
+    const ok = Boolean(run) && run.status === "ok";
+    const scoreN = ok && Number.isFinite(run.score_n) ? run.score_n : 0;
+    return {
+      scene,
+      status: run ? run.status : "missing",
+      score_n: scoreN,
+      score: sceneScore(scene, scoreN),
+    };
   });
 
-  const webgpu = backendScore(scenes.map((row) => row.webgpu.score));
-  const webgl = backendScore(scenes.map((row) => row.webgl.score));
+  const total = totalScore(scenes.map((row) => row.score));
   return {
     scenes,
-    webgpu: { score: webgpu, failed: webgpu === 0 },
-    webgl: { score: webgl, failed: webgl === 0 },
-    ratio: ratio(webgpu, webgl),
+    total: { score: total, failed: total === 0 },
   };
 }

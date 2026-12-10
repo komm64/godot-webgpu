@@ -1,4 +1,6 @@
-// Report JSON (v1) for the web bench. Pure module (no DOM).
+// Report JSON (v2) for the web bench. Pure module (no DOM).
+// v2 is WebGPU only: no WebGL fields, and every run carries its prep time and
+// the number of background restarts.
 
 import { BUILD } from "./config.js";
 
@@ -41,6 +43,7 @@ function buildRuns(runs) {
     status: text(run.status),
     boot_ms: Math.max(0, Math.round(number(run.boot_ms))),
     prep_ms: Math.max(0, Math.round(number(run.prep_ms))),
+    restarts: Math.max(0, Math.round(number(run.restarts))),
     score_n: number(run.score_n),
     scene_score: number(run.scene_score),
     steps: (Array.isArray(run.steps) ? run.steps : []).map((step) => ({
@@ -66,7 +69,7 @@ function buildLogs(logs) {
 
 /**
  * Build the section-4 report from the bench state. state carries
- * id, complete, ua, env, webgpu, webgl, runs, scores, logs.
+ * id, complete, ua, env, webgpu, runs, scores, logs.
  */
 export function buildReport(state) {
   const source = state || {};
@@ -77,7 +80,7 @@ export function buildReport(state) {
   const screen = Array.isArray(env.screen) ? env.screen : [0, 0];
 
   return {
-    v: 1,
+    v: 2,
     id: text(source.id),
     build: BUILD,
     complete: source.complete !== false,
@@ -101,17 +104,8 @@ export function buildReport(state) {
       limits: buildLimits(webgpu.limits),
       features: (Array.isArray(webgpu.features) ? webgpu.features : []).map((feature) => text(feature)),
     },
-    webgl: {
-      renderer: text(source.webgl && source.webgl.renderer),
-      vendor: text(source.webgl && source.webgl.vendor),
-    },
     runs: buildRuns(source.runs),
-    scores: {
-      webgpu: number(scores.webgpu),
-      webgl: number(scores.webgl),
-      ratio:
-        scores.ratio == null || !Number.isFinite(Number(scores.ratio)) ? null : Number(scores.ratio),
-    },
+    scores: { webgpu: number(scores.webgpu) },
     logs: buildLogs(source.logs),
   };
 }

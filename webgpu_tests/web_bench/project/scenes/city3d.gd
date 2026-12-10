@@ -78,6 +78,14 @@ func _process(delta: float) -> void:
 	_camera.look_at(Vector3(0.0, height * 0.22, 0.0), Vector3.UP)
 
 
+func bench_n0() -> int:
+	return 48
+
+
+func bench_n0_fast() -> int:
+	return 24
+
+
 func _make_lights() -> void:
 	var moon := DirectionalLight3D.new()
 	moon.light_color = Color(0.50, 0.62, 1.0)

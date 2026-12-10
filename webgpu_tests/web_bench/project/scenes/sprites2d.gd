@@ -61,6 +61,14 @@ func set_workload(n: int) -> void:
 		_speeds.resize(n)
 
 
+func bench_n0() -> int:
+	return 240
+
+
+func bench_n0_fast() -> int:
+	return 120
+
+
 func _add_sprite() -> void:
 	var sprite := Sprite2D.new()
 	sprite.texture = _orb
