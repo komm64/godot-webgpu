@@ -217,7 +217,9 @@ void MeshStorage::_skeleton_atlas_ensure_capacity(uint32_t p_floats_needed) {
 		new_capacity *= 2;
 	}
 
-	if (skeleton_atlas_buffer.is_valid()) {
+	const bool reallocating = skeleton_atlas_buffer.is_valid();
+	if (reallocating) {
+		// Freeing the buffer also frees every uniform set built on it.
 		RD::get_singleton()->free_rid(skeleton_atlas_buffer);
 	}
 	skeleton_atlas_buffer = RD::get_singleton()->storage_buffer_create(new_capacity * sizeof(float));
@@ -226,6 +228,18 @@ void MeshStorage::_skeleton_atlas_ensure_capacity(uint32_t p_floats_needed) {
 	skeleton_atlas_uniform_set = RID(); // Invalidate.
 	skeleton_atlas_uniform_set_3d = RID(); // Invalidate draw-time set too.
 	_skeleton_atlas_rebuild_uniform_set(); // Rebuild immediately so it's always available.
+
+	if (reallocating) {
+		// The new buffer starts empty: copy the bones of the skeletons already
+		// in the atlas from the CPU mirror, so skeletons that are not dirty
+		// this frame keep their pose.
+		RD::get_singleton()->buffer_update_direct(skeleton_atlas_buffer, 0, p_floats_needed * sizeof(float), skeleton_atlas_data.ptr());
+		// Geometry instances cache the draw-time set of their skeleton; tell
+		// every skeleton's instances to fetch the new one.
+		for (const RID &rid : skeleton_owner.get_owned_list()) {
+			skeleton_owner.get_or_null(rid)->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_SKELETON_DATA);
+		}
+	}
 }
 
 void MeshStorage::_skeleton_atlas_rebuild_uniform_set() {
