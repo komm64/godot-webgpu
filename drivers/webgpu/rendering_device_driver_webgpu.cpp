@@ -1956,6 +1956,7 @@ void RenderingDeviceDriverWebGPU::_readback_map_cb(WGPUMapAsyncStatus p_status, 
 	}
 	entry->map_pending = false;
 	entry->map_complete = true;
+	web_jspi_wake(); // texture_get_data may be waiting for it.
 }
 
 bool RenderingDeviceDriverWebGPU::buffer_get_data_direct(BufferID p_buffer, uint64_t p_offset, uint64_t p_size, Vector<uint8_t> &r_data) {
@@ -2837,10 +2838,26 @@ Vector<uint8_t> RenderingDeviceDriverWebGPU::texture_get_data(TextureID p_textur
 	if (gpu_bpp == 0) {
 		gpu_bpp = rd_bpp;
 	}
-	uint32_t mip_w = tex->width;
-	uint32_t mip_h = tex->height;
-	uint32_t row_pitch = ((mip_w * gpu_bpp + 255) / 256) * 256; // 256-byte aligned
-	uint64_t buffer_size = (uint64_t)row_pitch * mip_h;
+	// All mipmaps, tightly packed one after another as on other drivers. In the
+	// staging buffer each mip starts at a 256-byte aligned offset with 256-byte
+	// aligned rows (a WebGPU copy requirement).
+	struct MipLayout {
+		uint32_t w, h, row_pitch;
+		uint64_t offset;
+	};
+	LocalVector<MipLayout> mips;
+	uint64_t buffer_size = 0;
+	uint64_t result_size = 0;
+	for (uint32_t m = 0; m < MAX(tex->mipmaps, 1u); m++) {
+		MipLayout ml;
+		ml.w = MAX(tex->width >> m, 1u);
+		ml.h = MAX(tex->height >> m, 1u);
+		ml.row_pitch = ((ml.w * gpu_bpp + 255) / 256) * 256;
+		ml.offset = buffer_size;
+		mips.push_back(ml);
+		buffer_size += (((uint64_t)ml.row_pitch * ml.h + 255) / 256) * 256;
+		result_size += (uint64_t)ml.w * ml.h * rd_bpp;
+	}
 
 	// If a readback is in flight, deliver pending callbacks and then probe the
 	// buffer's map state directly. emdawnwebgpu may have completed the map at
@@ -2867,21 +2884,23 @@ Vector<uint8_t> RenderingDeviceDriverWebGPU::texture_get_data(TextureID p_textur
 	// Return cached data if previous readback completed.
 	if (entry && entry->has_data && entry->map_complete) {
 		Vector<uint8_t> result;
-		result.resize(mip_w * mip_h * rd_bpp);
+		result.resize(result_size);
 		uint8_t *dst = result.ptrw();
 
-		if (gpu_bpp != rd_bpp) {
-			// Format was promoted or downgraded — convert GPU data back to
-			// the original Godot format (e.g. R32Float→R8, Float16→Float32).
-			uint32_t dst_pitch = mip_w * rd_bpp;
-			texture_readback_convert(p_texture, entry->shadow, row_pitch,
-					dst, dst_pitch, mip_w, mip_h);
-		} else {
-			// No format divergence — un-pad from staging to tightly packed output.
-			uint32_t tight_row = mip_w * rd_bpp;
-			for (uint32_t y = 0; y < mip_h; y++) {
-				memcpy(dst + y * tight_row, entry->shadow + y * row_pitch, tight_row);
+		for (const MipLayout &ml : mips) {
+			const uint8_t *src = entry->shadow + ml.offset;
+			uint32_t tight_row = ml.w * rd_bpp;
+			if (gpu_bpp != rd_bpp) {
+				// Format was promoted or downgraded — convert GPU data back to
+				// the original Godot format (e.g. R32Float→R8, Float16→Float32).
+				texture_readback_convert(p_texture, src, ml.row_pitch, dst, tight_row, ml.w, ml.h);
+			} else {
+				// No format divergence — un-pad from staging to tightly packed output.
+				for (uint32_t y = 0; y < ml.h; y++) {
+					memcpy(dst + y * tight_row, src + y * ml.row_pitch, tight_row);
+				}
 			}
+			dst += (uint64_t)tight_row * ml.h;
 		}
 
 		// Mark consumed; do NOT auto-requeue. Each top-level call (e.g.
@@ -2924,7 +2943,7 @@ Vector<uint8_t> RenderingDeviceDriverWebGPU::texture_get_data(TextureID p_textur
 		// mapAsync — wgpuBufferMapAsync on an already-pending buffer is a
 		// validation error. Return empty to signal "not ready" — callers must
 		// handle this (null Image) rather than receiving misleading zeros.
-		return Vector<uint8_t>();
+		return _readback_wait(entry) ? texture_get_data(p_texture, p_layer) : Vector<uint8_t>();
 	}
 
 	// Reaching here means: either a brand-new entry, or an existing entry
@@ -2939,17 +2958,20 @@ Vector<uint8_t> RenderingDeviceDriverWebGPU::texture_get_data(TextureID p_textur
 	// Copy texture to staging buffer.
 	WGPUCommandEncoderDescriptor enc_desc = {};
 	WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, &enc_desc);
-	WGPUTexelCopyTextureInfo src_info = {};
-	src_info.texture = tex->gpu_handle();
-	src_info.mipLevel = 0;
-	src_info.origin = { 0, 0, p_layer };
-	WGPUTexelCopyBufferInfo dst_info = {};
-	dst_info.buffer = entry->staging;
-	dst_info.layout.offset = 0;
-	dst_info.layout.bytesPerRow = row_pitch;
-	dst_info.layout.rowsPerImage = mip_h;
-	WGPUExtent3D extent = { mip_w, mip_h, 1 };
-	wgpuCommandEncoderCopyTextureToBuffer(encoder, &src_info, &dst_info, &extent);
+	for (uint32_t m = 0; m < mips.size(); m++) {
+		const MipLayout &ml = mips[m];
+		WGPUTexelCopyTextureInfo src_info = {};
+		src_info.texture = tex->gpu_handle();
+		src_info.mipLevel = tex->base_mipmap + m;
+		src_info.origin = { 0, 0, p_layer };
+		WGPUTexelCopyBufferInfo dst_info = {};
+		dst_info.buffer = entry->staging;
+		dst_info.layout.offset = ml.offset;
+		dst_info.layout.bytesPerRow = ml.row_pitch;
+		dst_info.layout.rowsPerImage = ml.h;
+		WGPUExtent3D extent = { ml.w, ml.h, 1 };
+		wgpuCommandEncoderCopyTextureToBuffer(encoder, &src_info, &dst_info, &extent);
+	}
 	WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(encoder, nullptr);
 	wgpuQueueSubmit(queue, 1, &cmd);
 	wgpuCommandBufferRelease(cmd);
@@ -2961,9 +2983,28 @@ Vector<uint8_t> RenderingDeviceDriverWebGPU::texture_get_data(TextureID p_textur
 	cb.userdata1 = entry;
 	wgpuBufferMapAsync(entry->staging, WGPUMapMode_Read, 0, entry->size, cb);
 
+	// Where the main loop runs through a promise (JSPI), wait for the map so the
+	// caller gets the data now, as on other drivers (Texture2D.get_image() is
+	// often called once, for example to build a texture array). Not while the
+	// frame holds a swap chain texture or a resized canvas is unpresented; see
+	// _pipeline_build().
+	if (_readback_wait(entry)) {
+		return texture_get_data(p_texture, p_layer); // Returns the mapped data.
+	}
+
 	// Return empty on first call — signals "not ready" to the caller.
 	// Data will be available on the next call after frame_post_draw.
 	return Vector<uint8_t>();
+}
+
+bool RenderingDeviceDriverWebGPU::_readback_wait(ReadbackEntry *p_entry) {
+	// Unlike _pipeline_build(), this also waits while a canvas is unpresented
+	// (e.g. at startup): returning no data is wrong, whereas a blank canvas for a
+	// moment only looks wrong. A held swap chain texture would break the frame.
+	while (!p_entry->map_complete && !_swapchain_texture_held && web_jspi_can_wait()) {
+		web_jspi_wait();
+	}
+	return p_entry->map_complete && p_entry->has_data;
 }
 
 BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_supported_by_format(DataFormat p_format, bool p_cpu_readable) {
