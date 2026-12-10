@@ -2977,8 +2977,10 @@ Vector<uint8_t> RenderingDeviceDriverWebGPU::texture_get_data(TextureID p_textur
 }
 
 bool RenderingDeviceDriverWebGPU::_readback_wait(ReadbackEntry *p_entry) {
-	while (!p_entry->map_complete && !_swapchain_texture_held && !_swapchain_unpresented &&
-			!context_driver->any_surface_needs_resize() && web_jspi_can_wait()) {
+	// Unlike _pipeline_build(), this also waits while a canvas is unpresented
+	// (e.g. at startup): returning no data is wrong, whereas a blank canvas for a
+	// moment only looks wrong. A held swap chain texture would break the frame.
+	while (!p_entry->map_complete && !_swapchain_texture_held && web_jspi_can_wait()) {
 		web_jspi_wait();
 	}
 	return p_entry->map_complete && p_entry->has_data;
