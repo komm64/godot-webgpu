@@ -2838,10 +2838,26 @@ Vector<uint8_t> RenderingDeviceDriverWebGPU::texture_get_data(TextureID p_textur
 	if (gpu_bpp == 0) {
 		gpu_bpp = rd_bpp;
 	}
-	uint32_t mip_w = tex->width;
-	uint32_t mip_h = tex->height;
-	uint32_t row_pitch = ((mip_w * gpu_bpp + 255) / 256) * 256; // 256-byte aligned
-	uint64_t buffer_size = (uint64_t)row_pitch * mip_h;
+	// All mipmaps, tightly packed one after another as on other drivers. In the
+	// staging buffer each mip starts at a 256-byte aligned offset with 256-byte
+	// aligned rows (a WebGPU copy requirement).
+	struct MipLayout {
+		uint32_t w, h, row_pitch;
+		uint64_t offset;
+	};
+	LocalVector<MipLayout> mips;
+	uint64_t buffer_size = 0;
+	uint64_t result_size = 0;
+	for (uint32_t m = 0; m < MAX(tex->mipmaps, 1u); m++) {
+		MipLayout ml;
+		ml.w = MAX(tex->width >> m, 1u);
+		ml.h = MAX(tex->height >> m, 1u);
+		ml.row_pitch = ((ml.w * gpu_bpp + 255) / 256) * 256;
+		ml.offset = buffer_size;
+		mips.push_back(ml);
+		buffer_size += (((uint64_t)ml.row_pitch * ml.h + 255) / 256) * 256;
+		result_size += (uint64_t)ml.w * ml.h * rd_bpp;
+	}
 
 	// If a readback is in flight, deliver pending callbacks and then probe the
 	// buffer's map state directly. emdawnwebgpu may have completed the map at
@@ -2868,21 +2884,23 @@ Vector<uint8_t> RenderingDeviceDriverWebGPU::texture_get_data(TextureID p_textur
 	// Return cached data if previous readback completed.
 	if (entry && entry->has_data && entry->map_complete) {
 		Vector<uint8_t> result;
-		result.resize(mip_w * mip_h * rd_bpp);
+		result.resize(result_size);
 		uint8_t *dst = result.ptrw();
 
-		if (gpu_bpp != rd_bpp) {
-			// Format was promoted or downgraded — convert GPU data back to
-			// the original Godot format (e.g. R32Float→R8, Float16→Float32).
-			uint32_t dst_pitch = mip_w * rd_bpp;
-			texture_readback_convert(p_texture, entry->shadow, row_pitch,
-					dst, dst_pitch, mip_w, mip_h);
-		} else {
-			// No format divergence — un-pad from staging to tightly packed output.
-			uint32_t tight_row = mip_w * rd_bpp;
-			for (uint32_t y = 0; y < mip_h; y++) {
-				memcpy(dst + y * tight_row, entry->shadow + y * row_pitch, tight_row);
+		for (const MipLayout &ml : mips) {
+			const uint8_t *src = entry->shadow + ml.offset;
+			uint32_t tight_row = ml.w * rd_bpp;
+			if (gpu_bpp != rd_bpp) {
+				// Format was promoted or downgraded — convert GPU data back to
+				// the original Godot format (e.g. R32Float→R8, Float16→Float32).
+				texture_readback_convert(p_texture, src, ml.row_pitch, dst, tight_row, ml.w, ml.h);
+			} else {
+				// No format divergence — un-pad from staging to tightly packed output.
+				for (uint32_t y = 0; y < ml.h; y++) {
+					memcpy(dst + y * tight_row, src + y * ml.row_pitch, tight_row);
+				}
 			}
+			dst += (uint64_t)tight_row * ml.h;
 		}
 
 		// Mark consumed; do NOT auto-requeue. Each top-level call (e.g.
@@ -2940,17 +2958,20 @@ Vector<uint8_t> RenderingDeviceDriverWebGPU::texture_get_data(TextureID p_textur
 	// Copy texture to staging buffer.
 	WGPUCommandEncoderDescriptor enc_desc = {};
 	WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, &enc_desc);
-	WGPUTexelCopyTextureInfo src_info = {};
-	src_info.texture = tex->gpu_handle();
-	src_info.mipLevel = 0;
-	src_info.origin = { 0, 0, p_layer };
-	WGPUTexelCopyBufferInfo dst_info = {};
-	dst_info.buffer = entry->staging;
-	dst_info.layout.offset = 0;
-	dst_info.layout.bytesPerRow = row_pitch;
-	dst_info.layout.rowsPerImage = mip_h;
-	WGPUExtent3D extent = { mip_w, mip_h, 1 };
-	wgpuCommandEncoderCopyTextureToBuffer(encoder, &src_info, &dst_info, &extent);
+	for (uint32_t m = 0; m < mips.size(); m++) {
+		const MipLayout &ml = mips[m];
+		WGPUTexelCopyTextureInfo src_info = {};
+		src_info.texture = tex->gpu_handle();
+		src_info.mipLevel = tex->base_mipmap + m;
+		src_info.origin = { 0, 0, p_layer };
+		WGPUTexelCopyBufferInfo dst_info = {};
+		dst_info.buffer = entry->staging;
+		dst_info.layout.offset = ml.offset;
+		dst_info.layout.bytesPerRow = ml.row_pitch;
+		dst_info.layout.rowsPerImage = ml.h;
+		WGPUExtent3D extent = { ml.w, ml.h, 1 };
+		wgpuCommandEncoderCopyTextureToBuffer(encoder, &src_info, &dst_info, &extent);
+	}
 	WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(encoder, nullptr);
 	wgpuQueueSubmit(queue, 1, &cmd);
 	wgpuCommandBufferRelease(cmd);
