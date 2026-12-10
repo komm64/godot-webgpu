@@ -139,8 +139,29 @@ void main_loop_callback() {
 	}
 }
 
+// With JSPI, Main::start() runs in the first frame, so the startup scene's
+// _ready() may wait too (e.g. for a texture readback).
+static bool jspi_start_pending = false;
+
+void start_main() {
+	int ret = Main::start();
+	os->set_exit_code(ret);
+	os->get_main_loop()->initialize();
+#ifdef TOOLS_ENABLED
+	if (Engine::get_singleton()->is_project_manager_hint() && FileAccess::exists("/tmp/preload.zip")) {
+		PackedStringArray ps;
+		ps.push_back("/tmp/preload.zip");
+		SceneTree::get_singleton()->get_root()->emit_signal(SNAME("files_dropped"), ps);
+	}
+#endif
+}
+
 void jspi_main_loop_callback() {
 	jspi_frame = true;
+	if (jspi_start_pending) {
+		jspi_start_pending = false;
+		start_main();
+	}
 	main_loop_callback();
 	jspi_frame = false;
 }
@@ -197,23 +218,16 @@ extern EMSCRIPTEN_KEEPALIVE int godot_web_main(int argc, char *argv[]) {
 	// Ease up compatibility.
 	ResourceLoader::set_abort_on_missing_resources(false);
 
-	int ret = Main::start();
-	os->set_exit_code(ret);
-	os->get_main_loop()->initialize();
-#ifdef TOOLS_ENABLED
-	if (Engine::get_singleton()->is_project_manager_hint() && FileAccess::exists("/tmp/preload.zip")) {
-		PackedStringArray ps;
-		ps.push_back("/tmp/preload.zip");
-		SceneTree::get_singleton()->get_root()->emit_signal(SNAME("files_dropped"), ps);
-	}
-#endif
 #ifndef PROXY_TO_PTHREAD_ENABLED
 	if (godot_js_jspi_main_loop_start(jspi_main_loop_callback)) {
 		print_verbose("WebEngine: main loop runs through JavaScript Promise Integration.");
-	} else {
-		emscripten_set_main_loop(main_loop_callback, -1, false);
+		jspi_start_pending = true;
+		return os->get_exit_code();
 	}
+	start_main();
+	emscripten_set_main_loop(main_loop_callback, -1, false);
 #else
+	start_main();
 	emscripten_set_main_loop(main_loop_callback, -1, false);
 #endif
 	// Immediately run the first iteration.
