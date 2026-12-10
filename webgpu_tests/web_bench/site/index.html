@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Godot WebGPU Bench</title>
+  <meta name="description" content="Run a short Godot benchmark in your browser and compare WebGPU with WebGL2.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="app">
+    <section id="landing" class="screen">
+      <h1>Godot WebGPU Bench</h1>
+      <p class="lead">Measure how fast your browser and GPU run a small Godot scene with WebGPU and WebGL2.</p>
+      <button type="button" id="start" class="primary">Start</button>
+      <p class="note">Takes about 2–3 minutes. Keep this tab visible while it runs.</p>
+    </section>
+
+    <section id="running" class="screen" hidden>
+      <div id="hud" role="status" aria-live="polite">
+        <div class="hud-row">
+          <span id="hud-title">Starting…</span>
+          <span id="hud-live"></span>
+        </div>
+        <div class="bar"><div id="hud-fill"></div></div>
+      </div>
+      <div id="stage"></div>
+    </section>
+
+    <section id="results" class="screen" hidden>
+      <h2>Results</h2>
+      <p id="device-line" class="device"></p>
+
+      <div class="scores">
+        <div class="score-card">
+          <span class="score-label">WebGPU</span>
+          <span id="score-webgpu" class="score-num">0</span>
+        </div>
+        <div class="score-card">
+          <span class="score-label">WebGL2</span>
+          <span id="score-webgl" class="score-num">0</span>
+        </div>
+      </div>
+      <p id="ratio-line" class="ratio"></p>
+
+      <table id="scene-table">
+        <thead>
+          <tr><th scope="col">Scene</th><th scope="col">WebGPU</th><th scope="col">WebGL2</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+
+      <div class="share">
+        <button type="button" id="share-x">Share on X</button>
+        <button type="button" id="share-bsky">Share on Bluesky</button>
+        <button type="button" id="share-native" hidden>Share…</button>
+        <button type="button" id="share-copy">Copy</button>
+      </div>
+      <p id="share-status" class="note" aria-live="polite"></p>
+      <p id="send-status" class="note" aria-live="polite"></p>
+    </section>
+  </main>
+
+  <dialog id="consent" aria-labelledby="consent-title">
+    <form method="dialog">
+      <h2 id="consent-title">Send benchmark results and debug info to help improve Godot WebGPU?</h2>
+      <p>If you choose Yes, we send:</p>
+      <ul>
+        <li>Browser and operating system (user agent string)</li>
+        <li>GPU name and capabilities (adapter info, limits, features)</li>
+        <li>Screen size, pixel ratio, CPU cores and device memory</li>
+        <li>Benchmark results for each scene and backend</li>
+        <li>Error messages from the run</li>
+      </ul>
+      <p class="note">No IP address, no cookies, and no identifiers beyond a random per-run id. The benchmark runs the same way if you choose No.</p>
+      <div class="choices">
+        <button type="submit" value="yes" class="choice">Yes</button>
+        <button type="submit" value="no" class="choice">No</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="bench.js"></script>
+</body>
+</html>

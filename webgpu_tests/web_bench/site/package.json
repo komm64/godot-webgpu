@@ -1,0 +1,8 @@
+{
+  "name": "godot-webgpu-web-bench",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test test"
+  }
+}

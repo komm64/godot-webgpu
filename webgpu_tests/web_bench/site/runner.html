@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bench runner</title>
+  <style>
+    html,
+    body {
+      margin: 0;
+      height: 100%;
+      overflow: hidden;
+      background: #000;
+    }
+
+    #canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      outline: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="canvas">Your browser does not support the canvas tag.</canvas>
+  <script type="module">
+    import { GAME_DIR } from "./config.js";
+
+    const params = new URLSearchParams(location.search);
+    const driver = params.get("driver") === "webgl2" ? "webgl2" : "webgpu";
+    const scene = params.get("scene") || "sprites2d";
+    const mock = params.get("mock") === "1";
+    const startedAt = performance.now();
+
+    function elapsed() {
+      return Math.round(performance.now() - startedAt);
+    }
+
+    function post(message) {
+      try {
+        parent.postMessage(message, "*");
+      } catch (error) {
+        // The parent is gone; nothing to report to.
+      }
+    }
+
+    function emit(ev, extra) {
+      post(Object.assign({ wgb: 1, ev, scene, t: elapsed() }, extra || {}));
+    }
+
+    // Forward console warnings/errors (first 50, cut to 500 chars) and
+    // uncaught errors to the page as {wgb, ev:"log", level, msg}.
+    let logsSent = 0;
+    function postLog(level, message) {
+      if (logsSent >= 50) return;
+      logsSent += 1;
+      emit("log", { driver, level: level === "warn" ? "warn" : "error", msg: String(message).slice(0, 500) });
+    }
+
+    function formatArg(value) {
+      if (typeof value === "string") return value;
+      if (value && typeof value.message === "string") return value.message;
+      try {
+        return JSON.stringify(value);
+      } catch (error) {
+        return String(value);
+      }
+    }
+
+    for (const level of ["warn", "error"]) {
+      const original = typeof console[level] === "function" ? console[level].bind(console) : () => {};
+      console[level] = (...args) => {
+        original(...args);
+        postLog(level, args.map(formatArg).join(" "));
+      };
+    }
+
+    window.addEventListener("error", (event) => {
+      postLog("error", event.message || "script error");
+    });
+    window.addEventListener("unhandledrejection", (event) => {
+      const reason = event.reason;
+      postLog("error", (reason && reason.message) || String(reason || "unhandled rejection"));
+    });
+
+    function loadScript(src) {
+      return new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = src;
+        script.onload = () => resolve();
+        script.onerror = () => reject(new Error(`Failed to load ${src}`));
+        document.head.append(script);
+      });
+    }
+
+    // Mock run: no Godot export needed. ready -> steps with growing n -> done (~3 s).
+    function runMock() {
+      emit("ready", {
+        driver: driver === "webgpu" ? "webgpu" : "opengl3",
+        method: driver === "webgpu" ? "mobile" : "gl_compatibility",
+        adapter: driver === "webgpu" ? "Mock WebGPU adapter" : "Mock WebGL2 renderer",
+        vendor: "Mock",
+        api: "mock-1",
+      });
+
+      const seed = [...scene].reduce((sum, char) => sum + char.charCodeAt(0), 0) + (driver === "webgl2" ? 37 : 0);
+      const steps = [];
+      let n = 120 + (seed % 60);
+      let index = 0;
+
+      const beat = setInterval(() => emit("beat"), 1000);
+      const timer = setInterval(() => {
+        index += 1;
+        const ms = 9 + ((seed + index * 7) % 21) + (driver === "webgl2" ? 5 : 0);
+        const good = index < 5;
+        steps.push({ n, ms, good });
+        emit("step", { n, ms, good });
+        if (good) n = Math.ceil(n * 1.6);
+
+        if (index >= 6) {
+          clearInterval(timer);
+          clearInterval(beat);
+          const scoreN = steps.filter((step) => step.good).reduce((max, step) => Math.max(max, step.n), 0);
+          const lastGood = steps.filter((step) => step.good).pop();
+          emit("done", {
+            score_n: scoreN,
+            steps,
+            draw_calls: 90 + index,
+            fps_at_score: lastGood && lastGood.ms > 0 ? Math.round(1000 / lastGood.ms) : 0,
+          });
+        }
+      }, 380);
+    }
+
+    async function runEngine() {
+      await loadScript(`${GAME_DIR}${driver}/index.js`);
+
+      const backendArgs =
+        driver === "webgpu"
+          ? ["--rendering-driver", "webgpu", "--rendering-method", "mobile"]
+          : ["--rendering-driver", "opengl3", "--rendering-method", "gl_compatibility"];
+
+      const config = {
+        executable: `${GAME_DIR}${driver}/index`,
+        mainPack: `${GAME_DIR}${driver}/index.pck`,
+        canvas: document.getElementById("canvas"),
+        canvasResizePolicy: 2,
+        renderingDriver: driver === "webgpu" ? "webgpu" : "opengl3",
+        args: [...backendArgs, "++", `--bench-scene=${scene}`],
+      };
+
+      const engine = new Engine(config);
+      await engine.startGame({});
+    }
+
+    if (mock) {
+      runMock();
+    } else {
+      runEngine().catch((error) => {
+        const message = (error && error.message) || String(error);
+        postLog("error", message);
+        emit("error", { msg: message });
+      });
+    }
+  </script>
+</body>
+</html>
