@@ -35,10 +35,9 @@ const CHUNK_SIZE := WORLD_HALF * 2.0 / float(CHUNKS)
 const CHUNK_COUNT := CHUNKS * CHUNKS
 const SHORE_SAMPLES := 128
 
-# Optional expensive effects. The web bench runs the mobile renderer, where
-# these environment settings are ignored; they are here so the scene uses them
-# when run on Forward+.
-const USE_SSAO := true
+# Optional expensive effects (Forward+). SSAO is off: on WebGPU it stalls the
+# page for over a minute (driver bug under investigation); Vulkan is fine.
+const USE_SSAO := false
 const USE_SSR := true
 const USE_VOLUMETRIC_FOG := true
 const USE_GLOW := true
