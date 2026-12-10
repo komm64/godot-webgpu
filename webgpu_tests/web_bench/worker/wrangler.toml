@@ -1,0 +1,13 @@
+name = "webgpu-bench"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Comma-separated list of origins allowed by CORS.
+ALLOWED_ORIGINS = "https://webgpu-bench.example.com"
+SITE_URL = "https://webgpu-bench.example.com/"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "webgpu-bench"
+database_id = "00000000-0000-0000-0000-000000000000"
