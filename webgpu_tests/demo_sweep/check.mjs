@@ -5,8 +5,36 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const INIT_SCRIPT = `(() => {
-  const sweep = { gpu: [], frames: 0, firstFrame: null };
+  const sweep = { gpu: [], frames: 0, firstFrame: null, live: {} };
   window.__sweep = sweep;
+
+  // Live GPU objects per type (created minus destroyed). Releasing a WebGPU
+  // object only drops the JS reference; its memory waits for the garbage
+  // collector, which does not keep up with per-frame churn (#80). So every
+  // freed buffer, texture and query set must be destroy()ed, and a live count
+  // that keeps growing is a leak.
+  if (typeof GPUDevice !== 'undefined') {
+    for (const [type, create] of [['buffer', 'createBuffer'], ['texture', 'createTexture'], ['querySet', 'createQuerySet']]) {
+      const cls = { buffer: globalThis.GPUBuffer, texture: globalThis.GPUTexture, querySet: globalThis.GPUQuerySet }[type];
+      const origCreate = GPUDevice.prototype[create];
+      if (!cls || !origCreate) continue;
+      sweep.live[type] = 0;
+      const destroyed = new WeakSet();
+      GPUDevice.prototype[create] = function (...a) {
+        const o = origCreate.apply(this, a);
+        sweep.live[type]++;
+        return o;
+      };
+      const origDestroy = cls.prototype.destroy;
+      cls.prototype.destroy = function (...a) {
+        if (!destroyed.has(this)) {
+          destroyed.add(this);
+          sweep.live[type]--;
+        }
+        return origDestroy.apply(this, a);
+      };
+    }
+  }
 
   if (navigator.gpu && typeof navigator.gpu.requestAdapter === 'function') {
     const origRequestAdapter = navigator.gpu.requestAdapter.bind(navigator.gpu);
@@ -208,6 +236,27 @@ function classify(messages) {
   return out;
 }
 
+// A leak: some type's live count grew by LEAK_MIN or more over the sampled
+// half of the run and went up on most samples (a cache filling up once stops).
+const LEAK_MIN = 100;
+function findLeak(samples) {
+  if (samples.length < 3) return null;
+  const first = samples[0], last = samples[samples.length - 1];
+  for (const type of Object.keys(last.live)) {
+    const growth = (last.live[type] ?? 0) - (first.live[type] ?? 0);
+    if (growth < LEAK_MIN) continue;
+    let ups = 0;
+    for (let i = 1; i < samples.length; i++) {
+      if ((samples[i].live[type] ?? 0) > (samples[i - 1].live[type] ?? 0)) ups++;
+    }
+    if (ups * 4 >= (samples.length - 1) * 3) {
+      const secs = Math.max(1, (last.t - first.t) / 1000);
+      return `GPU ${type} leak: ${growth} more live (created, never destroy()ed) in ${secs.toFixed(0)} s, ${last.live[type]} live`;
+    }
+  }
+  return null;
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -385,6 +434,7 @@ async function main() {
     const deadline = start + Math.max(args.seconds, args.maxSeconds) * 1000;
     let firstFrameAt = null;
     let lastError = null;
+    const liveSamples = [];
     await sleep(Math.min(args.seconds, 5) * 1000);
     for (;;) {
       const now = Date.now();
@@ -402,6 +452,10 @@ async function main() {
         lastError = `Failed to read window.__sweep: ${err.message}`;
       }
       if (firstFrameAt === null && sweep.frames > 0) firstFrameAt = Date.now();
+      // Live object counts from the second half of the run on: loading is over.
+      if (firstFrameAt !== null && Date.now() - firstFrameAt >= (args.seconds * 1000) / 2) {
+        liveSamples.push({ t: Date.now(), live: { ...(sweep.live || {}) } });
+      }
       const done =
         firstFrameAt !== null
           ? Date.now() >= Math.min(deadline, firstFrameAt + args.seconds * 1000) &&
@@ -411,6 +465,8 @@ async function main() {
       await sleep(1000);
     }
     if (lastError) jsErrors.push(lastError.slice(0, 300));
+    const leak = findLeak(liveSamples);
+    if (leak) jsErrors.push(leak);
 
     // The canvas image read in the page (see INIT_SCRIPT) is the screenshot.
     // A canvas of one color counts as an error: nothing was drawn.
@@ -512,6 +568,7 @@ async function main() {
     shot: shotWritten,
     perf: perfLine,
     create: createLines,
+    gpu_live: sweep.live || null,
   };
   process.stdout.write(`${JSON.stringify(output)}\n`);
 }
