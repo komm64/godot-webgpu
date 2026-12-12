@@ -55,6 +55,22 @@
 #include <cstring>
 #include <vector>
 
+// Releasing a WebGPU object only drops the JS reference; its GPU memory waits
+// for the garbage collector, which does not keep up with per-frame churn (on
+// D3D12 each small buffer holds at least 64 KB, #80). So owned buffers and
+// query sets are destroyed when freed. RD defers driver frees until the
+// frame's GPU work completed, and in-flight submissions keep their resources.
+// Do not use these on a buffer an unsubmitted command encoder may still use.
+static inline void _wgpu_buffer_free(WGPUBuffer p_buffer) {
+	wgpuBufferDestroy(p_buffer);
+	wgpuBufferRelease(p_buffer);
+}
+
+static inline void _wgpu_query_set_free(WGPUQuerySet p_query_set) {
+	wgpuQuerySetDestroy(p_query_set);
+	wgpuQuerySetRelease(p_query_set);
+}
+
 // Define WEBGPU_VERBOSE to enable diagnostic console.log prints in the browser.
 // These are disabled by default for production builds.
 // #define WEBGPU_VERBOSE
@@ -719,7 +735,7 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		push_constant_bind_group_layout = nullptr;
 	}
 	if (push_constant_ring_buffer) {
-		wgpuBufferRelease(push_constant_ring_buffer);
+		_wgpu_buffer_free(push_constant_ring_buffer);
 		push_constant_ring_buffer = nullptr;
 	}
 	if (empty_bind_group) {
@@ -735,7 +751,7 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		area_clear_bind_group = nullptr;
 	}
 	if (area_clear_buffer) {
-		wgpuBufferRelease(area_clear_buffer);
+		_wgpu_buffer_free(area_clear_buffer);
 		area_clear_buffer = nullptr;
 	}
 	if (area_clear_layout) {
@@ -760,14 +776,12 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		empty_pass_texture = nullptr;
 	}
 	if (reinterpret_copy_buffer) {
-		wgpuBufferDestroy(reinterpret_copy_buffer);
-		wgpuBufferRelease(reinterpret_copy_buffer);
+		_wgpu_buffer_free(reinterpret_copy_buffer);
 		reinterpret_copy_buffer = nullptr;
 		reinterpret_copy_buffer_size = 0;
 	}
 	if (clear_zero_buffer) {
-		wgpuBufferDestroy(clear_zero_buffer);
-		wgpuBufferRelease(clear_zero_buffer);
+		_wgpu_buffer_free(clear_zero_buffer);
 		clear_zero_buffer = nullptr;
 		clear_zero_buffer_size = 0;
 	}
@@ -844,7 +858,7 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 
 	// Release aliasing stub buffer.
 	if (aliasing_stub_buffer) {
-		wgpuBufferRelease(aliasing_stub_buffer);
+		_wgpu_buffer_free(aliasing_stub_buffer);
 		aliasing_stub_buffer = nullptr;
 	}
 
@@ -852,7 +866,7 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 	for (KeyValue<uint64_t, ReadbackEntry *> &kv : _readback_cache) {
 		ReadbackEntry *entry = kv.value;
 		if (entry->staging) {
-			wgpuBufferRelease(entry->staging);
+			_wgpu_buffer_free(entry->staging);
 		}
 		if (entry->shadow) {
 			memfree(entry->shadow);
@@ -1452,7 +1466,7 @@ void RenderingDeviceDriverWebGPU::buffer_free(BufferID p_buffer) {
 			entry->cancelled = true;
 		} else {
 			if (entry->staging) {
-				wgpuBufferRelease(entry->staging);
+				_wgpu_buffer_free(entry->staging);
 			}
 			if (entry->shadow) {
 				memfree(entry->shadow);
@@ -1470,7 +1484,7 @@ void RenderingDeviceDriverWebGPU::buffer_free(BufferID p_buffer) {
 	}
 
 	if (buf->handle) {
-		wgpuBufferRelease(buf->handle);
+		_wgpu_buffer_free(buf->handle);
 	}
 	if (buf->shadow_map) {
 		memfree(buf->shadow_map);
@@ -1498,7 +1512,7 @@ static void _buffer_deferred_map_cb(WGPUMapAsyncStatus p_status, WGPUStringView 
 			if (p_status == WGPUMapAsyncStatus_Success) {
 				wgpuBufferUnmap(buf->handle);
 			}
-			wgpuBufferRelease(buf->handle);
+			_wgpu_buffer_free(buf->handle);
 		}
 		if (buf->shadow_map) {
 			memfree(buf->shadow_map);
@@ -1935,7 +1949,7 @@ void RenderingDeviceDriverWebGPU::_readback_map_cb(WGPUMapAsyncStatus p_status, 
 			if (p_status == WGPUMapAsyncStatus_Success) {
 				wgpuBufferUnmap(entry->staging);
 			}
-			wgpuBufferRelease(entry->staging);
+			_wgpu_buffer_free(entry->staging);
 		}
 		if (entry->shadow) {
 			memfree(entry->shadow);
@@ -2709,7 +2723,7 @@ void RenderingDeviceDriverWebGPU::texture_free(TextureID p_texture) {
 					entry->cancelled = true;
 				} else {
 					if (entry->staging) {
-						wgpuBufferRelease(entry->staging);
+						_wgpu_buffer_free(entry->staging);
 					}
 					if (entry->shadow) {
 						memfree(entry->shadow);
@@ -2732,7 +2746,7 @@ void RenderingDeviceDriverWebGPU::texture_free(TextureID p_texture) {
 	}
 
 	if (tex->atomic_buffer) {
-		wgpuBufferRelease(tex->atomic_buffer);
+		_wgpu_buffer_free(tex->atomic_buffer);
 		tex->atomic_buffer = nullptr;
 		tex->atomic_buffer_size = 0;
 		tex->atomic_buffer_stride = 0;
@@ -10979,9 +10993,9 @@ RDD::QueryPoolID RenderingDeviceDriverWebGPU::timestamp_query_pool_create(uint32
 
 	if (!pool->resolve_buffer || !pool->readback_buffer) {
 		WARN_PRINT("WebGPU: Failed to create timestamp resolve/readback buffers.");
-		if (pool->handle) { wgpuQuerySetRelease(pool->handle); pool->handle = nullptr; }
-		if (pool->resolve_buffer) { wgpuBufferRelease(pool->resolve_buffer); pool->resolve_buffer = nullptr; }
-		if (pool->readback_buffer) { wgpuBufferRelease(pool->readback_buffer); pool->readback_buffer = nullptr; }
+		if (pool->handle) { _wgpu_query_set_free(pool->handle); pool->handle = nullptr; }
+		if (pool->resolve_buffer) { _wgpu_buffer_free(pool->resolve_buffer); pool->resolve_buffer = nullptr; }
+		if (pool->readback_buffer) { _wgpu_buffer_free(pool->readback_buffer); pool->readback_buffer = nullptr; }
 		pool->is_real = false;
 		return QueryPoolID(pool);
 	}
@@ -11004,13 +11018,13 @@ void RenderingDeviceDriverWebGPU::timestamp_query_pool_free(QueryPoolID p_pool_i
 	}
 
 	if (pool->handle) {
-		wgpuQuerySetRelease(pool->handle);
+		_wgpu_query_set_free(pool->handle);
 	}
 	if (pool->resolve_buffer) {
-		wgpuBufferRelease(pool->resolve_buffer);
+		_wgpu_buffer_free(pool->resolve_buffer);
 	}
 	if (pool->readback_buffer) {
-		wgpuBufferRelease(pool->readback_buffer);
+		_wgpu_buffer_free(pool->readback_buffer);
 	}
 	if (pool->cpu_results) {
 		memfree(pool->cpu_results);
@@ -11054,13 +11068,13 @@ static void _timestamp_readback_callback(WGPUMapAsyncStatus p_status, WGPUString
 			if (p_status == WGPUMapAsyncStatus_Success) {
 				wgpuBufferUnmap(pool->readback_buffer);
 			}
-			wgpuBufferRelease(pool->readback_buffer);
+			_wgpu_buffer_free(pool->readback_buffer);
 		}
 		if (pool->resolve_buffer) {
-			wgpuBufferRelease(pool->resolve_buffer);
+			_wgpu_buffer_free(pool->resolve_buffer);
 		}
 		if (pool->handle) {
-			wgpuQuerySetRelease(pool->handle);
+			_wgpu_query_set_free(pool->handle);
 		}
 		if (pool->cpu_results) {
 			memfree(pool->cpu_results);
