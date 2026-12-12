@@ -163,4 +163,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: bin/godot.web.${{ github.event_name == 'push' && 'template_release' || inputs.target }}.wasm32*.zip
-          generate_release_notes: true
+          # Each matrix job appends its notes to the release body; let one job write them.
+          generate_release_notes: ${{ matrix.threads == 'no' && matrix.dlink == 'yes' }}
