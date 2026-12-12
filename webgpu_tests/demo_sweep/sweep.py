@@ -952,6 +952,7 @@ def main(argv: list[str] | None = None) -> int:
                         "shot": check["shot"],
                         "perf": check.get("perf"),
                         "create": check.get("create", []),
+                        "gpu_live": check.get("gpu_live"),
                     }
                 )
     except KeyboardInterrupt:
