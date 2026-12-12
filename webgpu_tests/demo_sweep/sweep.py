@@ -490,6 +490,7 @@ def map_check_json(data: dict, out_dir: Path) -> dict:
         "shot": shot_rel,
         "perf": data.get("perf"),
         "create": list(data.get("create") or []),
+        "gpu_live": data.get("gpu_live"),
     }
 
 
