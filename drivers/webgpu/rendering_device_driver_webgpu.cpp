@@ -3016,6 +3016,7 @@ bool RenderingDeviceDriverWebGPU::_readback_wait(ReadbackEntry *p_entry) {
 	// (e.g. at startup): returning no data is wrong, whereas a blank canvas for a
 	// moment only looks wrong. A held swap chain texture would break the frame.
 	while (!p_entry->map_complete && !_swapchain_texture_held && web_jspi_can_wait()) {
+		web_boot_trace_note(WEB_BOOT_TRACE_READBACK_WAIT, 0);
 		web_jspi_wait();
 	}
 	return p_entry->map_complete && p_entry->has_data;
@@ -3887,6 +3888,7 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 				wgpuTextureRelease(sc->current_texture);
 				sc->current_texture = nullptr;
 				_swapchain_unpresented = false; // This frame reaches the canvas.
+				web_boot_trace_note(WEB_BOOT_TRACE_PRESENT, 0);
 			}
 			_swapchain_texture_held = false;
 		}
@@ -10169,9 +10171,11 @@ bool RenderingDeviceDriverWebGPU::_pipeline_build(WGPipelineWrapper *p_pipeline)
 	// would then reference a destroyed texture. Nor while a canvas was resized
 	// and not presented since: resizing clears the canvas, so the browser would
 	// composite it blank (black, or on Safari the old frame stretched) meanwhile.
+	const int pipeline_type = p_pipeline->type == WGPipelineWrapper::RENDER ? 0 : 1;
 	while (p_pipeline->deferred && p_pipeline->async_pending > 0 && !_swapchain_texture_held &&
 			!_swapchain_unpresented && !context_driver->any_surface_needs_resize() && web_jspi_can_wait()) {
 		_pipeline_bump_async_priority(p_pipeline); // A bind needs it now: compile it next.
+		web_boot_trace_note(WEB_BOOT_TRACE_PIPELINE_WAIT, pipeline_type);
 		web_jspi_wait();
 	}
 	WGPipelineWrapper::Deferred *d = p_pipeline->deferred;
@@ -10185,6 +10189,19 @@ bool RenderingDeviceDriverWebGPU::_pipeline_build(WGPipelineWrapper *p_pipeline)
 		p_pipeline->deferred = nullptr;
 		delete d;
 		return true;
+	}
+	if (p_pipeline->async_pending > 0) {
+		int flags = pipeline_type;
+		if (_swapchain_texture_held) {
+			flags |= 4;
+		}
+		if (_swapchain_unpresented) {
+			flags |= 8;
+		}
+		if (context_driver->any_surface_needs_resize()) {
+			flags |= 16;
+		}
+		web_boot_trace_note(WEB_BOOT_TRACE_PIPELINE_SYNC_BUILD, flags);
 	}
 	p_pipeline->deferred = nullptr;
 	const bool ok = p_pipeline->type == WGPipelineWrapper::RENDER

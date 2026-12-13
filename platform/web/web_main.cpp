@@ -80,6 +80,17 @@ void web_jspi_wake() {
 	godot_js_jspi_wake();
 }
 
+void web_boot_trace_note(int p_site, int p_arg) {
+	// Diagnostic only (?webgpu_diag); the trace lives on the main thread.
+	if (!Thread::is_main_thread()) {
+		return;
+	}
+	static bool enabled = godot_js_boot_trace_enabled() != 0;
+	if (enabled) {
+		godot_js_boot_trace_note(p_site, p_arg);
+	}
+}
+
 void exit_callback() {
 	if (!shutdown_complete) {
 		return; // Still waiting.
