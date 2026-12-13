@@ -10169,8 +10169,12 @@ bool RenderingDeviceDriverWebGPU::_pipeline_build(WGPipelineWrapper *p_pipeline)
 	// would then reference a destroyed texture. Nor while a canvas was resized
 	// and not presented since: resizing clears the canvas, so the browser would
 	// composite it blank (black, or on Safari the old frame stretched) meanwhile.
+	// Nor while the canvas no longer fits the window (the page was zoomed or
+	// resized; a resize also ends a wait): the browser would show the last frame
+	// stretched to the new layout until the next frame resizes the canvas.
 	while (p_pipeline->deferred && p_pipeline->async_pending > 0 && !_swapchain_texture_held &&
-			!_swapchain_unpresented && !context_driver->any_surface_needs_resize() && web_jspi_can_wait()) {
+			!_swapchain_unpresented && !context_driver->any_surface_needs_resize() && web_jspi_can_wait() &&
+			!web_canvas_size_stale()) {
 		_pipeline_bump_async_priority(p_pipeline); // A bind needs it now: compile it next.
 		web_jspi_wait();
 	}

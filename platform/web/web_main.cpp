@@ -80,6 +80,10 @@ void web_jspi_wake() {
 	godot_js_jspi_wake();
 }
 
+bool web_canvas_size_stale() {
+	return godot_js_display_size_stale() != 0;
+}
+
 void exit_callback() {
 	if (!shutdown_complete) {
 		return; // Still waiting.

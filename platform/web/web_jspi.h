@@ -38,3 +38,6 @@ bool web_jspi_can_wait();
 // Returns after the next web_jspi_wake().
 void web_jspi_wait();
 void web_jspi_wake();
+// True when the canvas no longer matches the window (e.g. the page was zoomed
+// or resized during a wait); it is resized at the start of the next frame.
+bool web_canvas_size_stale();

@@ -534,14 +534,23 @@ const GodotJSPI = {
 	godot_js_jspi_wait__postset: '_godot_js_jspi_wait["godotJspiWait"] = true;',
 	godot_js_jspi_wait: function () {
 		return new Promise(function (resolve) {
-			GodotJSPI.wake = resolve;
+			function wake() {
+				window.removeEventListener('resize', wake);
+				if (GodotJSPI.wake === wake) {
+					GodotJSPI.wake = null;
+				}
+				resolve();
+			}
+			GodotJSPI.wake = wake;
+			// The canvas keeps its old size until the frame ends, so the browser
+			// would show the last frame stretched to the new layout: stop waiting.
+			window.addEventListener('resize', wake);
 		});
 	},
 
 	godot_js_jspi_wake__sig: 'v',
 	godot_js_jspi_wake: function () {
 		const wake = GodotJSPI.wake;
-		GodotJSPI.wake = null;
 		if (wake) {
 			wake();
 		}

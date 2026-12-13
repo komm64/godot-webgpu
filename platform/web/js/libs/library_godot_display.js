@@ -296,7 +296,8 @@ const GodotDisplayScreen = {
 				GL.resizeOffscreenFramebuffer(gl);
 			}
 		},
-		updateSize: function () {
+		// Resizes the canvas to the window; with p_check_only, only reports whether it would.
+		updateSize: function (p_check_only) {
 			const isFullscreen = GodotDisplayScreen.isFullscreen();
 			const wantsFullWindow = GodotConfig.canvas_resize_policy === 2;
 			const noResize = GodotConfig.canvas_resize_policy === 0;
@@ -308,6 +309,9 @@ const GodotDisplayScreen = {
 			if (noResize) {
 				// Don't resize canvas, just update GL if needed.
 				if (canvas.width !== width || canvas.height !== height) {
+					if (p_check_only) {
+						return 1;
+					}
 					GodotDisplayScreen.desired_size = [canvas.width, canvas.height];
 					GodotDisplayScreen._updateGL();
 					return 1;
@@ -324,6 +328,9 @@ const GodotDisplayScreen = {
 			const csh = `${Math.floor(height / scale)}px`;
 			if (canvas.style.width !== csw || canvas.style.height !== csh || canvas.width !== width || canvas.height !== height) {
 				// Size doesn't match.
+				if (p_check_only) {
+					return 1;
+				}
 				// Resize canvas, set correct CSS pixel size, update GL.
 				canvas.width = width;
 				canvas.height = height;
@@ -504,6 +511,12 @@ const GodotDisplay = {
 			GodotDisplayVK.updateSize();
 		}
 		return updated;
+	},
+
+	godot_js_display_size_stale__proxy: 'sync',
+	godot_js_display_size_stale__sig: 'i',
+	godot_js_display_size_stale: function () {
+		return GodotDisplayScreen.updateSize(true);
 	},
 
 	godot_js_display_screen_size_get__proxy: 'sync',
