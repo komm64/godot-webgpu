@@ -38,3 +38,12 @@ bool web_jspi_can_wait();
 // Returns after the next web_jspi_wake().
 void web_jspi_wait();
 void web_jspi_wake();
+
+enum WebBootTraceSite {
+	WEB_BOOT_TRACE_PIPELINE_WAIT = 1,
+	WEB_BOOT_TRACE_READBACK_WAIT = 2,
+	WEB_BOOT_TRACE_PIPELINE_SYNC_BUILD = 3,
+	WEB_BOOT_TRACE_PRESENT = 4,
+};
+
+void web_boot_trace_note(int p_site, int p_arg = 0);

@@ -61,6 +61,8 @@ extern int godot_js_jspi_main_loop_start(void (*p_callback)());
 extern void godot_js_jspi_main_loop_stop();
 extern void godot_js_jspi_wait();
 extern void godot_js_jspi_wake();
+extern int godot_js_boot_trace_enabled();
+extern void godot_js_boot_trace_note(int p_site, int p_arg);
 
 // Input
 extern void godot_js_input_mouse_button_cb(int (*p_callback)(int p_pressed, int p_button, double p_x, double p_y, int p_modifiers));
