@@ -78,21 +78,57 @@ startup and opt in explicitly:
 <script src="translator.js"></script>
 ```
 
+The named Mobile translator requires SPIR-V 1.4 or later (the stock
+Mobile compiler already emits 1.4); the anonymous offscreen path is unchanged.
+
 The driver now passes the named Forward Mobile vertex/fragment SPIR-V stages
 that Godot compiles for ordinary opaque ShaderMaterials. The compiler adapter
 prunes inactive resources, reserves one uniform binding for Vulkan push
 constants, and gives a typed zero to otherwise undefined scalar numeric
 returns before emitting WGSL. It exports the binding and specialization
 metadata from its own code generation rather than parsing the resulting
-WGSL. The WebGPU driver uses Vulkan-style Godot buffers and textures, not a
-hand-coded replacement for the material's vertex or fragment logic.
+WGSL. Active vertex locations select the streams that the shader actually
+reads; a shader that does not read UV does not need a UV stream. The WebGPU
+driver uses Vulkan-style Godot buffers and textures, not a hand-coded
+replacement for the material's vertex or fragment logic.
 
 The experimental path targets one opaque Mobile color pass, full viewport,
 triangle lists, ordinary uncompressed position/normal/UV streams, reverse-Z
 depth and stock face culling. It still uses the existing Mini post-process
-and caster paths. Use it only for trusted local projects. It does not yet
-support sampled depth, active descriptor arrays, Vulkan input attachments,
-transparent materials, arbitrary layouts, or compressed geometry. It is not
+and full-atlas opaque caster paths. Use it only for trusted local projects.
+The stock directional comparison samples keep their comparison sampler.
+For the Mobile raw shadow-atlas reads at set 1 binding 4, with the linear
+clamp sampler at set 1 binding 14, WebGPU cannot bind a regular filtering
+sampler to a depth view. The adapter replaces just the supported explicit
+LOD-zero sample with four clamped texel loads and bilinear interpolation.
+The driver verifies the actual sampler state and binds a single-layer,
+single-mip depth view. No extra float texture or nearest-sampler substitution
+is used.
+
+The four-tap GPU oracle is independent of the directional fixture, which
+uses actual comparison sampling (PCF) rather than that raw-depth path.
+General shadow-atlas subregions (spot, omni and cascades), arbitrary caster
+vertex/alpha semantics, active descriptor arrays, Vulkan input attachments,
+transparent materials and compressed geometry are not supported. It is not
 a default mode or a performance solution: the prototype uploads bindings
 per draw. With the flag absent, the existing B2 Mobile path is unchanged.
 See the companion verification bundle for the exact runnable fixtures.
+
+Run the focused four-tap check with an offline glslangValidator installation:
+
+```sh
+python3 "$tools/depth_tests/verify_cases.py" --sidecar "$work/translator.js" \
+  --chrome /path/to/chromium-headless-shell
+```
+
+It compares browser readbacks against a CPU bilinear oracle (including
+out-of-range UVs and one-texel axes), verifies that nearest disagrees, and
+checks comparison-sampler preservation and rejection of other raw-depth
+shapes. It deliberately does not validate a spot-light shadow pass.
+
+The separate spot-light negative control is deliberately not a parity
+test to ship: on the same exported scene the reference draws a 1024×1024
+slice at (2048, 0) in a 4096×4096 depth atlas, with a per-slice depth
+clear. Mini instead submits the caster on the full atlas. The three
+moving-caster captures differ from the reference on 21,808 RGB pixels.
+This is a shadow-pass issue, distinct from interpreting a depth sample.

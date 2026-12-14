@@ -53,6 +53,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 		bool depth_write = false;
 		float luminance = 2.0f;
 		uint32_t mobile_id = 0;
+		uint32_t mobile_streams = 0;
 		bool mobile_opaque = false;
 		uint32_t mobile_raster = 0;
 		LocalVector<uint32_t> constants;
@@ -123,6 +124,11 @@ class MiniDriver final : public RenderingDeviceDriver {
 			case DATA_FORMAT_D16_UNORM:
 				name = "depth16unorm";
 				break;
+			case DATA_FORMAT_D32_SFLOAT:
+				if (spatial_enabled) {
+					name = "depth32float";
+				}
+				break;
 			case DATA_FORMAT_R8_UNORM:
 				name = "r8unorm";
 				break;
@@ -151,8 +157,11 @@ class MiniDriver final : public RenderingDeviceDriver {
 				name = "rgb10a2unorm";
 				break;
 			default:
-				unsupported(FORMAT_NAMES[d.format]);
-				return false;
+				break;
+		}
+		if (!name) {
+			unsupported(FORMAT_NAMES[d.format]);
+			return false;
 		}
 		const bool volume = d.texture_type == TEXTURE_TYPE_3D;
 		EM_ASM({ Module["wgMini"].realize($0, $1, $2, $3, UTF8ToString($4), $5, $6); }, s->serial, d.width, d.height, d.mipmaps, name, volume ? d.depth : d.array_layers, volume);
@@ -344,7 +353,12 @@ public:
 	SamplerID sampler_create(const SamplerState &p_state) override {
 		const uint32_t id = serial++;
 		if (p_state.repeat_u <= SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE && p_state.repeat_v <= SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE) {
-			EM_ASM({ Module["wgMini"].sampler($0, $1, $2, $3, $4, $5, $6, $7, $8); }, id, p_state.repeat_u, p_state.repeat_v, p_state.mag_filter, p_state.min_filter, p_state.mip_filter, p_state.min_lod, p_state.max_lod, p_state.enable_compare ? int(p_state.compare_op) : -1);
+			// The Mobile depth lowering implements only normalized, clamped, single-mip bilinear sampling.
+			const bool depth_linear_clamp = spatial_enabled && !p_state.enable_compare && !p_state.unnormalized_uvw &&
+					!p_state.use_anisotropy && p_state.lod_bias == 0.0f && p_state.min_lod == 0.0f && p_state.max_lod == 0.0f &&
+					p_state.repeat_u == SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE && p_state.repeat_v == SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE &&
+					p_state.mag_filter == SAMPLER_FILTER_LINEAR && p_state.min_filter == SAMPLER_FILTER_LINEAR;
+			EM_ASM({ Module["wgMini"].sampler($0, $1, $2, $3, $4, $5, $6, $7, $8, $9); }, id, p_state.repeat_u, p_state.repeat_v, p_state.mag_filter, p_state.min_filter, p_state.mip_filter, p_state.min_lod, p_state.max_lod, p_state.enable_compare ? int(p_state.compare_op) : -1, depth_linear_clamp);
 		}
 		return SamplerID(id);
 	}
@@ -903,13 +917,10 @@ RenderingContextDriver *create_webgpu_mini() {
 
 
 bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bool clear_color, bool clear_depth, uint32_t count, uint32_t first, int32_t base, bool indexed) {
-	// Limit the first experiment to the opaque Mobile color pass and stock 4.7.2 streams.
+	// Limit the experiment to the opaque Mobile color pass and stock 4.7.2 streams.
 	const auto &target = *state.target;
-	if (!program.mobile_opaque || program.primitive != RENDER_PRIMITIVE_TRIANGLES || !count || state.subpass != 0 ||
-			program.position.format != DATA_FORMAT_R32G32B32_SFLOAT ||
-			program.normal.format != DATA_FORMAT_R16G16B16A16_UNORM ||
-			program.uv.format != DATA_FORMAT_R32G32_SFLOAT) {
-		unsupported("translated Mobile vertex layout or pass");
+	if (!program.mobile_opaque || program.primitive != RENDER_PRIMITIVE_TRIANGLES || !count || state.subpass != 0) {
+		unsupported("translated Mobile render pass");
 		return false;
 	}
 	if (program.mobile_id == UINT32_MAX) {
@@ -926,6 +937,7 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 			program.mobile_id = UINT32_MAX;
 			return false;
 		}
+		program.mobile_streams = EM_ASM_INT({ return Module["wgMini"]["spatial"]["streams"]($0); }, program.mobile_id);
 	}
 	LocalVector<uint32_t> bind;
 	for (uint32_t set = 0; set < 4; set++) {
@@ -974,8 +986,16 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	}
 	uint32_t stream_data[15] = {};
 	const VertexAttribute attrs[] = { program.position, program.normal, program.uv };
+	const DataFormat formats[] = { DATA_FORMAT_R32G32B32_SFLOAT, DATA_FORMAT_R16G16B16A16_UNORM, DATA_FORMAT_R32G32_SFLOAT };
 	for (uint32_t i = 0; i < 3; i++) {
+		if (!(program.mobile_streams & (1u << i))) {
+			continue;
+		}
 		const auto &attr = attrs[i];
+		if (attr.format != formats[i]) {
+			unsupported("translated Mobile vertex format");
+			return false;
+		}
 		ERR_FAIL_COND_V(attr.binding >= 32 || !attr.stride, false);
 		const auto &stream = state.vertex[attr.binding];
 		ERR_FAIL_NULL_V(stream.buffer, false);

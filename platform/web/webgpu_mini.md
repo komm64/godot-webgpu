@@ -115,8 +115,11 @@ SwiftShader, not a physical GPU.
 The [sidecar](../../misc/scripts/webgpu_mini/shaders/README.md) translates
 Godot-generated SPIR-V for the existing custom offscreen RD path and an
 explicitly opt-in, opaque Mobile `ShaderMaterial` experiment. The latter
-executes the material's actual vertex and fragment stages. It is not general
-material or lighting support, and the default fixed Mobile path stays intact.
+executes the material's actual vertex and fragment stages. Its one full-atlas
+directional shadow uses the existing opaque caster path and a translated
+receiver. Mobile's recognized raw-depth lookup is lowered separately to
+four bilinearly interpolated depth reads. This is not general material or
+lighting support, and the default fixed Mobile path stays intact.
 
 ## Hard limits
 

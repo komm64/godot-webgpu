@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Prototype for the narrow opaque Mobile path: use the stock stage binaries
 // and ResourceDevice bindings, rather than mirroring material uniforms in WGSL.
-globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth, images, samplers) => {
+globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth, images, samplers, depthLinearSamplers) => {
 	const compiler = await createMiniCross();
 	const programs = new Map();
 	let next = 1;
+	const locations = [0, 1, 4];
+	const formats = ['float32x3', 'unorm16x4', 'float32x2'];
 	const compares = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
 
 	function translate(bytes) {
@@ -12,7 +14,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		if (!ptr) throw new Error('could not allocate the shader');
 		try {
 			compiler.HEAPU8.set(bytes, ptr);
-			const q = compiler._translate(ptr, bytes.byteLength / 4);
+			const q = compiler._translate_mobile(ptr, bytes.byteLength / 4);
 			if (!q) throw new Error(compiler.UTF8ToString(compiler._translation_error()));
 			return {code:compiler.UTF8ToString(q),metadata:JSON.parse(compiler.UTF8ToString(compiler._translation_manifest()))};
 		} finally { compiler._free(ptr); }
@@ -29,8 +31,8 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				const key = group + ':' + binding;
 				const prior = out.get(key);
 				if (group > 3 || (prior && prior.kind !== kind)) throw new Error('inconsistent shader binding ' + key);
-				if (kind.startsWith('texture_depth') || kind === 'sampler_comparison') {
-					throw new Error('sampled depth requires explicit filtering and view semantics');
+				if (kind.startsWith('texture_depth') && kind !== 'texture_depth_2d') {
+					throw new Error('only single-layer depth textures are supported');
 				}
 				out.set(key, {group, binding, kind});
 			}
@@ -42,6 +44,20 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			try {
 				const v = translate(vert), f = translate(frag);
 				const bindings = entries(v, f);
+				const inputs = v.metadata.vertex_locations.map(location => locations.indexOf(location)).sort((a, b) => a - b);
+				if (inputs.some(i => i < 0) || new Set(inputs).size !== inputs.length) {
+					throw new Error('unsupported vertex locations ' + v.metadata.vertex_locations.join(','));
+				}
+				const depthLinear = new Set();
+				for (const meta of [v.metadata, f.metadata]) {
+					for (const [depthGroup, depthBinding, samplerGroup, samplerBinding] of meta.depth_linear_clamp ?? []) {
+						const key = depthGroup + ':' + depthBinding;
+						if (bindings.get(key)?.kind !== 'texture_depth_2d') throw new Error('missing lowered depth binding ' + key);
+						const sampler = samplerGroup + ':' + samplerBinding;
+						if (bindings.has(sampler) && bindings.get(sampler).kind !== 'sampler') throw new Error('inconsistent lowered sampler ' + sampler);
+						depthLinear.add(sampler);
+					}
+				}
 				const constants = {};
 				for (let i = 0; i < opts.length; i += 3) {
 					const d = new DataView(new ArrayBuffer(4));
@@ -49,15 +65,19 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					constants[opts[i]] = opts[i + 1] ? d.getFloat32(0, true) : opts[i + 2];
 				}
 				const id = next++;
-				programs.set(id, {vert: stage(v, constants), frag: stage(f, constants), bindings, pipeline: new Map()});
+				programs.set(id, {vert: stage(v, constants), frag: stage(f, constants), bindings, depthLinear, inputs, pipeline: new Map()});
 				return id;
 			} catch (error) {
 				console.warn('WebGPU mini: unsupported translated Mobile shader: ' + error.message);
 				return 0;
 			}
 		},
+		streams(id) {
+			return programs.get(id).inputs.reduce((mask, input) => mask | (1 << input), 0);
+		},
 		needs(id, group, binding) {
-			return programs.get(id).bindings.has(group+':'+binding);
+			const program = programs.get(id), key = group + ':' + binding;
+			return program.bindings.has(key) || program.depthLinear.has(key);
 		},
 		free(id) { programs.delete(id); },
 		draw(id, dst, depthID, w, h, color, depthPtr, compare, write, packed, streams, push, raster) {
@@ -65,14 +85,12 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			if (program.failed) return 0;
 			const target = image(dst,w,h,1,'rgb10a2unorm');
 			const depth = image(depthID,w,h,1,'depth24plus-stencil8');
-			const stride = [streams[2], streams[5], streams[8]];
-			const formats = ['float32x3','unorm16x4','float32x2'];
-			const locations = [0,1,4];
+			const stride = program.inputs.map(i => streams[i * 3 + 2]);
 			const key = [compare,write,raster,...stride].join(',');
 			if (!program.pipeline.has(key)) {
 				program.pipeline.set(key,device.createRenderPipeline({
 					layout:'auto', primitive:{cullMode:['none','front','back'][raster & 3],frontFace:raster & 4 ? 'ccw' : 'cw'},
-					vertex: {...program.vert,buffers:stride.map((arrayStride,i)=>({arrayStride,attributes:[{format:formats[i],offset:0,shaderLocation:locations[i]}]}))},
+					vertex: {...program.vert,buffers:program.inputs.map((i, slot) => ({arrayStride: stride[slot], attributes: [{format: formats[i], offset: 0, shaderLocation: locations[i]}]}))},
 					fragment: {...program.frag,targets:[{format:target.format}]},
 					depthStencil:{format:depth.format,depthCompare:compares[compare],depthWriteEnabled:!!write},
 				}));
@@ -87,6 +105,12 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				return q;
 			}
 			try {
+				for (const key of program.depthLinear.keys()) {
+					const x = bound.get(key);
+					if (!x || x[0] !== 4 || !depthLinearSamplers.has(x[1])) {
+						throw new Error('unsupported sampler for four-tap depth filtering at ' + key);
+					}
+				}
 				for(const [key,b] of program.bindings){
 					const x=bound.get(key);
 					let resource;
@@ -97,7 +121,15 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 						const tex=images.get(x[1]);
 						if(!tex)throw new Error('Texture was not realized at '+key);
 						const dimension=b.kind.includes('_2d_array')?'2d-array':b.kind.includes('_cube_array')?'cube-array':b.kind.includes('_cube')?'cube':b.kind.includes('_3d')?'3d':'2d';
-						resource=tex.createView({dimension,format:x[2] ? "rgba8unorm-srgb" : undefined});
+						if (b.kind === 'texture_depth_2d') {
+							if (tex.dimension !== '2d' || tex.depthOrArrayLayers !== 1 || tex.mipLevelCount !== 1 ||
+									!['depth16unorm', 'depth32float'].includes(tex.format)) {
+								throw new Error('unsupported sampleable depth view at ' + key);
+							}
+							resource = tex.createView({dimension: '2d', aspect: 'depth-only'});
+						} else {
+							resource=tex.createView({dimension,format:x[2] ? "rgba8unorm-srgb" : undefined});
+						}
 					} else if(x[0]===4 && b.kind.startsWith('sampler')) {
 						resource=samplers.get(x[1]);
 						if(!resource)throw new Error('Missing GPU sampler '+key);
@@ -114,7 +146,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					const resources=layoutSets[i];
 					if(resources.length)pass.setBindGroup(i,device.createBindGroup({layout:pipeline.getBindGroupLayout(i),entries:resources}));
 				}
-				for(let i=0;i<3;i++)pass.setVertexBuffer(i,buffer(streams[i*3],streams[i*3+1],GPUBufferUsage.VERTEX));
+				program.inputs.forEach((i, slot) => pass.setVertexBuffer(slot, buffer(streams[i * 3], streams[i * 3 + 1], GPUBufferUsage.VERTEX)));
 				if(streams[9]){
 					pass.setIndexBuffer(buffer(streams[9],streams[10],GPUBufferUsage.INDEX),streams[11]?'uint32':'uint16');
 					pass.drawIndexed(streams[12],1,streams[13],streams[14]|0);

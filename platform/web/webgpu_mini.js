@@ -8,6 +8,7 @@ Module['initWebGPUMini'] = async function () {
 	const { queue } = device;
 	const images = new Map();
 	const samplers = new Map();
+	const depthLinearSamplers = new Set();
 	const maps = new Map();
 	const reported = new Set();
 	const pipelines = new Map();
@@ -159,7 +160,7 @@ Module['initWebGPUMini'] = async function () {
 	Module['wgMini'] = {
 		pending: 0,
 		'translated': await globalThis['createMiniTranslator']?.(device, image, upload),
-		'spatial': globalThis['webgpuMiniSpatialShaders'] === true ? await globalThis['createMiniSpatial']?.(device, image, upload, render, sceneDepth, images, samplers) : null,
+		'spatial': globalThis['webgpuMiniSpatialShaders'] === true ? await globalThis['createMiniSpatial']?.(device, image, upload, render, sceneDepth, images, samplers, depthLinearSamplers) : null,
 		configure(id) {
 			context = document.querySelector(id)?.getContext('webgpu');
 			if (!context) return 0;
@@ -225,9 +226,10 @@ Module['initWebGPUMini'] = async function () {
 			images.get(id)?.destroy();
 			images.delete(id);
 		},
-		sampler(id, u, v, mag, min, mip, minLod, maxLod, op) {
+		sampler(id, u, v, mag, min, mip, minLod, maxLod, op, depthLinearClamp) {
 			const address = ['repeat', 'mirror-repeat', 'clamp-to-edge'];
 			const filter = ['nearest', 'linear'];
+			if (depthLinearClamp) depthLinearSamplers.add(id);
 			samplers.set(id, device.createSampler({
 				addressModeU: address[u], addressModeV: address[v], compare: op < 0 ? undefined : compare[op],
 				magFilter: filter[mag], minFilter: filter[min], mipmapFilter: filter[mip],
@@ -235,6 +237,7 @@ Module['initWebGPUMini'] = async function () {
 			}));
 		},
 		freeSampler(id) {
+			depthLinearSamplers.delete(id);
 			samplers.delete(id);
 		},
 		clearAtlas(id, w, h, shortDepth, value) {
