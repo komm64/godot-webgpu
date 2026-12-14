@@ -378,6 +378,7 @@ public:
 	/// WebGPU: initiate async buffer map so it completes by next frame.
 	virtual void buffer_initiate_async_map(BufferID p_buffer) override final;
 	virtual bool buffer_map_ready(BufferID p_buffer) override final;
+	virtual bool buffer_map_is_async() const override final { return true; }
 	virtual uint32_t texture_get_gpu_pixel_size(TextureID p_texture) override final;
 	virtual void texture_readback_convert(TextureID p_texture,
 			const uint8_t *p_src, uint32_t p_src_pitch,

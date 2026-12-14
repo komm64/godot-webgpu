@@ -1001,50 +1001,46 @@ Error RenderingDevice::_staging_buffer_allocate(StagingBuffers &p_staging_buffer
 	return OK;
 }
 
-void RenderingDevice::_staging_buffer_execute_required_action(StagingBuffers &p_staging_buffers, StagingRequiredAction p_required_action) {
+Error RenderingDevice::_staging_buffer_execute_required_action(StagingBuffers &p_staging_buffers, StagingRequiredAction p_required_action) {
 	switch (p_required_action) {
-		case STAGING_REQUIRED_ACTION_NONE: {
-			// Do nothing.
-		} break;
-		case STAGING_REQUIRED_ACTION_FLUSH_AND_STALL_ALL: {
+		case STAGING_REQUIRED_ACTION_NONE:
+			return OK;
+		case STAGING_REQUIRED_ACTION_FLUSH_AND_STALL_ALL:
 			_flush_and_stall_for_all_frames();
-
-			// Clear the whole staging buffer.
-			for (int i = 0; i < p_staging_buffers.blocks.size(); i++) {
-				if (p_staging_buffers.blocks[i].frame_used == STAGING_BLOCK_HELD) {
-					continue;
-				}
-				p_staging_buffers.blocks.write[i].frame_used = 0;
-				p_staging_buffers.blocks.write[i].fill_amount = 0;
-			}
-
-			// Claim for current frame.
-			p_staging_buffers.blocks.write[p_staging_buffers.current].frame_used = frames_drawn;
-		} break;
-		case STAGING_REQUIRED_ACTION_STALL_PREVIOUS: {
+			break;
+		case STAGING_REQUIRED_ACTION_STALL_PREVIOUS:
 			_stall_for_previous_frames();
-
-			for (int i = 0; i < p_staging_buffers.blocks.size(); i++) {
-				// Clear all blocks but the ones from this frame.
-				int block_idx = (i + p_staging_buffers.current) % p_staging_buffers.blocks.size();
-				if (p_staging_buffers.blocks[block_idx].frame_used == frames_drawn) {
-					break; // Ok, we reached something from this frame, abort.
-				}
-				if (p_staging_buffers.blocks[block_idx].frame_used == STAGING_BLOCK_HELD) {
-					continue;
-				}
-
-				p_staging_buffers.blocks.write[block_idx].frame_used = 0;
-				p_staging_buffers.blocks.write[block_idx].fill_amount = 0;
-			}
-
-			// Claim for current frame.
-			p_staging_buffers.blocks.write[p_staging_buffers.current].frame_used = frames_drawn;
-		} break;
-		default: {
+			break;
+		default:
 			DEV_ASSERT(false && "Unknown required action.");
-		} break;
+			return ERR_BUG;
 	}
+
+	// A stall can advance frames_drawn, rotate current, and put newly submitted
+	// downloads on hold. Re-select from the entire ring *after* that happens.
+	const int count = p_staging_buffers.blocks.size();
+	int selected = -1;
+	for (int i = 0; i < count; i++) {
+		const int index = (p_staging_buffers.current + i) % count;
+		const uint64_t frame_used = p_staging_buffers.blocks[index].frame_used;
+		if (frame_used == STAGING_BLOCK_HELD || frame_used == frames_drawn) {
+			continue;
+		}
+		if (selected == -1) {
+			selected = index;
+		}
+		p_staging_buffers.blocks.write[index].frame_used = 0;
+		p_staging_buffers.blocks.write[index].fill_amount = 0;
+	}
+
+	if (selected == -1) {
+		// In particular, never spin waiting for a browser event-loop turn.
+		return ERR_BUSY;
+	}
+	p_staging_buffers.current = selected;
+	p_staging_buffers.blocks.write[selected].frame_used = frames_drawn;
+	p_staging_buffers.used = true;
+	return OK;
 }
 
 Error RenderingDevice::buffer_copy(RID p_src_buffer, RID p_dst_buffer, uint32_t p_src_offset, uint32_t p_dst_offset, uint32_t p_size) {
@@ -1133,7 +1129,10 @@ Error RenderingDevice::_buffer_update(Buffer *p_buffer, RID p_buffer_id, uint32_
 			command_buffer_copies_vector.clear();
 		}
 
-		_staging_buffer_execute_required_action(upload_staging_buffers, required_action);
+		err = _staging_buffer_execute_required_action(upload_staging_buffers, required_action);
+		if (err != OK) {
+			return err;
+		}
 
 		// Copy to staging buffer.
 		memcpy(upload_staging_buffers.blocks[upload_staging_buffers.current].data_ptr + block_write_offset, src_data + submit_from, block_write_amount);
@@ -1384,6 +1383,15 @@ Error RenderingDevice::buffer_get_data_async(RID p_buffer, const Callable &p_cal
 
 	_check_transfer_worker_buffer(buffer);
 
+	// Keep a multi-region asynchronous readback private until it fits. A
+	// rejected request must leave no orphaned copies or callback in the frame.
+	const bool async_map = driver->buffer_map_is_async();
+	if (async_map && p_size > download_staging_buffers.max_size) {
+		return ERR_OUT_OF_MEMORY;
+	}
+	DownloadBatch pending;
+	DownloadBatch &batch = async_map ? pending : static_cast<DownloadBatch &>(frames[frame]);
+
 	BufferGetDataRequest get_data_request;
 	get_data_request.callback = p_callback;
 	get_data_request.frame_local_index = frames[frame].download_buffer_copy_regions.size();
@@ -1401,6 +1409,11 @@ Error RenderingDevice::buffer_get_data_async(RID p_buffer, const Callable &p_cal
 			return err;
 		}
 
+		// An unfinished async request cannot span submissions: its first
+		// regions would not belong to any submitted callback yet.
+		if (async_map && (get_data_request.frame_local_count > 0 || flushing_deferred_download) && required_action == STAGING_REQUIRED_ACTION_FLUSH_AND_STALL_ALL) {
+			required_action = STAGING_REQUIRED_ACTION_STALL_PREVIOUS;
+		}
 		const bool flush_frames = (get_data_request.frame_local_count > 0) && required_action == STAGING_REQUIRED_ACTION_FLUSH_AND_STALL_ALL;
 		if (flush_frames) {
 			if (_buffer_make_mutable(buffer, p_buffer)) {
@@ -1414,7 +1427,10 @@ Error RenderingDevice::buffer_get_data_async(RID p_buffer, const Callable &p_cal
 			}
 		}
 
-		_staging_buffer_execute_required_action(download_staging_buffers, required_action);
+		err = _staging_buffer_execute_required_action(download_staging_buffers, required_action);
+		if (err != OK) {
+			return err;
+		}
 
 		if (flush_frames) {
 			get_data_request.frame_local_count = 0;
@@ -1426,8 +1442,8 @@ Error RenderingDevice::buffer_get_data_async(RID p_buffer, const Callable &p_cal
 		region.dst_offset = block_write_offset;
 		region.size = block_write_amount;
 
-		frames[frame].download_buffer_staging_buffers.push_back(download_staging_buffers.blocks[download_staging_buffers.current].driver_id);
-		frames[frame].download_buffer_copy_regions.push_back(region);
+		batch.download_buffer_staging_buffers.push_back(download_staging_buffers.blocks[download_staging_buffers.current].driver_id);
+		batch.download_buffer_copy_regions.push_back(region);
 		get_data_request.frame_local_count++;
 
 		download_staging_buffers.blocks.write[download_staging_buffers.current].fill_amount = block_write_offset + block_write_amount;
@@ -1442,7 +1458,14 @@ Error RenderingDevice::buffer_get_data_async(RID p_buffer, const Callable &p_cal
 			draw_graph.add_synchronization();
 		}
 
+		if (async_map) {
+			get_data_request.frame_local_index = frames[frame].download_buffer_copy_regions.size();
+		}
 		for (uint32_t i = 0; i < get_data_request.frame_local_count; i++) {
+			if (async_map) {
+				frames[frame].download_buffer_staging_buffers.push_back(pending.download_buffer_staging_buffers[i]);
+				frames[frame].download_buffer_copy_regions.push_back(pending.download_buffer_copy_regions[i]);
+			}
 			uint32_t local_index = get_data_request.frame_local_index + i;
 			draw_graph.add_buffer_get_data(buffer->driver_id, buffer->draw_tracker, frames[frame].download_buffer_staging_buffers[local_index], frames[frame].download_buffer_copy_regions[local_index]);
 		}
@@ -2614,7 +2637,10 @@ Error RenderingDevice::texture_update(RID p_texture, uint32_t p_layer, const Vec
 						command_buffer_to_texture_copies_vector.clear();
 					}
 
-					_staging_buffer_execute_required_action(upload_staging_buffers, required_action);
+					err = _staging_buffer_execute_required_action(upload_staging_buffers, required_action);
+					if (err != OK) {
+						return err;
+					}
 
 					uint8_t *write_ptr = upload_staging_buffers.blocks[upload_staging_buffers.current].data_ptr + alloc_offset;
 
@@ -3095,6 +3121,12 @@ Error RenderingDevice::texture_get_data_async(RID p_texture, uint32_t p_layer, c
 		draw_graph.add_synchronization();
 	}
 
+	// Keep a multi-region asynchronous readback private until it fits. A
+	// rejected request must leave no orphaned copies or callback in the frame.
+	const bool async_map = driver->buffer_map_is_async();
+	DownloadBatch pending;
+	DownloadBatch &batch = async_map ? pending : static_cast<DownloadBatch &>(frames[frame]);
+
 	TextureGetDataRequest get_data_request;
 	get_data_request.callback = p_callback;
 	get_data_request.frame_local_index = frames[frame].download_buffer_texture_copy_regions.size();
@@ -3126,6 +3158,10 @@ Error RenderingDevice::texture_get_data_async(RID p_texture, uint32_t p_layer, c
 	uint32_t block_write_offset;
 	uint32_t block_write_amount;
 	StagingRequiredAction required_action;
+	// Track the space this request alone needs in an empty pool. A request
+	// that can never fit should not ask the caller to retry forever.
+	uint64_t minimum_blocks = 0;
+	uint32_t minimum_fill = 0;
 	for (uint32_t i = 0; i < tex->mipmaps; i++) {
 		uint32_t image_total = get_image_format_required_size(tex->format, tex->width, tex->height, tex->depth, i + 1, &w, &h, &d);
 		uint32_t tight_mip_size = image_total - mipmap_offset;
@@ -3143,9 +3179,29 @@ Error RenderingDevice::texture_get_data_async(RID p_texture, uint32_t p_layer, c
 					region_pitch = STEPIFY(region_pitch, pitch_step);
 
 					uint32_t to_allocate = region_pitch * region_h;
+					if (async_map) {
+						const uint64_t size = download_staging_buffers.block_size;
+						const uint64_t aligned = STEPIFY((uint64_t)minimum_fill, required_align);
+						if (minimum_blocks == 0 || aligned + to_allocate >= size) {
+							minimum_blocks++;
+							minimum_fill = to_allocate;
+						} else {
+							minimum_fill = aligned + to_allocate;
+						}
+						if (to_allocate > size || (minimum_blocks - 1) * size >= download_staging_buffers.max_size) {
+							return ERR_OUT_OF_MEMORY;
+						}
+					}
 					Error err = _staging_buffer_allocate(download_staging_buffers, to_allocate, required_align, block_write_offset, block_write_amount, required_action, false);
-					ERR_FAIL_COND_V(err, ERR_CANT_CREATE);
+					if (err != OK) {
+						return err;
+					}
 
+					// An unfinished async request cannot span submissions: its first
+					// regions would not belong to any submitted callback yet.
+					if (async_map && (get_data_request.frame_local_count > 0 || flushing_deferred_download) && required_action == STAGING_REQUIRED_ACTION_FLUSH_AND_STALL_ALL) {
+						required_action = STAGING_REQUIRED_ACTION_STALL_PREVIOUS;
+					}
 					const bool flush_frames = (get_data_request.frame_local_count > 0) && required_action == STAGING_REQUIRED_ACTION_FLUSH_AND_STALL_ALL;
 					if (flush_frames) {
 						for (uint32_t j = 0; j < get_data_request.frame_local_count; j++) {
@@ -3154,7 +3210,10 @@ Error RenderingDevice::texture_get_data_async(RID p_texture, uint32_t p_layer, c
 						}
 					}
 
-					_staging_buffer_execute_required_action(download_staging_buffers, required_action);
+					err = _staging_buffer_execute_required_action(download_staging_buffers, required_action);
+					if (err != OK) {
+						return err;
+					}
 
 					if (flush_frames) {
 						get_data_request.frame_local_count = 0;
@@ -3169,9 +3228,9 @@ Error RenderingDevice::texture_get_data_async(RID p_texture, uint32_t p_layer, c
 					copy_region.texture_subresource.layer = p_layer;
 					copy_region.texture_offset = Vector3i(x, y, z);
 					copy_region.texture_region_size = Vector3i(region_logic_w, region_logic_h, 1);
-					frames[frame].download_texture_staging_buffers.push_back(download_staging_buffers.blocks[download_staging_buffers.current].driver_id);
-					frames[frame].download_buffer_texture_copy_regions.push_back(copy_region);
-					frames[frame].download_texture_mipmap_offsets.push_back(mipmap_offset + (tight_mip_size / d) * z);
+					batch.download_texture_staging_buffers.push_back(download_staging_buffers.blocks[download_staging_buffers.current].driver_id);
+					batch.download_buffer_texture_copy_regions.push_back(copy_region);
+					batch.download_texture_mipmap_offsets.push_back(mipmap_offset + (tight_mip_size / d) * z);
 					get_data_request.frame_local_count++;
 
 					download_staging_buffers.blocks.write[download_staging_buffers.current].fill_amount = block_write_offset + block_write_amount;
@@ -3185,7 +3244,15 @@ Error RenderingDevice::texture_get_data_async(RID p_texture, uint32_t p_layer, c
 	}
 
 	if (get_data_request.frame_local_count > 0) {
+		if (async_map) {
+			get_data_request.frame_local_index = frames[frame].download_buffer_texture_copy_regions.size();
+		}
 		for (uint32_t i = 0; i < get_data_request.frame_local_count; i++) {
+			if (async_map) {
+				frames[frame].download_texture_staging_buffers.push_back(pending.download_texture_staging_buffers[i]);
+				frames[frame].download_buffer_texture_copy_regions.push_back(pending.download_buffer_texture_copy_regions[i]);
+				frames[frame].download_texture_mipmap_offsets.push_back(pending.download_texture_mipmap_offsets[i]);
+			}
 			uint32_t local_index = get_data_request.frame_local_index + i;
 			draw_graph.add_texture_get_data(tex->driver_id, tex->draw_tracker, frames[frame].download_texture_staging_buffers[local_index], frames[frame].download_buffer_texture_copy_regions[local_index]);
 		}
@@ -8590,11 +8657,11 @@ void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
 
 		DownloadBatch &batch = frames[p_frame];
 		if (!batch.download_buffer_get_data_requests.is_empty() || !batch.download_texture_get_data_requests.is_empty()) {
-			if (deferred_downloads.is_empty() && _download_batch_ready(batch)) {
+			if (!driver->buffer_map_is_async() && deferred_downloads.is_empty() && _download_batch_ready(batch)) {
 				_download_batch_flush(batch);
 			} else {
-				// The data has not arrived yet. Keep the requests (in order) and
-				// their staging blocks until it does.
+				// Keep potentially deferred downloads in order and pin their
+				// staging blocks through callback delivery.
 				_download_batch_hold_blocks(batch, true);
 				deferred_downloads.push_back(std::move(batch));
 				batch = DownloadBatch();
@@ -8602,10 +8669,14 @@ void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
 		}
 	}
 
-	while (!deferred_downloads.is_empty() && _download_batch_ready(deferred_downloads[0])) {
-		_download_batch_hold_blocks(deferred_downloads[0], false);
-		_download_batch_flush(deferred_downloads[0]);
+	// Callbacks may queue more work and stall again. Keep this batch off the
+	// queue and its blocks held until every callback has consumed its bytes.
+	while (!flushing_deferred_download && !deferred_downloads.is_empty() && _download_batch_ready(deferred_downloads[0])) {
+		DownloadBatch ready = std::move(deferred_downloads[0]);
 		deferred_downloads.remove_at(0);
+		flushing_deferred_download = true;
+		_download_batch_flush(ready, true);
+		flushing_deferred_download = false;
 	}
 }
 
@@ -8633,7 +8704,7 @@ void RenderingDevice::_download_batch_hold_blocks(const DownloadBatch &p_batch, 
 	}
 }
 
-void RenderingDevice::_download_batch_flush(DownloadBatch &p_batch) {
+void RenderingDevice::_download_batch_flush(DownloadBatch &p_batch, bool p_held) {
 	thread_local PackedByteArray packed_byte_array;
 
 	GodotProfileZoneGroupedFirst(_profile_zone, "flush asynchronous downloads");
@@ -8658,9 +8729,11 @@ void RenderingDevice::_download_batch_flush(DownloadBatch &p_batch) {
 			request.callback.call(packed_byte_array);
 		}
 
-		p_batch.download_buffer_staging_buffers.clear();
-		p_batch.download_buffer_copy_regions.clear();
-		p_batch.download_buffer_get_data_requests.clear();
+		if (!p_held) {
+			p_batch.download_buffer_staging_buffers.clear();
+			p_batch.download_buffer_copy_regions.clear();
+			p_batch.download_buffer_get_data_requests.clear();
+		}
 	}
 
 	// Flush any pending requests for asynchronous texture downloads.
@@ -8720,11 +8793,17 @@ void RenderingDevice::_download_batch_flush(DownloadBatch &p_batch) {
 			request.callback.call(packed_byte_array);
 		}
 
-		GodotProfileZoneGrouped(_profile_zone, "clear buffers");
-		p_batch.download_texture_staging_buffers.clear();
-		p_batch.download_buffer_texture_copy_regions.clear();
-		p_batch.download_texture_mipmap_offsets.clear();
-		p_batch.download_texture_get_data_requests.clear();
+		if (!p_held) {
+			GodotProfileZoneGrouped(_profile_zone, "clear buffers");
+			p_batch.download_texture_staging_buffers.clear();
+			p_batch.download_buffer_texture_copy_regions.clear();
+			p_batch.download_texture_mipmap_offsets.clear();
+			p_batch.download_texture_get_data_requests.clear();
+		}
+	}
+
+	if (p_held) {
+		_download_batch_hold_blocks(p_batch, false);
 	}
 }
 
