@@ -683,10 +683,11 @@ bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
 			RID shader = RD::get_singleton()->shader_create_from_bytecode_with_samplers(p_version->variant_data[variant_id], p_version->variants[variant_id], immutable_samplers);
 			if (shader.is_null()) {
 				for (uint32_t j = 0; j < i; j++) {
-					RID &loaded = p_version->variants.write[group_to_variant_map[p_group][j]];
-					if (loaded.is_valid()) {
-						RD::get_singleton()->free_rid(loaded);
-						loaded = RID(); // The retry must not use a freed shader as its placeholder.
+					int variant_free_id = group_to_variant_map[p_group][j];
+					if (p_version->variants[variant_free_id].is_valid()) {
+						RD::get_singleton()->free_rid(p_version->variants[variant_free_id]);
+						// A cold retry must not use a freed RID as its placeholder.
+						p_version->variants.write[variant_free_id] = RID();
 					}
 				}
 				ERR_FAIL_COND_V(shader.is_null(), false);
