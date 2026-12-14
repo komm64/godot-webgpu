@@ -4,9 +4,14 @@ var _rd: RenderingDevice
 var _textures: Array[RID]
 var _queued := 0
 var _failed := false
+var _check_bc1_next := false
+var _benchmark := false
 
 
 func _ready() -> void:
+	_benchmark = OS.get_cmdline_user_args().has("--array-benchmark")
+	if OS.has_feature("web"):
+		_benchmark = _benchmark or JavaScriptBridge.eval("new URLSearchParams(location.search).has('array-benchmark')")
 	RenderingServer.call_on_render_thread(_start)
 	await get_tree().create_timer(15).timeout
 	push_error("Texture array upload check: timed out")
@@ -22,6 +27,11 @@ func _start() -> void:
 
 	var sampling := RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
 	var rgba8 := RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+	if _benchmark:
+		_check("32 MiB RGBA8", rgba8, sampling, Vector2i(512, 512), 32, 1, 512 * 512 * 4)
+		_finish_if_done()
+		return
+
 	_check("three tightly packed layers", rgba8, sampling, Vector2i(5, 3), 3, 1, 60)
 	_check("single-layer fallback", rgba8, sampling, Vector2i(5, 3), 1, 1, 60)
 	_check("multiple-mip fallback", rgba8, sampling, Vector2i(8, 4), 2, 2, 160)
@@ -30,9 +40,9 @@ func _start() -> void:
 	_check("R8 storage", RenderingDevice.DATA_FORMAT_R8_UNORM,
 			RenderingDevice.TEXTURE_USAGE_STORAGE_BIT, Vector2i(5, 3), 3, 1, 15, true)
 
-	# BC1 has 8 bytes per 4x4 block; this image has 3 blocks per row, 2 rows.
-	_check("BC1", RenderingDevice.DATA_FORMAT_BC1_RGBA_UNORM_BLOCK,
-			sampling, Vector2i(12, 8), 3, 1, 48, true)
+	# A compressed copy validation error invalidates the entire command buffer.
+	# Run BC1 separately so it cannot mask failures in the other uploads.
+	_check_bc1_next = true
 	_finish_if_done()
 
 
@@ -53,17 +63,25 @@ func _check(label: String, format: RenderingDevice.DataFormat, flags: int, size:
 	for layer in layers:
 		var pixels := PackedByteArray()
 		pixels.resize(layer_bytes)
-		for i in layer_bytes:
-			pixels[i] = (layer * 31 + i * 17) & 255
+		if _benchmark:
+			pixels.fill(layer + 1)
+		else:
+			for i in layer_bytes:
+				pixels[i] = (layer * 31 + i * 17) & 255
 		input.append(pixels)
-	var texture := _rd.texture_create(config, RDTextureView.new(), input)
+	var view := RDTextureView.new()
+	var start := Time.get_ticks_usec()
+	var texture := _rd.texture_create(config, view, input)
+	var create_us := Time.get_ticks_usec() - start
 	if not texture.is_valid():
 		push_error("%s: could not create texture" % label)
 		_failed = true
 		return
 	_textures.append(texture)
-	for i in layers:
-		var status := _rd.texture_get_data_async(texture, i, _compare.bind(input[i], label, i))
+	# The benchmark samples only the last layer; full coverage is a separate run.
+	for i in range(layers - 1 if _benchmark else 0, layers):
+		var callback := _compare.bind(input[i], label, i, start, create_us)
+		var status := _rd.texture_get_data_async(texture, i, callback)
 		if status == OK:
 			_queued += 1
 		else:
@@ -71,10 +89,15 @@ func _check(label: String, format: RenderingDevice.DataFormat, flags: int, size:
 			_failed = true
 
 
-func _compare(actual: PackedByteArray, expected: PackedByteArray, label: String, layer: int) -> void:
+func _compare(actual: PackedByteArray, expected: PackedByteArray, label: String, layer: int,
+		start: int, create_us: int) -> void:
+	var end_to_end_us := Time.get_ticks_usec() - start
 	if actual != expected:
 		push_error("%s: layer %d has different bytes" % [label, layer])
 		_failed = true
+	elif _benchmark:
+		print("Texture array benchmark: %s, create_us=%d, last_layer_callback_us=%d" % [
+				label, create_us, end_to_end_us])
 	_queued -= 1
 	if _queued == 0:
 		call_deferred("_schedule_finish")
@@ -91,7 +114,16 @@ func _finish_if_done() -> void:
 	for texture in _textures:
 		_rd.free_rid(texture)
 	_textures.clear()
-	if not _failed:
+	if _check_bc1_next:
+		_check_bc1_next = false
+		if not _failed:
+			print("Texture array upload check: uncompressed cases passed")
+		# BC1 has 8 bytes per 4x4 block; this image has 3 blocks per row, 2 rows.
+		_check("BC1", RenderingDevice.DATA_FORMAT_BC1_RGBA_UNORM_BLOCK,
+				RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT, Vector2i(12, 8), 3, 1, 48, true)
+		if _queued != 0:
+			return
+	if not _failed and not _benchmark:
 		print("Texture array upload check: passed")
 	call_deferred("_quit", 1 if _failed else 0)
 
