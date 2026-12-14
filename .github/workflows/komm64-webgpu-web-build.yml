@@ -45,7 +45,7 @@ on:
         description: Extra SCons arguments, e.g. linkflags=--profiling-funcs to keep wasm function names for profiling.
         required: false
         default: ''
-  # Used by webgpu_demo_check.yml to build the template it tests.
+  # Used by the demo check and by the tagged release matrix.
   workflow_call:
     inputs:
       target:
@@ -57,47 +57,47 @@ on:
       dlink:
         type: string
         default: 'yes'
-  push:
-    tags:
-      - 'v*-webgpu*'
+      release:
+        description: Stage a release asset for the calling workflow.
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}|${{ github.ref_name }}|${{ inputs.ref || '' }}|${{ inputs.target || '' }}|${{ inputs.threads || '' }}|${{ inputs.dlink || '' }}
+  group: ${{ github.workflow }}|${{ github.event_name }}|${{ github.ref_name }}|${{ inputs.ref || '' }}|${{ inputs.target || '' }}|${{ inputs.threads || '' }}|${{ inputs.dlink || '' }}
   cancel-in-progress: true
 
-# dev_mode / production はターゲット別 (Compilation ステップで付与):
+# dev_mode / production はターゲット別 (SCONS_FLAGS で付与):
 #   template_debug   → dev_mode=yes (アサーション込み、iPad 調査用)
 #   template_release → production=yes (最適化 + アサーション無し)
 # 旧構成は release にも dev_mode=yes が入っており、配布 wasm が
 # デバッグビルド (48MB & 低速) になっていた (pixtube 2026-07-10 発覚)
 env:
   EM_VERSION: 4.0.11
+  BUILD_PLATFORM: web
+  BUILD_TARGET: ${{ inputs.target }}
   SCONS_FLAGS: >-
     tests=no
     debug_symbols=no
     webgpu=yes
     opengl3=no
+    ${{ inputs.target == 'template_release' && 'production=yes' || 'dev_mode=yes' }}
+    threads=${{ inputs.threads }} dlink_enabled=${{ inputs.dlink }}
+    ${{ inputs.disable_3d == 'yes' && 'disable_3d=yes' || '' }} ${{ inputs.extra_scons }}
 
 jobs:
   webgpu-web-template:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    name: WebGPU web template (threads=${{ matrix.threads }}, dlink=${{ matrix.dlink }})
-    strategy:
-      fail-fast: false
-      matrix:
-        # A release tag ships every variant; a manual run builds the one asked for.
-        threads: ${{ github.event_name == 'push' && fromJSON('["no", "yes"]') || fromJSON(format('["{0}"]', inputs.threads || 'no')) }}
-        dlink: ${{ github.event_name == 'push' && fromJSON('["yes", "no"]') || fromJSON(format('["{0}"]', inputs.dlink || 'yes')) }}
+    name: WebGPU web template (threads=${{ inputs.threads }}, dlink=${{ inputs.dlink }})
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.ref }}
+          ref: ${{ !inputs.release && github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
           submodules: recursive
 
       - name: Set up Emscripten
@@ -125,7 +125,7 @@ jobs:
       - name: Restore build cache
         uses: ./.github/actions/godot-cache-restore
         with:
-          cache-name: komm64-webgpu-web-template${{ matrix.dlink == 'no' && '-nodlink' || '' }}
+          cache-name: komm64-webgpu-web-template${{ inputs.dlink == 'no' && '-nodlink' || '' }}
         continue-on-error: true
 
       - name: Setup Python and SCons
@@ -134,23 +134,25 @@ jobs:
       - name: Compilation
         uses: ./.github/actions/godot-build
         with:
-          scons-flags: ${{ env.SCONS_FLAGS }} ${{ (github.event_name == 'push' || inputs.target == 'template_release') && 'production=yes' || 'dev_mode=yes' }} threads=${{ matrix.threads }} dlink_enabled=${{ matrix.dlink }} ${{ inputs.disable_3d == 'yes' && 'disable_3d=yes' || '' }} ${{ inputs.extra_scons }}
-          platform: web
-          target: ${{ github.event_name == 'push' && 'template_release' || inputs.target }}
+          scons-flags: ${{ env.SCONS_FLAGS }}
+          platform: ${{ env.BUILD_PLATFORM }}
+          target: ${{ env.BUILD_TARGET }}
 
       - name: Save build cache
         uses: ./.github/actions/godot-cache-save
         with:
-          cache-name: komm64-webgpu-web-template${{ matrix.dlink == 'no' && '-nodlink' || '' }}
+          cache-name: komm64-webgpu-web-template${{ inputs.dlink == 'no' && '-nodlink' || '' }}
         continue-on-error: true
 
       - name: Upload artifact
+        if: ${{ !inputs.release }}
         uses: ./.github/actions/upload-artifact
         with:
-          name: komm64-webgpu-web-${{ github.event_name == 'push' && 'template_release' || inputs.target }}${{ matrix.threads == 'yes' && '-threads' || '' }}${{ matrix.dlink == 'no' && '-nodlink' || '' }}
-          path: bin/godot.web.${{ github.event_name == 'push' && 'template_release' || inputs.target }}.wasm32*.zip
+          name: komm64-webgpu-web-${{ inputs.target }}${{ inputs.threads == 'yes' && '-threads' || '' }}${{ inputs.dlink == 'no' && '-nodlink' || '' }}
+          path: bin/godot.web.${{ inputs.target }}.wasm32*.zip
 
       - name: Upload symbol maps (if any)
+        if: ${{ !inputs.release }}
         uses: actions/upload-artifact@v4
         with:
           name: komm64-webgpu-web-symbols
@@ -158,10 +160,17 @@ jobs:
           if-no-files-found: ignore
           include-hidden-files: true
 
-      - name: Create Release (WebGPU tag only)
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+      - name: Stage release archive and build metadata
+        if: inputs.release
+        env:
+          VARIANT: web-${{ inputs.threads }}-${{ inputs.dlink }}
+        run: python .github/scripts/webgpu_release.py stage "$VARIANT"
+
+      - name: Upload release candidate
+        if: inputs.release
+        uses: actions/upload-artifact@v4
         with:
-          files: bin/godot.web.${{ github.event_name == 'push' && 'template_release' || inputs.target }}.wasm32*.zip
-          # Each matrix job appends its notes to the release body; let one job write them.
-          generate_release_notes: ${{ matrix.threads == 'no' && matrix.dlink == 'yes' }}
+          name: webgpu-release-web-${{ inputs.threads }}-${{ inputs.dlink }}
+          path: candidate/
+          if-no-files-found: error
+          compression-level: 0
