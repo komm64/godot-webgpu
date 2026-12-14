@@ -57,6 +57,7 @@ const GodotConfig = {
 	$GodotConfig__deps: ['$GodotRuntime'],
 	$GodotConfig: {
 		canvas: null,
+		canvas_attribute: null,
 		locale: 'en',
 		canvas_resize_policy: 2, // Adaptive
 		virtual_keyboard: false,
@@ -83,6 +84,10 @@ const GodotConfig = {
 			return Module['locateFile'](file);
 		},
 		clear: function () {
+			if (GodotConfig.canvas_attribute) {
+				GodotConfig.canvas.removeAttribute(GodotConfig.canvas_attribute);
+				GodotConfig.canvas_attribute = null;
+			}
 			GodotConfig.canvas = null;
 			GodotConfig.locale = 'en';
 			GodotConfig.canvas_resize_policy = 2;
@@ -96,7 +101,22 @@ const GodotConfig = {
 	godot_js_config_canvas_id_get__proxy: 'sync',
 	godot_js_config_canvas_id_get__sig: 'vii',
 	godot_js_config_canvas_id_get: function (p_ptr, p_ptr_max) {
-		GodotRuntime.stringToHeap(`#${GodotConfig.canvas.id}`, p_ptr, p_ptr_max);
+		const canvas = GodotConfig.canvas;
+		// Keep ordinary selectors intact. A custom shell can also supply an
+		// unnamed canvas or an ID which cannot be used as a short CSS selector.
+		if (/^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(canvas.id) && canvas.id.length + 1 < p_ptr_max && document.getElementById(canvas.id) === canvas) {
+			GodotRuntime.stringToHeap(`#${canvas.id}`, p_ptr, p_ptr_max);
+			return;
+		}
+		if (!GodotConfig.canvas_attribute) {
+			let index = 0;
+			while (document.querySelector(`[data-godot-canvas-${index}]`)) {
+				index++;
+			}
+			GodotConfig.canvas_attribute = `data-godot-canvas-${index}`;
+			canvas.setAttribute(GodotConfig.canvas_attribute, '');
+		}
+		GodotRuntime.stringToHeap(`[${GodotConfig.canvas_attribute}]`, p_ptr, p_ptr_max);
 	},
 
 	godot_js_config_locale_get__proxy: 'sync',
