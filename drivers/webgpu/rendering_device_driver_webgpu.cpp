@@ -11469,6 +11469,8 @@ RenderingDeviceDriver::DriverWorkarounds RenderingDeviceDriverWebGPU::get_driver
 	workarounds.disable_ubershaders = true;
 	// The GPUDevice belongs to the main JS thread; pthread workers can't use it.
 	workarounds.create_on_calling_thread = true;
+	// Texture component swizzles are optional on WebGPU.
+	workarounds.expand_luminance = true;
 	return workarounds;
 }
 

@@ -1058,6 +1058,7 @@ public:
 		// the device, so their creation tasks run there instead of in
 		// WorkerThreadPool.
 		bool create_on_calling_thread = false;
+		bool expand_luminance = false;
 	};
 
 	////////////////////////////////////////////
