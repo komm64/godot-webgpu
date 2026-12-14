@@ -40,6 +40,7 @@
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "core/object/worker_thread_pool.h"
 #include "core/os/mutex.h"
 #include "core/os/os.h"
 #include "core/templates/hash_map.h"
@@ -462,7 +463,50 @@ static char *_translate_spirv_to_wgsl(const uint8_t *p_spv_ptr, int p_spv_size, 
 }
 
 static uint32_t _spv_to_wgsl_disk_hits = 0;
-static uint32_t _spv_to_wgsl_baked_hits = 0;
+// Two different populations: the origin of bytes actually consumed by lazy
+// shader builds, and work done by the lower-level WGSL lookup (also used for
+// unbuilt variants and specializations). Never add lookup hits to stage hits.
+struct WGSLDiagnostics {
+	uint32_t resource_stages = 0, user_stages = 0, runtime_stages = 0, unspecified_stages = 0;
+	uint32_t fallback_requests = 0, failed_translations = 0;
+	uint32_t worker_lookups = 0, other_lookups = 0;
+	double first_start_ms = 0, last_end_ms = 0, worker_sum_ms = 0, other_sum_ms = 0;
+
+	void record_stage(RenderingShaderContainer::BytecodeSource p_source, bool p_has_wgsl) {
+		if (!p_has_wgsl) {
+			fallback_requests++;
+			return;
+		}
+		using Source = RenderingShaderContainer::BytecodeSource;
+		switch (p_source) {
+			case Source::RESOURCE_CACHE: resource_stages++; break;
+			case Source::USER_CACHE: user_stages++; break;
+			case Source::RUNTIME: runtime_stages++; break;
+			case Source::UNSPECIFIED: unspecified_stages++; break;
+		}
+	}
+
+	void record_lookup(double p_start, double p_end, bool p_worker) {
+		if (!(worker_lookups || other_lookups) || p_start < first_start_ms) {
+			first_start_ms = p_start;
+		}
+		if (p_end > last_end_ms) {
+			last_end_ms = p_end;
+		}
+		if (p_worker) {
+			worker_lookups++;
+			worker_sum_ms += p_end - p_start;
+		} else {
+			other_lookups++;
+			other_sum_ms += p_end - p_start;
+		}
+	}
+
+	double lookup_span_ms() const { return last_end_ms - first_start_ms; }
+};
+
+// Guarded by _spv_to_wgsl_cache_mutex, including the snapshot for the log.
+static WGSLDiagnostics _wgsl_stats;
 
 // Persistent WGSL cache next to the engine's shader cache (IndexedDB-backed on
 // the web), so a repeat visit skips Tint. Keyed by build, since the WGSL depends
@@ -508,7 +552,7 @@ static char *_malloc_wgsl(const CharString &p_wgsl) {
 	return out;
 }
 
-static char *_spv_to_wgsl_cached(const uint8_t *p_spv_ptr, int p_spv_size, bool p_report_errors = true) {
+static char *_spv_to_wgsl_lookup(const uint8_t *p_spv_ptr, int p_spv_size, bool p_report_errors) {
 	uint32_t hash_lo = hash_murmur3_buffer(p_spv_ptr, p_spv_size);
 	uint32_t hash_hi = hash_murmur3_buffer(p_spv_ptr, p_spv_size, 0x9E3779B9);
 	uint64_t spv_hash = ((uint64_t)hash_hi << 32) | hash_lo;
@@ -576,6 +620,9 @@ static char *_spv_to_wgsl_cached(const uint8_t *p_spv_ptr, int p_spv_size, bool 
 	{
 		MutexLock lock(_spv_to_wgsl_cache_mutex);
 		_spv_to_wgsl_cache_misses++;
+		if (!wgsl_str) {
+			_wgsl_stats.failed_translations++;
+		}
 		_creation_stats.tint_ms += tint_ms;
 		if (wgsl_str && !_spv_to_wgsl_cache.has(spv_hash)) {
 			_spv_to_wgsl_cache[spv_hash] = String(wgsl_str);
@@ -601,6 +648,19 @@ static char *_spv_to_wgsl_cached(const uint8_t *p_spv_ptr, int p_spv_size, bool 
 	}, precompiled_hits, cache_hits, cache_misses);
 
 	return wgsl_str;
+}
+
+static char *_spv_to_wgsl_cached(const uint8_t *p_spv_ptr, int p_spv_size, bool p_report_errors = true) {
+	// Workers can have different performance.timeOrigin values. Use a common
+	// timeline; do not sum overlapping durations and call that elapsed time.
+	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+	const bool worker = pool && pool->get_thread_index() >= 0;
+	const double start = EM_ASM_DOUBLE({ return performance.timeOrigin + performance.now(); });
+	char *result = _spv_to_wgsl_lookup(p_spv_ptr, p_spv_size, p_report_errors);
+	const double end = EM_ASM_DOUBLE({ return performance.timeOrigin + performance.now(); });
+	MutexLock lock(_spv_to_wgsl_cache_mutex);
+	_wgsl_stats.record_lookup(start, end, worker);
+	return result;
 }
 
 char *webgpu_spirv_to_wgsl_cached(const uint8_t *p_spv, int p_size) {
@@ -4538,8 +4598,8 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 
 		// The code_compressed_bytes holds raw SPIR-V (no compression — code_decompressed_size == 0).
 		const PackedByteArray &spv_bytes = s.code_compressed_bytes;
-		const CharString baked_wgsl = Ref<RenderingShaderContainerWebGPU>(p_shader_container)->get_stage_wgsl(i);
-		if (spv_bytes.is_empty() && (baked_wgsl.length() == 0 || spirv_preprocess::has_frozen_spec_constants(baked_wgsl.get_data()))) {
+		const CharString container_wgsl = wg_container->get_stage_wgsl(i);
+		if (spv_bytes.is_empty() && (container_wgsl.length() == 0 || spirv_preprocess::has_frozen_spec_constants(container_wgsl.get_data()))) {
 			error_text = "WebGPU: empty SPIR-V for shader stage.";
 			break;
 		}
@@ -4553,10 +4613,12 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 		// We convert SPIR-V → WGSL at runtime using Tint (C++, linked directly).
 		// Many shader stages share SPIR-V bytes; _spv_to_wgsl_cached looks up a
 		// process-lifetime cache before invoking Tint (see helper definition).
-		// Baked shaders carry their WGSL; others go through the cache and Tint.
-		char *wgsl_str = baked_wgsl.length() > 0 ? _malloc_wgsl(baked_wgsl) : _spv_to_wgsl_cached(spv_bytes.ptr(), (int)spv_bytes.size());
-		if (baked_wgsl.length() > 0) {
-			_spv_to_wgsl_baked_hits++;
+		// Runtime workers can populate exactly the same payload as an export.
+		const bool has_wgsl = container_wgsl.length() > 0;
+		char *wgsl_str = has_wgsl ? _malloc_wgsl(container_wgsl) : _spv_to_wgsl_cached(spv_bytes.ptr(), (int)spv_bytes.size());
+		if (!has_wgsl || wgsl_str != nullptr) {
+			MutexLock lock(_spv_to_wgsl_cache_mutex);
+			_wgsl_stats.record_stage(p_shader_container->bytecode_source, has_wgsl);
 		}
 
 		// Stages translated with frozen specialization constants are translated
@@ -11243,21 +11305,37 @@ void RenderingDeviceDriverWebGPU::begin_segment(uint32_t p_frame_index, uint32_t
 				perf.gap_bind_group_calls, perf.bind_groups_created, perf.bind_group_cache_misses);
 		const WGCreationStats &cs = _creation_stats;
 		double tint_ms = 0;
-		uint32_t cache_misses = 0;
-		uint32_t precompiled_hits = 0;
-		uint32_t disk_hits = 0;
+		uint32_t cache_misses = 0, memory_hits = 0, precompiled_hits = 0, disk_hits = 0;
+		WGSLDiagnostics wgsl;
 		{
 			MutexLock lock(_spv_to_wgsl_cache_mutex);
 			tint_ms = cs.tint_ms;
 			cache_misses = _spv_to_wgsl_cache_misses;
+			memory_hits = _spv_to_wgsl_cache_hits;
 			precompiled_hits = _spv_to_wgsl_precompiled_hits;
 			disk_hits = _spv_to_wgsl_disk_hits;
+			wgsl = _wgsl_stats;
 		}
 		EM_ASM({
-			console.log('[PERF] create: shaders=' + $0 + '/' + $12 + '/' + $1.toFixed(0) + 'ms tint=' + $2 + '/' + $3.toFixed(0) + 'ms baked=' + $13 + ' precompiled=' + $4 + ' disk=' + $11 +
+			console.log('[PERF] create: shaders=' + $0 + '/' + $12 + '/' + $1.toFixed(0) + 'ms tint=' + $2 + '/' + $3.toFixed(0) + 'ms tint_failed=' + $13 + ' precompiled=' + $4 + ' disk=' + $11 + ' memory=' + $14 +
 				' spec_modules=' + $5 + '/' + $6.toFixed(0) + 'ms render_pipelines=' + $7 + '/' + $8.toFixed(0) + 'ms compute_pipelines=' + $9 + '/' + $10.toFixed(0) + 'ms at=' + performance.now().toFixed(0));
 		}, cs.shaders, cs.shader_ms, cache_misses, tint_ms, precompiled_hits,
-				cs.spec_modules, cs.spec_ms, cs.render_pipelines, cs.render_pipeline_ms, cs.compute_pipelines, cs.compute_pipeline_ms, disk_hits, cs.shaders_requested, _spv_to_wgsl_baked_hits);
+				cs.spec_modules, cs.spec_ms, cs.render_pipelines, cs.render_pipeline_ms, cs.compute_pipelines, cs.compute_pipeline_ms, disk_hits, cs.shaders_requested, wgsl.failed_translations, memory_hits);
+		const CharString renderer = OS::get_singleton()->get_current_rendering_method().utf8();
+		EM_ASM({
+			var device = Module['preinitializedWebGPUDevice'];
+			var info = device && device['adapterInfo'];
+			var adapter = info && (info['description'] || info['architecture'] || info['vendor']);
+			var state = globalThis['godotWebGPUCacheState'];
+			if (state !== 'cold' && state !== 'warm') {
+				state = 'unknown';
+			}
+			console.log('[PERF] create.wgsl: res=' + $0 + ' user=' + $1 + ' runtime=' + $2 + ' unspecified=' + $3 + ' fallback_requests=' + $4 +
+				' lookup_span_ms=' + $5.toFixed(2) + ' worker_lookups=' + $6 + ' worker_sum_ms=' + $7.toFixed(2) +
+				' other_lookups=' + $8 + ' other_sum_ms=' + $9.toFixed(2) + ' renderer=' + UTF8ToString($10) +
+				' cache_run=' + state + ' adapter=' + JSON.stringify(adapter || 'unknown'));
+		}, wgsl.resource_stages, wgsl.user_stages, wgsl.runtime_stages, wgsl.unspecified_stages, wgsl.fallback_requests,
+				wgsl.lookup_span_ms(), wgsl.worker_lookups, wgsl.worker_sum_ms, wgsl.other_lookups, wgsl.other_sum_ms, renderer.get_data());
 		perf.reset();
 		perf.frames_since_log = 0;
 		perf.last_log_time = now;
