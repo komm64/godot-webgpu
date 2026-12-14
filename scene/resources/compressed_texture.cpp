@@ -34,6 +34,7 @@
 #include "core/io/resource_loader.h"
 #include "core/object/class_db.h"
 #include "scene/resources/bit_map.h"
+#include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server.h"
 
 Error CompressedTexture2D::_load_data(const String &p_path, int &r_width, int &r_height, Ref<Image> &image, bool &r_request_3d, bool &r_request_normal, bool &r_request_roughness, int &mipmap_limit, int p_size_limit) {
@@ -129,6 +130,16 @@ Image::Format CompressedTexture2D::get_format() const {
 	return format;
 }
 
+// Only asynchronous drivers use the source fallback. Check decoded pixels,
+// including all mip levels, rather than assuming an unchanged path or timestamp.
+static uint32_t _texture_fingerprint(const Image &p_image) {
+	uint32_t hash = hash_murmur3_one_32(p_image.get_width());
+	hash = hash_murmur3_one_32(p_image.get_height(), hash);
+	hash = hash_murmur3_one_32(p_image.get_format(), hash);
+	hash = hash_murmur3_one_32(p_image.get_mipmap_count(), hash);
+	return hash_murmur3_buffer(p_image.ptr(), p_image.get_data_size(), hash);
+}
+
 Error CompressedTexture2D::load(const String &p_path) {
 	int lw, lh;
 	Ref<Image> image;
@@ -142,6 +153,11 @@ Error CompressedTexture2D::load(const String &p_path) {
 	Error err = _load_data(p_path, lw, lh, image, request_3d, request_normal, request_roughness, mipmap_limit);
 	if (err) {
 		return err;
+	}
+
+	RD *rd = RD::get_singleton();
+	if (rd && rd->requires_texture_source_fallback() && image->get_data_size() <= INT32_MAX) {
+		source_fingerprint = _texture_fingerprint(**image);
 	}
 
 	if (texture.is_valid()) {
@@ -241,35 +257,22 @@ bool CompressedTexture2D::has_alpha() const {
 }
 
 Ref<Image> CompressedTexture2D::get_image() const {
-	// Reload image from disk when path is available.
-	// On WebGPU (single-threaded WASM), RS::texture_2d_get() triggers an async
-	// GPU readback that returns zeros and never completes synchronously.
-	// Loading from disk is always correct and avoids the GPU round-trip.
-	if (!path_to_file.is_empty()) {
+	if (!texture.is_valid()) {
+		return Ref<Image>();
+	}
+
+	RD *rd = RD::get_singleton();
+	if (rd && rd->requires_texture_source_fallback() && !path_to_file.is_empty()) {
 		Ref<FileAccess> f = FileAccess::open(path_to_file, FileAccess::READ);
-		if (f.is_valid()) {
-			uint8_t header[4];
-			f->get_buffer(header, 4);
-			if (header[0] == 'G' && header[1] == 'S' && header[2] == 'T' && header[3] == '2') {
-				f->get_32(); // version
-				f->get_32(); // width
-				f->get_32(); // height
-				f->get_32(); // data format
-				f->get_32(); // mipmap limit
-				f->get_32(); // reserved
-				f->get_32(); // reserved
-				f->get_32(); // reserved
-				Ref<Image> img = load_image_from_file(f, 0);
-				if (img.is_valid() && !img->is_empty()) {
-					return img;
-				}
+		if (f.is_valid() && f->get_length() >= 52 && f->get_32() == 0x32545347 /* GST2 */ && f->get_32() <= FORMAT_VERSION) {
+			f->seek(36); // Skip dimensions, flags, mip limit and reserved fields.
+			Ref<Image> image = load_image_from_file(f, 0);
+			if (image.is_valid() && !image->is_empty() && image->get_data_size() <= INT32_MAX && _texture_fingerprint(**image) == source_fingerprint) {
+				return image;
 			}
 		}
 	}
-	if (texture.is_valid()) {
-		return RS::get_singleton()->texture_2d_get(texture);
-	}
-	return Ref<Image>();
+	return RS::get_singleton()->texture_2d_get(texture);
 }
 
 bool CompressedTexture2D::is_pixel_opaque(int p_x, int p_y) const {
