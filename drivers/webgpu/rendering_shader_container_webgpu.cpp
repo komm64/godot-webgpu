@@ -53,7 +53,7 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 		shaders.write[i].code_compressed_bytes = spirv_bytes;
 
 #if defined(WEBGPU_BAKE_WGSL) || defined(WEBGPU_ENABLED)
-		header_data.flags |= HEADER_FLAG_HAS_WGSL;
+		header_data.flags |= HEADER_FLAG_HAS_WGSL | HEADER_FLAG_BUDGET_AWARE;
 #ifdef WEBGPU_BAKE_WGSL
 		// Baking: translate now so the browser skips Tint for this stage.
 		String error;
@@ -64,7 +64,7 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 #endif
 		if (wgsl) {
 			stage_wgsl[i] = CharString(wgsl);
-			if (stage_wgsl[i].length() > 0 && !spirv_preprocess::has_frozen_spec_constants(wgsl)) {
+			if (stage_wgsl[i].length() > 0 && !spirv_preprocess::has_frozen_spec_constants(wgsl) && !spirv_preprocess::has_texture_budget(wgsl)) {
 				shaders.write[i].code_compressed_bytes.clear();
 			}
 			free(wgsl);
@@ -151,6 +151,24 @@ uint32_t RenderingShaderContainerWebGPU::_to_bytes_shader_extra_data(uint8_t *p_
 // =========================================================================
 // Public API
 // =========================================================================
+
+CharString RenderingShaderContainerWebGPU::get_stage_wgsl(uint32_t p_index) const {
+	if (p_index >= stage_wgsl.size()) {
+		return CharString();
+	}
+#if defined(WEBGPU_BAKE_WGSL) || defined(WEBGPU_ENABLED)
+	// The driver already translates SPIR-V when the WGSL is absent. A legacy
+	// container has no budget provenance; treat it as a miss on lower tiers.
+	const uint32_t budget = spirv_preprocess::get_texture_budget();
+	if (!(header_data.flags & HEADER_FLAG_BUDGET_AWARE) && budget != spirv_preprocess::DEFAULT_TEXTURE_BUDGET) {
+		return CharString();
+	}
+	if (!spirv_preprocess::matches_texture_budget(stage_wgsl[p_index].get_data(), budget)) {
+		return CharString();
+	}
+#endif
+	return stage_wgsl[p_index];
+}
 
 RenderingShaderContainerWebGPU::RenderingShaderContainerWebGPU() {
 }

@@ -2661,7 +2661,10 @@ static Vector<uint8_t> run_optimizer_passes(const Vector<uint8_t> &p_bytes, cons
 	return out;
 }
 
-Vector<uint8_t> expand_texture_arrays(const Vector<uint8_t> &p_bytes, uint32_t p_texture_budget) {
+Vector<uint8_t> expand_texture_arrays(const Vector<uint8_t> &p_bytes, uint32_t p_texture_budget, bool *r_budget_dependent) {
+	if (r_budget_dependent) {
+		*r_budget_dependent = false;
+	}
 	const uint8_t *data = p_bytes.ptr();
 	const int64_t len = p_bytes.size();
 	const uint32_t total_words = (uint32_t)(len / 4);
@@ -2784,7 +2787,10 @@ Vector<uint8_t> expand_texture_arrays(const Vector<uint8_t> &p_bytes, uint32_t p
 	if (expand_vars.is_empty()) {
 		return p_bytes;
 	}
-	const uint32_t room = p_texture_budget > used ? p_texture_budget - used : 0;
+	auto expansion = [used, wanted](uint32_t p_full, uint32_t p_budget) {
+		const uint32_t room = p_budget > used ? p_budget - used : 0;
+		return wanted <= room ? p_full : 1 + (p_full - 1) * room / wanted;
+	};
 	HashSet<uint32_t> kept_vars;
 	for (uint32_t var : handle_vars) {
 		if (!expand_vars.has(var)) {
@@ -2792,7 +2798,12 @@ Vector<uint8_t> expand_texture_arrays(const Vector<uint8_t> &p_bytes, uint32_t p
 		}
 		ArrayType &at = arrays[var_types[var]];
 		const uint32_t full = std::min<uint32_t>(at.length, ARRAY_ELEMENTS_MAX);
-		at.expand = wanted <= room ? full : 1 + (full - 1) * room / wanted;
+		at.expand = expansion(full, p_texture_budget);
+		// Expansion is monotone. If the two endpoints agree, every supported
+		// adapter produces the same layout and we can still drop the SPIR-V.
+		if (r_budget_dependent && expansion(full, MIN_TEXTURE_BUDGET) != expansion(full, DEFAULT_TEXTURE_BUDGET)) {
+			*r_budget_dependent = true;
+		}
 		if (at.expand >= 2) {
 			kept_vars.insert(var);
 		}
@@ -4832,7 +4843,7 @@ bool spec_constants_fit_overrides(const Vector<uint8_t> &p_bytes) {
 
 // ---- prepare_for_tint ----
 
-Vector<uint8_t> prepare_for_tint(const Vector<uint8_t> &p_bytes, bool p_freeze_spec_constants) {
+Vector<uint8_t> prepare_for_tint(const Vector<uint8_t> &p_bytes, bool p_freeze_spec_constants, bool *r_budget_dependent) {
 	Vector<uint8_t> spv = p_bytes;
 	spv = inline_opaque_functions(spv);
 	if (p_freeze_spec_constants) {
@@ -4851,7 +4862,7 @@ Vector<uint8_t> prepare_for_tint(const Vector<uint8_t> &p_bytes, bool p_freeze_s
 	spv = lower_subgroup_ops(spv);
 	spv = strip_memory_barrier(spv);
 	spv = fix_nonfinite_literals(spv);
-	spv = expand_texture_arrays(spv, texture_budget);
+	spv = expand_texture_arrays(spv, texture_budget, r_budget_dependent);
 	spv = flatten_binding_arrays(spv);
 	spv = fix_unknown_storage_image_format(spv);
 	spv = lower_image_atomics(spv);
@@ -4860,6 +4871,37 @@ Vector<uint8_t> prepare_for_tint(const Vector<uint8_t> &p_bytes, bool p_freeze_s
 	spv = initialize_local_arrays(spv);
 	spv = eliminate_dead_resources(spv);
 	return spv;
+}
+
+static constexpr char TEXTURE_BUDGET_MARKER[] = "// WebGPU texture budget: ";
+
+std::string wgsl_markers(bool p_frozen, bool p_budget_dependent) {
+	std::string markers = p_frozen ? FROZEN_SPEC_CONSTANTS_MARKER : "";
+	if (p_budget_dependent) {
+		markers += TEXTURE_BUDGET_MARKER + std::to_string(get_texture_budget()) + "\n";
+	}
+	return markers;
+}
+
+static const char *texture_budget_marker(const char *p_wgsl) {
+	if (has_frozen_spec_constants(p_wgsl)) {
+		p_wgsl += sizeof(FROZEN_SPEC_CONSTANTS_MARKER) - 1;
+	}
+	constexpr size_t prefix_size = sizeof(TEXTURE_BUDGET_MARKER) - 1;
+	return std::strncmp(p_wgsl, TEXTURE_BUDGET_MARKER, prefix_size) == 0 ? p_wgsl + prefix_size : nullptr;
+}
+
+bool has_texture_budget(const char *p_wgsl) {
+	return texture_budget_marker(p_wgsl) != nullptr;
+}
+
+bool matches_texture_budget(const char *p_wgsl, uint32_t p_budget) {
+	const char *marker = texture_budget_marker(p_wgsl);
+	if (!marker) {
+		return true;
+	}
+	const std::string expected = std::to_string(p_budget) + "\n";
+	return std::strncmp(marker, expected.c_str(), expected.size()) == 0;
 }
 
 } // namespace spirv_preprocess

@@ -61,10 +61,11 @@ char *webgpu_spirv_to_wgsl(const uint8_t *p_spv, int p_size, String *r_error) {
 	// otherwise translate again with their default values baked in.
 	const bool has_spec_constants = spirv_preprocess::has_spec_constants(input);
 	bool freeze = has_spec_constants && !spirv_preprocess::spec_constants_fit_overrides(input);
+	bool budget_dependent = false;
 	char *out = nullptr;
 	char *error_msg = nullptr;
 	while (true) {
-		const Vector<uint8_t> spv = spirv_preprocess::prepare_for_tint(input, freeze);
+		const Vector<uint8_t> spv = spirv_preprocess::prepare_for_tint(input, freeze, &budget_dependent);
 		std::vector<uint32_t> words(spv.size() / 4);
 		memcpy(words.data(), spv.ptr(), spv.size());
 		if (error_msg) {
@@ -77,11 +78,17 @@ char *webgpu_spirv_to_wgsl(const uint8_t *p_spv, int p_size, String *r_error) {
 		}
 		freeze = true;
 	}
-	if (out != nullptr && freeze) {
-		const size_t marker_len = strlen(spirv_preprocess::FROZEN_SPEC_CONSTANTS_MARKER);
+	if (out != nullptr && (freeze || budget_dependent)) {
+		const std::string markers = spirv_preprocess::wgsl_markers(freeze, budget_dependent);
+		const size_t marker_len = markers.size();
 		const size_t len = strlen(out);
 		char *marked = (char *)malloc(marker_len + len + 1);
-		memcpy(marked, spirv_preprocess::FROZEN_SPEC_CONSTANTS_MARKER, marker_len);
+		if (!marked) {
+			free(out);
+			free(error_msg);
+			return nullptr;
+		}
+		memcpy(marked, markers.data(), marker_len);
 		memcpy(marked + marker_len, out, len + 1);
 		free(out);
 		out = marked;

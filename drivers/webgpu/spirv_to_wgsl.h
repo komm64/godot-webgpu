@@ -34,8 +34,8 @@
 #include "core/string/ustring.h"
 
 // Translates Godot's SPIR-V to WGSL: runs the spirv_preprocess passes, then
-// Tint. Depends only on the SPIR-V bytes, so the editor's shader baker and the
-// web driver produce the same WGSL. Thread-safe.
+// spirv-cross-wgsl. Array expansion can depend on the texture budget;
+// affected stages carry a budget marker with their WGSL. Thread-safe.
 // Returns a malloc'd null-terminated string (caller frees), or nullptr with
 // r_error set.
 char *webgpu_spirv_to_wgsl(const uint8_t *p_spv, int p_size, String *r_error);
