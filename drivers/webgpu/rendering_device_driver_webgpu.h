@@ -101,12 +101,9 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 		WGPUTexture shadow = nullptr;
 	};
 
-	// Source WGPUTexture → source-view/shadow pairs for read_write storage splits.
-	// When a source texture is updated (command_copy_buffer_to_texture), the new
-	// data is also copied to every registered shadow so compute shaders see
-	// the latest contents through the read-only shadow binding. Compute writes
-	// are synchronized only to shadows of the same source view; a single owning
-	// texture can also have smaller mip or layer views registered in this map.
+	// Only render shadows require eager copies on uploads and compute writes.
+	// A source handle can have several views; a post-dispatch copy must match
+	// the view that was written. Compute sets snapshot their own views on use.
 	HashMap<WGPUTexture, LocalVector<RWShadowCopyTarget>> rw_shadow_copy_map;
 
 	// Float copies of depth textures bound to float texture slots (a texture2D
@@ -283,7 +280,7 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	WGPUBindGroup _get_compatible_bind_group(WGUniformSet *p_us, WGShader *p_target_shader, uint32_t p_set_idx);
 	void _copy_texture_to_rw_shadow(WGCommandBuffer *p_cmd_buf, const WGTexture *p_source, WGPUTexture p_shadow);
 	void _restore_compute_pass_after_encoder_break(WGCommandBuffer *p_cmd_buf, WGPipelineWrapper *p_pipeline);
-	void _sync_rw_storage_texture_shadows_after_compute_dispatch(WGCommandBuffer *p_cmd_buf);
+	void _sync_rw_storage_texture_shadows_for_compute_dispatch(WGCommandBuffer *p_cmd_buf, bool p_before);
 	WGPUBuffer _ensure_atomic_image_buffer(WGTexture *p_tex);
 	void _sync_atomic_image_buffers_for_compute_dispatch(WGCommandBuffer *p_cmd_buf, bool p_to_texture);
 
