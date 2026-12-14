@@ -1,0 +1,62 @@
+name: komm64 WebGPU Release
+
+on:
+  push:
+    tags:
+      - 'v*-webgpu*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webgpu-release|${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  templates:
+    if: github.event.deleted == false
+    strategy:
+      fail-fast: false
+      matrix:
+        threads: ['no', 'yes']
+        dlink: ['yes', 'no']
+    uses: ./.github/workflows/komm64-webgpu-web-build.yml
+    with:
+      release: true
+      target: template_release
+      threads: ${{ matrix.threads }}
+      dlink: ${{ matrix.dlink }}
+
+  editor:
+    if: github.event.deleted == false
+    uses: ./.github/workflows/komm64-webgpu-editor-build.yml
+    with:
+      release: true
+
+  publish:
+    needs: [templates, editor]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && !github.event.deleted
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: webgpu-release-*
+          path: candidates
+
+      - name: Verify all five archives and assemble the manifest
+        run: python3 .github/scripts/webgpu_release.py collect
+
+      - name: Publish one complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Recheck the remote tag after the builds, including annotated tags.
+          git fetch --no-tags --depth=1 origin "$GITHUB_REF"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
+          gh release create "$GITHUB_REF_NAME" release/* --verify-tag --generate-notes
