@@ -163,7 +163,9 @@ String ShaderBakerExportPlugin::_get_dependency_hash(const String &p_path) {
 bool ShaderBakerExportPlugin::_can_reuse_customized_file(const String &p_path, const String &p_data) {
 	const String directory = _get_shader_cache_directory();
 	return ShaderBakerDependencies::can_reuse(p_data, _get_dependency_hash(p_path), shader_container_driver, [&](const String &p_file) {
-		return FileAccess::get_size(directory.path_join(p_file)) > 0;
+		// Missing blobs are normal cache misses; get_size() alone logs an error.
+		const String path = directory.path_join(p_file);
+		return FileAccess::exists(path) && FileAccess::get_size(path) > 0;
 	});
 }
 
