@@ -46,6 +46,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 		VertexAttribute position;
 		VertexAttribute normal;
 		VertexAttribute uv;
+		LocalVector<VertexAttribute> attributes;
 	};
 	struct Program : Shader, Layout {
 		RenderPrimitive primitive = RENDER_PRIMITIVE_MAX;
@@ -53,7 +54,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 		bool depth_write = false;
 		float luminance = 2.0f;
 		uint32_t mobile_id = 0;
-		uint32_t mobile_streams = 0;
+		uint32_t mobile_locations = 0;
 		bool mobile_opaque = false;
 		uint32_t mobile_raster = 0;
 		bool mini_depth_raster = false;
@@ -83,6 +84,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 			Bytes *buffer = nullptr;
 			uint64_t offset = 0;
 		} vertex[32];
+		uint32_t vertex_bindings = 0;
 		Bytes *ib = nullptr;
 		uint64_t index_offset = 0;
 		bool wide = false;
@@ -104,6 +106,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 	uint32_t serial = 1;
 	bool spatial_enabled = false;
 	bool spatial_depth_enabled = false;
+	bool spatial_layouts_enabled = false;
 	Target screen{ 0, 0, true, {} };
 	RenderingShaderContainerFormatVulkan format;
 	Capabilities capabilities;
@@ -260,6 +263,43 @@ class MiniDriver final : public RenderingDeviceDriver {
 		return binding;
 	}
 
+	// One format boundary, independent of shader location and mesh type.
+	static const char *webgpu_vertex_format(DataFormat format) {
+		switch (format) {
+			case DATA_FORMAT_R32_SFLOAT: return "float32";
+			case DATA_FORMAT_R32G32_SFLOAT: return "float32x2";
+			case DATA_FORMAT_R32G32B32_SFLOAT: return "float32x3";
+			case DATA_FORMAT_R32G32B32A32_SFLOAT: return "float32x4";
+			case DATA_FORMAT_R32_UINT: return "uint32";
+			case DATA_FORMAT_R32G32_UINT: return "uint32x2";
+			case DATA_FORMAT_R32G32B32_UINT: return "uint32x3";
+			case DATA_FORMAT_R32G32B32A32_UINT: return "uint32x4";
+			case DATA_FORMAT_R32_SINT: return "sint32";
+			case DATA_FORMAT_R32G32_SINT: return "sint32x2";
+			case DATA_FORMAT_R32G32B32_SINT: return "sint32x3";
+			case DATA_FORMAT_R32G32B32A32_SINT: return "sint32x4";
+			case DATA_FORMAT_R8G8_UNORM: return "unorm8x2";
+			case DATA_FORMAT_R8G8B8A8_UNORM: return "unorm8x4";
+			case DATA_FORMAT_R8G8_SNORM: return "snorm8x2";
+			case DATA_FORMAT_R8G8B8A8_SNORM: return "snorm8x4";
+			case DATA_FORMAT_R8G8_UINT: return "uint8x2";
+			case DATA_FORMAT_R8G8B8A8_UINT: return "uint8x4";
+			case DATA_FORMAT_R8G8_SINT: return "sint8x2";
+			case DATA_FORMAT_R8G8B8A8_SINT: return "sint8x4";
+			case DATA_FORMAT_R16G16_SFLOAT: return "float16x2";
+			case DATA_FORMAT_R16G16B16A16_SFLOAT: return "float16x4";
+			case DATA_FORMAT_R16G16_UNORM: return "unorm16x2";
+			case DATA_FORMAT_R16G16B16A16_UNORM: return "unorm16x4";
+			case DATA_FORMAT_R16G16_SNORM: return "snorm16x2";
+			case DATA_FORMAT_R16G16B16A16_SNORM: return "snorm16x4";
+			case DATA_FORMAT_R16G16_UINT: return "uint16x2";
+			case DATA_FORMAT_R16G16B16A16_UINT: return "uint16x4";
+			case DATA_FORMAT_R16G16_SINT: return "sint16x2";
+			case DATA_FORMAT_R16G16B16A16_SINT: return "sint16x4";
+			default: return nullptr;
+		}
+	}
+
 	// RD depth-only attachments preserve the surrounding atlas across draw lists.
 	const Route *current_depth_only_route() const {
 		if (!state.pass || state.subpass >= state.pass->routes.size()) {
@@ -310,7 +350,12 @@ class MiniDriver final : public RenderingDeviceDriver {
 public:
 	Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override {
 		spatial_enabled = EM_ASM_INT({ return !!Module["wgMini"]["spatial"]; });
-		spatial_depth_enabled = EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsDepthOnly"] === true; });
+		spatial_layouts_enabled = EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["vertexLayoutABI"] === 1; });
+		spatial_depth_enabled = spatial_layouts_enabled &&
+				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsDepthOnly"] === true; });
+		if (spatial_enabled && !spatial_layouts_enabled) {
+			unsupported("update the translated Mobile sidecar to vertex layout ABI 1");
+		}
 		return OK;
 	}
 	BufferID buffer_create(uint64_t p_size, BitField<BufferUsageBits> p_usage, MemoryAllocationType p_allocation_type, uint64_t p_frames_drawn) override {
@@ -418,10 +463,13 @@ public:
 	bool sampler_is_format_supported_for_filter(DataFormat p_format, SamplerFilter p_filter) override { return true; }
 	VertexFormatID vertex_format_create(Span<VertexAttribute> p_vertex_attribs, const VertexAttributeBindingsMap &p_vertex_bindings) override {
 		Layout *layout = memnew(Layout);
-		uint32_t index = 0;
 		for (VertexAttribute a : p_vertex_attribs) {
-			if (a.binding == UINT32_MAX) {
-				a.binding = index;
+			if (const VertexAttributeBinding *binding = p_vertex_bindings.getptr(a.binding)) {
+				a.stride = binding->stride;
+				a.frequency = binding->frequency;
+			}
+			if (spatial_layouts_enabled) {
+				layout->attributes.push_back(a);
 			}
 			if (a.location == 0) {
 				layout->position = a;
@@ -430,7 +478,6 @@ public:
 			} else if (a.location == 4) {
 				layout->uv = a;
 			}
-			index++;
 		}
 		return VertexFormatID(layout);
 	}
@@ -777,6 +824,7 @@ public:
 	void command_render_draw_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) override { unsupported(__func__); }
 	void command_render_bind_vertex_buffers(CommandBufferID p_cmd_buffer, uint32_t p_binding_count, const BufferID *p_buffers, const uint64_t *p_offsets, uint64_t p_dynamic_offsets) override {
 		ERR_FAIL_COND(p_binding_count > 32);
+		state.vertex_bindings = p_binding_count;
 		for (uint32_t i = 0; i < p_binding_count; i++) {
 			state.vertex[i] = { bytes(p_buffers[i]), p_offsets[i] };
 		}
@@ -1024,7 +1072,7 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 			program.mobile_id = UINT32_MAX;
 			return false;
 		}
-		program.mobile_streams = EM_ASM_INT({ return Module["wgMini"]["spatial"]["streams"]($0); }, program.mobile_id);
+		program.mobile_locations = EM_ASM_INT({ return Module["wgMini"]["spatial"]["streams"]($0); }, program.mobile_id);
 	}
 	LocalVector<uint32_t> bind;
 	for (uint32_t set = 0; set < 4; set++) {
@@ -1071,47 +1119,125 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 			bind.push_back(size);
 		}
 	}
-	uint32_t stream_data[15] = {};
-	const VertexAttribute attrs[] = { program.position, program.normal, program.uv };
-	const DataFormat formats[] = { DATA_FORMAT_R32G32B32_SFLOAT, DATA_FORMAT_R16G16B16A16_UNORM, DATA_FORMAT_R32G32_SFLOAT };
-	for (uint32_t i = 0; i < 3; i++) {
-		if (!(program.mobile_streams & (1u << i))) {
-			continue;
-		}
-		const auto &attr = attrs[i];
-		if (attr.format != formats[i]) {
-			unsupported("translated Mobile vertex format");
-			return false;
-		}
-		ERR_FAIL_COND_V(attr.binding >= 32 || !attr.stride, false);
-		const auto &stream = state.vertex[attr.binding];
-		ERR_FAIL_NULL_V(stream.buffer, false);
-		const uint64_t off = stream.offset + attr.offset;
-		const uint32_t width = i == 0 ? 12 : 8;
-		ERR_FAIL_COND_V(attr.stride < width || off + width > stream.buffer->data.size(), false);
-		ERR_FAIL_COND_V(!indexed && (uint64_t(first) + count - 1) * attr.stride + width > stream.buffer->data.size() - off, false);
-		const uint32_t remaining = uint32_t(stream.buffer->data.size() - off);
-		stream_data[i * 3] = uint32_t(uintptr_t(stream.buffer->data.ptr() + off));
-		stream_data[i * 3 + 1] = remaining;
-		stream_data[i * 3 + 2] = attr.stride;
-	}
+	// Index the real selected range, not the size of the entire index buffer.
+	// Signed base vertex may legitimately be negative, but the final index may not.
+	uint64_t max_vertex = uint64_t(first) + count - 1;
+	uint32_t index_ptr = 0;
+	uint32_t index_bytes = 0;
 	if (indexed) {
 		ERR_FAIL_NULL_V(state.ib, false);
-		ERR_FAIL_COND_V(state.index_offset + (uint64_t(first) + count) * (state.wide ? 4 : 2) > state.ib->data.size(), false);
-		stream_data[9] = uint32_t(uintptr_t(state.ib->data.ptr() + state.index_offset));
-		stream_data[10] = uint32_t(state.ib->data.size() - state.index_offset);
+		const uint32_t index_size = state.wide ? 4 : 2;
+		const uint64_t size = state.ib->data.size();
+		const uint64_t needed = (uint64_t(first) + count) * index_size;
+		ERR_FAIL_COND_V(state.index_offset > size || needed > size - state.index_offset ||
+				state.index_offset % index_size, false);
+		const uint8_t *indices = state.ib->data.ptr() + state.index_offset;
+		uint32_t min_index = UINT32_MAX;
+		uint32_t max_index = 0;
+		for (uint32_t i = 0; i < count; ++i) {
+			uint32_t index = 0;
+			memcpy(&index, indices + (uint64_t(first) + i) * index_size, index_size);
+			min_index = MIN(min_index, index);
+			max_index = MAX(max_index, index);
+		}
+		ERR_FAIL_COND_V(int64_t(min_index) + base < 0, false);
+		max_vertex = int64_t(max_index) + base;
+		index_ptr = uint32_t(uintptr_t(indices));
+		index_bytes = uint32_t(needed);
 	}
-	stream_data[11] = state.wide;
-	stream_data[12] = count;
-	stream_data[13] = first;
-	stream_data[14] = uint32_t(base);
+	ERR_FAIL_COND_V(max_vertex > UINT32_MAX, false);
+	// WASM layout ABI v1. Header, then records of location, binding, stride,
+	// frequency, offset, WebGPU format, buffer base and validated byte count.
+	LocalVector<uint32_t> streams;
+	streams.push_back(0); // Filled with total word count below.
+	streams.push_back(index_ptr);
+	streams.push_back(index_bytes);
+	streams.push_back(state.wide);
+	streams.push_back(count);
+	streams.push_back(first);
+	streams.push_back(uint32_t(base));
+	uint32_t matched = 0;
+	uint64_t packed_bytes = 0;
+	LocalVector<PackedByteArray> repacked;
+	for (const VertexAttribute &attr : program.attributes) {
+		if (attr.location >= 32 || !(program.mobile_locations & (1u << attr.location))) {
+			continue;
+		}
+		const char *format_name = webgpu_vertex_format(attr.format);
+		if (!format_name) {
+			unsupported(vformat("translated Mobile vertex format at location %s (%s)", attr.location,
+					attr.format < DATA_FORMAT_MAX ? FORMAT_NAMES[attr.format] : "unknown").utf8().get_data());
+			return false;
+		}
+		const uint32_t width = get_format_vertex_size(attr.format);
+		ERR_FAIL_COND_V(!width || attr.binding >= state.vertex_bindings, false);
+		const auto &stream = state.vertex[attr.binding];
+		ERR_FAIL_NULL_V(stream.buffer, false);
+		const uint64_t available = stream.buffer->data.size();
+		const bool instanced = attr.frequency == VERTEX_FREQUENCY_INSTANCE;
+		const uint64_t last = instanced ? 0 : max_vertex;
+		uint64_t needed = last * attr.stride + attr.offset + width;
+		ERR_FAIL_COND_V(stream.offset > available || needed > available - stream.offset, false);
+		const uint8_t *data = stream.buffer->data.ptr() + stream.offset;
+		uint32_t stride = attr.stride;
+		uint32_t offset = attr.offset;
+		const bool copy_records = stride % 4 || (stride && width > stride);
+		const bool rebase = !copy_records && (offset % MIN(width, 4u) ||
+				uint64_t(offset) + width > (stride ? stride : 2048));
+		if (copy_records) {
+			// Stock Mobile can request an 8-byte normal at stride 4. Keep
+			// all lanes from the padded source, not an inferred two-lane format.
+			stride = (width + 3) & ~3u;
+			needed = (last + 1) * stride;
+			packed_bytes += needed;
+			ERR_FAIL_COND_V_MSG(packed_bytes > (64u << 20), false, "Mini vertex packing exceeds 64 MiB per draw.");
+			PackedByteArray packed;
+			ERR_FAIL_COND_V(packed.resize(needed) != OK, false);
+			uint8_t *dst = packed.ptrw();
+			for (uint64_t i = 0; i <= last; ++i) {
+				memcpy(dst + i * stride, data + i * attr.stride + attr.offset, width);
+			}
+			repacked.push_back(packed);
+			data = dst;
+			offset = 0;
+		} else if (rebase) {
+			data += offset;
+			needed -= offset;
+			offset = 0;
+		}
+		streams.push_back(attr.location);
+		streams.push_back(attr.binding);
+		streams.push_back(stride);
+		streams.push_back(uint32_t(instanced) | (uint32_t(copy_records || rebase) << 1));
+		streams.push_back(offset);
+		streams.push_back(uint32_t(uintptr_t(format_name)));
+		streams.push_back(uint32_t(uintptr_t(data)));
+		streams.push_back(uint32_t(needed));
+		matched |= 1u << attr.location;
+	}
+	if (matched != program.mobile_locations) {
+		unsupported("translated Mobile vertex input is absent from the RD vertex layout");
+		return false;
+	}
+	streams[0] = streams.size();
 	return EM_ASM_INT({
+		const a = $11 >>> 2;
+		const words = HEAPU32.subarray(a, a + HEAPU32[a]);
+		const attributes = [];
+		for (let i = 7; i < words.length; i += 8) {
+			attributes.push({
+				location: words[i], binding: words[i + 1], stride: words[i + 2],
+				instanced: !!(words[i + 3] & 1), repacked: !!(words[i + 3] & 2), offset: words[i + 4], format: UTF8ToString(words[i + 5]), ptr: words[i + 6], size: words[i + 7],
+			});
+		}
+		const index = words[1] ? ({ptr: words[1], size: words[2], wide: !!words[3]}) : null;
+		const streams = ({attributes, index, count: words[4], first: words[5], base: words[6] | 0});
 		return Module["wgMini"]["spatial"]["draw"]($0, $1, $2, $3, $4, $5 ? HEAPF32.subarray($5 / 4, $5 / 4 + 4) : null, $6, $7, $8,
-				HEAPU32.subarray($9 / 4, $9 / 4 + $10), HEAPU32.subarray($11 / 4, $11 / 4 + 15), $12, $13,
+				HEAPU32.subarray($9 / 4, $9 / 4 + $10), streams, $12, $13,
 				$14, $15 ? HEAP32.subarray($15 / 4, $15 / 4 + 8) : null);
 	}, program.mobile_id, dst, depth, target.width, target.height, clear_color ? &state.clear : nullptr,
 			clear_depth ? &state.clear_depth : nullptr, program.depth_compare, program.depth_write,
-			bind.ptr(), bind.size(), stream_data, state.mobile_push, program.mobile_raster,
+			bind.ptr(), bind.size(), streams.ptr(), state.mobile_push, program.mobile_raster,
 			depth_only && depth_only->depth_format == DATA_FORMAT_D16_UNORM, depth_only ? rects : nullptr);
 }
 
@@ -1154,6 +1280,9 @@ void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed
 	const bool translate_caster = !dst && spatial_depth_enabled && current_depth_only_route() &&
 			shader.begins_with("SceneForwardMobileShaderRD:");
 	if (depth && (translate_caster || (dst && !program.mobile_vertex.is_empty() && !program.mobile_fragment.is_empty()))) {
+		if (!spatial_layouts_enabled) {
+			return;
+		}
 		if (program.mobile_vertex.is_empty()) {
 			unsupported("missing generated Mobile caster vertex stage");
 			return;

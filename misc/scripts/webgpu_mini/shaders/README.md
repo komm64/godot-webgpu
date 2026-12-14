@@ -87,14 +87,15 @@ prunes inactive resources, reserves one uniform binding for Vulkan push
 constants, and gives a typed zero to otherwise undefined scalar numeric
 returns before emitting WGSL. It exports the binding and specialization
 metadata from its own code generation rather than parsing the resulting
-WGSL. Active vertex locations select the streams that the shader actually
-reads; a shader that does not read UV does not need a UV stream. The WebGPU
+WGSL. The active locations select the corresponding real RD vertex
+attributes, including their actual format, binding, offset and stride.
+A shader that does not read a location does not require that stream. The WebGPU
 driver uses Vulkan-style Godot buffers and textures, not a hand-coded
 replacement for the material's vertex or fragment logic.
 
 The experimental path targets one opaque Mobile color pass, full viewport,
-triangle lists, ordinary uncompressed position/normal/UV streams, reverse-Z
-depth and stock face culling. The current sidecar also translates the shadow
+triangle lists, supported RD vertex formats, reverse-Z depth and stock
+face culling. The current sidecar also translates the shadow
 caster's actual vertex and, when present, fragment stage. The
 [shared rectangle-aware depth pass](../../../../platform/web/webgpu_mini.md)
 preserves zero color attachments, including coverage changes from alpha
@@ -111,15 +112,13 @@ is used.
 
 The four-tap GPU oracle is independent of the directional fixture, which
 uses actual comparison sampling (PCF) rather than that raw-depth path.
-Translated casters have been exercised with deformation and alpha scissor
-within the supported vertex streams, not arbitrary materials. Additional
-vertex locations (such as UV2), omni shadows, active descriptor arrays,
-Vulkan input attachments, transparent materials and compressed geometry
-are outside the supported subset. This is not a default mode or a
-performance solution: the prototype uploads bindings per draw. A B5
-sidecar remains usable with the legacy fixed caster; use the current
-sidecar for translated shadows. With the flag absent, the fixed B2
-receiver stays selected.
+Translated casters support deformation and alpha scissor within the
+verified subset, not arbitrary materials. Use a matching B7 sidecar; a
+previous sidecar cannot consume the new vertex layout payload. With the
+flag absent, the fixed B2 receiver stays selected. Omni shadows, active
+descriptor arrays, Vulkan input attachments, transparent materials and
+arbitrary animation remain outside scope. This is not a default mode or
+a performance solution: the prototype uploads bindings per draw.
 See the companion verification bundle for the exact runnable fixtures.
 
 Run the focused four-tap check with an offline glslangValidator installation:

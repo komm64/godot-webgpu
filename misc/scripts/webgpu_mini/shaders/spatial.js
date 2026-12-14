@@ -4,9 +4,8 @@
 globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly) => {
 	const compiler = await createMiniCross();
 	const programs = new Map();
+	const layoutWarnings = new Set();
 	let next = 1;
-	const locations = [0, 1, 4];
-	const formats = ['float32x3', 'unorm16x4', 'float32x2'];
 	const compares = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
 
 	function translate(bytes) {
@@ -39,16 +38,44 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		}
 		return out;
 	}
+	function vertexBuffers(inputs, attributes) {
+		const groups = new Map(), bindings = new Map(), locations = new Set(inputs);
+		// A stock mesh often uses implicit bindings for multiple attributes in
+		// the same interleaved buffer. Coalesce aliases, not merely binding IDs.
+		for (const {location, binding, stride, instanced, offset, format, ptr, size, repacked} of attributes) {
+			if (!locations.delete(location)) throw new Error('unexpected or repeated vertex attribute ' + location);
+			const stepMode = instanced ? 'instance' : 'vertex';
+			const key = [ptr, stride, stepMode].join(':');
+			// Repacked streams have already been split from their RD binding.
+			if (!repacked) {
+				if (bindings.has(binding) && bindings.get(binding) !== key) throw new Error('inconsistent vertex binding ' + binding);
+				bindings.set(binding, key);
+			}
+			if (!groups.has(key)) groups.set(key, {ptr, size, layout: {arrayStride: stride, stepMode, attributes: []}});
+			const group = groups.get(key);
+			group.size = Math.max(size, group.size);
+			group.layout.attributes.push({shaderLocation: location, offset, format});
+		}
+		if (locations.size) throw new Error('missing vertex attributes ' + [...locations].join(','));
+		if (groups.size > device.limits.maxVertexBuffers) throw new Error('too many vertex buffers for WebGPU');
+		for (const {layout} of groups.values()) {
+			if (layout.arrayStride > device.limits.maxVertexBufferArrayStride) throw new Error('vertex stride exceeds WebGPU limit');
+		}
+		return [...groups.values()];
+	}
 	return {
+		vertexLayoutABI: 1,
 		supportsDepthOnly: !!depthOnly,
 		compile(vert, frag, opts) {
 			try {
 				const v = translate(vert), f = frag.byteLength ? translate(frag) : null;
 				const stages = f ? [v, f] : [v];
 				const bindings = entries(stages);
-				const inputs = v.metadata.vertex_locations.map(location => locations.indexOf(location)).sort((a, b) => a - b);
-				if (inputs.some(i => i < 0) || new Set(inputs).size !== inputs.length) {
-					throw new Error('unsupported vertex locations ' + v.metadata.vertex_locations.join(','));
+				const inputs = v.metadata.vertex_locations;
+				if (inputs.some(location => !Number.isInteger(location) || location < 0 ||
+						location >= Math.min(32, device.limits.maxVertexAttributes)) ||
+						new Set(inputs).size !== inputs.length) {
+					throw new Error('unsupported vertex locations ' + inputs.join(','));
 				}
 				const depthLinear = new Set();
 				for (const {metadata: meta} of stages) {
@@ -75,7 +102,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			}
 		},
 		streams(id) {
-			return programs.get(id).inputs.reduce((mask, input) => mask | (1 << input), 0);
+			return programs.get(id).inputs.reduce((mask, location) => mask | (1 << location), 0);
 		},
 		needs(id, group, binding) {
 			const program = programs.get(id), key = group + ':' + binding;
@@ -85,20 +112,18 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		draw(id, dst, depthID, w, h, color, depthPtr, compare, write, packed, streams, push, raster, shortDepth, rects) {
 			const program = programs.get(id);
 			if (program.failed) return 0;
+			let vertices;
+			try {
+				vertices = vertexBuffers(program.inputs, streams.attributes);
+			} catch (error) {
+				if (!layoutWarnings.has(error.message)) {
+					layoutWarnings.add(error.message);
+					console.warn('WebGPU mini: unsupported translated Mobile vertex layout: ' + error.message);
+				}
+				return 0;
+			}
 			const target = dst ? image(dst,w,h,1,'rgb10a2unorm') : null;
 			const depth = target ? image(depthID,w,h,1,'depth24plus-stencil8') : depthOnly.image(depthID, w, h, shortDepth);
-			const stride = program.inputs.map(i => streams[i * 3 + 2]);
-			const key = [target?.format,depth.format,compare,write,raster,...stride].join(',');
-			if (!program.pipeline.has(key)) {
-				program.pipeline.set(key,device.createRenderPipeline({
-					layout:'auto', primitive:{cullMode:['none','front','back'][raster & 3],frontFace:raster & 4 ? 'ccw' : 'cw'},
-					vertex: {...program.vert,buffers:program.inputs.map((i, slot) => ({arrayStride: stride[slot], attributes: [{format: formats[i], offset: 0, shaderLocation: locations[i]}]}))},
-					// A depth-only fragment stage can still discard fragments.
-					fragment: program.frag && {...program.frag,targets:target ? [{format:target.format}] : []},
-					depthStencil:{format:depth.format,depthCompare:compares[compare],depthWriteEnabled:!!write},
-				}));
-			}
-			const pipeline=program.pipeline.get(key);
 			const bound=new Map();
 			for(let i=0;i<packed.length;i+=5)bound.set(packed[i]+':'+packed[i+1],packed.subarray(i+2,i+5));
 			const layoutSets=[[],[],[],[]], buffers=[];
@@ -108,6 +133,19 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				return q;
 			}
 			try {
+				const layouts = vertices.map(v => v.layout);
+				const key = JSON.stringify([target?.format, depth.format, compare, write, raster, layouts]);
+				if (!program.pipeline.has(key)) {
+					program.pipeline.set(key, device.createRenderPipeline({
+						layout: 'auto',
+						primitive: {cullMode: ['none', 'front', 'back'][raster & 3], frontFace: raster & 4 ? 'ccw' : 'cw'},
+						vertex: {...program.vert, buffers: layouts},
+						// A depth-only fragment stage can still discard fragments.
+						fragment: program.frag && {...program.frag, targets: target ? [{format: target.format}] : []},
+						depthStencil: {format: depth.format, depthCompare: compares[compare], depthWriteEnabled: !!write},
+					}));
+				}
+				const pipeline = program.pipeline.get(key);
 				for (const key of program.depthLinear.keys()) {
 					const x = bound.get(key);
 					if (!x || x[0] !== 4 || !depthLinearSamplers.has(x[1])) {
@@ -150,11 +188,14 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					const resources=layoutSets[i];
 					if(resources.length)pass.setBindGroup(i,device.createBindGroup({layout:pipeline.getBindGroupLayout(i),entries:resources}));
 				}
-				program.inputs.forEach((i, slot) => pass.setVertexBuffer(slot, buffer(streams[i * 3], streams[i * 3 + 1], GPUBufferUsage.VERTEX)));
-				if(streams[9]){
-					pass.setIndexBuffer(buffer(streams[9],streams[10],GPUBufferUsage.INDEX),streams[11]?'uint32':'uint16');
-					pass.drawIndexed(streams[12],1,streams[13],streams[14]|0);
-				}else pass.draw(streams[12],1,streams[13]);
+				vertices.forEach(({ptr, size}, slot) => pass.setVertexBuffer(slot, buffer(ptr, size, GPUBufferUsage.VERTEX)));
+				if (streams.index) {
+					const {ptr, size, wide} = streams.index;
+					pass.setIndexBuffer(buffer(ptr, size, GPUBufferUsage.INDEX), wide ? 'uint32' : 'uint16');
+					pass.drawIndexed(streams.count, 1, streams.first, streams.base);
+				} else {
+					pass.draw(streams.count, 1, streams.first);
+				}
 				pass.end();
 				device.queue.submit([encoder.finish()]);
 				return 1;

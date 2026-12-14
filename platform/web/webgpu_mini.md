@@ -133,12 +133,13 @@ caster transform (including orthographic pancake) remains available. A full-area
 uses the native depth load clear; a subregion needs a scissored depth-only
 triangle with load/store so adjacent atlas entries survive. This also
 handles clears in an empty list. There is no light-specific tile index
-or atlas size in the driver. The translated caster accepts the same
-limited uncompressed position/normal/UV streams as the color experiment.
+or atlas size in the driver. Both translated paths consume RD's actual vertex layout and use the
+shader's reflected active locations. The implementation and tradeoffs
+are described in the [vertex layout decision record](../../misc/scripts/webgpu_mini/vertex-layout.md).
 Unsupported translated draws report the limitation instead of silently
 falling back to a different silhouette. Omni/dual-paraboloid passes,
-additional vertex attributes, multiview and general RD depth state remain
-outside the verified subset.
+instanced drawing, multiview and general RD depth state remain outside
+the verified subset.
 
 Run the browser oracle for the exact Mini JS clear and caster helpers:
 
