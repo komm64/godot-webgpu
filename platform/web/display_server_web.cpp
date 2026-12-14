@@ -1134,8 +1134,8 @@ DisplayServerWeb::DisplayServerWeb(const String &p_rendering_driver, DisplayServ
 
 	native_menu = memnew(NativeMenu); // Dummy native menu.
 
-	// Ensure the canvas ID.
-	godot_js_config_canvas_id_get(canvas_id, 256);
+	// Use one CSS selector for rendering and canvas sizing.
+	godot_js_config_canvas_id_get(canvas_id, sizeof(canvas_id));
 
 	// Handle contextmenu, webglcontextlost
 	godot_js_display_setup_canvas(p_resolution.x, p_resolution.y, (p_window_mode == DisplayServerEnums::WINDOW_MODE_FULLSCREEN || p_window_mode == DisplayServerEnums::WINDOW_MODE_EXCLUSIVE_FULLSCREEN), OS::get_singleton()->is_hidpi_allowed() ? 1 : 0);
@@ -1159,7 +1159,7 @@ DisplayServerWeb::DisplayServerWeb(const String &p_rendering_driver, DisplayServ
 			r_error = ERR_CANT_CREATE;
 			ERR_FAIL_MSG("WebGPU: Failed to initialize rendering context. Ensure navigator.gpu is available and the device was pre-initialized in the HTML shell.");
 		}
-		Error err = rendering_context->window_create(DisplayServerEnums::MAIN_WINDOW_ID, nullptr);
+		Error err = rendering_context->window_create(DisplayServerEnums::MAIN_WINDOW_ID, canvas_id);
 		if (err != OK) {
 			memdelete(rendering_context);
 			rendering_context = nullptr;

@@ -114,13 +114,9 @@ void RenderingContextDriverWebGPU::driver_free(RenderingDeviceDriver *p_driver) 
 }
 
 RenderingContextDriver::SurfaceID RenderingContextDriverWebGPU::surface_create(const void *p_platform_data) {
-	// p_platform_data is expected to contain a canvas selector string (e.g., "#canvas").
-	// For the web platform, we use the default canvas "#canvas".
-	const char *canvas_selector = "#canvas";
-	if (p_platform_data != nullptr) {
-		// TODO: Extract canvas selector from platform data if provided.
-		// For now, use default.
-	}
+	// DisplayServerWeb owns the null-terminated selector for the configured canvas.
+	const char *canvas_selector = static_cast<const char *>(p_platform_data);
+	ERR_FAIL_COND_V_MSG(!canvas_selector || !canvas_selector[0], 0, "WebGPU: Missing canvas selector.");
 
 	// Emscripten 5.x / emdawnwebgpu renamed this struct.
 	WGPUEmscriptenSurfaceSourceCanvasHTMLSelector canvas_desc = {};
