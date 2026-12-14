@@ -125,6 +125,10 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 	WGPURenderPipeline depth_copy_pipeline = nullptr;
 	WGPUTextureView _depth_float_copy_view(WGTexture *p_tex);
 	void _create_sampled_view(WGTexture *p_tex, const WGPUTextureViewDescriptor &p_desc, const TextureView &p_view);
+	static Error _texture_convert_upload(const WGTexture &p_texture,
+			const uint8_t *p_src, uint32_t p_src_pitch,
+			uint8_t *p_dst, uint32_t p_dst_pitch,
+			uint32_t p_width, uint32_t p_height);
 	void _mark_depth_float_copies_dirty(WGCommandBuffer *p_cmd);
 	void _refresh_depth_float_copies(WGCommandBuffer *p_cmd, WGPUTexture p_keep_dirty = nullptr);
 	static WGPUTexture _subpass_depth_texture(const WGRenderPass *p_render_pass, const WGFramebuffer *p_framebuffer, uint32_t p_subpass);
@@ -420,6 +424,7 @@ public:
 	/// Create a GPU texture. Formats mapped via pixel_formats_webgpu.h.
 	/// 3-component formats (RGB8, etc.) are promoted to RGBA equivalents.
 	virtual TextureID texture_create(const TextureFormat &p_format, const TextureView &p_view) override final;
+	virtual Error texture_try_initialize(TextureID p_texture, VectorView<Vector<uint8_t>> p_layers) override final;
 	/// Imports a browser GPUTexture registered in globalThis.GodotWebGPUExternalTextures.
 	/// p_native_texture is the integer key used by that JavaScript Map.
 	virtual TextureID texture_create_from_extension(uint64_t p_native_texture, TextureType p_type, DataFormat p_format, uint32_t p_array_layers, bool p_depth_stencil, uint32_t p_mipmaps) override final;
@@ -628,17 +633,6 @@ public:
 	virtual void command_clear_depth_stencil_texture(CommandBufferID p_cmd_buffer, TextureID p_texture, TextureLayout p_texture_layout, float p_depth, uint8_t p_stencil, const TextureSubresourceRange &p_subresources) override final;
 	/// Copy data from a buffer to a texture.
 	virtual void command_copy_buffer_to_texture(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<BufferTextureCopyRegion> p_regions) override final;
-	/// Multi-layer copy from staging buffer to texture: collapses N per-layer
-	/// wgpuQueueWriteTexture calls into one (extent.depthOrArrayLayers = N),
-	/// removing N-1 wasm↔JS↔WebGPU bridge crossings — the dominant cost
-	/// during initial Texture2DArray uploads on web.
-	virtual void command_copy_buffer_to_texture_layered(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, const BufferTextureCopyRegion &p_base_region, uint32_t p_layer_count, uint64_t p_per_layer_byte_stride) override final;
-	/// Direct CPU->GPU multi-layer texture write via wgpuQueueWriteTexture.
-	/// Skips the transfer-worker GPU staging buffer and command encoder
-	/// entirely — saves N bytes of peak VRAM per Texture2DArray upload (e.g.
-	/// ~300 MB for the 1024x1024 RGBA x 75 layers tier on Shiny Gen) and
-	/// removes queue serialization tied to the wasted wgpuDeviceCreateBuffer.
-	virtual void texture_initialize_direct_layered(TextureID p_dst_texture, TextureLayout p_dst_layout, const uint8_t *p_cpu_data, uint64_t p_total_size, uint32_t p_aligned_bpr, uint32_t p_rows_per_image, uint32_t p_width, uint32_t p_height, uint32_t p_layer_count, uint32_t p_base_layer, uint32_t p_mip_level) override final;
 	/// Copy data from a texture to a buffer.
 	virtual void command_copy_texture_to_buffer(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, BufferID p_dst_buffer, VectorView<BufferTextureCopyRegion> p_regions) override final;
 

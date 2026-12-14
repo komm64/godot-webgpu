@@ -1852,39 +1852,45 @@ void RenderingDeviceDriverWebGPU::texture_upload_convert(TextureID p_texture,
 		uint8_t *p_dst, uint32_t p_dst_pitch,
 		uint32_t p_width, uint32_t p_height) {
 	WGTexture *tex = (WGTexture *)(p_texture.id);
-	if (!tex) {
-		return;
-	}
-	uint32_t gpu_size = wgpu_format_pixel_size(tex->format);
-	uint32_t rd_size = get_image_format_pixel_size(tex->rd_format);
+	ERR_FAIL_NULL(tex);
+	const Error err = _texture_convert_upload(*tex, p_src, p_src_pitch, p_dst, p_dst_pitch, p_width, p_height);
+	ERR_FAIL_COND_MSG(err != OK, "WebGPU: unsupported texture upload conversion.");
+}
+
+Error RenderingDeviceDriverWebGPU::_texture_convert_upload(const WGTexture &p_texture,
+		const uint8_t *p_src, uint32_t p_src_pitch,
+		uint8_t *p_dst, uint32_t p_dst_pitch,
+		uint32_t p_width, uint32_t p_height) {
+	uint32_t gpu_size = wgpu_format_pixel_size(p_texture.format);
+	uint32_t rd_size = get_image_format_pixel_size(p_texture.rd_format);
 	if (gpu_size == rd_size) {
 		for (uint32_t y = 0; y < p_height; y++) {
 			memcpy(p_dst + y * p_dst_pitch, p_src + y * p_src_pitch, p_width * rd_size);
 		}
-		return;
+		return OK;
 	}
 
 	// Float32 → Float16 downgrade: convert f32 data to f16 for devices
 	// lacking float32-filterable (e.g. CurveTextures on Adreno).
 	bool is_f32_to_f16 = false;
 	uint32_t f16_channels = 0;
-	if (tex->format == WGPUTextureFormat_R16Float &&
-			tex->rd_format == DATA_FORMAT_R32_SFLOAT) {
+	if (p_texture.format == WGPUTextureFormat_R16Float &&
+			p_texture.rd_format == DATA_FORMAT_R32_SFLOAT) {
 		is_f32_to_f16 = true;
 		f16_channels = 1;
-	} else if (tex->format == WGPUTextureFormat_RG16Float &&
-			tex->rd_format == DATA_FORMAT_R32G32_SFLOAT) {
+	} else if (p_texture.format == WGPUTextureFormat_RG16Float &&
+			p_texture.rd_format == DATA_FORMAT_R32G32_SFLOAT) {
 		is_f32_to_f16 = true;
 		f16_channels = 2;
-	} else if (tex->format == WGPUTextureFormat_RGBA16Float &&
-			tex->rd_format == DATA_FORMAT_R32G32B32A32_SFLOAT) {
+	} else if (p_texture.format == WGPUTextureFormat_RGBA16Float &&
+			p_texture.rd_format == DATA_FORMAT_R32G32B32A32_SFLOAT) {
 		is_f32_to_f16 = true;
 		f16_channels = 4;
 	}
 
 	if (is_f32_to_f16) {
 		WEBGPU_DIAG({ console.log('[F32-UPLOAD] f32→f16 ch=' + $0 + ' w=' + $1 + ' h=' + $2 + ' src_pitch=' + $3 + ' dst_pitch=' + $4 + ' gpu_fmt=' + $5 + ' rd_fmt=' + $6); },
-				(int)f16_channels, (int)p_width, (int)p_height, (int)p_src_pitch, (int)p_dst_pitch, (int)tex->format, (int)tex->rd_format);
+				(int)f16_channels, (int)p_width, (int)p_height, (int)p_src_pitch, (int)p_dst_pitch, (int)p_texture.format, (int)p_texture.rd_format);
 		for (uint32_t y = 0; y < p_height; y++) {
 			const float *src_row = (const float *)(p_src + y * p_src_pitch);
 			uint16_t *dst_row = (uint16_t *)(p_dst + y * p_dst_pitch);
@@ -1894,44 +1900,62 @@ void RenderingDeviceDriverWebGPU::texture_upload_convert(TextureID p_texture,
 				}
 			}
 		}
-		return;
+		return OK;
 	}
 
-	// Log if we reach here unexpectedly for a format-downgraded texture.
-	if (tex->format == WGPUTextureFormat_R16Float || tex->format == WGPUTextureFormat_RG16Float || tex->format == WGPUTextureFormat_RGBA16Float) {
-		WEBGPU_DIAG({ console.error('[F32-UPLOAD-MISS] NO conversion for gpu_fmt=' + $0 + ' rd_fmt=' + $1 + ' gpu_size=' + $2 + ' rd_size=' + $3); },
-				(int)tex->format, (int)tex->rd_format, (int)gpu_size, (int)rd_size);
+	// Handle the R/RG storage formats widened to 32 bits per component.
+	// Derive channel count from the destination format, not the source
+	// bytes per pixel: an R16 texel is one channel, not two.
+	const bool is_float = p_texture.format == WGPUTextureFormat_R32Float ||
+			p_texture.format == WGPUTextureFormat_RG32Float;
+	const bool is_uint = p_texture.format == WGPUTextureFormat_R32Uint ||
+			p_texture.format == WGPUTextureFormat_RG32Uint;
+	const bool is_sint = p_texture.format == WGPUTextureFormat_R32Sint ||
+			p_texture.format == WGPUTextureFormat_RG32Sint;
+	if (!is_float && !is_uint && !is_sint) {
+		return ERR_INVALID_DATA;
+	}
+	const uint32_t channels = gpu_size / sizeof(uint32_t);
+	const uint32_t src_component_size = rd_size / channels;
+	if (rd_size != channels * src_component_size || src_component_size < 1 || src_component_size > 2) {
+		return ERR_INVALID_DATA;
 	}
 
-	// R8/RG8 promoted to R32Float/RG32Float: convert uint8 [0,255] → float [0,1]
-	uint32_t channels = rd_size;
-	bool is_float = (tex->format == WGPUTextureFormat_R32Float ||
-			tex->format == WGPUTextureFormat_RG32Float);
-	bool is_uint = (tex->format == WGPUTextureFormat_R32Uint ||
-			tex->format == WGPUTextureFormat_RG32Uint);
-	bool is_sint = (tex->format == WGPUTextureFormat_R32Sint ||
-			tex->format == WGPUTextureFormat_RG32Sint);
-
+	const bool signed_norm = p_texture.rd_format == DATA_FORMAT_R8_SNORM ||
+			p_texture.rd_format == DATA_FORMAT_R8G8_SNORM ||
+			p_texture.rd_format == DATA_FORMAT_R16_SNORM ||
+			p_texture.rd_format == DATA_FORMAT_R16G16_SNORM;
+	const bool half_float = p_texture.rd_format == DATA_FORMAT_R16_SFLOAT ||
+			p_texture.rd_format == DATA_FORMAT_R16G16_SFLOAT;
 	for (uint32_t y = 0; y < p_height; y++) {
-		const uint8_t *src_row = p_src + y * p_src_pitch;
-		uint8_t *dst_row = p_dst + y * p_dst_pitch;
-		for (uint32_t x = 0; x < p_width; x++) {
-			for (uint32_t c = 0; c < channels; c++) {
-				uint32_t src_offset = x * channels + c;
-				uint32_t dst_offset = (x * channels + c) * 4;
-				if (is_float) {
-					float f = (float)src_row[src_offset] / 255.0f;
-					memcpy(dst_row + dst_offset, &f, 4);
-				} else if (is_uint) {
-					uint32_t u = src_row[src_offset];
-					memcpy(dst_row + dst_offset, &u, 4);
-				} else if (is_sint) {
-					int32_t s = (int32_t)src_row[src_offset];
-					memcpy(dst_row + dst_offset, &s, 4);
+		const uint8_t *src_row = p_src + size_t(y) * p_src_pitch;
+		uint8_t *dst_row = p_dst + size_t(y) * p_dst_pitch;
+		for (uint32_t i = 0; i < p_width * channels; i++) {
+			uint16_t bits = src_row[i * src_component_size];
+			if (src_component_size == 2) {
+				memcpy(&bits, src_row + i * src_component_size, sizeof(bits));
+			}
+			uint8_t *dst = dst_row + i * sizeof(uint32_t);
+			const int32_t signed_value = src_component_size == 1 ? int8_t(bits) : int16_t(bits);
+			if (is_float) {
+				float value;
+				if (half_float) {
+					value = Math::half_to_float(bits);
+				} else if (signed_norm) {
+					value = MAX(-1.0f, float(signed_value) / (src_component_size == 1 ? 127.0f : 32767.0f));
+				} else {
+					value = float(bits) / (src_component_size == 1 ? 255.0f : 65535.0f);
 				}
+				memcpy(dst, &value, sizeof(value));
+			} else if (is_uint) {
+				const uint32_t value = bits;
+				memcpy(dst, &value, sizeof(value));
+			} else {
+				memcpy(dst, &signed_value, sizeof(signed_value));
 			}
 		}
 	}
+	return OK;
 }
 
 // =============================================================================
@@ -2247,6 +2271,60 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 	memory_used += tex->allocation_size;
 
 	return TextureID(tex);
+}
+
+Error RenderingDeviceDriverWebGPU::texture_try_initialize(TextureID p_texture, VectorView<Vector<uint8_t>> p_layers) {
+	WGTexture *texture = (WGTexture *)(p_texture.id);
+	ERR_FAIL_NULL_V(texture, ERR_INVALID_PARAMETER);
+	if (texture->view_dimension != WGPUTextureViewDimension_2DArray || texture->mipmaps != 1 || p_layers.size() < 2) {
+		return ERR_UNAVAILABLE;
+	}
+
+	// queue.writeTexture accepts tight rows, unlike a buffer-to-texture copy.
+	// For compressed formats both the extent and layout use whole texel blocks.
+	uint32_t block_width, block_height;
+	get_compressed_image_format_block_dimensions(texture->rd_format, block_width, block_height);
+	const bool compressed = block_width > 1 || block_height > 1;
+	const uint32_t width = STEPIFY(texture->width, block_width);
+	const uint32_t height = STEPIFY(texture->height, block_height);
+	const uint32_t rows = height / block_height;
+	const uint32_t blocks_per_row = width / block_width;
+	const uint32_t src_block_size = compressed ? get_compressed_image_format_block_byte_size(texture->rd_format) : get_image_format_pixel_size(texture->rd_format);
+	const uint32_t dst_block_size = compressed ? src_block_size : wgpu_format_pixel_size(texture->format);
+	ERR_FAIL_COND_V(src_block_size == 0 || dst_block_size == 0, ERR_INVALID_DATA);
+	const uint32_t src_pitch = blocks_per_row * src_block_size;
+	const uint32_t dst_pitch = blocks_per_row * dst_block_size;
+	const uint64_t layer_size = uint64_t(dst_pitch) * rows;
+	ERR_FAIL_COND_V(layer_size > UINT32_MAX / p_layers.size(), ERR_OUT_OF_MEMORY);
+	const size_t total_size = layer_size * p_layers.size();
+
+	// One CPU allocation and one queue write, with no GPU staging buffer.
+	uint8_t *upload = (uint8_t *)memalloc(total_size);
+	ERR_FAIL_NULL_V(upload, ERR_OUT_OF_MEMORY);
+	for (uint32_t i = 0; i < p_layers.size(); i++) {
+		const uint8_t *src = p_layers[i].ptr();
+		uint8_t *dst = upload + i * layer_size;
+		if (src_block_size != dst_block_size) {
+			const Error err = _texture_convert_upload(*texture, src, src_pitch, dst, dst_pitch, width, height);
+			if (err != OK) {
+				memfree(upload);
+				return err;
+			}
+		} else {
+			memcpy(dst, src, layer_size);
+		}
+	}
+
+	WGPUTexelCopyTextureInfo destination = {};
+	destination.texture = texture->gpu_handle();
+	destination.aspect = WGPUTextureAspect_All;
+	WGPUTexelCopyBufferLayout layout = {};
+	layout.bytesPerRow = dst_pitch;
+	layout.rowsPerImage = rows;
+	const WGPUExtent3D extent = { width, height, p_layers.size() };
+	wgpuQueueWriteTexture(queue, &destination, upload, total_size, &layout, &extent);
+	memfree(upload);
+	return OK;
 }
 
 RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_from_extension(uint64_t p_native_texture, TextureType p_type, DataFormat p_format, uint32_t p_array_layers, bool p_depth_stencil, uint32_t p_mipmaps) {
@@ -8224,144 +8302,6 @@ void RenderingDeviceDriverWebGPU::command_copy_buffer_to_texture(CommandBufferID
 	}
 }
 
-// Single-call multi-layer buffer→texture upload. The WGSL queue.writeTexture
-// API supports `extent.depthOrArrayLayers > 1` for 2D-array textures, with
-// consecutive layers laid out at `rowsPerImage * bytesPerRow` byte stride
-// in the source buffer. The engine packs all N layers contiguously in the
-// staging buffer, so we issue a single wgpuQueueWriteTexture covering
-// [layer .. layer+N) instead of looping. Each wgpuQueueWriteTexture call
-// crosses wasm→JS→WebGPU and incurs ~9-11 ms fixed overhead, so this saves
-// (N-1) × ~10 ms during initial Texture2DArray uploads.
-void RenderingDeviceDriverWebGPU::command_copy_buffer_to_texture_layered(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, const BufferTextureCopyRegion &p_base_region, uint32_t p_layer_count, uint64_t p_per_layer_byte_stride) {
-	WGCommandBuffer *cmd = (WGCommandBuffer *)(p_cmd_buffer.id);
-	WGBuffer *src = (WGBuffer *)(p_src_buffer.id);
-	WGTexture *dst = (WGTexture *)(p_dst_texture.id);
-	ERR_FAIL_NULL(cmd);
-	ERR_FAIL_NULL(src);
-	ERR_FAIL_NULL(dst);
-
-	if (p_layer_count == 0) {
-		return;
-	}
-
-	cmd->end_active_encoder();
-
-	// Block-aligned copy extent (matches command_copy_buffer_to_texture).
-	uint32_t block_w = 1, block_h = 1;
-	if (dst->rd_format != DATA_FORMAT_MAX) {
-		get_compressed_image_format_block_dimensions(dst->rd_format, block_w, block_h);
-	}
-
-	uint32_t copy_w = (uint32_t)p_base_region.texture_region_size.x;
-	uint32_t copy_h = (uint32_t)p_base_region.texture_region_size.y;
-	if (block_w > 1 || block_h > 1) {
-		copy_w = ((copy_w + block_w - 1) / block_w) * block_w;
-		copy_h = ((copy_h + block_h - 1) / block_h) * block_h;
-	}
-
-	WGPUTexelCopyTextureInfo dst_copy = {};
-	dst_copy.texture = dst->gpu_handle();
-	dst_copy.mipLevel = p_base_region.texture_subresource.mipmap;
-	// .origin.z is the starting array layer; extent.depthOrArrayLayers covers N.
-	dst_copy.origin = { (uint32_t)p_base_region.texture_offset.x, (uint32_t)p_base_region.texture_offset.y,
-		_texture_copy_origin_z(dst, p_base_region.texture_subresource.layer, (uint32_t)p_base_region.texture_offset.z) };
-	dst_copy.aspect = WGPUTextureAspect_All;
-
-	WGPUExtent3D extent = { copy_w, copy_h, p_layer_count };
-
-	uint32_t aligned_bpr = ((p_base_region.row_pitch + 255) / 256) * 256; // 256-byte aligned per WebGPU spec.
-	uint32_t rows_per_image = (block_h > 1) ? (copy_h / block_h) : copy_h;
-
-	// Sanity check: layer stride must match aligned_bpr * rows_per_image, else
-	// consecutive layers in staging won't be at the offsets WebGPU expects.
-	// _texture_initialize_layered packs with this exact stride.
-	const uint64_t expected_stride = (uint64_t)aligned_bpr * rows_per_image;
-	if (p_per_layer_byte_stride != expected_stride) {
-		// Fall back to the per-layer default behavior — preserves correctness
-		// at the cost of the optimization. Should not happen with our caller.
-		for (uint32_t i = 0; i < p_layer_count; i++) {
-			BufferTextureCopyRegion r = p_base_region;
-			r.texture_subresource.layer += i;
-			r.buffer_offset += i * p_per_layer_byte_stride;
-			command_copy_buffer_to_texture(p_cmd_buffer, p_src_buffer, p_dst_texture, p_dst_texture_layout, r);
-		}
-		return;
-	}
-
-	const bool use_write_texture = (src->shadow_map != nullptr);
-
-	if (use_write_texture) {
-		// Direct CPU→GPU upload via queue.writeTexture covering all N layers.
-		WGPUTexelCopyBufferLayout layout = {};
-		layout.offset = 0;
-		layout.bytesPerRow = aligned_bpr;
-		layout.rowsPerImage = rows_per_image;
-
-		const uint8_t *data_ptr = src->shadow_map + p_base_region.buffer_offset;
-		uint64_t data_size = expected_stride * (uint64_t)p_layer_count;
-
-		wgpuQueueWriteTexture(queue, &dst_copy, data_ptr, data_size, &layout, &extent);
-
-		// Data went directly from shadow_map → GPU texture. Clear map_dirty so
-		// buffer_unmap() doesn't redundantly flush the entire staging buffer.
-		src->map_dirty = false;
-	} else {
-		// Standard path: GPU buffer → texture, single command covering N layers.
-		WGPUTexelCopyBufferInfo src_info = {};
-		src_info.buffer = src->handle;
-		src_info.layout.offset = p_base_region.buffer_offset;
-		src_info.layout.bytesPerRow = aligned_bpr;
-		src_info.layout.rowsPerImage = rows_per_image;
-
-		wgpuCommandEncoderCopyBufferToTexture(cmd->encoder, &src_info, &dst_copy, &extent);
-	}
-}
-
-// Direct CPU->GPU multi-layer texture write. Mirrors the writeTexture branch
-// of command_copy_buffer_to_texture_layered, but takes a CPU pointer directly
-// instead of going through a transfer worker's GPU staging buffer + shadow_map.
-//
-// Save vs transfer-worker path on tier 1024 (75 layers, 300 MB total):
-//   - 1x wgpuDeviceCreateBuffer(300 MB) eliminated (peak VRAM -300 MB)
-//   - 1x command encoder begin/end eliminated
-//   - 1x pipeline-barrier no-op eliminated
-//   - The single multi-layer wgpuQueueWriteTexture is the same as before.
-void RenderingDeviceDriverWebGPU::texture_initialize_direct_layered(TextureID p_dst_texture, TextureLayout p_dst_layout, const uint8_t *p_cpu_data, uint64_t p_total_size, uint32_t p_aligned_bpr, uint32_t p_rows_per_image, uint32_t p_width, uint32_t p_height, uint32_t p_layer_count, uint32_t p_base_layer, uint32_t p_mip_level) {
-	WGTexture *dst = (WGTexture *)(p_dst_texture.id);
-	ERR_FAIL_NULL(dst);
-	ERR_FAIL_NULL(p_cpu_data);
-	if (p_layer_count == 0 || p_total_size == 0) {
-		return;
-	}
-
-	// Block-aligned copy extent (matches command_copy_buffer_to_texture).
-	uint32_t block_w = 1, block_h = 1;
-	if (dst->rd_format != DATA_FORMAT_MAX) {
-		get_compressed_image_format_block_dimensions(dst->rd_format, block_w, block_h);
-	}
-	uint32_t copy_w = p_width;
-	uint32_t copy_h = p_height;
-	if (block_w > 1 || block_h > 1) {
-		copy_w = ((copy_w + block_w - 1) / block_w) * block_w;
-		copy_h = ((copy_h + block_h - 1) / block_h) * block_h;
-	}
-
-	WGPUTexelCopyTextureInfo dst_copy = {};
-	dst_copy.texture = dst->gpu_handle();
-	dst_copy.mipLevel = p_mip_level;
-	dst_copy.origin = { 0, 0, p_base_layer };
-	dst_copy.aspect = WGPUTextureAspect_All;
-
-	WGPUExtent3D extent = { copy_w, copy_h, p_layer_count };
-
-	WGPUTexelCopyBufferLayout layout = {};
-	layout.offset = 0;
-	layout.bytesPerRow = p_aligned_bpr;
-	layout.rowsPerImage = p_rows_per_image;
-
-	wgpuQueueWriteTexture(queue, &dst_copy, p_cpu_data, p_total_size, &layout, &extent);
-}
-
 void RenderingDeviceDriverWebGPU::command_copy_texture_to_buffer(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, BufferID p_dst_buffer, VectorView<BufferTextureCopyRegion> p_regions) {
 	WGCommandBuffer *cmd = (WGCommandBuffer *)(p_cmd_buffer.id);
 	WGTexture *src = (WGTexture *)(p_src_texture.id);
@@ -11419,12 +11359,6 @@ uint64_t RenderingDeviceDriverWebGPU::api_trait_get(ApiTrait p_trait) {
 		// driver->texture_get_data() handles this with a persistent staging buffer
 		// + frame-deferred async map (see ASYNC BUFFER READBACK section).
 		case API_TRAIT_TEXTURE_GET_DATA_VIA_DRIVER: return 1;
-		// Skip transfer-worker path for layered Texture2DArray uploads; we
-		// implement texture_initialize_direct_layered using wgpuQueueWriteTexture
-		// directly (no GPU staging buffer, no command encoder, no barriers).
-		// Eliminates a same-size wasted VRAM allocation per Texture2DArray
-		// upload and the queue serialization that came with it.
-		case API_TRAIT_TEXTURE_INITIALIZE_DIRECT_WRITE: return 1;
 		// Use mappedAtCreation for buffer creation with initial data —
 		// bypasses staging buffer + wgpuQueueWriteBuffer overhead entirely.
 		case API_TRAIT_BUFFER_CREATE_MAPPED_AT_CREATION: return 1;
