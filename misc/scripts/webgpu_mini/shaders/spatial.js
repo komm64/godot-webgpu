@@ -15,7 +15,24 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			compiler.HEAPU8.set(bytes, ptr);
 			const q = compiler._translate_mobile(ptr, bytes.byteLength / 4, !!canvas);
 			if (!q) throw new Error(compiler.UTF8ToString(compiler._translation_error()));
-			return {code:compiler.UTF8ToString(q),metadata:JSON.parse(compiler.UTF8ToString(compiler._translation_manifest()))};
+			const code = compiler.UTF8ToString(q);
+			const metadata = JSON.parse(compiler.UTF8ToString(compiler._translation_manifest()));
+			// SPIRV-Cross can declare both halves of a combined sampler even
+			// when WGSL uses only textureLoad. WebGPU's auto layout omits the
+			// unreferenced sampler. Retain the original RD pair, but don't
+			// send a resource that is absent from the WebGPU layout.
+			const samplerUses = new Map();
+			for (const match of code.matchAll(/@group\((\d+)\) @binding\((\d+)\) var (\w+) : sampler;/g)) {
+				samplerUses.set(match[3], {key: match[1] + ':' + match[2], uses: 0});
+			}
+			if (samplerUses.size) {
+				for (const token of code.matchAll(/[A-Za-z_]\w*/g)) {
+					const info = samplerUses.get(token[0]);
+					if (info) info.uses++;
+				}
+			}
+			const unusedSamplers = new Set([...samplerUses.values()].filter(x => x.uses === 1).map(x => x.key));
+			return {code, metadata, unusedSamplers};
 		} finally { compiler._free(ptr); }
 	}
 	function stage(stageResult, constants) {
@@ -28,6 +45,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		for (const stageResult of stages) {
 			for (const [group, binding, kind] of stageResult.metadata.bindings) {
 				const key = group + ':' + binding;
+				if (kind === 'sampler' && stageResult.unusedSamplers.has(key)) continue;
 				const prior = out.get(key);
 				if (group > 3 || (prior && prior.kind !== kind)) throw new Error('inconsistent shader binding ' + key);
 				if (kind.startsWith('texture_depth') && kind !== 'texture_depth_2d') {
@@ -45,7 +63,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				const key = group + ':' + texture;
 				const prior = slots.get(key);
 				if (!bindings.get(key)?.kind.startsWith('texture_') ||
-						bindings.get(group + ':' + sampler)?.kind !== 'sampler' ||
+						!stage.metadata.bindings.some(([g, slot, kind]) => g === group && slot === sampler && kind === 'sampler') ||
 						sampler >= device.limits.maxBindingsPerBindGroup ||
 						(prior !== undefined && prior !== sampler)) {
 					throw new Error('inconsistent split combined sampler at ' + key);
@@ -227,7 +245,8 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 						const tex=images.get(x[1]);
 						if(!tex)throw new Error('Texture was not realized at '+key);
 						if (canvas && tex === target) throw new Error('Canvas draws cannot sample their active color attachment at ' + key);
-						if (program.combined.has(key) && ['r32float', 'rg32float', 'rgba32float'].includes(tex.format) &&
+						const sampler = program.combined.get(key);
+						if (program.bindings.has(b.group + ':' + sampler) && ['r32float', 'rg32float', 'rgba32float'].includes(tex.format) &&
 								!device.features.has('float32-filterable')) {
 							throw new Error('filterable float32 required for combined sampler at ' + key);
 						}

@@ -179,3 +179,19 @@ D16 and D32 at two producer values. Error from the analytical mean was
 at most 3.06×10⁻⁶. The previous producer batch was still pending when each
 resolve was requested; wrong sample count, extent, source and target were
 rejected. This is not a physical-GPU performance claim.
+
+The standalone Mobile (normal and 1D LUT) and ordinary tone passes now
+share Canvas's color-only raster path: use the original shader stages,
+specialization constants, sampler bindings and push data, not a copied
+AgX curve. Current translators may leave the unused sampler declaration
+for textureLoad in their manifest; filter declaration-only samplers
+from WebGPU bind groups without losing the original RD pair. For example,
+the ordinary auto-exposure texture is R32F and loaded, not filtered.
+The packed shader uniform layout is feature-gated. Neither this
+translation nor the depth resolver touches shared rendering code.
+
+True Mobile subpass input still uses the existing presentation fallback;
+do not treat its result as equivalent to the stock shader. This also
+does not add sky, the general compute path, or skinned vertex updates.
+The browser tests distinguish character physics and visible rendering:
+a responsive probe alone is insufficient if the model is not drawn.
