@@ -15,7 +15,7 @@ class MiniCompiler : public spirv_cross::CompilerWGSL {
 public:
 	using CompilerWGSL::CompilerWGSL;
 	static constexpr uint32_t sampler_binding_base = 256;
-	void allow_combined_samplers_for_mobile() { split_combined_samplers = true; }
+	void allow_split_combined_samplers() { split_combined_samplers = true; }
 
 	void materialize_undefined_returns() {
 		using namespace spirv_cross;
@@ -43,7 +43,7 @@ public:
 	}
 	// Stock Mobile's non-comparison depth lookup uses the shadow atlas and
 	// SAMPLER_LINEAR_CLAMP. This is not a general sampler remapper.
-	void select_mobile_vertex_inputs() {
+	void select_raster_vertex_inputs() {
 		using namespace spirv_cross;
 		using namespace spv;
 		if (get_entry_point().model != ExecutionModelVertex) {
@@ -463,18 +463,20 @@ extern "C" const char *translation_manifest() {
 	return manifest.c_str();
 }
 
-static const char *translate_impl(const uint32_t *words, uint32_t count, bool mobile) {
+static const char *translate_impl(const uint32_t *words, uint32_t count, bool raster, bool canvas = false) {
 	manifest.clear();
 	try {
-		if (mobile && (count < 5 || words[1] < 0x00010400)) {
+		if (raster && (count < 5 || words[1] < 0x00010400)) {
 			throw std::runtime_error("Mobile: SPIR-V 1.4 or later is required for the explicit entry-point interface");
 		}
 		MiniCompiler compiler(words, count);
 		compiler.materialize_undefined_returns();
-		if (mobile) {
-			compiler.allow_combined_samplers_for_mobile();
-			compiler.select_mobile_vertex_inputs();
-			compiler.select_mobile_depth_linear_clamp();
+		if (raster) {
+			compiler.allow_split_combined_samplers();
+			compiler.select_raster_vertex_inputs();
+			if (!canvas) {
+				compiler.select_mobile_depth_linear_clamp();
+			}
 		}
 		compiler.set_enabled_interface_variables(compiler.get_active_interface_variables());
 		auto mini = compiler.get_wgsl_options();
@@ -503,6 +505,6 @@ extern "C" const char *translate(const uint32_t *words, uint32_t count) {
 	return translate_impl(words, count, false);
 }
 
-extern "C" const char *translate_mobile(const uint32_t *words, uint32_t count) {
-	return translate_impl(words, count, true);
+extern "C" const char *translate_mobile(const uint32_t *words, uint32_t count, uint32_t canvas) {
+	return translate_impl(words, count, true, canvas != 0);
 }

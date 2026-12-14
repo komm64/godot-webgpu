@@ -35,3 +35,56 @@ not a deployment workaround.
 No changes are needed to shared `core`, `scene`, or `servers` code for
 these changes. Browser tests with SwiftShader are not a physical GPU or FPS
 claim. Full Canvas, sky, and postprocessing parity are separate gates.
+
+## B9: draw Canvas with the same translated raster backend
+
+Canvas's stock RD variant already contains the rendering rules for rectangles,
+sprite atlas regions, Control clipping, glyph atlases, 2D triangle meshes,
+custom CanvasItem materials, and specialization flags. Its quad batch is one
+indexed, instanced RD draw. None of that data is re-created as WebGPU UI.
+The Mini driver now supplies the actual SPIR-V pair, RD layouts and buffers,
+reflection bindings, and push constants to the same sidecar used for Mobile.
+The shader adapter selects Canvas mode separately from Mobile so Canvas never
+inherits the Mobile shadow-atlas slot lowering.
+
+The backend distinguishes the attachment routes: a color-only Canvas pass
+is not a color-plus-depth scene or a shadow map. For Canvas it forwards the
+actual target view format, viewport and clipped scissor separately, color
+component write mask, blend operations and factors, and dynamic blend
+constant. The viewport is not cropped to the scissor. A fully clipped or
+empty draw list still honors a full color load-clear; a loaded target is
+not cleared just because the Canvas layer renders after the 3D scene.
+A clipped clear does not silently become a full-target clear.
+
+This keeps the engine's Canvas batching, layer order, lighting, material
+layout and text logic upstream. Alternatives rejected were duplicating the
+quad/text shaders, baking or drawing a special HUD overlay, moving Canvas
+draws to a second WebGPU canvas, and adding a second reflection or
+vertex-stream implementation. These either introduce a parallel renderer,
+mis-handle application-defined materials/RD targets, or create cross-driver
+maintenance and merge conflicts.
+
+The new route is a single-color, single-view, one-sample first subpass for
+triangle- or line-list draws. Support for dual-source blending, arbitrary
+Canvas multisampling/attachment configurations, backing-buffer copies and
+effects, point-size emulation, and parity of all 2D lights/shadows is not
+implied. Browser software verification alone is not hardware or FPS evidence.
+
+Canvas glyph atlases also exposed discarded RD TextureView component
+mapping. Preserve the mapping on original and shared sampled views, and
+use WebGPU's optional [texture-component-swizzle](https://www.w3.org/TR/webgpu/#texture-component-swizzle)
+feature when an actual nonidentity view needs it. This keeps source bytes,
+copies, mip levels, and other views of the same texture intact. Expanding
+font atlases on upload would change raw RD texture semantics and conflate
+the storage format with a particular view. On an adapter without the
+feature, affected nonidentity views are reported unsupported; there is no
+silent fallback to an incorrect red rectangle around a glyph. Ordinary
+views and equivalent R8/RG8 defaults do not require the feature.
+
+Against 4.7.2-komm64.17 in Chromium 156/SwiftShader, the identical Canvas
+oracle PCK (35bc3177aa3cd44fa9feb357cba727e7dc9cad243aac2a1db8cd10df448d5fe5)
+matched 13/13 color checks (opaque, blend, clip, texture/atlas, and polygon)
+and all 855 yellow glyph pixels by count, with no WebGPU or page errors.
+The screenshot is not byte-identical: 47 of 76,800 pixels differ, all in
+one glyph region, which matches exactly after a one-pixel horizontal shift.
+No difference outside that glyph was measured by this fixture.

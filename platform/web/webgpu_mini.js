@@ -4,7 +4,7 @@ Module['initWebGPUMini'] = async function () {
 	if (!adapter) {
 		throw new Error('WebGPU adapter unavailable');
 	}
-	const optional = ['float32-filterable'];
+	const optional = ['float32-filterable', 'texture-component-swizzle'];
 	const device = await adapter.requestDevice({requiredFeatures: optional.filter(feature => adapter.features.has(feature))});
 	const { queue } = device;
 	const images = new Map();
@@ -206,6 +206,15 @@ Module['initWebGPUMini'] = async function () {
 			}
 		},
 		realize: image,
+		clearColor(dst, w, h, format, clearPtr) {
+			const target = image(dst, w, h, 1, format);
+			const color = HEAPF32.subarray(clearPtr / 4, clearPtr / 4 + 4);
+			const encoder = device.createCommandEncoder();
+			encoder.beginRenderPass({colorAttachments: [{
+				view: target.createView({format, mipLevelCount:1}), loadOp: 'clear', storeOp: 'store', clearValue: color,
+			}]}).end();
+			queue.submit([encoder.finish()]);
+		},
 		clearScene(dst, w, h, depthID, clearPtr, depthPtr, samples) {
 			const color = clearPtr ? HEAPF32.subarray(clearPtr / 4, clearPtr / 4 + 4) : undefined;
 			const target = image(dst, w, h, 1, 'rgb10a2unorm', 1, false, samples);

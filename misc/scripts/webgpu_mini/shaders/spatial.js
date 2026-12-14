@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Narrow opaque Mobile color and shadow passes: use the stock stage binaries
-// and RenderingDevice bindings rather than mirroring material uniforms in WGSL.
+// Narrow Canvas, Mobile color, and depth passes. Use stock stage binaries
+// and RenderingDevice bindings rather than mirroring shaders or layouts.
 globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly) => {
 	const compiler = await createMiniCross();
 	const programs = new Map();
@@ -8,12 +8,12 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 	let next = 1;
 	const compares = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
 
-	function translate(bytes) {
+	function translate(bytes, canvas) {
 		const ptr = compiler._malloc(bytes.byteLength);
 		if (!ptr) throw new Error('could not allocate the shader');
 		try {
 			compiler.HEAPU8.set(bytes, ptr);
-			const q = compiler._translate_mobile(ptr, bytes.byteLength / 4);
+			const q = compiler._translate_mobile(ptr, bytes.byteLength / 4, !!canvas);
 			if (!q) throw new Error(compiler.UTF8ToString(compiler._translation_error()));
 			return {code:compiler.UTF8ToString(q),metadata:JSON.parse(compiler.UTF8ToString(compiler._translation_manifest()))};
 		} finally { compiler._free(ptr); }
@@ -55,6 +55,23 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		}
 		return slots;
 	}
+	function sampledView(tex, dimension, flags) {
+		const desc = {dimension, format: flags & 1 ? 'rgba8unorm-srgb' : undefined};
+		const packed = flags >>> 1;
+		if (packed) {
+			if (!device.features.has('texture-component-swizzle')) {
+				throw new Error('texture-component-swizzle is required for this RD texture view');
+			}
+			const lanes = 'rgba';
+			const components = ' 01rgba';
+			desc.swizzle = Array.from(lanes, (lane, i) => {
+				const code = (packed >>> (3 * i)) & 7;
+				return code ? components[code] : lane;
+			}).join('');
+			desc.usage = GPUTextureUsage.TEXTURE_BINDING;
+		}
+		return tex.createView(desc);
+	}
 	function vertexBuffers(inputs, attributes) {
 		const groups = new Map(), bindings = new Map(), locations = new Set(inputs);
 		// A stock mesh often uses implicit bindings for multiple attributes in
@@ -80,13 +97,34 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		}
 		return [...groups.values()];
 	}
+	function canvasPipeline(words) {
+		if (!words) return null;
+		// RD enum order. Dual-source blending is deliberately not advertised.
+		const ops = ['add', 'subtract', 'reverse-subtract', 'min', 'max'];
+		const factors = ['zero', 'one', 'src', 'one-minus-src', 'dst', 'one-minus-dst',
+			'src-alpha', 'one-minus-src-alpha', 'dst-alpha', 'one-minus-dst-alpha',
+			'constant', 'one-minus-constant', 'constant', 'one-minus-constant', 'src-alpha-saturated'];
+		const component = (op, src, dst, alpha) => {
+			if (!ops[op] || !factors[src] || !factors[dst] || (!alpha && [src, dst].some(i => i === 12 || i === 13))) {
+				throw new Error('unsupported color blend operation or factor');
+			}
+			// WebGPU requires ONE for min/max, for which RD ignores both factors.
+			return {operation: ops[op], srcFactor: op >= 3 ? 'one' : factors[src], dstFactor: op >= 3 ? 'one' : factors[dst]};
+		};
+		const [lineList, writeMask, blend, rgbOp, rgbSrc, rgbDst, aOp, aSrc, aDst] = words;
+		return {topology: lineList ? 'line-list' : 'triangle-list', writeMask,
+			blend: blend ? {color: component(rgbOp, rgbSrc, rgbDst, false),
+				alpha: component(aOp, aSrc, aDst, true)} : undefined};
+	}
 	return {
 		vertexLayoutABI: 2,
 		supportsDepthOnly: !!depthOnly,
 		supportsColorMSAA4: true,
-		compile(vert, frag, opts) {
+		supportsCanvas: true,
+		compile(vert, frag, opts, canvas) {
 			try {
-				const v = translate(vert), f = frag.byteLength ? translate(frag) : null;
+				const pipelineState = canvasPipeline(canvas);
+				const v = translate(vert, canvas), f = frag.byteLength ? translate(frag, canvas) : null;
 				const stages = f ? [v, f] : [v];
 				const bindings = entries(stages);
 				const combined = combinedSamplerSlots(stages, bindings);
@@ -113,10 +151,10 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					constants[opts[i]] = opts[i + 1] ? d.getFloat32(0, true) : opts[i + 2];
 				}
 				const id = next++;
-				programs.set(id, {vert: stage(v, constants), frag: f ? stage(f, constants) : undefined, bindings, combined, depthLinear, inputs, pipeline: new Map()});
+				programs.set(id, {vert: stage(v, constants), frag: f ? stage(f, constants) : undefined, bindings, combined, depthLinear, inputs, canvas: pipelineState, pipeline: new Map()});
 				return id;
 			} catch (error) {
-				console.warn('WebGPU mini: unsupported translated Mobile shader: ' + error.message);
+				console.warn('WebGPU mini: unsupported translated ' + (canvas ? 'Canvas' : 'Mobile') + ' shader: ' + error.message);
 				return 0;
 			}
 		},
@@ -131,7 +169,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			return programs.get(id).combined.get(group + ':' + binding) ?? -1;
 		},
 		free(id) { programs.delete(id); },
-		draw(id, dst, depthID, w, h, color, depthPtr, compare, write, packed, streams, push, raster, shortDepth, rects, sampleCount = 1) {
+		draw(id, dst, depthID, w, h, color, depthPtr, compare, write, packed, streams, push, raster, shortDepth, rects, sampleCount = 1, canvas = null) {
 			const program = programs.get(id);
 			if (program.failed) return 0;
 			let vertices;
@@ -140,12 +178,13 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			} catch (error) {
 				if (!layoutWarnings.has(error.message)) {
 					layoutWarnings.add(error.message);
-					console.warn('WebGPU mini: unsupported translated Mobile vertex layout: ' + error.message);
+					console.warn('WebGPU mini: unsupported translated vertex layout: ' + error.message);
 				}
 				return 0;
 			}
-			const target = dst ? image(dst, w, h, 1, 'rgb10a2unorm', 1, false, sampleCount) : null;
-			const depth = target ? image(depthID, w, h, 1, 'depth24plus-stencil8', 1, false, sampleCount) : depthOnly.image(depthID, w, h, shortDepth);
+			const colorFormat = canvas?.format ?? 'rgb10a2unorm';
+			const target = dst ? image(dst, w, h, 1, colorFormat, 1, false, sampleCount) : null;
+			const depth = !depthID ? null : target ? image(depthID, w, h, 1, 'depth24plus-stencil8', 1, false, sampleCount) : depthOnly.image(depthID, w, h, shortDepth);
 			const bound=new Map();
 			for(let i=0;i<packed.length;i+=5)bound.set(packed[i]+':'+packed[i+1],packed.subarray(i+2,i+5));
 			const layoutSets=[[],[],[],[]], buffers=[];
@@ -156,16 +195,17 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			}
 			try {
 				const layouts = vertices.map(v => v.layout);
-				const key = JSON.stringify([target?.format, depth.format, sampleCount, compare, write, raster, layouts]);
+				if (!!canvas !== !!program.canvas || (!target && !depth)) throw new Error('incompatible raster attachment route');
+				const key = JSON.stringify([target && colorFormat, depth?.format, sampleCount, compare, write, raster, layouts]);
 				if (!program.pipeline.has(key)) {
 					program.pipeline.set(key, device.createRenderPipeline({
 						layout: 'auto',
 						multisample: {count: sampleCount},
-						primitive: {cullMode: ['none', 'front', 'back'][raster & 3], frontFace: raster & 4 ? 'ccw' : 'cw'},
+						primitive: {topology: program.canvas?.topology ?? 'triangle-list', cullMode: ['none', 'front', 'back'][raster & 3], frontFace: raster & 4 ? 'ccw' : 'cw'},
 						vertex: {...program.vert, buffers: layouts},
 						// A depth-only fragment stage can still discard fragments.
-						fragment: program.frag && {...program.frag, targets: target ? [{format: target.format}] : []},
-						depthStencil: {format: depth.format, depthCompare: compares[compare], depthWriteEnabled: !!write},
+						fragment: program.frag && {...program.frag, targets: target ? [{format: colorFormat, blend: program.canvas?.blend, writeMask: program.canvas?.writeMask}] : []},
+						depthStencil: depth ? {format: depth.format, depthCompare: compares[compare], depthWriteEnabled: !!write} : undefined,
 					}));
 				}
 				const pipeline = program.pipeline.get(key);
@@ -184,6 +224,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					else if (x[0]===3 && b.kind.startsWith('texture_') && !b.kind.startsWith('texture_storage_')) {
 						const tex=images.get(x[1]);
 						if(!tex)throw new Error('Texture was not realized at '+key);
+						if (canvas && tex === target) throw new Error('Canvas draws cannot sample their active color attachment at ' + key);
 						if (program.combined.has(key) && ['r32float', 'rg32float', 'rgba32float'].includes(tex.format) &&
 								!device.features.has('float32-filterable')) {
 							throw new Error('filterable float32 required for combined sampler at ' + key);
@@ -196,7 +237,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 							}
 							resource = tex.createView({dimension: '2d', aspect: 'depth-only'});
 						} else {
-							resource=tex.createView({dimension,format:x[2] ? "rgba8unorm-srgb" : undefined});
+							resource = sampledView(tex, dimension, x[2]);
 						}
 					} else if(x[0]===4 && b.kind.startsWith('sampler')) {
 						resource=samplers.get(x[1]);
@@ -206,11 +247,12 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				}
 				const encoder=device.createCommandEncoder();
 				const pass=encoder.beginRenderPass({
-					colorAttachments:target ? [{view:target.createView({mipLevelCount:1}),loadOp:color?'clear':'load',storeOp:'store',clearValue:color ?? undefined}] : [],
-					depthStencilAttachment:target ? sceneDepth(depth,depthPtr) : depthOnly.attachment(depth),
+					colorAttachments:target ? [{view:target.createView({format: colorFormat, mipLevelCount:1}),loadOp:color?'clear':'load',storeOp:'store',clearValue:color ?? undefined}] : [],
+					depthStencilAttachment:depth ? (target ? sceneDepth(depth,depthPtr) : depthOnly.attachment(depth)) : undefined,
 				});
 				pass.setPipeline(pipeline);
-				if (!target) depthOnly.setRects(pass, rects);
+				if (!target || canvas) depthOnly.setRects(pass, rects);
+				if (program.canvas?.blend) pass.setBlendConstant(canvas.blendConstant);
 				for(let i=0;i<4;i++){
 					const resources=layoutSets[i];
 					if(resources.length)pass.setBindGroup(i,device.createBindGroup({layout:pipeline.getBindGroupLayout(i),entries:resources}));
@@ -228,7 +270,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				return 1;
 			} catch (error) {
 				program.failed = true;
-				console.warn('WebGPU mini: unsupported translated Mobile draw: ' + error.message);
+				console.warn('WebGPU mini: unsupported translated ' + (canvas ? 'Canvas' : 'Mobile') + ' draw: ' + error.message);
 				return 0;
 			} finally {
 				for (const q of buffers) q.destroy();
