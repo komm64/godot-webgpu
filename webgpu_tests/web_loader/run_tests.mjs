@@ -63,6 +63,7 @@ function fixture(options = {}) {
 					log.copies.push(path);
 				},
 				callMain(args) {
+					if (options.mutateCallMainArgs) args.unshift('./game');
 					if (options.fail === 'callMain') throw new Error('callMain');
 					log.starts.push(Array.from(args));
 				},
@@ -145,6 +146,15 @@ test('manual init can retry after a missing path or failed explicit load', async
 	options.fail = null;
 	await engine.init('game');
 	await engine.start();
+});
+
+test('manual start does not share caller arguments with Emscripten', async () => {
+	const { Engine, engine, log } = fixture({ mutateCallMainArgs: true });
+	const args = ['--verbose'];
+	await Engine.load('game');
+	await engine.start({ args });
+	assert.deepEqual(log.starts, [['./game', '--verbose']]);
+	assert.deepEqual(args, ['--verbose']);
 });
 
 test('device failure preserves an explicit load for a pathless retry', async () => {

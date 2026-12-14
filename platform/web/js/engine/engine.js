@@ -87,11 +87,11 @@ const Engine = (function () {
 			me.rtenv['copyToFS'](file.path, file.buffer);
 		}
 		preloader.preloadedFiles.length = 0;
-		let args = me.config.args;
 		if (pack) {
 			me.rtenv['copyToFS'](pack.path, pack.buffer);
-			args = ['--main-pack', pack.path].concat(args);
 		}
+		// Emscripten's callMain() prepends the program name in place.
+		const args = pack ? ['--main-pack', pack.path].concat(me.config.args) : me.config.args.slice();
 		me.rtenv['callMain'](args);
 		initPromise = null;
 		me.installServiceWorker();
