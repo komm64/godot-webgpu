@@ -311,4 +311,6 @@ public:
 	virtual Ref<RenderingShaderContainer> create_container() const = 0;
 	virtual ShaderLanguageVersion get_shader_language_version() const = 0;
 	virtual ShaderSpirvVersion get_shader_spirv_version() const = 0;
+	// Target policy for the baker, independent of the editor's active device.
+	virtual bool bake_ubershaders() const { return true; }
 };

@@ -706,7 +706,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		if (RD::get_singleton()->get_driver_workarounds().disable_ubershaders) {
 			// No pipeline uses the ubershader variants then, so don't compile them for every material.
 			for (int i = 0; i < shader_versions.size(); i++) {
-				if (strstr(shader_versions[i].text.get_data(), "#define UBERSHADER")) {
+				if (shader.is_ubershader_variant(i)) {
 					shader.set_variant_enabled(i, false);
 				}
 			}

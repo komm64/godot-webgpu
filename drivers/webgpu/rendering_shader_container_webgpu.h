@@ -93,6 +93,9 @@ public:
 		return Ref<RenderingShaderContainerWebGPU>(memnew(RenderingShaderContainerWebGPU));
 	}
 
+	// The WebGPU driver sets disable_ubershaders on the device.
+	virtual bool bake_ubershaders() const override { return false; }
+
 	virtual ShaderLanguageVersion get_shader_language_version() const override {
 		// Vulkan-flavour GLSL 1.1 — same as the Vulkan driver.
 		return SHADER_LANGUAGE_VULKAN_VERSION_1_1;

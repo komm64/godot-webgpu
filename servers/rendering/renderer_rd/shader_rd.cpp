@@ -675,7 +675,8 @@ bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
 	for (uint32_t i = 0; i < variant_count; i++) {
 		int variant_id = group_to_variant_map[p_group][i];
 		if (!variants_enabled[variant_id]) {
-			p_version->variants.write[variant_id] = RID();
+			// Disabled variants never own a placeholder.
+			DEV_ASSERT(p_version->variants[variant_id].is_null());
 			continue;
 		}
 		print_verbose(vformat("Loading cache for shader %s, variant %d", name, i));
@@ -684,7 +685,11 @@ bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
 			if (shader.is_null()) {
 				for (uint32_t j = 0; j < i; j++) {
 					int variant_free_id = group_to_variant_map[p_group][j];
-					RD::get_singleton()->free_rid(p_version->variants[variant_free_id]);
+					if (p_version->variants[variant_free_id].is_valid()) {
+						RD::get_singleton()->free_rid(p_version->variants[variant_free_id]);
+						// A cold retry must not use a freed RID as its placeholder.
+						p_version->variants.write[variant_free_id] = RID();
+					}
 				}
 				ERR_FAIL_COND_V(shader.is_null(), false);
 			}
@@ -713,9 +718,9 @@ void ShaderRD::_allocate_placeholders(Version *p_version, int p_group) {
 
 	for (uint32_t i = 0; i < group_to_variant_map[p_group].size(); i++) {
 		int variant_id = group_to_variant_map[p_group][i];
-		RID shader = RD::get_singleton()->shader_create_placeholder();
-		{
-			p_version->variants.write[variant_id] = shader;
+		// Variants cannot be toggled after the first version is created.
+		if (variants_enabled[variant_id]) {
+			p_version->variants.write[variant_id] = RD::get_singleton()->shader_create_placeholder();
 		}
 	}
 }
@@ -972,6 +977,11 @@ void ShaderRD::set_variant_enabled(int p_variant, bool p_enabled) {
 bool ShaderRD::is_variant_enabled(int p_variant) const {
 	ERR_FAIL_INDEX_V(p_variant, variants_enabled.size(), false);
 	return variants_enabled[p_variant];
+}
+
+bool ShaderRD::is_ubershader_variant(int p_variant) const {
+	ERR_FAIL_INDEX_V(p_variant, variant_defines.size(), false);
+	return strstr(variant_defines[p_variant].text.get_data(), "#define UBERSHADER\n") != nullptr;
 }
 
 int64_t ShaderRD::get_variant_count() const {
@@ -1277,8 +1287,10 @@ PackedByteArray ShaderRD::save_shader_cache_bytes(const LocalVector<int> &p_vari
 		*(uint32_t *)(bytes_ptr) = uint32_t(p_variant_data[variant_id].size());
 		bytes_ptr += sizeof(uint32_t);
 
-		memcpy(bytes_ptr, p_variant_data[variant_id].ptr(), p_variant_data[variant_id].size());
-		bytes_ptr += p_variant_data[variant_id].size();
+		if (!p_variant_data[variant_id].is_empty()) {
+			memcpy(bytes_ptr, p_variant_data[variant_id].ptr(), p_variant_data[variant_id].size());
+			bytes_ptr += p_variant_data[variant_id].size();
+		}
 	}
 
 	DEV_ASSERT((bytes.ptrw() + bytes.size()) == bytes_ptr);

@@ -417,6 +417,12 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 			continue;
 		}
 
+		// Keep the original group indices. Empty entries serialize as zero-length
+		// slots and are skipped by the target before it tests for cache misses.
+		if (!shader_container_format->bake_ubershaders() && p_shader->is_ubershader_variant(i)) {
+			continue;
+		}
+
 		WorkItem work_item;
 		work_item.cache_path = group_items[group].cache_path;
 		work_item.shader_name = p_shader->get_name();
