@@ -232,3 +232,39 @@ sides using the same GPU buffer before and after the next compute submit.
 No shared renderer or scene sources are changed. Rendering was tested in
 Chromium/SwiftShader; the minimal template still uses its built Godot
 physics engine, so performance and exact Jolt trajectory are separate gates.
+
+## B14: admit only representable scene attachments, then draw the viewport sky
+
+Mini's existing Mobile scene raster uses a single rgb10a2unorm color
+attachment and depth24plus-stencil8, with base, single-layer 2D views.
+Its generic view code does not preserve attachment identity for a cube or
+array face or a nonzero mip. Check the actual RD pass and framebuffer at
+pass entry. Require the matching formats, compatible sample/resolve
+topology, and views the current backend can represent. This also prevents
+the empty-pass clear or a later subpass from writing to or reading from
+a substituted attachment. Canvas, depth-only caster, and distinct raster
+depth resolve keep their existing routes.
+
+The single-view SkyShaderRD:0 viewport sky uses the existing translated
+Mobile raster and current material, texture, and camera bindings. It
+issues the stock three-vertex, no-stream geometry at reversed-Z far depth
+with GREATER_OR_EQUAL and no depth writes. This also covers a frame
+with no foreground. Do not draw a background quad with separate color
+logic: it would lose the renderer's projection, material, and per-sample
+foreground coverage. The engine can use the same shader for reflection
+faces, so the pass capability check applies to those attachments too.
+Keep unsupported cubemap render targets, subresource views, radiance,
+half/quarter sky producers, and multiview outside the implementation;
+do not disable probes in upstream code or match a project-specific name.
+
+The browser oracle exports one Godot PCK with PanoramaSkyMaterial and a
+user sky shader sampling a six-layer texture, 1×/4× MSAA, a foreground
+occluder, sky rotation, and an empty foreground. It also records four
+actual RenderingDevice empty draw lists. B12 silently submitted all four
+with base single-layer D24-backed attachments, even for a D32 target,
+array layer 1, and mip 1. B14 submitted only the representable draw list;
+the public .17 control submitted all four with their genuine format and
+subresource. B14 and .17 matched 345,598 of 345,600 RGB pixels over the
+six visible states (maximum 1 per channel). This measures the scene sky
+and the capability boundary, not completeness of the reflection or
+volumetric producers or hardware performance.

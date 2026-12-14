@@ -46,6 +46,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 		uint32_t translated = 0;
 		bool canvas = false;
 		bool tonemap = false;
+		bool viewport_sky = false;
 		bool color_only_raster() const { return canvas || tonemap; }
 		PackedByteArray raster_vertex;
 		PackedByteArray raster_fragment;
@@ -80,6 +81,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 		uint32_t samples = 1;
 		bool can_resolve = false;
 		bool color_only = false;
+		bool scene_color_depth = false;
 		DataFormat color_format = DATA_FORMAT_MAX;
 		DataFormat depth_format = DATA_FORMAT_MAX;
 	};
@@ -92,6 +94,10 @@ class MiniDriver final : public RenderingDeviceDriver {
 		uint32_t height = 0;
 		bool swap = false;
 		LocalVector<uint32_t> images;
+		LocalVector<uint8_t> base_2d_images;
+		bool base_2d(uint32_t attachment) const {
+			return attachment < images.size() && base_2d_images[attachment];
+		}
 	};
 	struct State {
 		Program *program = nullptr;
@@ -112,6 +118,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 		Color blend_constant = Color(0, 0, 0, 0);
 		float clear_depth = 0.0f;
 		uint32_t drawn = 0;
+		bool rejected_scene = false;
 		float luminance = 0.0f;
 		float exposure = 1.0f;
 		Pass *pass = nullptr;
@@ -446,7 +453,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 
 	bool supports_msaa_route(const Route &route) const {
 		const Target &target = *state.target;
-		return spatial_msaa_enabled && route.can_resolve && route.resolve < target.images.size() &&
+		return spatial_msaa_enabled && route.can_resolve && target.base_2d(route.resolve) &&
 				state.render_area == Rect2i(Point2i(), Size2i(target.width, target.height));
 	}
 
@@ -658,7 +665,15 @@ public:
 		t->width = p_width;
 		t->height = p_height;
 		for (uint32_t i = 0; i < p_attachments.size(); i++) {
-			t->images.push_back(p_attachments[i] ? surface(p_attachments[i])->serial : 0);
+			const Surface *image = p_attachments[i] ? surface(p_attachments[i]) : nullptr;
+			t->images.push_back(image ? image->serial : 0);
+			// Mini's raster view selects only mip zero of a single 2D image.
+			// Shared slices retain the backing descriptor, so a layered face
+			// or a smaller mip is not representable as that view.
+			t->base_2d_images.push_back(image && image->desc.texture_type == TEXTURE_TYPE_2D &&
+					image->desc.array_layers == 1 && image->desc.depth == 1 &&
+					image->desc.width == p_width && image->desc.height == p_height &&
+					!image->srgb_view && !image->swizzle);
 		}
 		return FramebufferID(t);
 	}
@@ -705,11 +720,15 @@ public:
 		shader->tonemap = (shader->name.begins_with("TonemapShaderRD:") ||
 								  shader->name == "TonemapMobileShaderRD:0" || shader->name == "TonemapMobileShaderRD:1") &&
 				EM_ASM_INT({ return navigator.gpu.wgslLanguageFeatures?.has("uniform_buffer_standard_layout") === true; });
-		if (shader->name.begins_with("SceneForwardMobileShaderRD:") || (spatial_canvas_enabled && shader->color_only_raster())) {
+		// Variant zero is the single-view background. The render route,
+		// not the shader name, distinguishes a viewport from a cube face.
+		shader->viewport_sky = spatial_enabled && shader->name == "SkyShaderRD:0";
+		const bool mobile_scene = shader->name.begins_with("SceneForwardMobileShaderRD:");
+		if (mobile_scene || shader->viewport_sky || (spatial_canvas_enabled && shader->color_only_raster())) {
 			for (const auto &stage : p_shader_container->shaders) {
 				if (stage.shader_stage == SHADER_STAGE_FRAGMENT) {
 					const PackedByteArray code = spirv(*p_shader_container.ptr(), stage);
-					if (!shader->color_only_raster()) {
+					if (mobile_scene) {
 						shader->sampler_binding = albedo_sampler(code, shader->samples_depth);
 					}
 					if (spatial_enabled) {
@@ -886,12 +905,16 @@ public:
 				if (sp.resolve_references.size() == 1) {
 					route.resolve = sp.resolve_references[0].attachment;
 				}
-				route.can_resolve = p_view_count == 1 && route.samples == 4 && route.resolve < p_attachments.size() &&
-						route.depth < p_attachments.size() && p_attachments[route.depth].samples == TEXTURE_SAMPLES_4 &&
-						p_attachments[route.resolve].samples == TEXTURE_SAMPLES_1 && p_attachments[route.resolve].format == route.color_format &&
+				route.scene_color_depth = p_view_count == 1 && sp.color_references.size() == 1 &&
+						sp.input_references.is_empty() && route.depth < p_attachments.size() &&
+						p_attachments[route.color].samples == p_attachments[route.depth].samples &&
 						route.color_format == DATA_FORMAT_A2B10G10R10_UNORM_PACK32 &&
 						route.depth_format == DATA_FORMAT_D24_UNORM_S8_UINT &&
-						sp.color_references.size() == 1 && sp.depth_resolve_reference.attachment == AttachmentReference::UNUSED;
+						sp.depth_resolve_reference.attachment == AttachmentReference::UNUSED;
+				route.can_resolve = route.scene_color_depth && route.samples == 4 && route.resolve < p_attachments.size() &&
+						p_attachments[route.resolve].samples == TEXTURE_SAMPLES_1 && p_attachments[route.resolve].format == route.color_format;
+				route.scene_color_depth &= route.samples == 1 ?
+						sp.resolve_references.is_empty() || (sp.resolve_references.size() == 1 && route.resolve == AttachmentReference::UNUSED) : route.can_resolve;
 				}
 			}
 			pass->routes.push_back(route);
@@ -910,6 +933,20 @@ public:
 		}
 		if (state.pass && !state.pass->routes.is_empty()) {
 			const auto &route = state.pass->routes[0];
+			const Target &target = *state.target;
+			if (route.color < target.images.size() && route.depth < target.images.size()) {
+				// Do not materialize an approximate color/depth attachment,
+				// clear it in the empty-pass fallback, or sample its unwritten
+				// contents in another subpass of this render pass.
+				if (!route.scene_color_depth) {
+					state.rejected_scene = true;
+					unsupported(vformat("Mobile color/depth attachment route: %s + %s", FORMAT_NAMES[route.color_format], FORMAT_NAMES[route.depth_format]).utf8().get_data());
+				} else if (!target.base_2d(route.color) || !target.base_2d(route.depth) ||
+						(route.samples == 4 && !supports_msaa_route(route))) {
+					state.rejected_scene = true;
+					unsupported("Mobile color/depth attachment view, resolve or render area");
+				}
+			}
 			if (route.color < p_clear_values.size()) {
 				state.clear = p_clear_values[route.color].color;
 			}
@@ -926,7 +963,7 @@ public:
 	// A clear normally rides on the first draw. A completely culled frame
 	// still needs its attachments initialized before a later subpass reads them.
 	void finish_scene_subpass() {
-		if (state.subpass || !state.pass || state.pass->routes.is_empty()) {
+		if (state.rejected_scene || state.subpass || !state.pass || state.pass->routes.is_empty()) {
 			return;
 		}
 		const Route &route = state.pass->routes[0];
@@ -977,6 +1014,9 @@ public:
 		state.scissor = p_scissors[0];
 	}
 	void command_render_clear_attachments(CommandBufferID p_cmd_buffer, VectorView<AttachmentClear> p_attachment_clears, VectorView<Rect2i> p_rects) override {
+		if (state.rejected_scene) {
+			return;
+		}
 		const Route *route = current_depth_only_route();
 		if (!route) {
 			unsupported(__func__);
@@ -1043,7 +1083,11 @@ public:
 		}
 		program->primitive = p_render_primitive;
 		program->raster_samples = p_multisample_state.sample_count < TEXTURE_SAMPLES_MAX ? TEXTURE_SAMPLES_COUNT[p_multisample_state.sample_count] : 0;
-		program->mobile_opaque = spatial_enabled && p_vertex_format && !p_render_subpass &&
+		const bool scene_layout = program->viewport_sky ?
+				!p_vertex_format && !p_depth_stencil_state.enable_depth_write &&
+						p_depth_stencil_state.depth_compare_operator == COMPARE_OP_GREATER_OR_EQUAL &&
+						!p_rasterization_state.enable_depth_clamp && !p_rasterization_state.depth_bias_enabled : bool(p_vertex_format);
+		program->mobile_opaque = spatial_enabled && scene_layout && !p_render_subpass &&
 				p_rasterization_state.cull_mode < POLYGON_CULL_MAX && !p_rasterization_state.wireframe &&
 				!p_rasterization_state.discard_primitives &&
 				(program->raster_samples == 1 || (spatial_msaa_enabled && program->raster_samples == 4)) &&
@@ -1331,6 +1375,14 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 					(!clear_color || state.render_area == Rect2i(Point2i(), Size2i(target.width, target.height))) :
 			program.primitive == RENDER_PRIMITIVE_TRIANGLES && (dst ? program.mobile_opaque &&
 					route.samples == program.raster_samples && (route.samples == 1 || msaa) : depth_only && program.mini_depth_raster);
+	if (program.viewport_sky) {
+		const Rect2i full(Point2i(), Size2i(target.width, target.height));
+		if (!dst || !depth || indexed || count != 3 || first || instance_count != 1 || first_instance ||
+				state.render_area != full || state.viewport != full || !state.scissor.encloses(full)) {
+			unsupported("viewport sky raster state");
+			return false;
+		}
+	}
 	if (!supported || !count || !instance_count || state.subpass != 0) {
 		unsupported(program.color_only_raster() ? "translated color-only render pass" : "translated Mobile render pass");
 		return false;
@@ -1364,6 +1416,15 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 			return false;
 		}
 		program.raster_locations = EM_ASM_INT({ return Module["wgMini"]["spatial"]["streams"]($0); }, program.raster_id);
+	}
+	// Sky set 2 is produced by radiance and half/quarter-resolution passes
+	// which Mini cannot yet draw. A sampled sky material texture is separate.
+	if (program.viewport_sky && EM_ASM_INT({
+			const auto_api = Module["wgMini"]["spatial"];
+			return auto_api.needs($0, 2, 0) || auto_api.needs($0, 2, 1) || auto_api.needs($0, 2, 2);
+		}, program.raster_id)) {
+		unsupported("viewport sky requires an auxiliary sky pass");
+		return false;
 	}
 	LocalVector<uint32_t> bind;
 	auto resource_record = [&](uint32_t set, uint32_t binding, uint32_t kind, uint32_t resource, uint32_t size) {
@@ -1573,6 +1634,9 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed, uint32_t instance_count, uint32_t first_instance) {
 	ERR_FAIL_NULL(state.program);
 	ERR_FAIL_NULL(state.target);
+	if (state.rejected_scene) {
+		return;
+	}
 	auto &t = *state.target;
 	auto &shader = state.program->name;
 	uint32_t dst = 0;
