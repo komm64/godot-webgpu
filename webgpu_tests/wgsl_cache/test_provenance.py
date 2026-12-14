@@ -40,11 +40,81 @@ int main() {
     assert(stats.lookup_span_ms() == 10);
 }
 """
+        self.compile_and_run(program)
+
+    @staticmethod
+    def compile_and_run(program):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "test_provenance"
             subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Werror",
                             "-x", "c++", "-", "-o", str(binary)], input=program, text=True, check=True)
             subprocess.run([str(binary)], check=True)
+
+    def test_lookup_skips_instrumentation_by_default(self):
+        begin = DRIVER.index("static char *_spv_to_wgsl_cached(")
+        end = DRIVER.index("\n}", begin) + 2
+        program = """
+#include <cassert>
+#include <cstdint>
+int lookups, clocks, locks, queries, records, _spv_to_wgsl_cache_mutex;
+char result;
+struct { bool enabled; bool is_set() const { return enabled; } } _wgsl_profile_enabled;
+struct WorkerThreadPool {
+    static WorkerThreadPool *get_singleton() { ++queries; return nullptr; }
+    int get_thread_index() { return -1; }
+};
+struct MutexLock { explicit MutexLock(int) { ++locks; } };
+struct {
+    void record_lookup(double start, double end, bool worker) {
+        ++records;
+        assert(start == 1 && end == 2 && !worker);
+    }
+} _wgsl_stats;
+#define EM_ASM_DOUBLE(...) (++clocks)
+char *_spv_to_wgsl_lookup(const uint8_t *, int, bool report) {
+    ++lookups;
+    return report ? &result : nullptr;
+}
+""" + DRIVER[begin:end] + """
+int main() {
+    assert(_spv_to_wgsl_cached(nullptr, 0) == &result);
+    assert(lookups == 1 && !clocks && !locks && !queries && !records);
+    _wgsl_profile_enabled.enabled = true;
+    assert(!_spv_to_wgsl_cached(nullptr, 0, false));
+    assert(lookups == 2 && clocks == 2 && locks == 1 && queries == 1 && records == 1);
+}
+"""
+        self.compile_and_run(program)
+
+    def test_profile_selection_and_legacy_fields(self):
+        begin = DRIVER.index("return globalThis['godotWebGPUProfileWGSL']")
+        end = DRIVER.index(";", begin) + 1
+        log = DRIVER.index("console.log('[PERF] create: shaders=")
+        script = r"""
+const assert = require('node:assert/strict');
+function enabled() {
+""" + DRIVER[begin:end] + r"""
+}
+assert.equal(enabled(), 0);
+globalThis.location = {search: '?webgpu_diag_extra'};
+assert.equal(enabled(), 0);
+location.search = '?x=1&webgpu_diag';
+assert.equal(enabled(), 1);
+location.search = '';
+globalThis.godotWebGPUProfileWGSL = true;
+assert.equal(enabled(), 1);
+
+const messages = [];
+const console = {log: msg => messages.push(msg)};
+const performance = {now: () => 17};
+function emit($0,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) {
+""" + DRIVER[log:DRIVER.index("}, cs.shaders,", log)] + r"""
+}
+emit(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16);
+assert.ok(messages[0].includes('tint=3/4ms baked=14 precompiled=5 disk=12 spec_modules=6/7ms'));
+assert.ok(messages[0].endsWith('at=17 memory=15 tint_failed=16'));
+"""
+        subprocess.run(["node", "-e", script], check=True)
 
     def test_log_metadata_and_unknowns(self):
         begin = DRIVER.index("var device = Module[", DRIVER.index("const CharString renderer ="))

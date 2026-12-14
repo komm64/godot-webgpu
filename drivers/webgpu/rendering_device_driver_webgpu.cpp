@@ -44,6 +44,7 @@
 #include "core/os/mutex.h"
 #include "core/os/os.h"
 #include "core/templates/hash_map.h"
+#include "core/templates/safe_refcount.h"
 #include "core/version.h"
 #include "core/templates/hashfuncs.h"
 
@@ -463,6 +464,10 @@ static char *_translate_spirv_to_wgsl(const uint8_t *p_spv_ptr, int p_spv_size, 
 }
 
 static uint32_t _spv_to_wgsl_disk_hits = 0;
+// Legacy "baked" meant every container carrying WGSL, not just exported data.
+static SafeNumeric<uint32_t> _wgsl_container_stages;
+static SafeFlag _wgsl_profile_enabled;
+
 // Two different populations: the origin of bytes actually consumed by lazy
 // shader builds, and work done by the lower-level WGSL lookup (also used for
 // unbuilt variants and specializations). Never add lookup hits to stage hits.
@@ -651,6 +656,9 @@ static char *_spv_to_wgsl_lookup(const uint8_t *p_spv_ptr, int p_spv_size, bool 
 }
 
 static char *_spv_to_wgsl_cached(const uint8_t *p_spv_ptr, int p_spv_size, bool p_report_errors = true) {
+	if (!_wgsl_profile_enabled.is_set()) {
+		return _spv_to_wgsl_lookup(p_spv_ptr, p_spv_size, p_report_errors);
+	}
 	// Workers can have different performance.timeOrigin values. Use a common
 	// timeline; do not sum overlapping durations and call that elapsed time.
 	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
@@ -952,6 +960,15 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 	ERR_FAIL_COND_V(queue == nullptr, ERR_CANT_CREATE);
 
 	frame_count = p_frame_count;
+
+	// Read the page setting on the main thread, never in a worker lookup.
+	// The profiler opts into timing without the expensive validation patches.
+	if (MAIN_THREAD_EM_ASM_INT({
+		return globalThis['godotWebGPUProfileWGSL'] === true ||
+			(typeof location !== 'undefined' && /[?&]webgpu_diag(=|&|$)/.test(location.search)) ? 1 : 0;
+	})) {
+		_wgsl_profile_enabled.set();
+	}
 
 	// Query device limits.
 	_check_capabilities();
@@ -4616,7 +4633,10 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 		// Runtime workers can populate exactly the same payload as an export.
 		const bool has_wgsl = container_wgsl.length() > 0;
 		char *wgsl_str = has_wgsl ? _malloc_wgsl(container_wgsl) : _spv_to_wgsl_cached(spv_bytes.ptr(), (int)spv_bytes.size());
-		if (!has_wgsl || wgsl_str != nullptr) {
+		if (has_wgsl) {
+			_wgsl_container_stages.increment();
+		}
+		if (_wgsl_profile_enabled.is_set() && (!has_wgsl || wgsl_str != nullptr)) {
 			MutexLock lock(_spv_to_wgsl_cache_mutex);
 			_wgsl_stats.record_stage(p_shader_container->bytecode_source, has_wgsl);
 		}
@@ -11317,25 +11337,28 @@ void RenderingDeviceDriverWebGPU::begin_segment(uint32_t p_frame_index, uint32_t
 			wgsl = _wgsl_stats;
 		}
 		EM_ASM({
-			console.log('[PERF] create: shaders=' + $0 + '/' + $12 + '/' + $1.toFixed(0) + 'ms tint=' + $2 + '/' + $3.toFixed(0) + 'ms tint_failed=' + $13 + ' precompiled=' + $4 + ' disk=' + $11 + ' memory=' + $14 +
-				' spec_modules=' + $5 + '/' + $6.toFixed(0) + 'ms render_pipelines=' + $7 + '/' + $8.toFixed(0) + 'ms compute_pipelines=' + $9 + '/' + $10.toFixed(0) + 'ms at=' + performance.now().toFixed(0));
+			console.log('[PERF] create: shaders=' + $0 + '/' + $12 + '/' + $1.toFixed(0) + 'ms tint=' + $2 + '/' + $3.toFixed(0) + 'ms baked=' + $13 + ' precompiled=' + $4 + ' disk=' + $11 +
+				' spec_modules=' + $5 + '/' + $6.toFixed(0) + 'ms render_pipelines=' + $7 + '/' + $8.toFixed(0) + 'ms compute_pipelines=' + $9 + '/' + $10.toFixed(0) + 'ms at=' + performance.now().toFixed(0) +
+				' memory=' + $14 + ' tint_failed=' + $15);
 		}, cs.shaders, cs.shader_ms, cache_misses, tint_ms, precompiled_hits,
-				cs.spec_modules, cs.spec_ms, cs.render_pipelines, cs.render_pipeline_ms, cs.compute_pipelines, cs.compute_pipeline_ms, disk_hits, cs.shaders_requested, wgsl.failed_translations, memory_hits);
-		const CharString renderer = OS::get_singleton()->get_current_rendering_method().utf8();
-		EM_ASM({
-			var device = Module['preinitializedWebGPUDevice'];
-			var info = device && device['adapterInfo'];
-			var adapter = info && (info['description'] || info['architecture'] || info['vendor']);
-			var state = globalThis['godotWebGPUCacheState'];
-			if (state !== 'cold' && state !== 'warm') {
-				state = 'unknown';
-			}
-			console.log('[PERF] create.wgsl: res=' + $0 + ' user=' + $1 + ' runtime=' + $2 + ' unspecified=' + $3 + ' fallback_requests=' + $4 +
-				' lookup_span_ms=' + $5.toFixed(2) + ' worker_lookups=' + $6 + ' worker_sum_ms=' + $7.toFixed(2) +
-				' other_lookups=' + $8 + ' other_sum_ms=' + $9.toFixed(2) + ' renderer=' + UTF8ToString($10) +
-				' cache_run=' + state + ' adapter=' + JSON.stringify(adapter || 'unknown'));
-		}, wgsl.resource_stages, wgsl.user_stages, wgsl.runtime_stages, wgsl.unspecified_stages, wgsl.fallback_requests,
-				wgsl.lookup_span_ms(), wgsl.worker_lookups, wgsl.worker_sum_ms, wgsl.other_lookups, wgsl.other_sum_ms, renderer.get_data());
+				cs.spec_modules, cs.spec_ms, cs.render_pipelines, cs.render_pipeline_ms, cs.compute_pipelines, cs.compute_pipeline_ms, disk_hits, cs.shaders_requested, _wgsl_container_stages.get(), memory_hits, wgsl.failed_translations);
+		if (_wgsl_profile_enabled.is_set()) {
+			const CharString renderer = OS::get_singleton()->get_current_rendering_method().utf8();
+			EM_ASM({
+				var device = Module['preinitializedWebGPUDevice'];
+				var info = device && device['adapterInfo'];
+				var adapter = info && (info['description'] || info['architecture'] || info['vendor']);
+				var state = globalThis['godotWebGPUCacheState'];
+				if (state !== 'cold' && state !== 'warm') {
+					state = 'unknown';
+				}
+				console.log('[PERF] create.wgsl: res=' + $0 + ' user=' + $1 + ' runtime=' + $2 + ' unspecified=' + $3 + ' fallback_requests=' + $4 +
+					' lookup_span_ms=' + $5.toFixed(2) + ' worker_lookups=' + $6 + ' worker_sum_ms=' + $7.toFixed(2) +
+					' other_lookups=' + $8 + ' other_sum_ms=' + $9.toFixed(2) + ' renderer=' + UTF8ToString($10) +
+					' cache_run=' + state + ' adapter=' + JSON.stringify(adapter || 'unknown'));
+			}, wgsl.resource_stages, wgsl.user_stages, wgsl.runtime_stages, wgsl.unspecified_stages, wgsl.fallback_requests,
+					wgsl.lookup_span_ms(), wgsl.worker_lookups, wgsl.worker_sum_ms, wgsl.other_lookups, wgsl.other_sum_ms, renderer.get_data());
+		}
 		perf.reset();
 		perf.frames_since_log = 0;
 		perf.last_log_time = now;

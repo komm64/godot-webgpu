@@ -1,5 +1,11 @@
 # Reading WebGPU shader startup counters
 
+Detailed WGSL timing, stage counts, and the adapter description are off by
+default. The startup profiler opts in on both its priming and measured pages.
+Other harnesses can set `globalThis.godotWebGPUProfileWGSL = true` before
+engine startup. The `?webgpu_diag` query also enables these diagnostics, but
+its extra pipeline validation changes startup cost. Do not benchmark with it.
+
 Capture both cumulative `[PERF] create` lines at the same sample. They describe
 different populations. Do **not** add their counts or durations together.
 
@@ -16,6 +22,10 @@ different populations. Do **not** add their counts or durations together.
   WGSL file cache, **not** ShaderRD's bytecode cache. `tint` gives translation
   attempts and summed translation time; `tint_failed` is a subset of attempts.
   A runtime container may have used the table rather than Tint.
+  The always-on `baked` field retains its historical meaning: **all** stages
+  carrying container WGSL, including runtime and writable-cache sources.
+  It is not evidence of an export-time bake. For that, use `create.wgsl: res`.
+  The original fields keep their order; `memory` and `tint_failed` follow `at`.
 - `lookup_span_ms` runs from the earliest start through the latest finish of
   completed lookups, including gaps. `worker_sum_ms` adds individual lookup
   durations on Godot's worker pool. Overlap can make this larger than elapsed

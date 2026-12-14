@@ -314,6 +314,9 @@ async function main() {
         viewport: { width: 1280, height: 720 },
     });
 
+    // Enable WGSL counters on both pages, not the full ?webgpu_diag patches.
+    await context.addInitScript(() => { globalThis['godotWebGPUProfileWGSL'] = true; });
+
     // A new non-persistent context starts with fresh origin storage. A warm
     // run repeats a proven engine launch at this origin; it does not assert
     // that IndexedDB persisted any particular entry or that the GPU is cold.
