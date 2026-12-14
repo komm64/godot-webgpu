@@ -159,6 +159,7 @@ Module['initWebGPUMini'] = async function () {
 	Module['wgMini'] = {
 		pending: 0,
 		'translated': await globalThis['createMiniTranslator']?.(device, image, upload),
+		'spatial': globalThis['webgpuMiniSpatialShaders'] === true ? await globalThis['createMiniSpatial']?.(device, image, upload, render, sceneDepth, images, samplers) : null,
 		configure(id) {
 			context = document.querySelector(id)?.getContext('webgpu');
 			if (!context) return 0;

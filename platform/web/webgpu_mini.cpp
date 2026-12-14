@@ -18,11 +18,14 @@ class MiniDriver final : public RenderingDeviceDriver {
 		TextureFormat desc;
 		uint32_t serial = 0;
 		uint32_t refs = 1;
+		Surface *view_of = nullptr;
+		bool srgb_view = false;
 	};
 	// Forward Mobile 4.7.2: material textures are separate from pass samplers.
 	static constexpr uint32_t sampler_first = 13;
 	static constexpr uint32_t sampler_count = 12;
 	struct Resources {
+		LocalVector<BoundUniform> reflected;
 		Bytes *uniform = nullptr;
 		Bytes *instance = nullptr;
 		Bytes *directional = nullptr;
@@ -36,6 +39,8 @@ class MiniDriver final : public RenderingDeviceDriver {
 		uint32_t sampler_binding = UINT32_MAX;
 		bool samples_depth = false;
 		uint32_t translated = 0;
+		PackedByteArray mobile_vertex;
+		PackedByteArray mobile_fragment;
 	};
 	struct Layout {
 		VertexAttribute position;
@@ -47,6 +52,10 @@ class MiniDriver final : public RenderingDeviceDriver {
 		CompareOperator depth_compare = COMPARE_OP_ALWAYS;
 		bool depth_write = false;
 		float luminance = 2.0f;
+		uint32_t mobile_id = 0;
+		bool mobile_opaque = false;
+		uint32_t mobile_raster = 0;
+		LocalVector<uint32_t> constants;
 	};
 	struct Route {
 		uint32_t input = UINT32_MAX;
@@ -84,9 +93,11 @@ class MiniDriver final : public RenderingDeviceDriver {
 		Pass *pass = nullptr;
 		uint32_t subpass = 0;
 		uint32_t instance = 0;
+		uint32_t mobile_push[32] = {};
 	} state;
 
 	uint32_t serial = 1;
+	bool spatial_enabled = false;
 	Target screen{ 0, 0, true, {} };
 	RenderingShaderContainerFormatVulkan format;
 	Capabilities capabilities;
@@ -236,9 +247,13 @@ class MiniDriver final : public RenderingDeviceDriver {
 	}
 
 	void draw(uint32_t count, uint32_t first, int32_t base, bool indexed);
+	bool draw_spatial(Program &program, uint32_t dst, uint32_t depth, bool clear_color, bool clear_depth, uint32_t count, uint32_t first, int32_t base, bool indexed);
 
 public:
-	Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override { return OK; }
+	Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override {
+		spatial_enabled = EM_ASM_INT({ return !!Module["wgMini"]["spatial"]; });
+		return OK;
+	}
 	BufferID buffer_create(uint64_t p_size, BitField<BufferUsageBits> p_usage, MemoryAllocationType p_allocation_type, uint64_t p_frames_drawn) override {
 		ERR_FAIL_COND_V(p_size > UINT32_MAX, BufferID());
 		Bytes *b = memnew(Bytes);
@@ -263,6 +278,7 @@ public:
 	TextureID texture_create(const TextureFormat &p_format, const TextureView &p_view) override {
 		Surface *s = memnew(Surface);
 		s->desc = p_format;
+		s->srgb_view = spatial_enabled && p_format.format == DATA_FORMAT_R8G8B8A8_UNORM && p_view.format == DATA_FORMAT_R8G8B8A8_SRGB;
 		s->serial = serial++;
 		return TextureID(s);
 	}
@@ -271,14 +287,31 @@ public:
 		return {};
 	}
 	TextureID texture_create_shared(TextureID p_original_texture, const TextureView &p_view) override {
-		surface(p_original_texture)->refs++;
+		Surface *parent = surface(p_original_texture);
+		if (spatial_enabled && parent->desc.format == DATA_FORMAT_R8G8B8A8_UNORM &&
+				(p_view.format == DATA_FORMAT_R8G8B8A8_SRGB || p_view.format == DATA_FORMAT_R8G8B8A8_UNORM) &&
+				parent->srgb_view != (p_view.format == DATA_FORMAT_R8G8B8A8_SRGB)) {
+			Surface *base = parent->view_of ? parent->view_of : parent;
+			Surface *view = memnew(Surface);
+			view->desc = base->desc;
+			view->serial = base->serial;
+			view->view_of = base;
+			view->srgb_view = p_view.format == DATA_FORMAT_R8G8B8A8_SRGB;
+			base->refs++;
+			return TextureID(view);
+		}
+		parent->refs++;
 		return p_original_texture;
 	}
 	TextureID texture_create_shared_from_slice(TextureID p_original_texture, const TextureView &p_view, TextureSliceType p_slice_type, uint32_t p_layer, uint32_t p_layers, uint32_t p_mipmap, uint32_t p_mipmaps) override { return texture_create_shared(p_original_texture, p_view); }
 	void texture_free(TextureID p_texture) override {
 		Surface *s = surface(p_texture);
 		if (!--s->refs) {
-			EM_ASM({ Module["wgMini"].freeTexture($0); }, s->serial);
+			if (s->view_of) {
+				texture_free(TextureID(s->view_of));
+			} else {
+				EM_ASM({ Module["wgMini"].freeTexture($0); }, s->serial);
+			}
 			memdelete(s);
 		}
 	}
@@ -417,7 +450,13 @@ public:
 		if (shader->name.begins_with("SceneForwardMobileShaderRD:")) {
 			for (const auto &stage : p_shader_container->shaders) {
 				if (stage.shader_stage == SHADER_STAGE_FRAGMENT) {
-					shader->sampler_binding = albedo_sampler(spirv(*p_shader_container.ptr(), stage), shader->samples_depth);
+					const PackedByteArray code = spirv(*p_shader_container.ptr(), stage);
+					shader->sampler_binding = albedo_sampler(code, shader->samples_depth);
+					if (spatial_enabled) {
+						shader->mobile_fragment = code;
+					}
+				} else if (stage.shader_stage == SHADER_STAGE_VERTEX && spatial_enabled) {
+					shader->mobile_vertex = spirv(*p_shader_container.ptr(), stage);
 				}
 			}
 		}
@@ -439,6 +478,9 @@ public:
 				continue;
 			}
 			auto resource = u.ids[u.ids.size() - 1].id;
+			if (spatial_enabled) {
+				set->reflected.push_back(u);
+			}
 			switch (u.type) {
 				case UNIFORM_TYPE_UNIFORM_BUFFER:
 				case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC:
@@ -511,8 +553,22 @@ public:
 	void command_clear_depth_stencil_texture(CommandBufferID p_cmd_buffer, TextureID p_texture, TextureLayout p_texture_layout, float p_depth, uint8_t p_stencil, const TextureSubresourceRange &p_subresources) override { unsupported(__func__); }
 	void command_copy_buffer_to_texture(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<BufferTextureCopyRegion> p_regions) override { transfer(p_dst_texture, p_src_buffer, p_regions, false); }
 	void command_copy_texture_to_buffer(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, BufferID p_dst_buffer, VectorView<BufferTextureCopyRegion> p_regions) override { transfer(p_src_texture, p_dst_buffer, p_regions, true); }
-	void pipeline_free(PipelineID p_pipeline) override { memdelete(reinterpret_cast<Program *>(p_pipeline.id)); }
+	void pipeline_free(PipelineID p_pipeline) override {
+		Program *program = reinterpret_cast<Program *>(p_pipeline.id);
+		if (program->mobile_id && program->mobile_id != UINT32_MAX) {
+			EM_ASM({ Module["wgMini"]["spatial"]["free"]($0); }, program->mobile_id);
+		}
+		memdelete(program);
+	}
 	void command_bind_push_constants(CommandBufferID p_cmd_buffer, ShaderID p_shader, uint32_t p_first_index, VectorView<uint32_t> p_data) override {
+		if (spatial_enabled && p_first_index < 32 && p_data.size() <= 32 - p_first_index) {
+			if (!p_first_index) {
+				memset(state.mobile_push, 0, sizeof(state.mobile_push));
+			}
+			for (uint32_t i = 0; i < p_data.size(); i++) {
+				state.mobile_push[p_first_index + i] = p_data[i];
+			}
+		}
 		if (p_first_index == 0 && p_data.size() > 1) {
 			state.instance = p_data[1];
 			// Ubershader embeds sc_packed_2 after the ordinary DrawCall.
@@ -657,12 +713,26 @@ public:
 			static_cast<Layout &>(*program) = *reinterpret_cast<Layout *>(p_vertex_format.id);
 		}
 		program->primitive = p_render_primitive;
+		program->mobile_opaque = spatial_enabled && p_vertex_format && !p_render_subpass &&
+				p_rasterization_state.cull_mode < POLYGON_CULL_MAX && !p_rasterization_state.wireframe &&
+				!p_rasterization_state.discard_primitives && p_multisample_state.sample_count == TEXTURE_SAMPLES_1 &&
+				p_depth_stencil_state.enable_depth_test && !p_depth_stencil_state.enable_stencil &&
+				!p_blend_state.enable_logic_op && p_blend_state.attachments.size() == 1 &&
+				!p_blend_state.attachments[0].enable_blend;
+		program->mobile_raster = uint32_t(p_rasterization_state.cull_mode) | (uint32_t(p_rasterization_state.front_face) << 2);
 		program->depth_write = p_depth_stencil_state.enable_depth_write;
 		if (p_depth_stencil_state.enable_depth_test) {
 			program->depth_compare = p_depth_stencil_state.depth_compare_operator;
 		}
 		for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
 			const auto &sc = p_specialization_constants[i];
+			if (spatial_enabled && !program->mobile_vertex.is_empty()) {
+				program->constants.push_back(sc.constant_id);
+				program->constants.push_back(sc.type == PIPELINE_SPECIALIZATION_CONSTANT_TYPE_FLOAT);
+				uint32_t raw;
+				memcpy(&raw, &sc.int_value, sizeof(raw));
+				program->constants.push_back(raw);
+			}
 			if (sc.constant_id == 2 && sc.type == PIPELINE_SPECIALIZATION_CONSTANT_TYPE_FLOAT && sc.float_value > 0.0f) {
 				program->luminance = sc.float_value;
 			}
@@ -831,6 +901,111 @@ RenderingContextDriver *create_webgpu_mini() {
 	return memnew(MiniContext);
 }
 
+
+bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bool clear_color, bool clear_depth, uint32_t count, uint32_t first, int32_t base, bool indexed) {
+	// Limit the first experiment to the opaque Mobile color pass and stock 4.7.2 streams.
+	const auto &target = *state.target;
+	if (!program.mobile_opaque || program.primitive != RENDER_PRIMITIVE_TRIANGLES || !count || state.subpass != 0 ||
+			program.position.format != DATA_FORMAT_R32G32B32_SFLOAT ||
+			program.normal.format != DATA_FORMAT_R16G16B16A16_UNORM ||
+			program.uv.format != DATA_FORMAT_R32G32_SFLOAT) {
+		unsupported("translated Mobile vertex layout or pass");
+		return false;
+	}
+	if (program.mobile_id == UINT32_MAX) {
+		return false;
+	}
+	if (!program.mobile_id) {
+		const auto &vert = program.mobile_vertex;
+		const auto &frag = program.mobile_fragment;
+		program.mobile_id = EM_ASM_INT({
+			return Module["wgMini"]["spatial"]["compile"](HEAPU8.subarray($0, $0 + $1),
+					HEAPU8.subarray($2, $2 + $3), HEAPU32.subarray($4 / 4, $4 / 4 + $5));
+		}, vert.ptr(), uint32_t(vert.size()), frag.ptr(), uint32_t(frag.size()), program.constants.ptr(), program.constants.size());
+		if (!program.mobile_id) {
+			program.mobile_id = UINT32_MAX;
+			return false;
+		}
+	}
+	LocalVector<uint32_t> bind;
+	for (uint32_t set = 0; set < 4; set++) {
+		if (!state.sets[set]) {
+			continue;
+		}
+		for (const BoundUniform &u : state.sets[set]->reflected) {
+			if (u.ids.size() != 1 || !EM_ASM_INT({ return Module["wgMini"]["spatial"]["needs"]($0, $1, $2); }, program.mobile_id, set, u.binding)) {
+				continue;
+			}
+			const uint64_t id = u.ids[0].id;
+			uint32_t kind = 0, resource = 0, size = 0;
+			switch (u.type) {
+				case UNIFORM_TYPE_UNIFORM_BUFFER:
+				case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC:
+				case UNIFORM_TYPE_STORAGE_BUFFER:
+				case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC: {
+					const Bytes *buffer = reinterpret_cast<Bytes *>(id);
+					ERR_FAIL_NULL_V(buffer, false);
+					kind = (u.type == UNIFORM_TYPE_UNIFORM_BUFFER || u.type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC) ? 1 : 2;
+					resource = uint32_t(uintptr_t(buffer->data.ptr()));
+					size = uint32_t(buffer->data.size());
+				} break;
+				case UNIFORM_TYPE_TEXTURE: {
+					Surface *tex = reinterpret_cast<Surface *>(id);
+					ERR_FAIL_NULL_V(tex, false);
+					ERR_FAIL_COND_V(!realize(tex), false);
+					kind = 3;
+					resource = tex->serial;
+					size = tex->srgb_view; // For a texture binding this word is a format selector.
+				} break;
+				case UNIFORM_TYPE_SAMPLER: {
+					kind = 4;
+					resource = uint32_t(id);
+				} break;
+				default:
+					unsupported(vformat("translated Mobile binding type %s at set %s binding %s", int(u.type), set, u.binding).utf8().get_data());
+					return false;
+			}
+			bind.push_back(set);
+			bind.push_back(u.binding);
+			bind.push_back(kind);
+			bind.push_back(resource);
+			bind.push_back(size);
+		}
+	}
+	uint32_t stream_data[15] = {};
+	const VertexAttribute attrs[] = { program.position, program.normal, program.uv };
+	for (uint32_t i = 0; i < 3; i++) {
+		const auto &attr = attrs[i];
+		ERR_FAIL_COND_V(attr.binding >= 32 || !attr.stride, false);
+		const auto &stream = state.vertex[attr.binding];
+		ERR_FAIL_NULL_V(stream.buffer, false);
+		const uint64_t off = stream.offset + attr.offset;
+		const uint32_t width = i == 0 ? 12 : 8;
+		ERR_FAIL_COND_V(attr.stride < width || off + width > stream.buffer->data.size(), false);
+		ERR_FAIL_COND_V(!indexed && (uint64_t(first) + count - 1) * attr.stride + width > stream.buffer->data.size() - off, false);
+		const uint32_t remaining = uint32_t(stream.buffer->data.size() - off);
+		stream_data[i * 3] = uint32_t(uintptr_t(stream.buffer->data.ptr() + off));
+		stream_data[i * 3 + 1] = remaining;
+		stream_data[i * 3 + 2] = attr.stride;
+	}
+	if (indexed) {
+		ERR_FAIL_NULL_V(state.ib, false);
+		ERR_FAIL_COND_V(state.index_offset + (uint64_t(first) + count) * (state.wide ? 4 : 2) > state.ib->data.size(), false);
+		stream_data[9] = uint32_t(uintptr_t(state.ib->data.ptr() + state.index_offset));
+		stream_data[10] = uint32_t(state.ib->data.size() - state.index_offset);
+	}
+	stream_data[11] = state.wide;
+	stream_data[12] = count;
+	stream_data[13] = first;
+	stream_data[14] = uint32_t(base);
+	return EM_ASM_INT({
+		return Module["wgMini"]["spatial"]["draw"]($0, $1, $2, $3, $4, $5 ? HEAPF32.subarray($5 / 4, $5 / 4 + 4) : null, $6, $7, $8,
+				HEAPU32.subarray($9 / 4, $9 / 4 + $10), HEAPU32.subarray($11 / 4, $11 / 4 + 15), $12, $13);
+	}, program.mobile_id, dst, depth, target.width, target.height, clear_color ? &state.clear : nullptr,
+			clear_depth ? &state.clear_depth : nullptr, program.depth_compare, program.depth_write,
+			bind.ptr(), bind.size(), stream_data, state.mobile_push, program.mobile_raster);
+}
+
 void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed) {
 	ERR_FAIL_NULL(state.program);
 	ERR_FAIL_NULL(state.target);
@@ -866,7 +1041,13 @@ void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed
 		EM_ASM({ Module["wgMini"].blit($0, $1, $2, $3, $4); }, src, dst, t.width, t.height, scale);
 		return;
 	}
-	const Program &program = *state.program;
+	Program &program = *state.program;
+	if (dst && depth && !program.mobile_vertex.is_empty() && !program.mobile_fragment.is_empty()) {
+		if (draw_spatial(program, dst, depth, clear_color, clear_depth, count, first, base, indexed)) {
+			state.drawn++;
+		}
+		return;
+	}
 	if (program.translated) {
 		const auto &attr = program.position;
 		ERR_FAIL_COND(!dst || state.pass->routes[state.subpass].color_format != DATA_FORMAT_R8G8B8A8_UNORM ||

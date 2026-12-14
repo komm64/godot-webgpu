@@ -1,4 +1,4 @@
-# Optional custom RD shader translator
+# Optional shader translation for WebGPU Mini
 
 This experiment is separate from the hand-written Mobile mesh path. It accepts
 anonymous shaders created with Godot's ordinary `RDShaderSource` →
@@ -66,3 +66,33 @@ To run the negative control repeat the Mini command without `--sidecar`. It
 must **fail**, with no translated draws and an incorrect image. A launch
 failure or script parse error is not a valid negative control. The old path
 can log an unsupported shader warning; it is not a second translator.
+
+
+## Experimental ordinary ShaderMaterial path
+
+For an exported Mobile scene, load the same generated script before engine
+startup and opt in explicitly:
+
+```html
+<script>window.webgpuMiniSpatialShaders = true;</script>
+<script src="translator.js"></script>
+```
+
+The driver now passes the named Forward Mobile vertex/fragment SPIR-V stages
+that Godot compiles for ordinary opaque ShaderMaterials. The compiler adapter
+prunes inactive resources, reserves one uniform binding for Vulkan push
+constants, and gives a typed zero to otherwise undefined scalar numeric
+returns before emitting WGSL. It exports the binding and specialization
+metadata from its own code generation rather than parsing the resulting
+WGSL. The WebGPU driver uses Vulkan-style Godot buffers and textures, not a
+hand-coded replacement for the material's vertex or fragment logic.
+
+The experimental path targets one opaque Mobile color pass, full viewport,
+triangle lists, ordinary uncompressed position/normal/UV streams, reverse-Z
+depth and stock face culling. It still uses the existing Mini post-process
+and caster paths. Use it only for trusted local projects. It does not yet
+support sampled depth, active descriptor arrays, Vulkan input attachments,
+transparent materials, arbitrary layouts, or compressed geometry. It is not
+a default mode or a performance solution: the prototype uploads bindings
+per draw. With the flag absent, the existing B2 Mobile path is unchanged.
+See the companion verification bundle for the exact runnable fixtures.

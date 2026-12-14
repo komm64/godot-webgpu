@@ -113,9 +113,10 @@ SwiftShader, not a physical GPU.
 ## Optional custom RD shader compilation
 
 The [sidecar](../../misc/scripts/webgpu_mini/shaders/README.md) translates
-real Godot-generated SPIR-V to WGSL for an explicitly limited offscreen
-RD pipeline. It is opt-in and built separately; it is **not** general
-`ShaderMaterial` support and does not replace the fixed Mobile shading path.
+Godot-generated SPIR-V for the existing custom offscreen RD path and an
+explicitly opt-in, opaque Mobile `ShaderMaterial` experiment. The latter
+executes the material's actual vertex and fragment stages. It is not general
+material or lighting support, and the default fixed Mobile path stays intact.
 
 ## Hard limits
 
