@@ -4,7 +4,8 @@ Module['initWebGPUMini'] = async function () {
 	if (!adapter) {
 		throw new Error('WebGPU adapter unavailable');
 	}
-	const device = await adapter.requestDevice();
+	const optional = ['float32-filterable'];
+	const device = await adapter.requestDevice({requiredFeatures: optional.filter(feature => adapter.features.has(feature))});
 	const { queue } = device;
 	const images = new Map();
 	const samplers = new Map();
@@ -15,12 +16,13 @@ Module['initWebGPUMini'] = async function () {
 	let context;
 	device.addEventListener('uncapturederror', (e) => console.error(e.error.message));
 
-	function image(id, w, h, mips, format = 'rgba8unorm', layers = 1, volume = false) {
+	function image(id, w, h, mips, format = 'rgba8unorm', layers = 1, volume = false, sampleCount = 1) {
 		if (!images.has(id)) {
 			images.set(id, device.createTexture({
-				size: [w, h, layers], format,
+				size: [w, h, layers], format, sampleCount,
 				viewFormats: format === 'rgba8unorm' && !volume ? ['rgba8unorm-srgb'] : [], mipLevelCount: mips, dimension: volume ? '3d' : '2d',
-				usage: GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | (volume ? 0 : GPUTextureUsage.RENDER_ATTACHMENT),
+				usage: sampleCount > 1 ? GPUTextureUsage.RENDER_ATTACHMENT :
+					GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | (volume ? 0 : GPUTextureUsage.RENDER_ATTACHMENT),
 			}));
 		}
 		return images.get(id);
@@ -204,11 +206,21 @@ Module['initWebGPUMini'] = async function () {
 			}
 		},
 		realize: image,
-		clearScene(dst, w, h, depthID, clearPtr, depthPtr) {
+		clearScene(dst, w, h, depthID, clearPtr, depthPtr, samples) {
 			const color = clearPtr ? HEAPF32.subarray(clearPtr / 4, clearPtr / 4 + 4) : undefined;
-			const target = image(dst, w, h, 1, 'rgb10a2unorm');
-			const depth = image(depthID, w, h, 1, 'depth24plus-stencil8');
+			const target = image(dst, w, h, 1, 'rgb10a2unorm', 1, false, samples);
+			const depth = image(depthID, w, h, 1, 'depth24plus-stencil8', 1, false, samples);
 			render(target, color, null, null, null, sceneDepth(depth, depthPtr));
+		},
+		resolveScene(src, dst, w, h) {
+			const source = image(src, w, h, 1, 'rgb10a2unorm', 1, false, 4);
+			const target = image(dst, w, h, 1, source.format);
+			const encoder = device.createCommandEncoder();
+			encoder.beginRenderPass({colorAttachments: [{
+				view: source.createView(), resolveTarget: target.createView(),
+				loadOp: 'load', storeOp: 'store',
+			}]}).end();
+			queue.submit([encoder.finish()]);
 		},
 		clear(id, colorPtr, first, levels) {
 			const texture = images.get(id);

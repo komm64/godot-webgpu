@@ -3,6 +3,7 @@
 #include "spirv_wgsl.hpp"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -13,6 +14,8 @@
 class MiniCompiler : public spirv_cross::CompilerWGSL {
 public:
 	using CompilerWGSL::CompilerWGSL;
+	static constexpr uint32_t sampler_binding_base = 256;
+	void allow_combined_samplers_for_mobile() { split_combined_samplers = true; }
 
 	void materialize_undefined_returns() {
 		using namespace spirv_cross;
@@ -181,6 +184,15 @@ public:
 			first = false;
 			json += '[' + std::to_string(e.group) + ',' + std::to_string(e.binding) + ",\"" + e.kind + "\"]";
 		}
+		json += "],\"combined_samplers\":[";
+		first = true;
+		for (const auto &[group, texture, sampler] : combined_samplers) {
+			if (!first) {
+				json += ',';
+			}
+			first = false;
+			json += '[' + std::to_string(group) + ',' + std::to_string(texture) + ',' + std::to_string(sampler) + ']';
+		}
 		json += "],\"overrides\":[";
 		first = true;
 		std::vector<uint32_t> ids;
@@ -226,6 +238,8 @@ protected:
 	std::vector<uint32_t> vertex_locations;
 	bool omit_depth_sampler = false;
 	bool mobile_fragment = false;
+	bool split_combined_samplers = false;
+	std::vector<std::array<uint32_t, 3>> combined_samplers;
 
 	bool has_slot(uint32_t id, uint32_t binding) const {
 		return has_decoration(id, spv::DecorationDescriptorSet) && has_decoration(id, spv::DecorationBinding) &&
@@ -346,6 +360,7 @@ protected:
 	void emit_header() override {
 		// CompilerWGSL can repeat code generation (e.g. f16 discovery).
 		entries.clear();
+		combined_samplers.clear();
 		CompilerWGSL::emit_header();
 		if (!raw_depth_samples.empty()) {
 			// Clamp normalized coordinates to avoid overflow on conversion and to
@@ -393,7 +408,23 @@ protected:
 		}
 		const auto &type = get<spirv_cross::SPIRType>(var.basetype);
 		if (type.basetype == spirv_cross::SPIRType::SampledImage) {
-			throw std::runtime_error("combined samplers outside Mini's supported manifest");
+			if (!split_combined_samplers || !type.array.empty()) {
+				throw std::runtime_error("only single Mobile combined samplers are supported");
+			}
+			const auto image_kind = type_to_glsl(type, var.self);
+			if (image_kind.find("texture_depth") == 0) {
+				throw std::runtime_error("combined depth-comparison samplers are not supported");
+			}
+			// The WGSL backend already splits this SPIR-V resource. Reflect the
+			// same original slot and its reserved synthetic sampler slot.
+			const uint32_t group = get_decoration(var.self, spv::DecorationDescriptorSet);
+			const uint32_t binding = get_decoration(var.self, spv::DecorationBinding);
+			const uint32_t sampler = binding + sampler_binding_base;
+			add(var, image_kind);
+			put(group, sampler, "sampler");
+			combined_samplers.push_back({group, binding, sampler});
+			CompilerWGSL::emit_uniform(var);
+			return;
 		}
 		CompilerWGSL::emit_uniform(var);
 		add(var, type_to_glsl(type, var.self));
@@ -403,7 +434,8 @@ protected:
 		const auto &opts = get_wgsl_options();
 		const uint32_t group = get_decoration(var.self, spv::DecorationDescriptorSet);
 		const uint32_t binding = get_decoration(var.self, spv::DecorationBinding);
-		if (opts.resolve_binding_conflicts || (group == opts.push_constant_group && binding == opts.push_constant_binding)) {
+		if (opts.resolve_binding_conflicts || (split_combined_samplers && binding >= sampler_binding_base) ||
+				(group == opts.push_constant_group && binding == opts.push_constant_binding)) {
 			throw std::runtime_error("binding map is not identity or uses reserved push constant slot");
 		}
 		put(group, binding, std::move(kind));
@@ -440,11 +472,13 @@ static const char *translate_impl(const uint32_t *words, uint32_t count, bool mo
 		MiniCompiler compiler(words, count);
 		compiler.materialize_undefined_returns();
 		if (mobile) {
+			compiler.allow_combined_samplers_for_mobile();
 			compiler.select_mobile_vertex_inputs();
 			compiler.select_mobile_depth_linear_clamp();
 		}
 		compiler.set_enabled_interface_variables(compiler.get_active_interface_variables());
 		auto mini = compiler.get_wgsl_options();
+		mini.combined_sampler_binding_offset = MiniCompiler::sampler_binding_base;
 		mini.push_constant_group = 3;
 		mini.push_constant_binding = 120;
 		compiler.set_wgsl_options(mini);

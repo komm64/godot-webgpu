@@ -55,6 +55,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 		float luminance = 2.0f;
 		uint32_t mobile_id = 0;
 		uint32_t mobile_locations = 0;
+		uint32_t mobile_samples = 1;
 		bool mobile_opaque = false;
 		uint32_t mobile_raster = 0;
 		bool mini_depth_raster = false;
@@ -64,6 +65,9 @@ class MiniDriver final : public RenderingDeviceDriver {
 		uint32_t input = UINT32_MAX;
 		uint32_t color = UINT32_MAX;
 		uint32_t depth = UINT32_MAX;
+		uint32_t resolve = UINT32_MAX;
+		uint32_t samples = 1;
+		bool can_resolve = false;
 		DataFormat color_format = DATA_FORMAT_MAX;
 		DataFormat depth_format = DATA_FORMAT_MAX;
 	};
@@ -106,6 +110,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 	uint32_t serial = 1;
 	bool spatial_enabled = false;
 	bool spatial_depth_enabled = false;
+	bool spatial_msaa_enabled = false;
 	bool spatial_layouts_enabled = false;
 	Target screen{ 0, 0, true, {} };
 	RenderingShaderContainerFormatVulkan format;
@@ -306,7 +311,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 			return nullptr;
 		}
 		const Route &route = state.pass->routes[state.subpass];
-		if (route.color != UINT32_MAX || route.depth >= state.target->images.size() ||
+		if (route.samples != 1 || route.color != UINT32_MAX || route.depth >= state.target->images.size() ||
 				(route.depth_format != DATA_FORMAT_D16_UNORM && route.depth_format != DATA_FORMAT_D32_SFLOAT)) {
 			return nullptr;
 		}
@@ -344,17 +349,25 @@ class MiniDriver final : public RenderingDeviceDriver {
 		return true;
 	}
 
-	void draw(uint32_t count, uint32_t first, int32_t base, bool indexed);
-	bool draw_spatial(Program &program, uint32_t dst, uint32_t depth, bool clear_color, bool clear_depth, uint32_t count, uint32_t first, int32_t base, bool indexed);
+	bool supports_msaa_route(const Route &route) const {
+		const Target &target = *state.target;
+		return spatial_msaa_enabled && route.can_resolve && route.resolve < target.images.size() &&
+				state.render_area == Rect2i(Point2i(), Size2i(target.width, target.height));
+	}
+
+	void draw(uint32_t count, uint32_t first, int32_t base, bool indexed, uint32_t instance_count, uint32_t first_instance);
+	bool draw_spatial(Program &program, uint32_t dst, uint32_t depth, bool clear_color, bool clear_depth, uint32_t count, uint32_t first, int32_t base, bool indexed, uint32_t instance_count, uint32_t first_instance);
 
 public:
 	Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override {
 		spatial_enabled = EM_ASM_INT({ return !!Module["wgMini"]["spatial"]; });
-		spatial_layouts_enabled = EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["vertexLayoutABI"] === 1; });
+		spatial_layouts_enabled = EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["vertexLayoutABI"] === 2; });
 		spatial_depth_enabled = spatial_layouts_enabled &&
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsDepthOnly"] === true; });
+		spatial_msaa_enabled = spatial_layouts_enabled &&
+				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsColorMSAA4"] === true; });
 		if (spatial_enabled && !spatial_layouts_enabled) {
-			unsupported("update the translated Mobile sidecar to vertex layout ABI 1");
+			unsupported("update the translated Mobile sidecar to vertex layout ABI 2");
 		}
 		return OK;
 	}
@@ -708,6 +721,7 @@ public:
 			route.depth = sp.depth_stencil_reference.attachment;
 			if (route.depth < p_attachments.size()) {
 				route.depth_format = p_attachments[route.depth].format;
+				route.samples = p_attachments[route.depth].samples < TEXTURE_SAMPLES_MAX ? TEXTURE_SAMPLES_COUNT[p_attachments[route.depth].samples] : 0;
 			}
 			if (sp.input_references.size()) {
 				route.input = sp.input_references[0].attachment;
@@ -716,6 +730,16 @@ public:
 				route.color = sp.color_references[0].attachment;
 				if (route.color < p_attachments.size()) {
 					route.color_format = p_attachments[route.color].format;
+				route.samples = p_attachments[route.color].samples < TEXTURE_SAMPLES_MAX ? TEXTURE_SAMPLES_COUNT[p_attachments[route.color].samples] : 0;
+				if (sp.resolve_references.size() == 1) {
+					route.resolve = sp.resolve_references[0].attachment;
+				}
+				route.can_resolve = p_view_count == 1 && route.samples == 4 && route.resolve < p_attachments.size() &&
+						route.depth < p_attachments.size() && p_attachments[route.depth].samples == TEXTURE_SAMPLES_4 &&
+						p_attachments[route.resolve].samples == TEXTURE_SAMPLES_1 && p_attachments[route.resolve].format == route.color_format &&
+						route.color_format == DATA_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+						route.depth_format == DATA_FORMAT_D24_UNORM_S8_UINT &&
+						sp.color_references.size() == 1 && sp.depth_resolve_reference.attachment == AttachmentReference::UNUSED;
 				}
 			}
 			pass->routes.push_back(route);
@@ -749,28 +773,36 @@ public:
 	}
 	// A clear normally rides on the first draw. A completely culled frame
 	// still needs its attachments initialized before a later subpass reads them.
-	void finish_empty_scene() {
-		if (state.drawn || state.subpass || !state.pass || state.pass->routes.is_empty()) {
+	void finish_scene_subpass() {
+		if (state.subpass || !state.pass || state.pass->routes.is_empty()) {
 			return;
 		}
 		const Route &route = state.pass->routes[0];
 		const Target &target = *state.target;
-		if (route.color < target.images.size() && route.depth < target.images.size()) {
+		const bool msaa = supports_msaa_route(route);
+		if (!state.drawn && (route.samples == 1 || msaa) && route.color < target.images.size() && route.depth < target.images.size()) {
 			const bool color = state.pass->load[route.color] == ATTACHMENT_LOAD_OP_CLEAR;
 			const bool depth = state.pass->load[route.depth] == ATTACHMENT_LOAD_OP_CLEAR;
 			if (color || depth) {
 				EM_ASM({
-					Module["wgMini"].clearScene($0, $1, $2, $3, $4, $5);
-				}, target.images[route.color], target.width, target.height, target.images[route.depth], color ? &state.clear : nullptr, depth ? &state.clear_depth : nullptr);
+					Module["wgMini"].clearScene($0, $1, $2, $3, $4, $5, $6);
+				}, target.images[route.color], target.width, target.height, target.images[route.depth], color ? &state.clear : nullptr, depth ? &state.clear_depth : nullptr, route.samples);
 			}
+		}
+		// WebGPU resolves when a pass ends. Issue one load-and-resolve pass
+		// after the final draw, before the next RD subpass samples its result.
+		if (msaa) {
+			EM_ASM({
+				Module["wgMini"].resolveScene($0, $1, $2, $3);
+			}, target.images[route.color], target.images[route.resolve], target.width, target.height);
 		}
 	}
 	void command_end_render_pass(CommandBufferID p_cmd_buffer) override {
-		finish_empty_scene();
+		finish_scene_subpass();
 		state = State();
 	}
 	void command_next_render_subpass(CommandBufferID p_cmd_buffer, CommandBufferType p_cmd_buffer_type) override {
-		finish_empty_scene();
+		finish_scene_subpass();
 		state.subpass++;
 	}
 	void command_render_set_viewport(CommandBufferID p_cmd_buffer, VectorView<Rect2i> p_viewports) override {
@@ -811,12 +843,10 @@ public:
 		}
 	}
 	void command_render_draw(CommandBufferID p_cmd_buffer, uint32_t p_vertex_count, uint32_t p_instance_count, uint32_t p_base_vertex, uint32_t p_first_instance) override {
-		ERR_FAIL_COND(p_instance_count != 1 || p_first_instance);
-		draw(p_vertex_count, p_base_vertex, 0, false);
+		draw(p_vertex_count, p_base_vertex, 0, false, p_instance_count, p_first_instance);
 	}
 	void command_render_draw_indexed(CommandBufferID p_cmd_buffer, uint32_t p_index_count, uint32_t p_instance_count, uint32_t p_first_index, int32_t p_vertex_offset, uint32_t p_first_instance) override {
-		ERR_FAIL_COND(p_instance_count != 1 || p_first_instance);
-		draw(p_index_count, p_first_index, p_vertex_offset, true);
+		draw(p_index_count, p_first_index, p_vertex_offset, true, p_instance_count, p_first_instance);
 	}
 	void command_render_draw_indexed_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) override { unsupported(__func__); }
 	void command_render_draw_indexed_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) override { unsupported(__func__); }
@@ -851,9 +881,13 @@ public:
 			static_cast<Layout &>(*program) = *reinterpret_cast<Layout *>(p_vertex_format.id);
 		}
 		program->primitive = p_render_primitive;
+		program->mobile_samples = p_multisample_state.sample_count < TEXTURE_SAMPLES_MAX ? TEXTURE_SAMPLES_COUNT[p_multisample_state.sample_count] : 0;
 		program->mobile_opaque = spatial_enabled && p_vertex_format && !p_render_subpass &&
 				p_rasterization_state.cull_mode < POLYGON_CULL_MAX && !p_rasterization_state.wireframe &&
-				!p_rasterization_state.discard_primitives && p_multisample_state.sample_count == TEXTURE_SAMPLES_1 &&
+				!p_rasterization_state.discard_primitives &&
+				(program->mobile_samples == 1 || (spatial_msaa_enabled && program->mobile_samples == 4)) &&
+				!p_multisample_state.enable_sample_shading && p_multisample_state.sample_mask.is_empty() &&
+				!p_multisample_state.enable_alpha_to_coverage && !p_multisample_state.enable_alpha_to_one &&
 				p_depth_stencil_state.enable_depth_test && !p_depth_stencil_state.enable_stencil &&
 				!p_blend_state.enable_logic_op && p_blend_state.attachments.size() == 1 &&
 				!p_blend_state.attachments[0].enable_blend;
@@ -1044,13 +1078,16 @@ RenderingContextDriver *create_webgpu_mini() {
 }
 
 
-bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bool clear_color, bool clear_depth, uint32_t count, uint32_t first, int32_t base, bool indexed) {
+bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bool clear_color, bool clear_depth, uint32_t count, uint32_t first, int32_t base, bool indexed, uint32_t instance_count, uint32_t first_instance) {
 	// Reuse stock bindings and vertex streams for both color and depth-only
 	// stages. Only single-view triangle draws in the first subpass are supported.
 	const auto &target = *state.target;
 	const Route *depth_only = dst ? nullptr : current_depth_only_route();
-	const bool supported = dst ? program.mobile_opaque : depth_only && program.mini_depth_raster;
-	if (!supported || program.primitive != RENDER_PRIMITIVE_TRIANGLES || !count || state.subpass != 0) {
+	const Route &route = state.pass->routes[state.subpass];
+	const bool msaa = supports_msaa_route(route);
+	const bool supported = dst ? program.mobile_opaque && route.samples == program.mobile_samples &&
+			(route.samples == 1 || msaa) : depth_only && program.mini_depth_raster;
+	if (!supported || program.primitive != RENDER_PRIMITIVE_TRIANGLES || !count || !instance_count || state.subpass != 0) {
 		unsupported("translated Mobile render pass");
 		return false;
 	}
@@ -1075,12 +1112,35 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 		program.mobile_locations = EM_ASM_INT({ return Module["wgMini"]["spatial"]["streams"]($0); }, program.mobile_id);
 	}
 	LocalVector<uint32_t> bind;
+	auto resource_record = [&](uint32_t set, uint32_t binding, uint32_t kind, uint32_t resource, uint32_t size) {
+		bind.push_back(set);
+		bind.push_back(binding);
+		bind.push_back(kind);
+		bind.push_back(resource);
+		bind.push_back(size);
+	};
 	for (uint32_t set = 0; set < 4; set++) {
 		if (!state.sets[set]) {
 			continue;
 		}
 		for (const BoundUniform &u : state.sets[set]->reflected) {
-			if (u.ids.size() != 1 || !EM_ASM_INT({ return Module["wgMini"]["spatial"]["needs"]($0, $1, $2); }, program.mobile_id, set, u.binding)) {
+			if (!EM_ASM_INT({ return Module["wgMini"]["spatial"]["needs"]($0, $1, $2); }, program.mobile_id, set, u.binding)) {
+				continue;
+			}
+			if (u.type == UNIFORM_TYPE_SAMPLER_WITH_TEXTURE) {
+				ERR_FAIL_COND_V_MSG(u.ids.size() != 2, false, "Mini supports single sampler/texture pairs, not arrays.");
+				const int32_t sampler_binding = EM_ASM_INT({
+					return Module["wgMini"]["spatial"]["combinedSampler"]($0, $1, $2);
+				}, program.mobile_id, set, u.binding);
+				ERR_FAIL_COND_V_MSG(sampler_binding < 0, false, "Missing sidecar manifest entry for a combined sampler.");
+				Surface *tex = reinterpret_cast<Surface *>(u.ids[1].id);
+				ERR_FAIL_NULL_V(tex, false);
+				ERR_FAIL_COND_V(!realize(tex), false);
+				resource_record(set, u.binding, 3, tex->serial, tex->srgb_view);
+				resource_record(set, uint32_t(sampler_binding), 4, uint32_t(u.ids[0].id), 0);
+				continue;
+			}
+			if (u.ids.size() != 1) {
 				continue;
 			}
 			const uint64_t id = u.ids[0].id;
@@ -1112,11 +1172,7 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 					unsupported(vformat("translated Mobile binding type %s at set %s binding %s", int(u.type), set, u.binding).utf8().get_data());
 					return false;
 			}
-			bind.push_back(set);
-			bind.push_back(u.binding);
-			bind.push_back(kind);
-			bind.push_back(resource);
-			bind.push_back(size);
+			resource_record(set, u.binding, kind, resource, size);
 		}
 	}
 	// Index the real selected range, not the size of the entire index buffer.
@@ -1145,8 +1201,9 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 		index_ptr = uint32_t(uintptr_t(indices));
 		index_bytes = uint32_t(needed);
 	}
-	ERR_FAIL_COND_V(max_vertex > UINT32_MAX, false);
-	// WASM layout ABI v1. Header, then records of location, binding, stride,
+	const uint64_t max_instance = uint64_t(first_instance) + instance_count - 1;
+	ERR_FAIL_COND_V(max_vertex > UINT32_MAX || max_instance > UINT32_MAX, false);
+	// WASM layout ABI v2. Header, then records of location, binding, stride,
 	// frequency, offset, WebGPU format, buffer base and validated byte count.
 	LocalVector<uint32_t> streams;
 	streams.push_back(0); // Filled with total word count below.
@@ -1156,6 +1213,9 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	streams.push_back(count);
 	streams.push_back(first);
 	streams.push_back(uint32_t(base));
+	streams.push_back(instance_count);
+	streams.push_back(first_instance);
+	streams.push_back(route.samples);
 	uint32_t matched = 0;
 	uint64_t packed_bytes = 0;
 	LocalVector<PackedByteArray> repacked;
@@ -1175,7 +1235,7 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 		ERR_FAIL_NULL_V(stream.buffer, false);
 		const uint64_t available = stream.buffer->data.size();
 		const bool instanced = attr.frequency == VERTEX_FREQUENCY_INSTANCE;
-		const uint64_t last = instanced ? 0 : max_vertex;
+		const uint64_t last = instanced ? max_instance : max_vertex;
 		uint64_t needed = last * attr.stride + attr.offset + width;
 		ERR_FAIL_COND_V(stream.offset > available || needed > available - stream.offset, false);
 		const uint8_t *data = stream.buffer->data.ptr() + stream.offset;
@@ -1224,24 +1284,24 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 		const a = $11 >>> 2;
 		const words = HEAPU32.subarray(a, a + HEAPU32[a]);
 		const attributes = [];
-		for (let i = 7; i < words.length; i += 8) {
+		for (let i = 10; i < words.length; i += 8) {
 			attributes.push({
 				location: words[i], binding: words[i + 1], stride: words[i + 2],
 				instanced: !!(words[i + 3] & 1), repacked: !!(words[i + 3] & 2), offset: words[i + 4], format: UTF8ToString(words[i + 5]), ptr: words[i + 6], size: words[i + 7],
 			});
 		}
 		const index = words[1] ? ({ptr: words[1], size: words[2], wide: !!words[3]}) : null;
-		const streams = ({attributes, index, count: words[4], first: words[5], base: words[6] | 0});
+		const streams = ({attributes, index, count: words[4], first: words[5], base: words[6] | 0, instanceCount: words[7], firstInstance: words[8]});
 		return Module["wgMini"]["spatial"]["draw"]($0, $1, $2, $3, $4, $5 ? HEAPF32.subarray($5 / 4, $5 / 4 + 4) : null, $6, $7, $8,
 				HEAPU32.subarray($9 / 4, $9 / 4 + $10), streams, $12, $13,
-				$14, $15 ? HEAP32.subarray($15 / 4, $15 / 4 + 8) : null);
+				$14, $15 ? HEAP32.subarray($15 / 4, $15 / 4 + 8) : null, words[9]);
 	}, program.mobile_id, dst, depth, target.width, target.height, clear_color ? &state.clear : nullptr,
 			clear_depth ? &state.clear_depth : nullptr, program.depth_compare, program.depth_write,
 			bind.ptr(), bind.size(), streams.ptr(), state.mobile_push, program.mobile_raster,
 			depth_only && depth_only->depth_format == DATA_FORMAT_D16_UNORM, depth_only ? rects : nullptr);
 }
 
-void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed) {
+void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed, uint32_t instance_count, uint32_t first_instance) {
 	ERR_FAIL_NULL(state.program);
 	ERR_FAIL_NULL(state.target);
 	auto &t = *state.target;
@@ -1287,9 +1347,13 @@ void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed
 			unsupported("missing generated Mobile caster vertex stage");
 			return;
 		}
-		if (draw_spatial(program, dst, depth, clear_color, clear_depth, count, first, base, indexed)) {
+		if (draw_spatial(program, dst, depth, clear_color, clear_depth, count, first, base, indexed, instance_count, first_instance)) {
 			state.drawn++;
 		}
+		return;
+	}
+	if (instance_count != 1 || first_instance) {
+		unsupported("instanced draw outside the translated Mobile renderer");
 		return;
 	}
 	if (program.translated) {

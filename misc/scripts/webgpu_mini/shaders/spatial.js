@@ -38,6 +38,23 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		}
 		return out;
 	}
+	function combinedSamplerSlots(stages, bindings) {
+		const slots = new Map();
+		for (const stage of stages) {
+			for (const [group, texture, sampler] of stage.metadata.combined_samplers ?? []) {
+				const key = group + ':' + texture;
+				const prior = slots.get(key);
+				if (!bindings.get(key)?.kind.startsWith('texture_') ||
+						bindings.get(group + ':' + sampler)?.kind !== 'sampler' ||
+						sampler >= device.limits.maxBindingsPerBindGroup ||
+						(prior !== undefined && prior !== sampler)) {
+					throw new Error('inconsistent split combined sampler at ' + key);
+				}
+				slots.set(key, sampler);
+			}
+		}
+		return slots;
+	}
 	function vertexBuffers(inputs, attributes) {
 		const groups = new Map(), bindings = new Map(), locations = new Set(inputs);
 		// A stock mesh often uses implicit bindings for multiple attributes in
@@ -64,13 +81,15 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		return [...groups.values()];
 	}
 	return {
-		vertexLayoutABI: 1,
+		vertexLayoutABI: 2,
 		supportsDepthOnly: !!depthOnly,
+		supportsColorMSAA4: true,
 		compile(vert, frag, opts) {
 			try {
 				const v = translate(vert), f = frag.byteLength ? translate(frag) : null;
 				const stages = f ? [v, f] : [v];
 				const bindings = entries(stages);
+				const combined = combinedSamplerSlots(stages, bindings);
 				const inputs = v.metadata.vertex_locations;
 				if (inputs.some(location => !Number.isInteger(location) || location < 0 ||
 						location >= Math.min(32, device.limits.maxVertexAttributes)) ||
@@ -94,7 +113,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					constants[opts[i]] = opts[i + 1] ? d.getFloat32(0, true) : opts[i + 2];
 				}
 				const id = next++;
-				programs.set(id, {vert: stage(v, constants), frag: f ? stage(f, constants) : undefined, bindings, depthLinear, inputs, pipeline: new Map()});
+				programs.set(id, {vert: stage(v, constants), frag: f ? stage(f, constants) : undefined, bindings, combined, depthLinear, inputs, pipeline: new Map()});
 				return id;
 			} catch (error) {
 				console.warn('WebGPU mini: unsupported translated Mobile shader: ' + error.message);
@@ -108,8 +127,11 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			const program = programs.get(id), key = group + ':' + binding;
 			return program.bindings.has(key) || program.depthLinear.has(key);
 		},
+		combinedSampler(id, group, binding) {
+			return programs.get(id).combined.get(group + ':' + binding) ?? -1;
+		},
 		free(id) { programs.delete(id); },
-		draw(id, dst, depthID, w, h, color, depthPtr, compare, write, packed, streams, push, raster, shortDepth, rects) {
+		draw(id, dst, depthID, w, h, color, depthPtr, compare, write, packed, streams, push, raster, shortDepth, rects, sampleCount = 1) {
 			const program = programs.get(id);
 			if (program.failed) return 0;
 			let vertices;
@@ -122,8 +144,8 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				}
 				return 0;
 			}
-			const target = dst ? image(dst,w,h,1,'rgb10a2unorm') : null;
-			const depth = target ? image(depthID,w,h,1,'depth24plus-stencil8') : depthOnly.image(depthID, w, h, shortDepth);
+			const target = dst ? image(dst, w, h, 1, 'rgb10a2unorm', 1, false, sampleCount) : null;
+			const depth = target ? image(depthID, w, h, 1, 'depth24plus-stencil8', 1, false, sampleCount) : depthOnly.image(depthID, w, h, shortDepth);
 			const bound=new Map();
 			for(let i=0;i<packed.length;i+=5)bound.set(packed[i]+':'+packed[i+1],packed.subarray(i+2,i+5));
 			const layoutSets=[[],[],[],[]], buffers=[];
@@ -134,10 +156,11 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			}
 			try {
 				const layouts = vertices.map(v => v.layout);
-				const key = JSON.stringify([target?.format, depth.format, compare, write, raster, layouts]);
+				const key = JSON.stringify([target?.format, depth.format, sampleCount, compare, write, raster, layouts]);
 				if (!program.pipeline.has(key)) {
 					program.pipeline.set(key, device.createRenderPipeline({
 						layout: 'auto',
+						multisample: {count: sampleCount},
 						primitive: {cullMode: ['none', 'front', 'back'][raster & 3], frontFace: raster & 4 ? 'ccw' : 'cw'},
 						vertex: {...program.vert, buffers: layouts},
 						// A depth-only fragment stage can still discard fragments.
@@ -161,6 +184,10 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					else if (x[0]===3 && b.kind.startsWith('texture_') && !b.kind.startsWith('texture_storage_')) {
 						const tex=images.get(x[1]);
 						if(!tex)throw new Error('Texture was not realized at '+key);
+						if (program.combined.has(key) && ['r32float', 'rg32float', 'rgba32float'].includes(tex.format) &&
+								!device.features.has('float32-filterable')) {
+							throw new Error('filterable float32 required for combined sampler at ' + key);
+						}
 						const dimension=b.kind.includes('_2d_array')?'2d-array':b.kind.includes('_cube_array')?'cube-array':b.kind.includes('_cube')?'cube':b.kind.includes('_3d')?'3d':'2d';
 						if (b.kind === 'texture_depth_2d') {
 							if (tex.dimension !== '2d' || tex.depthOrArrayLayers !== 1 || tex.mipLevelCount !== 1 ||
@@ -192,9 +219,9 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				if (streams.index) {
 					const {ptr, size, wide} = streams.index;
 					pass.setIndexBuffer(buffer(ptr, size, GPUBufferUsage.INDEX), wide ? 'uint32' : 'uint16');
-					pass.drawIndexed(streams.count, 1, streams.first, streams.base);
+					pass.drawIndexed(streams.count, streams.instanceCount ?? 1, streams.first, streams.base, streams.firstInstance ?? 0);
 				} else {
-					pass.draw(streams.count, 1, streams.first);
+					pass.draw(streams.count, streams.instanceCount ?? 1, streams.first, streams.firstInstance ?? 0);
 				}
 				pass.end();
 				device.queue.submit([encoder.finish()]);
