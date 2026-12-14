@@ -59,6 +59,84 @@ class SweepTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unmodified"):
             sweep.verify_fork_export(index)
 
+    def test_chrome_grab_waits_for_present(self):
+        runner = Path(__file__).with_name("check.mjs").read_text()
+        probe = runner.split("const INIT_SCRIPT = `", 1)[1].split("`;", 1)[0]
+        code = """
+const assert = require('node:assert/strict');
+const window = globalThis, navigator = {};
+let now = 0;
+const performance = { now: () => now };
+const GPUTextureUsage = { RENDER_ATTACHMENT: 1, COPY_SRC: 2 };
+const GPUBufferUsage = { COPY_DST: 4, MAP_READ: 8 }, GPUMapMode = { READ: 1 };
+const texture = { width: 8, height: 1, format: 'rgba8unorm' };
+class GPUCanvasContext { configure() {} getCurrentTexture() { return texture; } }
+class GPUQueue { submit() {} }
+let copies = 0, destroyed = 0, complete, fail;
+const device = {
+    queue: new GPUQueue(),
+    pushErrorScope() {}, async popErrorScope() { return null; },
+    createCommandEncoder: () => ({ copyTextureToBuffer() { copies++; }, finish() {} }),
+    createBuffer: () => ({
+        mapAsync: () => new Promise((resolve, reject) => { complete = resolve; fail = reject; }),
+        getMappedRange: () => new Uint8Array(256).fill(255, 28),
+        destroy() { destroyed++; }
+    })
+};
+class ImageData { data = new Uint8Array(32); }
+const document = { createElement: () => ({
+    getContext: () => ({ putImageData() {} }), toDataURL: () => 'png'
+}) };
+const requestAnimationFrame = () => {};
+""" + probe + """
+(async () => {
+    const ctx = new GPUCanvasContext();
+    ctx.configure({ device });
+    ctx.getCurrentTexture();
+    const s = window.__sweep;
+    window.__godotSweepPresent();
+    complete();
+    await new Promise(setImmediate);
+    assert.equal(s.backup.first.png, 'png'); // Static scenes may never present again.
+    assert.equal(JSON.stringify(s).includes('png'), false);
+    now = 210;
+    window.__godotSweepPresent();
+    const completeWarm = complete;
+    s.grabWanted = true;
+    device.queue.submit([]);
+    device.queue.submit([]);
+    assert.equal(copies, 2); // Mid-frame submissions are not presents.
+    window.__godotSweepPresent();
+    await Promise.resolve();
+    for (let i = 0; i < 20; i++) window.__godotSweepPresent();
+    assert.equal(copies, 3); // A slow map is still in flight.
+    complete();
+    await new Promise(setImmediate);
+    assert.equal(s.canvas.png, 'png');
+    assert.equal(s.canvas.sd, 127.5);
+    completeWarm();
+    await new Promise(setImmediate);
+    assert.equal(s.canvas.source, 'requested'); // Late backup cannot replace it.
+    assert.equal(s.backup.warm.source, 'warm');
+    assert.equal(destroyed, 3);
+    s.grabWanted = true;
+    window.__godotSweepPresent();
+    await Promise.resolve();
+    fail(new Error('map failed'));
+    await new Promise(setImmediate);
+    assert.match(s.canvas.error, /map failed/);
+    assert.equal(destroyed, 4);
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        subprocess.run(["node", "-e", code], check=True)
+
+    def test_shot_source_in_summary(self):
+        shot = self.root / "shot.png"
+        shot.touch()
+        result = sweep.map_check_json({"shot": str(shot), "shot_source": "first", "frames": 1}, self.root)
+        sweep.write_summary_md(self.root, [dict(result, name="still", export_ok=True)], None)
+        self.assertIn("[first](shot.png)", (self.root / "summary.md").read_text())
+
     def test_navigation_to_present(self):
         root = Path(__file__).resolve().parents[2]
         js = (root / "platform/web/js/libs/library_godot_os.js").read_text()
