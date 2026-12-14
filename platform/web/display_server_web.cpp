@@ -1166,7 +1166,11 @@ DisplayServerWeb::DisplayServerWeb(const String &p_rendering_driver, DisplayServ
 			r_error = err;
 			ERR_FAIL_MSG("WebGPU: Failed to create canvas surface.");
 		}
-		rendering_context->window_set_size(DisplayServerEnums::MAIN_WINDOW_ID, p_resolution.x, p_resolution.y);
+		// Size the surface from the canvas that setup_canvas just sized, not from the
+		// project resolution: configuring the surface resizes the canvas, so a mismatch
+		// shows the first frames stretched until the next size check reverts it.
+		const Size2i canvas_size = window_get_size();
+		rendering_context->window_set_size(DisplayServerEnums::MAIN_WINDOW_ID, canvas_size.x, canvas_size.y);
 		rendering_context->window_set_vsync_mode(DisplayServerEnums::MAIN_WINDOW_ID, p_vsync_mode);
 
 		rendering_device = memnew(RenderingDevice);
