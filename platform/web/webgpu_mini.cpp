@@ -1,0 +1,632 @@
+// Experimental WebGPU backend. A single in-order queue; only unshaded Mobile meshes.
+// Shader metadata uses stock Godot glslang + its SPIR-V container, not a Vulkan device.
+#include "drivers/vulkan/rendering_shader_container_vulkan.h"
+#include "servers/rendering/rendering_context_driver.h"
+#include "servers/rendering/rendering_device_driver.h"
+
+#include <emscripten.h>
+
+namespace {
+
+class MiniDriver final : public RenderingDeviceDriver {
+	struct Bytes {
+		LocalVector<uint8_t> data;
+	};
+	struct Surface {
+		TextureFormat desc;
+		uint32_t serial = 0;
+		uint32_t refs = 1;
+	};
+	struct Resources {
+		Bytes *uniform = nullptr;
+		Bytes *instance = nullptr;
+		Surface *image = nullptr;
+	};
+	// Programs retain the RD shader name for a narrow, hand-written WGSL lowering.
+	// No other SPIR-V semantics or user-provided shader code are translated.
+	struct Program {
+		String name;
+		VertexAttribute position;
+	};
+	struct Route {
+		uint32_t input = UINT32_MAX;
+		uint32_t color = UINT32_MAX;
+	};
+	struct Pass {
+		LocalVector<Route> routes;
+	};
+	struct Target {
+		uint32_t width = 0;
+		uint32_t height = 0;
+		bool swap = false;
+		LocalVector<uint32_t> images;
+	};
+	struct State {
+		Program *program = nullptr;
+		Resources *sets[4] = {};
+		Bytes *vb = nullptr;
+		Bytes *ib = nullptr;
+		uint32_t vertex_offset = 0;
+		uint32_t index_offset = 0;
+		bool wide = false;
+		Target *target = nullptr;
+		Color clear;
+		Pass *pass = nullptr;
+		uint32_t subpass = 0;
+		uint32_t instance = 0;
+	} state;
+
+	uint32_t serial = 1;
+	Target screen{ 0, 0, true, {} };
+	RenderingShaderContainerFormatVulkan format;
+	Capabilities capabilities;
+	MultiviewCapabilities multiview;
+	FragmentShadingRateCapabilities shading;
+	FragmentDensityMapCapabilities density;
+
+	static Bytes *bytes(BufferID id) { return reinterpret_cast<Bytes *>(id.id); }
+	static Surface *surface(TextureID id) { return reinterpret_cast<Surface *>(id.id); }
+	static void unsupported(const char *name) {
+		EM_ASM({ Module["wgMini"].unsupported(UTF8ToString($0)); }, name);
+	}
+
+	// Only realize textures that are actually transferred, cleared or rendered.
+	// Other storage/attachment declarations in stock Mobile remain metadata.
+	bool realize(Surface *s) {
+		const TextureFormat &d = s->desc;
+		const char *name = nullptr;
+		switch (d.format) {
+			case DATA_FORMAT_R8_UINT:
+				name = "r8uint";
+				break;
+			case DATA_FORMAT_D16_UNORM:
+				name = "depth16unorm";
+				break;
+			case DATA_FORMAT_R8_UNORM:
+				name = "r8unorm";
+				break;
+			case DATA_FORMAT_R8G8_UNORM:
+				name = "rg8unorm";
+				break;
+			case DATA_FORMAT_R8G8B8A8_UNORM:
+				name = "rgba8unorm";
+				break;
+			case DATA_FORMAT_R8G8B8A8_SRGB:
+				name = "rgba8unorm-srgb";
+				break;
+			case DATA_FORMAT_R8G8B8A8_UINT:
+				name = "rgba8uint";
+				break;
+			case DATA_FORMAT_R32_SFLOAT:
+				name = "r32float";
+				break;
+			case DATA_FORMAT_R16G16B16A16_SFLOAT:
+				name = "rgba16float";
+				break;
+			case DATA_FORMAT_R32G32B32A32_SFLOAT:
+				name = "rgba32float";
+				break;
+			case DATA_FORMAT_A2B10G10R10_UNORM_PACK32:
+				name = "rgb10a2unorm";
+				break;
+			default:
+				unsupported(FORMAT_NAMES[d.format]);
+				return false;
+		}
+		const bool volume = d.texture_type == TEXTURE_TYPE_3D;
+		EM_ASM({ Module["wgMini"].realize($0, $1, $2, $3, UTF8ToString($4), $5, $6); }, s->serial, d.width, d.height, d.mipmaps, name, volume ? d.depth : d.array_layers, volume);
+		return true;
+	}
+
+	void transfer(TextureID texture, BufferID buffer, VectorView<BufferTextureCopyRegion> regions, bool download) {
+		Surface *s = surface(texture);
+		if (!realize(s)) {
+			return;
+		}
+		const uint32_t bpp = get_image_format_pixel_size(s->desc.format);
+		for (uint32_t i = 0; i < regions.size(); i++) {
+			auto &r = regions[i];
+			auto &size = r.texture_region_size;
+			const uint64_t rows = uint64_t(size.y) * size.z;
+			ERR_FAIL_COND(!rows || r.buffer_offset + r.row_pitch * (rows - 1) + bpp * size.x > bytes(buffer)->data.size());
+			EM_ASM({ Module["wgMini"].transfer($0, $1, [ $2, $3, $4 ], [ $5, $6, $7 ], $8, $9, $10, $11, $12); }, s->serial, r.texture_subresource.mipmap, r.texture_offset.x, r.texture_offset.y, r.texture_offset.z + r.texture_subresource.layer, size.x, size.y, size.z, bytes(buffer)->data.ptr() + r.buffer_offset, uint32_t(r.row_pitch), bpp, download, uint32_t(buffer.id));
+		}
+	}
+
+	void draw(uint32_t count, uint32_t first, int32_t base, bool indexed);
+
+public:
+	Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override { return OK; }
+	BufferID buffer_create(uint64_t p_size, BitField<BufferUsageBits> p_usage, MemoryAllocationType p_allocation_type, uint64_t p_frames_drawn) override {
+		ERR_FAIL_COND_V(p_size > UINT32_MAX, BufferID());
+		Bytes *b = memnew(Bytes);
+		b->data.resize(p_size);
+		memset(b->data.ptr(), 0, p_size);
+		return BufferID(b);
+	}
+	bool buffer_set_texel_format(BufferID p_buffer, DataFormat p_format) override { return true; }
+	void buffer_free(BufferID p_buffer) override {
+		EM_ASM({ Module["wgMini"].unmap($0); }, uint32_t(p_buffer.id));
+		memdelete(bytes(p_buffer));
+	}
+	uint64_t buffer_get_allocation_size(BufferID p_buffer) override { return bytes(p_buffer)->data.size(); }
+	uint8_t *buffer_map(BufferID p_buffer) override { return bytes(p_buffer)->data.ptr(); }
+	void buffer_unmap(BufferID p_buffer) override {}
+	uint8_t *buffer_persistent_map_advance(BufferID p_buffer, uint64_t p_frames_drawn) override { return buffer_map(p_buffer); }
+	uint64_t buffer_get_dynamic_offsets(Span<BufferID> p_buffers) override { return 0; }
+	uint64_t buffer_get_device_address(BufferID p_buffer) override {
+		unsupported(__func__);
+		return {};
+	}
+	TextureID texture_create(const TextureFormat &p_format, const TextureView &p_view) override {
+		Surface *s = memnew(Surface);
+		s->desc = p_format;
+		s->serial = serial++;
+		return TextureID(s);
+	}
+	TextureID texture_create_from_extension(uint64_t p_native_texture, TextureType p_type, DataFormat p_format, uint32_t p_array_layers, bool p_depth_stencil, uint32_t p_mipmaps) override {
+		unsupported(__func__);
+		return {};
+	}
+	TextureID texture_create_shared(TextureID p_original_texture, const TextureView &p_view) override {
+		surface(p_original_texture)->refs++;
+		return p_original_texture;
+	}
+	TextureID texture_create_shared_from_slice(TextureID p_original_texture, const TextureView &p_view, TextureSliceType p_slice_type, uint32_t p_layer, uint32_t p_layers, uint32_t p_mipmap, uint32_t p_mipmaps) override { return texture_create_shared(p_original_texture, p_view); }
+	void texture_free(TextureID p_texture) override {
+		Surface *s = surface(p_texture);
+		if (!--s->refs) {
+			EM_ASM({ Module["wgMini"].freeTexture($0); }, s->serial);
+			memdelete(s);
+		}
+	}
+	uint64_t texture_get_allocation_size(TextureID p_texture) override {
+		const TextureFormat &d = surface(p_texture)->desc;
+		return get_image_format_required_size(d.format, d.width, d.height, d.depth, d.mipmaps) * d.array_layers;
+	}
+	void texture_get_copyable_layout(TextureID p_texture, const TextureSubresource &p_subresource, TextureCopyableLayout *r_layout) override {
+		const TextureFormat &d = surface(p_texture)->desc;
+		uint32_t w = MAX(1u, d.width >> p_subresource.mipmap);
+		uint32_t h = MAX(1u, d.height >> p_subresource.mipmap);
+		r_layout->row_pitch = (w * get_image_format_pixel_size(d.format) + 255u) & ~255u;
+		r_layout->size = r_layout->row_pitch * h;
+	}
+	Vector<uint8_t> texture_get_data(TextureID p_texture, uint32_t p_layer) override {
+		unsupported(__func__);
+		return {};
+	}
+	BitField<TextureUsageBits> texture_get_usages_supported_by_format(DataFormat p_format, bool p_cpu_readable) override {
+		// Bits accepted for virtual Mobile resources, not a general device capability query.
+		return BitField<TextureUsageBits>(TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_CAN_UPDATE_BIT |
+				TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+				TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | TEXTURE_USAGE_TRANSIENT_BIT |
+				TEXTURE_USAGE_STORAGE_BIT | TEXTURE_USAGE_CAN_COPY_FROM_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT);
+	}
+	bool texture_can_make_shared_with_format(TextureID p_texture, DataFormat p_format, bool &r_raw_reinterpretation) override {
+		r_raw_reinterpretation = false;
+		return true;
+	}
+	SamplerID sampler_create(const SamplerState &p_state) override { return SamplerID(serial++); }
+	void sampler_free(SamplerID p_sampler) override {}
+	bool sampler_is_format_supported_for_filter(DataFormat p_format, SamplerFilter p_filter) override { return true; }
+	VertexFormatID vertex_format_create(Span<VertexAttribute> p_vertex_attribs, const VertexAttributeBindingsMap &p_vertex_bindings) override {
+		VertexAttribute *position = memnew(VertexAttribute);
+		for (const VertexAttribute &a : p_vertex_attribs) {
+			if (a.location == 0) {
+				*position = a;
+			}
+		}
+		return VertexFormatID(position);
+	}
+	void vertex_format_free(VertexFormatID p_vertex_format) override { memdelete(reinterpret_cast<VertexAttribute *>(p_vertex_format.id)); }
+	void command_pipeline_barrier(CommandBufferID p_cmd_buffer, BitField<PipelineStageBits> p_src_stages, BitField<PipelineStageBits> p_dst_stages, VectorView<MemoryAccessBarrier> p_memory_barriers, VectorView<BufferBarrier> p_buffer_barriers, VectorView<TextureBarrier> p_texture_barriers, VectorView<AccelerationStructureBarrier> p_acceleration_structure_barriers) override {}
+	// Single stream: upload, draw and download operations submit to the same queue
+	// as they are encountered. No secondary buffers or cross-queue dependencies.
+	// The frame pump yields for pending maps; this is not a blocking GPU fence.
+	FenceID fence_create() override { return FenceID(serial++); }
+	Error fence_wait(FenceID p_fence) override { return OK; }
+	void fence_free(FenceID p_fence) override {}
+	SemaphoreID semaphore_create() override { return SemaphoreID(serial++); }
+	void semaphore_free(SemaphoreID p_semaphore) override {}
+	CommandQueueFamilyID command_queue_family_get(BitField<CommandQueueFamilyBits> p_cmd_queue_family_bits, RenderingContextDriver::SurfaceID p_surface) override { return CommandQueueFamilyID(uint64_t(1)); }
+	CommandQueueID command_queue_create(CommandQueueFamilyID p_cmd_queue_family, bool p_identify_as_main_queue) override { return CommandQueueID(serial++); }
+	Error command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) override { return OK; }
+	void command_queue_free(CommandQueueID p_cmd_queue) override {}
+	CommandPoolID command_pool_create(CommandQueueFamilyID p_cmd_queue_family, CommandBufferType p_cmd_buffer_type) override { return CommandPoolID(serial++); }
+	bool command_pool_reset(CommandPoolID p_cmd_pool) override { return true; }
+	void command_pool_free(CommandPoolID p_cmd_pool) override {}
+	CommandBufferID command_buffer_create(CommandPoolID p_cmd_pool) override { return CommandBufferID(serial++); }
+	bool command_buffer_begin(CommandBufferID p_cmd_buffer) override { return true; }
+	bool command_buffer_begin_secondary(CommandBufferID p_cmd_buffer, RenderPassID p_render_pass, uint32_t p_subpass, FramebufferID p_framebuffer) override {
+		unsupported(__func__);
+		return {};
+	}
+	void command_buffer_end(CommandBufferID p_cmd_buffer) override {}
+	void command_buffer_execute_secondary(CommandBufferID p_cmd_buffer, VectorView<CommandBufferID> p_secondary_cmd_buffers) override { unsupported(__func__); }
+	SwapChainID swap_chain_create(RenderingContextDriver::SurfaceID p_surface) override { return SwapChainID(serial++); }
+	Error swap_chain_resize(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, uint32_t p_desired_framebuffer_count) override { return OK; }
+	FramebufferID swap_chain_acquire_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, bool &r_resize_required) override {
+		r_resize_required = false;
+		return FramebufferID(&screen);
+	}
+	RenderPassID swap_chain_get_render_pass(SwapChainID p_swap_chain) override { return RenderPassID(uint64_t(1)); }
+	DataFormat swap_chain_get_format(SwapChainID p_swap_chain) override {
+		return EM_ASM_INT({ return navigator.gpu.getPreferredCanvasFormat() == "rgba8unorm"; }) ? DATA_FORMAT_R8G8B8A8_UNORM : DATA_FORMAT_B8G8R8A8_UNORM;
+	}
+	ColorSpace swap_chain_get_color_space(SwapChainID p_swap_chain) override { return COLOR_SPACE_REC709_NONLINEAR_SRGB; }
+	bool swap_chain_get_hdr_output_supported(SwapChainID p_swap_chain) override { return false; }
+	void swap_chain_free(SwapChainID p_swap_chain) override {}
+	FramebufferID framebuffer_create(RenderPassID p_render_pass, VectorView<TextureID> p_attachments, uint32_t p_width, uint32_t p_height) override {
+		Target *t = memnew(Target);
+		t->width = p_width;
+		t->height = p_height;
+		for (uint32_t i = 0; i < p_attachments.size(); i++) {
+			t->images.push_back(p_attachments[i] ? surface(p_attachments[i])->serial : 0);
+		}
+		return FramebufferID(t);
+	}
+	void framebuffer_free(FramebufferID p_framebuffer) override { memdelete(reinterpret_cast<Target *>(p_framebuffer.id)); }
+	ShaderID shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) override {
+		return ShaderID(memnew(String(String::utf8(p_shader_container->shader_name.get_data()))));
+	}
+	void shader_free(ShaderID p_shader) override { memdelete(reinterpret_cast<String *>(p_shader.id)); }
+	void shader_destroy_modules(ShaderID p_shader) override {}
+	UniformSetID uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) override {
+		Resources *set = memnew(Resources);
+		for (uint32_t i = 0; i < p_uniforms.size(); i++) {
+			auto &u = p_uniforms[i];
+			if (!u.ids.size()) {
+				continue;
+			}
+			auto resource = u.ids[u.ids.size() - 1].id;
+			switch (u.type) {
+				case UNIFORM_TYPE_UNIFORM_BUFFER:
+				case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC:
+					if (!set->uniform) {
+						set->uniform = reinterpret_cast<Bytes *>(resource);
+					}
+					break;
+				case UNIFORM_TYPE_STORAGE_BUFFER:
+				case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC:
+					if (!set->instance) {
+						set->instance = reinterpret_cast<Bytes *>(resource);
+					}
+					break;
+				case UNIFORM_TYPE_TEXTURE:
+				case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE:
+					if (!set->image) {
+						set->image = reinterpret_cast<Surface *>(resource);
+					}
+					break;
+				default:
+					break;
+			}
+		}
+		return UniformSetID(set);
+	}
+	void uniform_set_free(UniformSetID p_uniform_set) override { memdelete(reinterpret_cast<Resources *>(p_uniform_set.id)); }
+	uint32_t uniform_sets_get_dynamic_offsets(VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count) const override { return 0; }
+	void command_uniform_set_prepare_for_use(CommandBufferID p_cmd_buffer, UniformSetID p_uniform_set, ShaderID p_shader, uint32_t p_set_index) override {}
+	void command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) override {
+		ERR_FAIL_COND(p_offset > buffer_get_allocation_size(p_buffer));
+		const uint64_t available = buffer_get_allocation_size(p_buffer) - p_offset;
+		if (p_size == BUFFER_WHOLE_SIZE) {
+			p_size = available;
+		}
+		ERR_FAIL_COND(p_size > available);
+		memset(buffer_map(p_buffer) + p_offset, 0, p_size);
+	}
+	void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) override {
+		for (uint32_t i = 0; i < p_regions.size(); i++) {
+			auto &r = p_regions[i];
+			ERR_FAIL_COND(r.src_offset + r.size > buffer_get_allocation_size(p_src_buffer));
+			ERR_FAIL_COND(r.dst_offset + r.size > buffer_get_allocation_size(p_dst_buffer));
+			memmove(buffer_map(p_dst_buffer) + r.dst_offset, buffer_map(p_src_buffer) + r.src_offset, r.size);
+		}
+	}
+	void command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) override { unsupported(__func__); }
+	void command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) override { unsupported(__func__); }
+	void command_clear_color_texture(CommandBufferID p_cmd_buffer, TextureID p_texture, TextureLayout p_texture_layout, const Color &p_color, const TextureSubresourceRange &p_subresources) override {
+		Surface *s = surface(p_texture);
+		if (s->desc.texture_type != TEXTURE_TYPE_2D) {
+			unsupported("non-2D clear");
+		} else if (realize(s)) {
+			EM_ASM({ Module["wgMini"].clear($0, $1, $2, $3); }, s->serial, &p_color, p_subresources.base_mipmap, p_subresources.mipmap_count);
+		}
+	}
+	void command_clear_depth_stencil_texture(CommandBufferID p_cmd_buffer, TextureID p_texture, TextureLayout p_texture_layout, float p_depth, uint8_t p_stencil, const TextureSubresourceRange &p_subresources) override { unsupported(__func__); }
+	void command_copy_buffer_to_texture(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<BufferTextureCopyRegion> p_regions) override { transfer(p_dst_texture, p_src_buffer, p_regions, false); }
+	void command_copy_texture_to_buffer(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, BufferID p_dst_buffer, VectorView<BufferTextureCopyRegion> p_regions) override { transfer(p_src_texture, p_dst_buffer, p_regions, true); }
+	void pipeline_free(PipelineID p_pipeline) override { memdelete(reinterpret_cast<Program *>(p_pipeline.id)); }
+	void command_bind_push_constants(CommandBufferID p_cmd_buffer, ShaderID p_shader, uint32_t p_first_index, VectorView<uint32_t> p_data) override {
+		if (p_first_index == 0 && p_data.size() > 1) {
+			state.instance = p_data[1];
+		}
+	}
+	bool pipeline_cache_create(const Vector<uint8_t> &p_data) override { return false; }
+	void pipeline_cache_free() override {}
+	size_t pipeline_cache_query_size() override { return 0; }
+	Vector<uint8_t> pipeline_cache_serialize() override { return {}; }
+	RenderPassID render_pass_create(VectorView<Attachment> p_attachments, VectorView<Subpass> p_subpasses, VectorView<SubpassDependency> p_subpass_dependencies, uint32_t p_view_count, AttachmentReference p_fragment_density_map_attachment) override {
+		Pass *pass = memnew(Pass);
+		for (uint32_t i = 0; i < p_subpasses.size(); i++) {
+			auto &sp = p_subpasses[i];
+			Route route;
+			if (sp.input_references.size()) {
+				route.input = sp.input_references[0].attachment;
+			}
+			if (sp.color_references.size()) {
+				route.color = sp.color_references[0].attachment;
+			}
+			pass->routes.push_back(route);
+		}
+		return RenderPassID(pass);
+	}
+	void render_pass_free(RenderPassID p_render_pass) override { memdelete(reinterpret_cast<Pass *>(p_render_pass.id)); }
+	void command_begin_render_pass(CommandBufferID p_cmd_buffer, RenderPassID p_render_pass, FramebufferID p_framebuffer, CommandBufferType p_cmd_buffer_type, const Rect2i &p_rect, VectorView<RenderPassClearValue> p_clear_values) override {
+		state = State();
+		state.target = reinterpret_cast<Target *>(p_framebuffer.id);
+		if (!state.target->swap) {
+			state.pass = reinterpret_cast<Pass *>(p_render_pass.id);
+		}
+		if (p_clear_values.size()) {
+			state.clear = p_clear_values[0].color;
+		}
+	}
+	void command_end_render_pass(CommandBufferID p_cmd_buffer) override { state = State(); }
+	void command_next_render_subpass(CommandBufferID p_cmd_buffer, CommandBufferType p_cmd_buffer_type) override { state.subpass++; }
+	void command_render_set_viewport(CommandBufferID p_cmd_buffer, VectorView<Rect2i> p_viewports) override {}
+	void command_render_set_scissor(CommandBufferID p_cmd_buffer, VectorView<Rect2i> p_scissors) override {}
+	void command_render_clear_attachments(CommandBufferID p_cmd_buffer, VectorView<AttachmentClear> p_attachment_clears, VectorView<Rect2i> p_rects) override { unsupported(__func__); }
+	void command_bind_render_pipeline(CommandBufferID p_cmd_buffer, PipelineID p_pipeline) override { state.program = reinterpret_cast<Program *>(p_pipeline.id); }
+	void command_bind_render_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) override {
+		for (uint32_t i = 0; i < p_set_count; i++) {
+			ERR_FAIL_COND(i + p_first_set_index >= 4);
+			state.sets[i + p_first_set_index] = reinterpret_cast<Resources *>(p_uniform_sets[i].id);
+		}
+	}
+	void command_render_draw(CommandBufferID p_cmd_buffer, uint32_t p_vertex_count, uint32_t p_instance_count, uint32_t p_base_vertex, uint32_t p_first_instance) override {
+		ERR_FAIL_COND(p_instance_count != 1 || p_first_instance);
+		draw(p_vertex_count, p_base_vertex, 0, false);
+	}
+	void command_render_draw_indexed(CommandBufferID p_cmd_buffer, uint32_t p_index_count, uint32_t p_instance_count, uint32_t p_first_index, int32_t p_vertex_offset, uint32_t p_first_instance) override {
+		ERR_FAIL_COND(p_instance_count != 1 || p_first_instance);
+		draw(p_index_count, p_first_index, p_vertex_offset, true);
+	}
+	void command_render_draw_indexed_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) override { unsupported(__func__); }
+	void command_render_draw_indexed_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) override { unsupported(__func__); }
+	void command_render_draw_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) override { unsupported(__func__); }
+	void command_render_draw_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) override { unsupported(__func__); }
+	void command_render_bind_vertex_buffers(CommandBufferID p_cmd_buffer, uint32_t p_binding_count, const BufferID *p_buffers, const uint64_t *p_offsets, uint64_t p_dynamic_offsets) override {
+		if (p_binding_count) {
+			state.vb = bytes(p_buffers[0]);
+			state.vertex_offset = p_offsets[0];
+		}
+	}
+	void command_render_bind_index_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, IndexBufferFormat p_format, uint64_t p_offset) override {
+		state.ib = bytes(p_buffer);
+		state.index_offset = p_offset;
+		state.wide = p_format == INDEX_BUFFER_FORMAT_UINT32;
+	}
+	void command_render_set_blend_constants(CommandBufferID p_cmd_buffer, const Color &p_constants) override {}
+	void command_render_set_line_width(CommandBufferID p_cmd_buffer, float p_width) override {}
+	PipelineID render_pipeline_create(ShaderID p_shader, VertexFormatID p_vertex_format, RenderPrimitive p_render_primitive, PipelineRasterizationState p_rasterization_state, PipelineMultisampleState p_multisample_state, PipelineDepthStencilState p_depth_stencil_state, PipelineColorBlendState p_blend_state, VectorView<int32_t> p_color_attachments, BitField<PipelineDynamicStateFlags> p_dynamic_state, RenderPassID p_render_pass, uint32_t p_render_subpass, VectorView<PipelineSpecializationConstant> p_specialization_constants) override {
+		Program *program = memnew(Program);
+		program->name = *reinterpret_cast<String *>(p_shader.id);
+		if (p_vertex_format) {
+			program->position = *reinterpret_cast<VertexAttribute *>(p_vertex_format.id);
+		}
+		return PipelineID(program);
+	}
+	void command_bind_compute_pipeline(CommandBufferID p_cmd_buffer, PipelineID p_pipeline) override {}
+	void command_bind_compute_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) override {}
+	void command_compute_dispatch(CommandBufferID p_cmd_buffer, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) override { unsupported(__func__); }
+	void command_compute_dispatch_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset) override { unsupported(__func__); }
+	PipelineID compute_pipeline_create(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_specialization_constants) override {
+		Program *program = memnew(Program);
+		program->name = *reinterpret_cast<String *>(p_shader.id);
+		return PipelineID(program);
+	}
+	AccelerationStructureID blas_create(VectorView<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags) override {
+		unsupported(__func__);
+		return {};
+	}
+	AccelerationStructureID tlas_create(uint32_t p_max_instance_count, BitField<AccelerationStructureFlagBits> p_flags) override {
+		unsupported(__func__);
+		return {};
+	}
+	void acceleration_structure_instance_write(uint8_t *r_driver_instance, const AccelerationStructureInstance &p_instance) override { unsupported(__func__); }
+	void acceleration_structure_free(AccelerationStructureID p_acceleration_structure) override { unsupported(__func__); }
+	uint32_t acceleration_structure_get_scratch_size_bytes(AccelerationStructureID p_acceleration_structure) override {
+		unsupported(__func__);
+		return {};
+	}
+	RaytracingPipelineID raytracing_pipeline_create(VectorView<PipelineShader> p_shaders, VectorView<uint32_t> p_raygen_shader_indices, VectorView<uint32_t> p_miss_shader_indices, VectorView<HitGroup> p_hit_groups, uint32_t p_max_trace_recursion_depth, ShaderID p_layout_defining_shader) override {
+		unsupported(__func__);
+		return {};
+	}
+	void raytracing_pipeline_free(RaytracingPipelineID p_pipeline) override { unsupported(__func__); }
+	bool raytracing_pipeline_get_shader_group_handles(RaytracingPipelineID p_pipeline, uint32_t p_group_index_offset, VectorView<uint32_t> p_group_indices, uint8_t *r_data, uint32_t p_data_stride_bytes) override {
+		unsupported(__func__);
+		return {};
+	}
+	void command_build_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer) override { unsupported(__func__); }
+	void command_build_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count) override { unsupported(__func__); }
+	void command_bind_raytracing_pipeline(CommandBufferID p_cmd_buffer, RaytracingPipelineID p_pipeline) override { unsupported(__func__); }
+	void command_bind_raytracing_uniform_set(CommandBufferID p_cmd_buffer, UniformSetID p_uniform_set, ShaderID p_shader, uint32_t p_set_index) override { unsupported(__func__); }
+	void command_trace_rays(CommandBufferID p_cmd_buffer, const ShaderBindingTable &p_raygen_sbt, const ShaderBindingTable &p_miss_sbt, const ShaderBindingTable &p_hit_sbt, uint32_t p_width, uint32_t p_height, uint32_t p_depth) override { unsupported(__func__); }
+	QueryPoolID timestamp_query_pool_create(uint32_t p_query_count) override { return QueryPoolID(serial++); }
+	void timestamp_query_pool_free(QueryPoolID p_pool_id) override {}
+	void timestamp_query_pool_get_results(QueryPoolID p_pool_id, uint32_t p_query_count, uint64_t *r_results) override { memset(r_results, 0, p_query_count * sizeof(uint64_t)); }
+	uint64_t timestamp_query_result_to_time(uint64_t p_result) override { return 0; }
+	void command_timestamp_query_pool_reset(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_query_count) override {}
+	void command_timestamp_write(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_index) override {}
+	void command_begin_label(CommandBufferID p_cmd_buffer, const char *p_label_name, const Color &p_color) override {}
+	void command_end_label(CommandBufferID p_cmd_buffer) override {}
+	void command_insert_breadcrumb(CommandBufferID p_cmd_buffer, uint32_t p_data) override {}
+	void begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) override {}
+	void end_segment() override {}
+	void set_object_name(ObjectType p_type, ID p_driver_id, const String &p_name) override {}
+	uint64_t get_resource_native_handle(DriverResource p_type, ID p_driver_id) override { return 0; }
+	uint64_t get_total_memory_used() override { return 0; }
+	uint64_t get_lazily_memory_used() override { return 0; }
+	uint64_t limit_get(Limit p_limit) override {
+		switch (p_limit) {
+			case LIMIT_MAX_BOUND_UNIFORM_SETS:
+				return 4;
+			case LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS:
+				return 8;
+			case LIMIT_MAX_UNIFORM_BUFFER_SIZE:
+				return 65536;
+			case LIMIT_MAX_PUSH_CONSTANT_SIZE:
+				return 128;
+			case LIMIT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT:
+				return 256;
+			case LIMIT_MAX_DRAW_INDEXED_INDEX:
+				return UINT32_MAX;
+			case LIMIT_MAX_TEXTURE_SIZE_1D:
+			case LIMIT_MAX_TEXTURE_SIZE_2D:
+			case LIMIT_MAX_TEXTURE_SIZE_CUBE:
+			case LIMIT_MAX_FRAMEBUFFER_WIDTH:
+			case LIMIT_MAX_FRAMEBUFFER_HEIGHT:
+			case LIMIT_MAX_VIEWPORT_DIMENSIONS_X:
+			case LIMIT_MAX_VIEWPORT_DIMENSIONS_Y:
+				return 8192;
+			case LIMIT_MAX_TEXTURE_SIZE_3D:
+				return 2048;
+			case LIMIT_MAX_TEXTURE_ARRAY_LAYERS:
+				return 256;
+			case LIMIT_SUBGROUP_SIZE:
+			case LIMIT_SUBGROUP_MIN_SIZE:
+			case LIMIT_SUBGROUP_MAX_SIZE:
+			case LIMIT_SUBGROUP_IN_SHADERS:
+			case LIMIT_SUBGROUP_OPERATIONS:
+				return 0;
+			default:
+				return 32;
+		}
+	}
+	bool has_feature(Features p_feature) override { return false; }
+	const MultiviewCapabilities &get_multiview_capabilities() override { return multiview; }
+	const FragmentShadingRateCapabilities &get_fragment_shading_rate_capabilities() override { return shading; }
+	const FragmentDensityMapCapabilities &get_fragment_density_map_capabilities() override { return density; }
+	String get_api_name() const override { return "WebGPU"; }
+	String get_api_version() const override { return "mini"; }
+	String get_pipeline_cache_uuid() const override { return String(); }
+	const Capabilities &get_capabilities() const override { return capabilities; }
+	const RenderingShaderContainerFormat &get_shader_container_format() const override { return format; }
+	uint64_t api_trait_get(ApiTrait trait) override {
+		switch (trait) {
+			case API_TRAIT_HONORS_PIPELINE_BARRIERS:
+				return 0;
+			case API_TRAIT_TEXTURE_TRANSFER_ALIGNMENT:
+				return 4;
+			case API_TRAIT_TEXTURE_DATA_ROW_PITCH_STEP:
+				return 256;
+			default:
+				return RDD::api_trait_get(trait);
+		}
+	}
+};
+
+class MiniContext final : public RenderingContextDriver {
+	Device device;
+	uint32_t width = 0;
+	uint32_t height = 0;
+	bool resize = true;
+
+public:
+	Error initialize() override {
+		device.name = "Browser WebGPU (experimental unshaded subset)";
+		return OK;
+	}
+	const Device &device_get(uint32_t p_device_index) const override { return device; }
+	uint32_t device_get_count() const override { return 1; }
+	bool device_supports_present(uint32_t p_device_index, SurfaceID p_surface) const override { return true; }
+	RenderingDeviceDriver *driver_create() override { return memnew(MiniDriver); }
+	void driver_free(RenderingDeviceDriver *p_driver) override { memdelete(p_driver); }
+	SurfaceID surface_create(const void *p_platform_data) override {
+		return EM_ASM_INT({ return Module["wgMini"].configure(UTF8ToString($0)); }, p_platform_data);
+	}
+	void surface_set_size(SurfaceID p_surface, uint32_t p_width, uint32_t p_height) override {
+		width = p_width;
+		height = p_height;
+		resize = true;
+	}
+	void surface_set_vsync_mode(SurfaceID p_surface, DisplayServerEnums::VSyncMode p_vsync_mode) override {}
+	DisplayServerEnums::VSyncMode surface_get_vsync_mode(SurfaceID p_surface) const override { return DisplayServerEnums::VSYNC_ENABLED; }
+	void surface_set_hdr_output_enabled(SurfaceID p_surface, bool p_enabled) override {}
+	bool surface_get_hdr_output_enabled(SurfaceID p_surface) const override { return false; }
+	void surface_set_hdr_output_reference_luminance(SurfaceID p_surface, float p_reference_luminance) override {}
+	float surface_get_hdr_output_reference_luminance(SurfaceID p_surface) const override { return 1.0f; }
+	void surface_set_hdr_output_max_luminance(SurfaceID p_surface, float p_max_luminance) override {}
+	float surface_get_hdr_output_max_luminance(SurfaceID p_surface) const override { return 1.0f; }
+	void surface_set_hdr_output_linear_luminance_scale(SurfaceID p_surface, float p_linear_luminance_scale) override {}
+	float surface_get_hdr_output_linear_luminance_scale(SurfaceID p_surface) const override { return 1.0f; }
+	float surface_get_hdr_output_max_value(SurfaceID p_surface) const override { return 1.0f; }
+	uint32_t surface_get_width(SurfaceID p_surface) const override { return width; }
+	uint32_t surface_get_height(SurfaceID p_surface) const override { return height; }
+	void surface_set_needs_resize(SurfaceID p_surface, bool p_needs_resize) override { resize = p_needs_resize; }
+	bool surface_get_needs_resize(SurfaceID p_surface) const override { return resize; }
+	void surface_destroy(SurfaceID p_surface) override {
+		EM_ASM({ Module["wgMini"].dispose(); });
+	}
+	bool is_debug_utils_enabled() const override { return false; }
+};
+
+} // namespace
+
+RenderingContextDriver *create_webgpu_mini() {
+	return memnew(MiniContext);
+}
+
+void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed) {
+	ERR_FAIL_NULL(state.program);
+	ERR_FAIL_NULL(state.target);
+	auto &t = *state.target;
+	auto &shader = state.program->name;
+	uint32_t dst = 0;
+	uint32_t src = 0;
+	if (!t.swap) {
+		ERR_FAIL_NULL(state.pass);
+		ERR_FAIL_INDEX(state.subpass, state.pass->routes.size());
+		const auto &route = state.pass->routes[state.subpass];
+		if (route.color < t.images.size()) {
+			dst = t.images[route.color];
+		}
+		if (route.input < t.images.size()) {
+			src = t.images[route.input];
+		}
+	}
+	if (!src && shader.begins_with("BlitShaderRD:") && state.sets[0] && state.sets[0]->image) {
+		src = state.sets[0]->image->serial;
+	}
+	if (shader.begins_with("BlitShaderRD:") || shader.begins_with("TonemapMobileShaderRD:") || shader.begins_with("TonemapShaderRD:")) {
+		ERR_FAIL_COND(!src || (!t.swap && !dst));
+		EM_ASM({ Module["wgMini"].blit($0, $1, $2, $3); }, src, dst, t.width, t.height);
+		return;
+	}
+	if (!shader.begins_with("SceneForwardMobileShaderRD:") || !dst || state.program->position.format != DATA_FORMAT_R32G32B32_SFLOAT) {
+		unsupported(shader.utf8().get_data());
+		return;
+	}
+	ERR_FAIL_COND(!state.sets[1] || !state.sets[3] || !state.vb || (indexed && !state.ib));
+	const auto &pass = *state.sets[1];
+	const auto &material = *state.sets[3];
+	ERR_FAIL_COND(!pass.uniform || !pass.instance || !material.uniform);
+	// Fixed to the 4.7.2 mobile, single-precision, uncompressed StandardMaterial3D layout.
+	// SceneData: projection, inverse projection, inverse view (3 rows), view (3 rows).
+	// InstanceData: 224 bytes; the first three rows are the object transform.
+	constexpr uint32_t instance_bytes = 224;
+	const uint64_t instance_offset = uint64_t(state.instance) * instance_bytes;
+	ERR_FAIL_COND(pass.uniform->data.size() < 224 || pass.instance->data.size() < instance_offset + 48 || material.uniform->data.size() < 16);
+	float data[44];
+	memcpy(data, pass.uniform->data.ptr(), 64);
+	memcpy(data + 16, pass.uniform->data.ptr() + 176, 48);
+	memcpy(data + 28, pass.instance->data.ptr() + instance_offset, 48);
+	memcpy(data + 40, material.uniform->data.ptr(), 16);
+	const uint32_t offset = state.vertex_offset + state.program->position.offset;
+	ERR_FAIL_COND(offset >= state.vb->data.size());
+	ERR_FAIL_COND(indexed && state.index_offset >= state.ib->data.size());
+	EM_ASM({ Module["wgMini"].mesh($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13); }, dst, t.width, t.height, &state.clear, data, state.vb->data.ptr() + offset, state.vb->data.size() - offset, state.program->position.stride, indexed ? state.ib->data.ptr() + state.index_offset : nullptr, indexed ? state.ib->data.size() - state.index_offset : 0, state.wide, count, first, base);
+}

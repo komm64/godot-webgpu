@@ -147,6 +147,11 @@ const Engine = (function () {
 				this.config.update(override);
 				const me = this;
 				return me.init().then(function () {
+					if (me.rtenv && me.rtenv['initWebGPUMini']) {
+						return me.rtenv['initWebGPUMini']();
+					}
+					return undefined;
+				}).then(function () {
 					if (!me.rtenv) {
 						return Promise.reject(new Error('The engine must be initialized before it can be started'));
 					}

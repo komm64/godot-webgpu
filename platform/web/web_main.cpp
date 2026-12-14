@@ -78,6 +78,12 @@ void cleanup_after_sync() {
 }
 
 void main_loop_callback() {
+#ifdef WEBGPU_MINI
+	// RD drains staged downloads synchronously on slot recycling. Yield to mapAsync first.
+	if (EM_ASM_INT({ return Module["wgMini"].pending; })) {
+		return;
+	}
+#endif
 #ifndef PROXY_TO_PTHREAD_ENABLED
 	uint64_t current_ticks = os->get_ticks_usec();
 #endif

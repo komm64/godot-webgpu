@@ -50,6 +50,12 @@
 #include "drivers/gles3/rasterizer_gles3.h"
 #endif
 
+#ifdef WEBGPU_MINI
+#include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
+#include "servers/rendering/rendering_device.h"
+RenderingContextDriver *create_webgpu_mini();
+#endif
+
 #include <emscripten.h>
 #include <png.h>
 
@@ -68,6 +74,9 @@ bool DisplayServerWeb::check_size_force_redraw() {
 	bool size_changed = godot_js_display_size_update() != 0;
 	if (size_changed && rect_changed_callback.is_valid()) {
 		Size2i window_size = window_get_size();
+#ifdef WEBGPU_MINI
+		wg_context->window_set_size(DisplayServerEnums::MAIN_WINDOW_ID, window_size.width, window_size.height);
+#endif
 		Variant size = Rect2i(Point2i(), window_size); // TODO use window_get_position if implemented.
 		rect_changed_callback.call(size);
 		emscripten_set_canvas_element_size(canvas_id, window_size.x, window_size.y);
@@ -1003,6 +1012,9 @@ void DisplayServerWeb::process_joypads() {
 
 Vector<String> DisplayServerWeb::get_rendering_drivers_func() {
 	Vector<String> drivers;
+#ifdef WEBGPU_MINI
+	drivers.push_back("webgpu");
+#endif
 #ifdef GLES3_ENABLED
 	drivers.push_back("opengl3");
 #endif
@@ -1131,7 +1143,20 @@ DisplayServerWeb::DisplayServerWeb(const String &p_rendering_driver, DisplayServ
 	// Expose method for requesting quit.
 	godot_js_os_request_quit_cb(request_quit_callback);
 
-#ifdef GLES3_ENABLED
+#ifdef WEBGPU_MINI
+	r_error = ERR_UNAVAILABLE;
+	ERR_FAIL_COND_MSG(p_rendering_driver != "webgpu" || OS::get_singleton()->get_current_rendering_method() != "mobile", "webgpu_mini requires the Mobile renderer and WebGPU driver.");
+	wg_context = create_webgpu_mini();
+	ERR_FAIL_COND(wg_context->initialize() != OK);
+	constexpr auto window = DisplayServerEnums::MAIN_WINDOW_ID;
+	ERR_FAIL_COND(wg_context->window_create(window, canvas_id) != OK);
+	wg_context->window_set_size(window, p_resolution.width, p_resolution.height);
+	wg_device = memnew(RenderingDevice);
+	ERR_FAIL_COND(wg_device->initialize(wg_context, window) != OK);
+	ERR_FAIL_COND(wg_device->screen_create(window) != OK);
+	RendererCompositorRD::make_current();
+	r_error = OK;
+#elif defined(GLES3_ENABLED)
 	bool webgl2_inited = false;
 	if (godot_js_display_has_webgl(2)) {
 		EmscriptenWebGLContextAttributes attributes;
@@ -1186,6 +1211,15 @@ DisplayServerWeb::DisplayServerWeb(const String &p_rendering_driver, DisplayServ
 }
 
 DisplayServerWeb::~DisplayServerWeb() {
+#ifdef WEBGPU_MINI
+	if (wg_device) {
+		memdelete(wg_device);
+	}
+	if (wg_context) {
+		wg_context->window_destroy(DisplayServerEnums::MAIN_WINDOW_ID);
+		memdelete(wg_context);
+	}
+#endif
 	if (native_menu) {
 		memdelete(native_menu);
 		native_menu = nullptr;

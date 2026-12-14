@@ -80,6 +80,10 @@ private:
 
 	Array voices;
 
+#ifdef WEBGPU_MINI
+	class RenderingContextDriver *wg_context = nullptr;
+	class RenderingDevice *wg_device = nullptr;
+#endif
 	char canvas_id[256] = { 0 };
 	bool cursor_inside_canvas = true;
 	DisplayServerEnums::CursorShape cursor_shape = DisplayServerEnums::CURSOR_ARROW;

@@ -34,6 +34,9 @@ if env["target"] == "editor":
     env.add_source_files(web_files, "editor/*.cpp")
 
 sys_env = env.Clone()
+if env["webgpu_mini"]:
+    web_files += ["webgpu_mini.cpp", "#drivers/vulkan/rendering_shader_container_vulkan.cpp"]
+    sys_env.AddJSPre(["webgpu_mini.js"])
 sys_env.AddJSLibraries([
     "js/libs/library_godot_audio.js",
     "js/libs/library_godot_display.js",

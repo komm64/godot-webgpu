@@ -2601,6 +2601,9 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 #ifdef VULKAN_ENABLED
 			available_drivers.push_back("vulkan");
 #endif
+#ifdef WEBGPU_MINI
+			available_drivers.push_back("webgpu");
+#endif
 #ifdef D3D12_ENABLED
 			available_drivers.push_back("d3d12");
 #endif

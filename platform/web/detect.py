@@ -39,6 +39,7 @@ def get_opts():
     from SCons.Variables import BoolVariable, EnumVariable
 
     return [
+        BoolVariable("webgpu_mini", "Experimental single-threaded Mobile WebGPU subset", False),
         ("initial_memory", "Initial WASM memory (in MiB)", 32),
         # Matches default values from before Emscripten 3.1.27. New defaults are too low for Godot.
         ("stack_size", "WASM stack size (in KiB)", 5120),
@@ -104,6 +105,10 @@ def library_emitter(target, source, env):
 
 def configure(env: "SConsEnvironment"):
     env["CC"] = "emcc"
+    if env["webgpu_mini"]:
+        if env["threads"] or env["opengl3"] or env["dlink_enabled"]:
+            raise ValueError("webgpu_mini needs threads=no opengl3=no dlink_enabled=no")
+        env.AppendUnique(CPPDEFINES=["RD_ENABLED", "WEBGPU_MINI"])
     env["CXX"] = "em++"
 
     env["AR"] = "emar"
