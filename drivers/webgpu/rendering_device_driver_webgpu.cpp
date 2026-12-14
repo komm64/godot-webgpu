@@ -709,22 +709,39 @@ static WGPUTextureSampleType _texture_sample_type_for_format(WGPUTextureFormat p
 // priority, so too many at once take every core from the page's main thread.
 // Like native background pipeline compilation (low priority WorkerThreadPool
 // tasks), only a share of the cores compile at once; the rest wait in order.
+struct WGQueuedPipeline {
+	RenderingDeviceDriverWebGPU *owner;
+	WGPipelineWrapper *pipeline;
+};
+
 static struct {
-	RenderingDeviceDriverWebGPU *driver = nullptr;
 	uint32_t in_flight = 0;
 	uint32_t max = 1;
-	LocalVector<WGPipelineWrapper *> queue;
+	LocalVector<WGQueuedPipeline> queue;
 } _async_pipelines;
 
 RenderingDeviceDriverWebGPU::RenderingDeviceDriverWebGPU(RenderingContextDriverWebGPU *p_context_driver) {
 	context_driver = p_context_driver;
 	const int cores = OS::get_singleton()->get_processor_count();
 	const float ratio = GLOBAL_GET("threading/worker_pool/low_priority_thread_ratio");
-	_async_pipelines.driver = this;
 	_async_pipelines.max = CLAMP(int(cores * ratio), 1, MAX(cores - 1, 1));
 }
 
 RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
+	// Only queued work refers back to the driver. Cancel it before releasing
+	// any resources. In-flight callbacks own their wrappers, not this driver.
+	for (uint32_t i = _async_pipelines.queue.size(); i > 0; i--) {
+		const WGQueuedPipeline job = _async_pipelines.queue[i - 1];
+		if (job.owner == this) {
+			_async_pipelines.queue.remove_at(i - 1);
+			job.pipeline->queued = false;
+			job.pipeline->async_pending--;
+			if (job.pipeline->freed && !job.pipeline->async_pending) {
+				delete job.pipeline;
+			}
+		}
+	}
+
 	// Release push constant resources.
 	if (push_constant_bind_group) {
 		wgpuBindGroupRelease(push_constant_bind_group);
@@ -9430,7 +9447,12 @@ void RenderingDeviceDriverWebGPU::command_bind_render_pipeline(CommandBufferID p
 	ERR_FAIL_NULL(cmd);
 	ERR_FAIL_NULL(pw);
 	ERR_FAIL_COND(!cmd->render_encoder);
-	ERR_FAIL_COND(!_pipeline_ensure_built(pw));
+	if (!_pipeline_ensure_built(pw)) {
+		// WebGPU cannot unbind the encoder's previous pipeline. Suppress
+		// subsequent draws until a successful bind, even of that same pipeline.
+		cmd->render_state.current_pipeline = nullptr;
+		return;
+	}
 
 	cmd->render_state.depth_written |= pw->depth_write;
 	if (cmd->render_state.current_pipeline == pw) {
@@ -9457,7 +9479,8 @@ void RenderingDeviceDriverWebGPU::command_bind_render_uniform_sets(CommandBuffer
 	ERR_FAIL_NULL(cmd);
 	ERR_FAIL_COND(!cmd->render_encoder);
 
-	WGShader *pipeline_shader = cmd->render_state.current_pipeline ? cmd->render_state.current_pipeline->shader : nullptr;
+	// RD may reuse these sets on the next bind even if this pipeline failed.
+	WGShader *pipeline_shader = cmd->render_state.current_pipeline ? cmd->render_state.current_pipeline->shader : (WGShader *)p_shader.id;
 
 	// Invalidate bind group tracking if the pipeline shader changed.
 	if (pipeline_shader != cmd->bound_shader) {
@@ -9578,13 +9601,33 @@ void RenderingDeviceDriverWebGPU::command_bind_render_uniform_sets(CommandBuffer
 	}
 }
 
+bool RenderingDeviceDriverWebGPU::_prepare_render_draw(WGCommandBuffer *p_cmd, bool p_indexed) {
+	WGPipelineWrapper *pw = p_cmd->render_state.current_pipeline;
+	if (!pw) {
+		return false;
+	}
+	// Strip pipelines bake the index format. Never substitute a Uint32
+	// pipeline for a missing Uint16 variant (or vice versa).
+	WGPURenderPipeline variant = nullptr;
+	if (p_indexed && pw->is_strip) {
+		variant = p_cmd->render_state.current_index_format == WGPUIndexFormat_Uint16 ? pw->render_handle_u16 : pw->render_handle;
+		if (!variant) {
+			return false;
+		}
+	}
+	_flush_push_constants(p_cmd, pw->shader);
+	if (variant) {
+		wgpuRenderPassEncoderSetPipeline(p_cmd->render_encoder, variant);
+	}
+	return true;
+}
+
 void RenderingDeviceDriverWebGPU::command_render_draw(CommandBufferID p_cmd_buffer, uint32_t p_vertex_count, uint32_t p_instance_count, uint32_t p_base_vertex, uint32_t p_first_instance) {
 	WGCommandBuffer *cmd = (WGCommandBuffer *)(p_cmd_buffer.id);
 	ERR_FAIL_NULL(cmd);
 	ERR_FAIL_COND(!cmd->render_encoder);
-
-	if (cmd->render_state.current_pipeline) {
-		_flush_push_constants(cmd, cmd->render_state.current_pipeline->shader);
+	if (!_prepare_render_draw(cmd, false)) {
+		return;
 	}
 
 	perf.draw_calls++;
@@ -9598,17 +9641,8 @@ void RenderingDeviceDriverWebGPU::command_render_draw_indexed(CommandBufferID p_
 	WGCommandBuffer *cmd = (WGCommandBuffer *)(p_cmd_buffer.id);
 	ERR_FAIL_NULL(cmd);
 	ERR_FAIL_COND(!cmd->render_encoder);
-
-	WGPipelineWrapper *pw = cmd->render_state.current_pipeline;
-	if (pw) {
-		_flush_push_constants(cmd, pw->shader);
-		// For strip topologies, ensure the pipeline variant matches the bound index format.
-		// Always select the correct variant — the format may have changed since pipeline bind.
-		if (pw->is_strip && pw->render_handle_u16) {
-			WGPURenderPipeline needed = (cmd->render_state.current_index_format == WGPUIndexFormat_Uint16)
-					? pw->render_handle_u16 : pw->render_handle;
-			wgpuRenderPassEncoderSetPipeline(cmd->render_encoder, needed);
-		}
+	if (!_prepare_render_draw(cmd, true)) {
+		return;
 	}
 
 	perf.draw_calls++;
@@ -9624,15 +9658,8 @@ void RenderingDeviceDriverWebGPU::command_render_draw_indexed_indirect(CommandBu
 	ERR_FAIL_NULL(cmd);
 	ERR_FAIL_NULL(indirect);
 	ERR_FAIL_COND(!cmd->render_encoder);
-
-	WGPipelineWrapper *pw = cmd->render_state.current_pipeline;
-	if (pw) {
-		_flush_push_constants(cmd, pw->shader);
-		if (pw->is_strip && pw->render_handle_u16) {
-			WGPURenderPipeline needed = (cmd->render_state.current_index_format == WGPUIndexFormat_Uint16)
-					? pw->render_handle_u16 : pw->render_handle;
-			wgpuRenderPassEncoderSetPipeline(cmd->render_encoder, needed);
-		}
+	if (!_prepare_render_draw(cmd, true)) {
+		return;
 	}
 
 	// WebGPU has no multi-draw-indirect — must loop.
@@ -9652,9 +9679,8 @@ void RenderingDeviceDriverWebGPU::command_render_draw_indirect(CommandBufferID p
 	ERR_FAIL_NULL(cmd);
 	ERR_FAIL_NULL(indirect);
 	ERR_FAIL_COND(!cmd->render_encoder);
-
-	if (cmd->render_state.current_pipeline) {
-		_flush_push_constants(cmd, cmd->render_state.current_pipeline->shader);
+	if (!_prepare_render_draw(cmd, false)) {
+		return;
 	}
 
 	for (uint32_t i = 0; i < p_draw_count; i++) {
@@ -10086,14 +10112,18 @@ void RenderingDeviceDriverWebGPU::_pipeline_request_async(WGPipelineWrapper *p_p
 	if (_async_pipelines.in_flight >= _async_pipelines.max) {
 		p_pipeline->queued = true;
 		p_pipeline->async_pending++; // Not ready yet, and kept alive until it leaves the queue.
-		_async_pipelines.queue.push_back(p_pipeline);
+		_async_pipelines.queue.push_back({ this, p_pipeline });
 		return;
 	}
 	WGPipelineWrapper::Deferred *d = p_pipeline->deferred;
-	if (p_pipeline->type == WGPipelineWrapper::RENDER) {
-		_render_pipeline_build(p_pipeline, d->vertex_format, d->render_primitive, d->rasterization_state, d->multisample_state, d->depth_stencil_state, d->blend_state, d->color_attachments, d->render_pass, d->render_subpass, d->specialization_constants, true);
-	} else {
-		_compute_pipeline_build(p_pipeline, d->specialization_constants, true);
+	const bool ok = p_pipeline->type == WGPipelineWrapper::RENDER
+			? _render_pipeline_build(p_pipeline, d->vertex_format, d->render_primitive, d->rasterization_state, d->multisample_state, d->depth_stencil_state, d->blend_state, d->color_attachments, d->render_pass, d->render_subpass, d->specialization_constants, true)
+			: _compute_pipeline_build(p_pipeline, d->specialization_constants, true);
+	if (!ok) {
+		// Preparation (e.g. specialization) failed before submitting a job.
+		p_pipeline->build_failed = true;
+		p_pipeline->deferred = nullptr;
+		delete d;
 	}
 }
 
@@ -10103,16 +10133,20 @@ void RenderingDeviceDriverWebGPU::_pipeline_bump_async_priority(WGPipelineWrappe
 	if (!p_pipeline->queued) {
 		return;
 	}
-	const int64_t i = _async_pipelines.queue.find(p_pipeline);
-	if (i > 0) {
-		_async_pipelines.queue.remove_at(i);
-		_async_pipelines.queue.insert(0, p_pipeline);
+	for (uint32_t i = 1; i < _async_pipelines.queue.size(); i++) {
+		const WGQueuedPipeline job = _async_pipelines.queue[i];
+		if (job.pipeline == p_pipeline) {
+			_async_pipelines.queue.remove_at(i);
+			_async_pipelines.queue.insert(0, job);
+			break;
+		}
 	}
 }
 
 void RenderingDeviceDriverWebGPU::_pipeline_pump_async() {
 	while (_async_pipelines.in_flight < _async_pipelines.max && !_async_pipelines.queue.is_empty()) {
-		WGPipelineWrapper *pw = _async_pipelines.queue[0];
+		const WGQueuedPipeline job = _async_pipelines.queue[0];
+		WGPipelineWrapper *pw = job.pipeline;
 		_async_pipelines.queue.remove_at(0);
 		pw->queued = false;
 		pw->async_pending--;
@@ -10121,7 +10155,7 @@ void RenderingDeviceDriverWebGPU::_pipeline_pump_async() {
 				delete pw;
 			}
 		} else if (pw->deferred) { // Not built synchronously by a bind meanwhile.
-			_pipeline_request_async(pw);
+			job.owner->_pipeline_request_async(pw);
 		}
 	}
 }
@@ -10129,8 +10163,9 @@ void RenderingDeviceDriverWebGPU::_pipeline_pump_async() {
 bool RenderingDeviceDriverWebGPU::render_pipeline_is_ready(PipelineID p_pipeline) {
 	WGPipelineWrapper *pw = (WGPipelineWrapper *)(p_pipeline.id);
 	_pipeline_bump_async_priority(pw);
-	// Binding it before the asynchronous creation resolves would build it again synchronously.
-	return !pw->deferred || pw->async_pending == 0;
+	// Readiness reports whether compilation is still pending. A terminal
+	// failure is settled; bind will skip it without requesting another frame.
+	return pw->build_failed || !pw->deferred || pw->async_pending == 0;
 }
 
 void RenderingDeviceDriverWebGPU::_render_pipeline_create_async(WGPipelineWrapper *p_pipeline, const WGPURenderPipelineDescriptor &p_desc, WGPURenderPipeline *r_handle) {
@@ -10144,22 +10179,36 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_create_async(WGPipelineWrappe
 	wgpuDeviceCreateRenderPipelineAsync(device, &p_desc, cb);
 }
 
+static bool _pipeline_accept_async_result(WGPipelineWrapper *p_pipeline, WGPUCreatePipelineAsyncStatus p_status, WGPUStringView p_message) {
+	if (p_pipeline->freed || !p_pipeline->deferred || p_pipeline->build_failed) {
+		return false; // Discard a late result after free, synchronous build or sibling failure.
+	}
+	if (p_status == WGPUCreatePipelineAsyncStatus_ValidationError) {
+		// A synchronous retry would just return an invalid pipeline. The
+		// descriptor may still be in use by a spontaneous callback's caller;
+		// let the next bind or pipeline_free() dispose of it.
+		p_pipeline->build_failed = true;
+		const int length = p_message.length == WGPU_STRLEN ? -1 : int(p_message.length);
+		ERR_PRINT(vformat("WebGPU: pipeline validation failed: %s", p_message.data ? String::utf8(p_message.data, length) : String()));
+	}
+	// Preserve the existing synchronous fallback for a transient failure.
+	return p_status == WGPUCreatePipelineAsyncStatus_Success;
+}
+
 void RenderingDeviceDriverWebGPU::_render_pipeline_created(WGPUCreatePipelineAsyncStatus p_status, WGPURenderPipeline p_handle, WGPUStringView p_message, void *p_userdata1, void *p_userdata2) {
 	WGPipelineWrapper *pw = (WGPipelineWrapper *)p_userdata1;
 	WGPURenderPipeline *slot = (WGPURenderPipeline *)p_userdata2;
 	pw->async_pending--;
 	_async_pipelines.in_flight--;
-	if (p_handle) {
-		if (!pw->freed && pw->deferred && !*slot) {
-			*slot = p_handle;
-		} else {
-			wgpuRenderPipelineRelease(p_handle);
-		}
+	if (_pipeline_accept_async_result(pw, p_status, p_message) && p_handle && !*slot) {
+		*slot = p_handle;
+	} else if (p_handle) {
+		wgpuRenderPipelineRelease(p_handle);
 	}
 	if (pw->freed && pw->async_pending == 0) {
 		delete pw;
 	}
-	_async_pipelines.driver->_pipeline_pump_async();
+	_pipeline_pump_async();
 	web_jspi_wake(); // A bind may be waiting for it.
 }
 
@@ -10172,15 +10221,17 @@ bool RenderingDeviceDriverWebGPU::_pipeline_build(WGPipelineWrapper *p_pipeline)
 	// and not presented since: resizing clears the canvas, so the browser would
 	// composite it blank (black, or on Safari the old frame stretched) meanwhile.
 	const int pipeline_type = p_pipeline->type == WGPipelineWrapper::RENDER ? 0 : 1;
-	while (p_pipeline->deferred && p_pipeline->async_pending > 0 && !_swapchain_texture_held &&
+	while (p_pipeline->deferred && !p_pipeline->build_failed && p_pipeline->async_pending > 0 && !_swapchain_texture_held &&
 			!_swapchain_unpresented && !context_driver->any_surface_needs_resize() && web_jspi_can_wait()) {
 		_pipeline_bump_async_priority(p_pipeline); // A bind needs it now: compile it next.
 		web_boot_trace_note(WEB_BOOT_TRACE_PIPELINE_WAIT, pipeline_type);
 		web_jspi_wait();
 	}
 	WGPipelineWrapper::Deferred *d = p_pipeline->deferred;
-	if (!d) {
-		return true; // Not deferred, so already built.
+	if (!d || p_pipeline->build_failed) {
+		p_pipeline->deferred = nullptr;
+		delete d;
+		return !p_pipeline->build_failed;
 	}
 	const bool built = p_pipeline->type == WGPipelineWrapper::RENDER
 			? (p_pipeline->render_handle && (!p_pipeline->is_strip || p_pipeline->render_handle_u16))
@@ -10207,6 +10258,7 @@ bool RenderingDeviceDriverWebGPU::_pipeline_build(WGPipelineWrapper *p_pipeline)
 	const bool ok = p_pipeline->type == WGPipelineWrapper::RENDER
 			? _render_pipeline_build(p_pipeline, d->vertex_format, d->render_primitive, d->rasterization_state, d->multisample_state, d->depth_stencil_state, d->blend_state, d->color_attachments, d->render_pass, d->render_subpass, d->specialization_constants)
 			: _compute_pipeline_build(p_pipeline, d->specialization_constants);
+	p_pipeline->build_failed = !ok;
 	delete d;
 	return ok;
 }
@@ -10223,10 +10275,8 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 	const WGRenderPass::SubpassInfo &subpass = rp->subpasses[p_render_subpass];
 
 	// --- Specialization constants ---
-	// If the base shader modules were compiled with WGSL override declarations
-	// (spirv_to_wgsl_with_overrides), we can pass specialization values as
-	// pipeline constants instead of creating specialized shader modules.
-	// This eliminates all runtime SPIR-V patching and Tint conversion.
+	// Each stage independently retains SPIR-V if its constants were frozen.
+	// A WGSL override in the other stage must not suppress retranslation.
 	WGPUShaderModule vertex_module = shader->stage_modules[SHADER_STAGE_VERTEX];
 	WGPUShaderModule fragment_module = shader->stage_modules[SHADER_STAGE_FRAGMENT];
 	WGPUShaderModule specialized_vertex = nullptr;
@@ -10239,58 +10289,58 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 	LocalVector<WGPUConstantEntry> vertex_constants;
 	LocalVector<WGPUConstantEntry> frag_constants;
 	LocalVector<CharString> constant_key_storage; // keep key strings alive
-	bool use_override_path = shader->has_override_declarations;
 	if (p_specialization_constants.size() > 0) {
-		if (use_override_path) {
-			// Override path: pass constants at pipeline creation, reuse base modules.
-			const HashSet<uint32_t> &vtx_ids = shader->stage_override_ids[SHADER_STAGE_VERTEX];
-			const HashSet<uint32_t> &frg_ids = shader->stage_override_ids[SHADER_STAGE_FRAGMENT];
-			for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
-				const PipelineSpecializationConstant &sc = p_specialization_constants[i];
-				bool in_vtx = vtx_ids.has(sc.constant_id);
-				bool in_frg = frg_ids.has(sc.constant_id);
-				if (!in_vtx && !in_frg) {
-					continue; // This constant ID doesn't exist in any stage's WGSL.
-				}
-				WGPUConstantEntry entry = {};
-				String key_str = itos(sc.constant_id);
-				CharString key_cs = key_str.utf8();
-				constant_key_storage.push_back(key_cs);
-				entry.key = { constant_key_storage[constant_key_storage.size() - 1].get_data(), WGPU_STRLEN };
-				switch (sc.type) {
-					case PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL:
-						entry.value = sc.bool_value ? 1.0 : 0.0;
-						break;
-					case PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT:
-						entry.value = (double)sc.int_value;
-						break;
-					case PIPELINE_SPECIALIZATION_CONSTANT_TYPE_FLOAT:
-						entry.value = (double)sc.float_value;
-						break;
-				}
-				if (in_vtx) {
-					vertex_constants.push_back(entry);
-				}
-				if (in_frg) {
-					frag_constants.push_back(entry);
-				}
+		const bool frozen_vertex = !shader->stage_spirv[SHADER_STAGE_VERTEX].is_empty();
+		const bool frozen_fragment = !shader->stage_spirv[SHADER_STAGE_FRAGMENT].is_empty();
+		const HashSet<uint32_t> &vtx_ids = shader->stage_override_ids[SHADER_STAGE_VERTEX];
+		const HashSet<uint32_t> &frg_ids = shader->stage_override_ids[SHADER_STAGE_FRAGMENT];
+		for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
+			const PipelineSpecializationConstant &sc = p_specialization_constants[i];
+			const bool in_vtx = !frozen_vertex && vtx_ids.has(sc.constant_id);
+			const bool in_frg = !frozen_fragment && frg_ids.has(sc.constant_id);
+			if (!in_vtx && !in_frg) {
+				continue; // This constant ID doesn't exist in any stage's WGSL.
 			}
-		} else {
-			// Legacy path: patch SPIR-V and create specialized modules via Tint.
-			if (!shader->stage_spirv[SHADER_STAGE_VERTEX].is_empty()) {
-				specialized_vertex = _create_module_with_spec_constants(
-						shader->stage_spirv[SHADER_STAGE_VERTEX], p_specialization_constants, SHADER_STAGE_VERTEX, shader);
+			WGPUConstantEntry entry = {};
+			String key_str = itos(sc.constant_id);
+			CharString key_cs = key_str.utf8();
+			constant_key_storage.push_back(key_cs);
+			entry.key = { constant_key_storage[constant_key_storage.size() - 1].get_data(), WGPU_STRLEN };
+			switch (sc.type) {
+				case PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL:
+					entry.value = sc.bool_value ? 1.0 : 0.0;
+					break;
+				case PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT:
+					entry.value = (double)sc.int_value;
+					break;
+				case PIPELINE_SPECIALIZATION_CONSTANT_TYPE_FLOAT:
+					entry.value = (double)sc.float_value;
+					break;
+			}
+			if (in_vtx) {
+				vertex_constants.push_back(entry);
+			}
+			if (in_frg) {
+				frag_constants.push_back(entry);
+			}
+		}
+
+		if (frozen_vertex) {
+			specialized_vertex = _create_module_with_spec_constants(
+					shader->stage_spirv[SHADER_STAGE_VERTEX], p_specialization_constants, SHADER_STAGE_VERTEX, shader);
+			ERR_FAIL_NULL_V_MSG(specialized_vertex, false, "WebGPU: vertex specialization failed.");
+			vertex_module = specialized_vertex;
+		}
+		if (frozen_fragment) {
+			specialized_fragment = _create_module_with_spec_constants(
+					shader->stage_spirv[SHADER_STAGE_FRAGMENT], p_specialization_constants, SHADER_STAGE_FRAGMENT, shader);
+			if (!specialized_fragment) {
 				if (specialized_vertex) {
-					vertex_module = specialized_vertex;
+					wgpuShaderModuleRelease(specialized_vertex);
 				}
+				ERR_FAIL_V_MSG(false, "WebGPU: fragment specialization failed.");
 			}
-			if (!shader->stage_spirv[SHADER_STAGE_FRAGMENT].is_empty()) {
-				specialized_fragment = _create_module_with_spec_constants(
-						shader->stage_spirv[SHADER_STAGE_FRAGMENT], p_specialization_constants, SHADER_STAGE_FRAGMENT, shader);
-				if (specialized_fragment) {
-					fragment_module = specialized_fragment;
-				}
-			}
+			fragment_module = specialized_fragment;
 		}
 	}
 
@@ -10346,7 +10396,7 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 	vertex_state.entryPoint = { "main", WGPU_STRLEN };
 	vertex_state.bufferCount = vb_layouts.size();
 	vertex_state.buffers = vb_layouts.ptr();
-	if (use_override_path && !vertex_constants.is_empty()) {
+	if (!vertex_constants.is_empty()) {
 		vertex_state.constantCount = vertex_constants.size();
 		vertex_state.constants = vertex_constants.ptr();
 	}
@@ -10630,7 +10680,7 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 	frag.entryPoint = { "main", WGPU_STRLEN };
 	frag.targetCount = color_target_count;
 	frag.targets = color_targets.ptr();
-	if (use_override_path && !frag_constants.is_empty()) {
+	if (!frag_constants.is_empty()) {
 		frag.constantCount = frag_constants.size();
 		frag.constants = frag_constants.ptr();
 	}
@@ -10709,7 +10759,7 @@ void RenderingDeviceDriverWebGPU::command_bind_compute_pipeline(CommandBufferID 
 	WGPipelineWrapper *pw = (WGPipelineWrapper *)(p_pipeline.id);
 	ERR_FAIL_NULL(cmd);
 	ERR_FAIL_NULL(pw);
-	ERR_FAIL_COND(!_pipeline_ensure_built(pw));
+	const bool built = _pipeline_ensure_built(pw);
 
 	// Ensure we're in a compute pass (end any active render pass).
 	if (cmd->active_encoder == WGCommandBuffer::RENDER) {
@@ -10722,6 +10772,11 @@ void RenderingDeviceDriverWebGPU::command_bind_compute_pipeline(CommandBufferID 
 		cmd->active_encoder = WGCommandBuffer::COMPUTE;
 	}
 
+	// Keep the pass available for uniform sets shared with the next pipeline.
+	if (!built) {
+		cmd->render_state.current_pipeline = nullptr;
+		return;
+	}
 	wgpuComputePassEncoderSetPipeline(cmd->compute_encoder, pw->compute_handle);
 	cmd->render_state.current_pipeline = pw;
 
@@ -10738,7 +10793,8 @@ void RenderingDeviceDriverWebGPU::command_bind_compute_uniform_sets(CommandBuffe
 	ERR_FAIL_NULL(cmd);
 	ERR_FAIL_COND(!cmd->compute_encoder);
 
-	WGShader *pipeline_shader = cmd->render_state.current_pipeline ? cmd->render_state.current_pipeline->shader : nullptr;
+	// RD may reuse these sets on the next bind even if this pipeline failed.
+	WGShader *pipeline_shader = cmd->render_state.current_pipeline ? cmd->render_state.current_pipeline->shader : (WGShader *)p_shader.id;
 
 	// Task 7.5: mirror the render path's dynamic offset unpacking.
 	static constexpr uint32_t MAX_DYNAMIC_BUFFERS = 8;
@@ -10805,11 +10861,13 @@ void RenderingDeviceDriverWebGPU::command_compute_dispatch(CommandBufferID p_cmd
 	ERR_FAIL_NULL(cmd);
 	ERR_FAIL_COND(!cmd->compute_encoder);
 
+	WGPipelineWrapper *pw = cmd->render_state.current_pipeline;
+	if (!pw) {
+		return;
+	}
 	_sync_atomic_image_buffers_for_compute_dispatch(cmd, false);
 
-	if (cmd->render_state.current_pipeline) {
-		_flush_push_constants(cmd, cmd->render_state.current_pipeline->shader);
-	}
+	_flush_push_constants(cmd, pw->shader);
 
 	wgpuComputePassEncoderDispatchWorkgroups(cmd->compute_encoder, p_x_groups, p_y_groups, p_z_groups);
 	_sync_atomic_image_buffers_for_compute_dispatch(cmd, true);
@@ -10823,11 +10881,13 @@ void RenderingDeviceDriverWebGPU::command_compute_dispatch_indirect(CommandBuffe
 	ERR_FAIL_NULL(indirect);
 	ERR_FAIL_COND(!cmd->compute_encoder);
 
+	WGPipelineWrapper *pw = cmd->render_state.current_pipeline;
+	if (!pw) {
+		return;
+	}
 	_sync_atomic_image_buffers_for_compute_dispatch(cmd, false);
 
-	if (cmd->render_state.current_pipeline) {
-		_flush_push_constants(cmd, cmd->render_state.current_pipeline->shader);
-	}
+	_flush_push_constants(cmd, pw->shader);
 
 	wgpuComputePassEncoderDispatchWorkgroupsIndirect(cmd->compute_encoder, indirect->handle, p_offset);
 	_sync_atomic_image_buffers_for_compute_dispatch(cmd, true);
@@ -10862,17 +10922,15 @@ void RenderingDeviceDriverWebGPU::_compute_pipeline_created(WGPUCreatePipelineAs
 	WGPipelineWrapper *pw = (WGPipelineWrapper *)p_userdata1;
 	pw->async_pending--;
 	_async_pipelines.in_flight--;
-	if (p_handle) {
-		if (!pw->freed && pw->deferred && !pw->compute_handle) {
-			pw->compute_handle = p_handle;
-		} else {
-			wgpuComputePipelineRelease(p_handle);
-		}
+	if (_pipeline_accept_async_result(pw, p_status, p_message) && p_handle && !pw->compute_handle) {
+		pw->compute_handle = p_handle;
+	} else if (p_handle) {
+		wgpuComputePipelineRelease(p_handle);
 	}
 	if (pw->freed && pw->async_pending == 0) {
 		delete pw;
 	}
-	_async_pipelines.driver->_pipeline_pump_async();
+	_pipeline_pump_async();
 	web_jspi_wake(); // A bind may be waiting for it.
 }
 
@@ -10921,9 +10979,8 @@ bool RenderingDeviceDriverWebGPU::_compute_pipeline_build(WGPipelineWrapper *p_p
 		} else if (!shader->stage_spirv[SHADER_STAGE_COMPUTE].is_empty()) {
 			specialized_compute = _create_module_with_spec_constants(
 					shader->stage_spirv[SHADER_STAGE_COMPUTE], p_specialization_constants, SHADER_STAGE_COMPUTE, shader);
-			if (specialized_compute) {
-				compute_module = specialized_compute;
-			}
+			ERR_FAIL_NULL_V_MSG(specialized_compute, false, "WebGPU: compute specialization failed.");
+			compute_module = specialized_compute;
 		}
 	}
 

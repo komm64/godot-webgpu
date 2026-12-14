@@ -308,6 +308,9 @@ struct WGPipelineWrapper {
 		LocalVector<RenderingDeviceDriver::PipelineSpecializationConstant> specialization_constants;
 	};
 	Deferred *deferred = nullptr;
+	// A failed build is terminal, not a pending job. Queue/callback references
+	// still keep the wrapper alive independently through async_pending.
+	bool build_failed = false;
 	// A pipeline is also created asynchronously as soon as it is requested: the
 	// browser compiles those on worker threads, in parallel, and the bind then
 	// waits for that creation instead of compiling it again. A result that
