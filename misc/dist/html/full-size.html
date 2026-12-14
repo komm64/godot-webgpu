@@ -149,6 +149,9 @@ const engine = new Engine(GODOT_CONFIG);
 	}
 
 	function displayFailureNotice(err) {
+		if (!initializing) {
+			return; // A service worker operation may finish after the timeout.
+		}
 		console.error(err);
 		if (err instanceof Error) {
 			setStatusNotice(err.message);
