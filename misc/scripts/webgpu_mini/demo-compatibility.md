@@ -88,3 +88,27 @@ and all 855 yellow glyph pixels by count, with no WebGPU or page errors.
 The screenshot is not byte-identical: 47 of 76,800 pixels differ, all in
 one glyph region, which matches exactly after a one-pixel horizontal shift.
 No difference outside that glyph was measured by this fixture.
+
+## BC3 textures used by Lights and Shadows
+
+Use the adapter's optional BC support and RenderingDevice's block dimensions.
+Copy extents stay in texels; byte rows are in blocks, including logical edge
+mips smaller than 4×4. Compressed images are never render attachments. Leave
+unsupported compressed formats and 3D compressed textures out rather than
+advertise generic support.
+
+In Chromium/SwiftShader, a BC3 sRGB view of a linear native allocation
+returned linear-view samples. A truly sRGB allocation produced correct
+transfer-function decoding. Do not reinterpret after filtering in WGSL,
+which would be wrong for bilinear samples. Lazily create a second compressed
+allocation only for a requested sRGB view, copy the compatible mip blocks
+on the GPU and invalidate it after uploads. Free both with the owner. This
+costs one extra compressed copy when the alias is needed, not an RGBA
+decompression or a copy on every draw. Bare linear views stay unchanged.
+
+The 27 fragment-sampled probes cover linear, sRGB and updates after alias
+creation across four mip levels/two layers, plus an exact packed tail-mip
+buffer readback. The live RD test renders equivalent RGBA8 and BC3 quadrants:
+both gray patches read RGB (123,125,123) on the candidate. Release .17
+shows (123,125,123) uncompressed and (185,186,185) compressed in this test
+on SwiftShader. Do not treat the latter as the color target.

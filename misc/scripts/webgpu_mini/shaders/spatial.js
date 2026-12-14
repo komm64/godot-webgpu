@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Narrow Canvas, Mobile color, and depth passes. Use stock stage binaries
 // and RenderingDevice bindings rather than mirroring shaders or layouts.
-globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly) => {
+globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly, sampleView = (texture, options) => texture.createView(options)) => {
 	const compiler = await createMiniCross();
 	const programs = new Map();
 	const layoutWarnings = new Set();
@@ -56,7 +56,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		return slots;
 	}
 	function sampledView(tex, dimension, flags) {
-		const desc = {dimension, format: flags & 1 ? 'rgba8unorm-srgb' : undefined};
+		const desc = {dimension, format: flags & 1 ? tex.format + '-srgb' : undefined};
 		const packed = flags >>> 1;
 		if (packed) {
 			if (!device.features.has('texture-component-swizzle')) {
@@ -70,7 +70,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			}).join('');
 			desc.usage = GPUTextureUsage.TEXTURE_BINDING;
 		}
-		return tex.createView(desc);
+		return sampleView(tex,desc);
 	}
 	function vertexBuffers(inputs, attributes) {
 		const groups = new Map(), bindings = new Map(), locations = new Set(inputs);

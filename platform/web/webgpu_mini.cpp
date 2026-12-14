@@ -114,6 +114,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 	} state;
 
 	uint32_t serial = 1;
+	bool supports_bc3 = false;
 	bool spatial_enabled = false;
 	bool spatial_depth_enabled = false;
 	bool spatial_canvas_enabled = false;
@@ -157,6 +158,18 @@ class MiniDriver final : public RenderingDeviceDriver {
 		return uint32_t(surface.srgb_view) | (spatial_canvas_enabled ? surface.swizzle << 1 : 0);
 	}
 
+	static bool is_bc3(DataFormat p_format) {
+		return p_format == DATA_FORMAT_BC3_UNORM_BLOCK || p_format == DATA_FORMAT_BC3_SRGB_BLOCK;
+	}
+
+	static DataFormat srgb_alias(DataFormat p_format) {
+		switch (p_format) {
+			case DATA_FORMAT_R8G8B8A8_UNORM: return DATA_FORMAT_R8G8B8A8_SRGB;
+			case DATA_FORMAT_BC3_UNORM_BLOCK: return DATA_FORMAT_BC3_SRGB_BLOCK;
+			default: return DATA_FORMAT_MAX;
+		}
+	}
+
 	// Only realize textures that are actually transferred, cleared or rendered.
 	// Other storage/attachment declarations in stock Mobile remain metadata.
 	bool realize(Surface *s) {
@@ -189,6 +202,13 @@ class MiniDriver final : public RenderingDeviceDriver {
 			case DATA_FORMAT_R8G8B8A8_UINT:
 				name = "rgba8uint";
 				break;
+			case DATA_FORMAT_BC3_UNORM_BLOCK:
+			case DATA_FORMAT_BC3_SRGB_BLOCK:
+				if (supports_bc3 && d.samples == TEXTURE_SAMPLES_1 && d.texture_type != TEXTURE_TYPE_3D &&
+						d.width % 4 == 0 && d.height % 4 == 0) {
+					name = d.format == DATA_FORMAT_BC3_UNORM_BLOCK ? "bc3-rgba-unorm" : "bc3-rgba-unorm-srgb";
+				}
+				break;
 			case DATA_FORMAT_R32_SFLOAT:
 				name = "r32float";
 				break;
@@ -218,13 +238,29 @@ class MiniDriver final : public RenderingDeviceDriver {
 		if (!realize(s)) {
 			return;
 		}
-		const uint32_t bpp = get_image_format_pixel_size(s->desc.format);
-		for (uint32_t i = 0; i < regions.size(); i++) {
-			auto &r = regions[i];
-			auto &size = r.texture_region_size;
-			const uint64_t rows = uint64_t(size.y) * size.z;
-			ERR_FAIL_COND(!rows || r.buffer_offset + r.row_pitch * (rows - 1) + bpp * size.x > bytes(buffer)->data.size());
-			EM_ASM({ Module["wgMini"].transfer($0, $1, [ $2, $3, $4 ], [ $5, $6, $7 ], $8, $9, $10, $11, $12); }, s->serial, r.texture_subresource.mipmap, r.texture_offset.x, r.texture_offset.y, r.texture_offset.z + r.texture_subresource.layer, size.x, size.y, size.z, bytes(buffer)->data.ptr() + r.buffer_offset, uint32_t(r.row_pitch), bpp, download, uint32_t(buffer.id));
+		const DataFormat format = s->desc.format;
+		uint32_t block_w, block_h;
+		get_compressed_image_format_block_dimensions(format, block_w, block_h);
+		const uint32_t block_bytes = block_w == 1 && block_h == 1 ? get_image_format_pixel_size(format) : get_compressed_image_format_block_byte_size(format);
+		const uint64_t capacity = bytes(buffer)->data.size();
+		for (uint32_t i = 0; i < regions.size(); ++i) {
+			const auto &r = regions[i];
+			const auto &size = r.texture_region_size;
+			ERR_FAIL_COND(size.x <= 0 || size.y <= 0 || size.z <= 0);
+			ERR_FAIL_COND(r.texture_offset.x % block_w || r.texture_offset.y % block_h);
+			const uint64_t columns = (uint64_t(size.x) + block_w - 1) / block_w;
+			const uint64_t block_rows = (uint64_t(size.y) + block_h - 1) / block_h;
+			const uint64_t rows = block_rows * size.z;
+			const uint64_t row_bytes = columns * block_bytes;
+			ERR_FAIL_COND(r.buffer_offset > capacity || row_bytes > capacity - r.buffer_offset ||
+					r.row_pitch < row_bytes || r.row_pitch > UINT32_MAX ||
+					(rows - 1) > (capacity - r.buffer_offset - row_bytes) / r.row_pitch);
+			// A logical edge mip smaller than a block still transfers a full
+			// physical block. WebGPU's copy extent is in texels, layout in blocks.
+			EM_ASM({ Module["wgMini"].transfer($0, $1, [$2, $3, $4], [$5, $6, $7], $8, $9, $10, $11, $12, $13); },
+					s->serial, r.texture_subresource.mipmap, r.texture_offset.x, r.texture_offset.y, r.texture_offset.z + r.texture_subresource.layer,
+					uint32_t(columns * block_w), uint32_t(block_rows * block_h), size.z, bytes(buffer)->data.ptr() + r.buffer_offset,
+					uint32_t(r.row_pitch), uint32_t(row_bytes), uint32_t(block_rows), download, uint32_t(buffer.id));
 		}
 	}
 
@@ -402,6 +438,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 
 public:
 	Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override {
+		supports_bc3 = EM_ASM_INT({ return Module["wgMini"]["supportsBC"] === true; });
 		spatial_enabled = EM_ASM_INT({ return !!Module["wgMini"]["spatial"]; });
 		spatial_layouts_enabled = EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["vertexLayoutABI"] === 2; });
 		spatial_depth_enabled = spatial_layouts_enabled &&
@@ -439,7 +476,8 @@ public:
 	TextureID texture_create(const TextureFormat &p_format, const TextureView &p_view) override {
 		Surface *s = memnew(Surface);
 		s->desc = p_format;
-		s->srgb_view = spatial_enabled && p_format.format == DATA_FORMAT_R8G8B8A8_UNORM && p_view.format == DATA_FORMAT_R8G8B8A8_SRGB;
+		const DataFormat srgb = srgb_alias(p_format.format);
+		s->srgb_view = spatial_enabled && srgb != DATA_FORMAT_MAX && p_view.format == srgb;
 		s->swizzle = view_swizzle(p_view, p_format.format);
 		s->serial = serial++;
 		return TextureID(s);
@@ -450,8 +488,8 @@ public:
 	}
 	TextureID texture_create_shared(TextureID p_original_texture, const TextureView &p_view) override {
 		Surface *parent = surface(p_original_texture);
-		const bool srgb = spatial_enabled && parent->desc.format == DATA_FORMAT_R8G8B8A8_UNORM &&
-				p_view.format == DATA_FORMAT_R8G8B8A8_SRGB;
+		const DataFormat srgb_format = srgb_alias(parent->desc.format);
+		const bool srgb = srgb_format != DATA_FORMAT_MAX && p_view.format == srgb_format;
 		const uint32_t swizzle = view_swizzle(p_view, parent->desc.format);
 		if (spatial_enabled && (parent->srgb_view != srgb || parent->swizzle != swizzle)) {
 			Surface *base = parent->view_of ? parent->view_of : parent;
@@ -487,14 +525,21 @@ public:
 		const TextureFormat &d = surface(p_texture)->desc;
 		uint32_t w = MAX(1u, d.width >> p_subresource.mipmap);
 		uint32_t h = MAX(1u, d.height >> p_subresource.mipmap);
-		r_layout->row_pitch = (w * get_image_format_pixel_size(d.format) + 255u) & ~255u;
-		r_layout->size = r_layout->row_pitch * h;
+		uint32_t block_w, block_h;
+		get_compressed_image_format_block_dimensions(d.format, block_w, block_h);
+		const uint32_t block_bytes = block_w == 1 && block_h == 1 ? get_image_format_pixel_size(d.format) : get_compressed_image_format_block_byte_size(d.format);
+		r_layout->row_pitch = (((w + block_w - 1) / block_w) * block_bytes + 255u) & ~255u;
+		r_layout->size = r_layout->row_pitch * ((h + block_h - 1) / block_h);
 	}
 	Vector<uint8_t> texture_get_data(TextureID p_texture, uint32_t p_layer) override {
 		unsupported(__func__);
 		return {};
 	}
 	BitField<TextureUsageBits> texture_get_usages_supported_by_format(DataFormat p_format, bool p_cpu_readable) override {
+		if (is_bc3(p_format)) {
+			return supports_bc3 ? BitField<TextureUsageBits>(TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_CAN_UPDATE_BIT |
+					TEXTURE_USAGE_CAN_COPY_FROM_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT) : BitField<TextureUsageBits>();
+		}
 		// Bits accepted for virtual Mobile resources, not a general device capability query.
 		return BitField<TextureUsageBits>(TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_CAN_UPDATE_BIT |
 				TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |

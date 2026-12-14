@@ -4,10 +4,11 @@ Module['initWebGPUMini'] = async function () {
 	if (!adapter) {
 		throw new Error('WebGPU adapter unavailable');
 	}
-	const optional = ['float32-filterable', 'texture-component-swizzle'];
+	const optional = ['float32-filterable', 'texture-component-swizzle', 'texture-compression-bc'];
 	const device = await adapter.requestDevice({requiredFeatures: optional.filter(feature => adapter.features.has(feature))});
 	const { queue } = device;
 	const images = new Map();
+	const compressedAliases = new Map();
 	const samplers = new Map();
 	const depthLinearSamplers = new Set();
 	const maps = new Map();
@@ -18,14 +19,43 @@ Module['initWebGPUMini'] = async function () {
 
 	function image(id, w, h, mips, format = 'rgba8unorm', layers = 1, volume = false, sampleCount = 1) {
 		if (!images.has(id)) {
+			const compressed = format.startsWith('bc3-');
+			const srgbAlias = format === 'rgba8unorm';
 			images.set(id, device.createTexture({
 				size: [w, h, layers], format, sampleCount,
-				viewFormats: format === 'rgba8unorm' && !volume ? ['rgba8unorm-srgb'] : [], mipLevelCount: mips, dimension: volume ? '3d' : '2d',
+				viewFormats: srgbAlias && !volume ? [format + '-srgb'] : [], mipLevelCount: mips, dimension: volume ? '3d' : '2d',
 				usage: sampleCount > 1 ? GPUTextureUsage.RENDER_ATTACHMENT :
-					GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | (volume ? 0 : GPUTextureUsage.RENDER_ATTACHMENT),
+					GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | (volume || compressed ? 0 : GPUTextureUsage.RENDER_ATTACHMENT),
 			}));
 		}
 		return images.get(id);
+	}
+	function sampleView(texture, options) {
+		if (texture.format !== 'bc3-rgba-unorm' || options.format !== 'bc3-rgba-unorm-srgb') {
+			return texture.createView(options);
+		}
+		// Some backends ignore the sRGB reinterpretation on compressed views.
+		// Give the sRGB view native storage, updated lazily by a bitwise GPU copy.
+		let alias = compressedAliases.get(texture);
+		if (!alias) {
+			alias = {dirty: true, texture: device.createTexture({
+				size: [texture.width, texture.height, texture.depthOrArrayLayers], format: options.format,
+				mipLevelCount: texture.mipLevelCount,
+				usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
+			})};
+			compressedAliases.set(texture, alias);
+		}
+		if (alias.dirty) {
+			const enc = device.createCommandEncoder();
+			for (let mip = 0; mip < texture.mipLevelCount; mip++) {
+				const blockExtent = length => Math.ceil(Math.max(1, length >> mip) / 4) * 4;
+				enc.copyTextureToTexture({texture, mipLevel: mip}, {texture: alias.texture, mipLevel: mip},
+					[blockExtent(texture.width), blockExtent(texture.height), texture.depthOrArrayLayers]);
+			}
+			queue.submit([enc.finish()]);
+			alias.dirty = false;
+		}
+		return alias.texture.createView(options);
 	}
 	function upload(ptr, size, usage) {
 		const buffer = device.createBuffer({size: Math.ceil(size / 4) * 4, usage, mappedAtCreation: true});
@@ -191,8 +221,10 @@ Module['initWebGPUMini'] = async function () {
 	}
 	Module['wgMini'] = {
 		pending: 0,
+		'supportsBC': device.features.has('texture-compression-bc'),
+		'sampleView': sampleView,
 		'translated': await globalThis['createMiniTranslator']?.(device, image, upload),
-		'spatial': globalThis['webgpuMiniSpatialShaders'] === true ? await globalThis['createMiniSpatial']?.(device, image, upload, render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly) : null,
+		'spatial': globalThis['webgpuMiniSpatialShaders'] === true ? await globalThis['createMiniSpatial']?.(device, image, upload, render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly, sampleView) : null,
 		configure(id) {
 			context = document.querySelector(id)?.getContext('webgpu');
 			if (!context) return 0;
@@ -241,13 +273,14 @@ Module['initWebGPUMini'] = async function () {
 			}
 			queue.submit([enc.finish()]);
 		},
-		transfer(id, mipLevel, origin, extent, ptr, pitch, bpp, download, bufferID) {
+		transfer(id, mipLevel, origin, extent, ptr, pitch, rowBytes, rowsPerImage, download, bufferID) {
 			const view = {texture: images.get(id), mipLevel, origin};
-			const [w, h, d] = extent;
-			const size = (h * d - 1) * pitch + w * bpp;
-			const layout = {bytesPerRow: pitch, rowsPerImage: h};
+			const size = (rowsPerImage * extent[2] - 1) * pitch + rowBytes;
+			const layout = {bytesPerRow: pitch, rowsPerImage};
 			if (!download) {
 				queue.writeTexture(view, HEAPU8.subarray(ptr, ptr + size), layout, extent);
+				const alias = compressedAliases.get(view.texture);
+				if (alias) alias.dirty = true;
 				return;
 			}
 			const dst = device.createBuffer({size: Math.ceil(size / 4) * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
@@ -274,7 +307,10 @@ Module['initWebGPUMini'] = async function () {
 			}
 		},
 		freeTexture(id) {
-			images.get(id)?.destroy();
+			const texture = images.get(id);
+			compressedAliases.get(texture)?.texture.destroy();
+			compressedAliases.delete(texture);
+			texture?.destroy();
 			images.delete(id);
 		},
 		sampler(id, u, v, mag, min, mip, minLod, maxLod, op, depthLinearClamp) {
