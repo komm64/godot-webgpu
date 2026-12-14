@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Prototype for the narrow opaque Mobile path: use the stock stage binaries
-// and ResourceDevice bindings, rather than mirroring material uniforms in WGSL.
-globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth, images, samplers, depthLinearSamplers) => {
+// Narrow opaque Mobile color and shadow passes: use the stock stage binaries
+// and RenderingDevice bindings rather than mirroring material uniforms in WGSL.
+globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly) => {
 	const compiler = await createMiniCross();
 	const programs = new Map();
 	let next = 1;
@@ -24,9 +24,9 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		return {module: device.createShaderModule({code: stageResult.code}),
 			constants: Object.fromEntries(Object.entries(constants).filter(([id]) => used.has(Number(id))))};
 	}
-	function entries(vert, frag) {
+	function entries(stages) {
 		const out = new Map();
-		for (const stageResult of [vert, frag]) {
+		for (const stageResult of stages) {
 			for (const [group, binding, kind] of stageResult.metadata.bindings) {
 				const key = group + ':' + binding;
 				const prior = out.get(key);
@@ -40,16 +40,18 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		return out;
 	}
 	return {
+		supportsDepthOnly: !!depthOnly,
 		compile(vert, frag, opts) {
 			try {
-				const v = translate(vert), f = translate(frag);
-				const bindings = entries(v, f);
+				const v = translate(vert), f = frag.byteLength ? translate(frag) : null;
+				const stages = f ? [v, f] : [v];
+				const bindings = entries(stages);
 				const inputs = v.metadata.vertex_locations.map(location => locations.indexOf(location)).sort((a, b) => a - b);
 				if (inputs.some(i => i < 0) || new Set(inputs).size !== inputs.length) {
 					throw new Error('unsupported vertex locations ' + v.metadata.vertex_locations.join(','));
 				}
 				const depthLinear = new Set();
-				for (const meta of [v.metadata, f.metadata]) {
+				for (const {metadata: meta} of stages) {
 					for (const [depthGroup, depthBinding, samplerGroup, samplerBinding] of meta.depth_linear_clamp ?? []) {
 						const key = depthGroup + ':' + depthBinding;
 						if (bindings.get(key)?.kind !== 'texture_depth_2d') throw new Error('missing lowered depth binding ' + key);
@@ -65,7 +67,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					constants[opts[i]] = opts[i + 1] ? d.getFloat32(0, true) : opts[i + 2];
 				}
 				const id = next++;
-				programs.set(id, {vert: stage(v, constants), frag: stage(f, constants), bindings, depthLinear, inputs, pipeline: new Map()});
+				programs.set(id, {vert: stage(v, constants), frag: f ? stage(f, constants) : undefined, bindings, depthLinear, inputs, pipeline: new Map()});
 				return id;
 			} catch (error) {
 				console.warn('WebGPU mini: unsupported translated Mobile shader: ' + error.message);
@@ -80,18 +82,19 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			return program.bindings.has(key) || program.depthLinear.has(key);
 		},
 		free(id) { programs.delete(id); },
-		draw(id, dst, depthID, w, h, color, depthPtr, compare, write, packed, streams, push, raster) {
+		draw(id, dst, depthID, w, h, color, depthPtr, compare, write, packed, streams, push, raster, shortDepth, rects) {
 			const program = programs.get(id);
 			if (program.failed) return 0;
-			const target = image(dst,w,h,1,'rgb10a2unorm');
-			const depth = image(depthID,w,h,1,'depth24plus-stencil8');
+			const target = dst ? image(dst,w,h,1,'rgb10a2unorm') : null;
+			const depth = target ? image(depthID,w,h,1,'depth24plus-stencil8') : depthOnly.image(depthID, w, h, shortDepth);
 			const stride = program.inputs.map(i => streams[i * 3 + 2]);
-			const key = [compare,write,raster,...stride].join(',');
+			const key = [target?.format,depth.format,compare,write,raster,...stride].join(',');
 			if (!program.pipeline.has(key)) {
 				program.pipeline.set(key,device.createRenderPipeline({
 					layout:'auto', primitive:{cullMode:['none','front','back'][raster & 3],frontFace:raster & 4 ? 'ccw' : 'cw'},
 					vertex: {...program.vert,buffers:program.inputs.map((i, slot) => ({arrayStride: stride[slot], attributes: [{format: formats[i], offset: 0, shaderLocation: locations[i]}]}))},
-					fragment: {...program.frag,targets:[{format:target.format}]},
+					// A depth-only fragment stage can still discard fragments.
+					fragment: program.frag && {...program.frag,targets:target ? [{format:target.format}] : []},
 					depthStencil:{format:depth.format,depthCompare:compares[compare],depthWriteEnabled:!!write},
 				}));
 			}
@@ -138,10 +141,11 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				}
 				const encoder=device.createCommandEncoder();
 				const pass=encoder.beginRenderPass({
-					colorAttachments:[{view:target.createView({mipLevelCount:1}),loadOp:color?'clear':'load',storeOp:'store',clearValue:color ?? undefined}],
-					depthStencilAttachment:sceneDepth(depth,depthPtr),
+					colorAttachments:target ? [{view:target.createView({mipLevelCount:1}),loadOp:color?'clear':'load',storeOp:'store',clearValue:color ?? undefined}] : [],
+					depthStencilAttachment:target ? sceneDepth(depth,depthPtr) : depthOnly.attachment(depth),
 				});
 				pass.setPipeline(pipeline);
+				if (!target) depthOnly.setRects(pass, rects);
 				for(let i=0;i<4;i++){
 					const resources=layoutSets[i];
 					if(resources.length)pass.setBindGroup(i,device.createBindGroup({layout:pipeline.getBindGroupLayout(i),entries:resources}));

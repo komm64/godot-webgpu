@@ -173,6 +173,14 @@ Module['initWebGPUMini'] = async function () {
 		}
 		return depthClearPipelines.get(format);
 	}
+	const depthOnly = {
+		image: (id, w, h, shortDepth) => image(id, w, h, 1, shortDepth ? 'depth16unorm' : 'depth32float'),
+		attachment: (texture) => ({view: texture.createView(), depthLoadOp: 'load', depthStoreOp: 'store'}),
+		setRects(pass, rects) {
+			pass.setViewport(rects[0], rects[1], rects[2], rects[3], 0, 1);
+			pass.setScissorRect(rects[4], rects[5], rects[6], rects[7]);
+		},
+	};
 	function sceneDepth(depth, ptr) {
 		return {
 			view: depth.createView(), depthLoadOp: ptr ? 'clear' : 'load', depthStoreOp: 'store',
@@ -182,7 +190,7 @@ Module['initWebGPUMini'] = async function () {
 	Module['wgMini'] = {
 		pending: 0,
 		'translated': await globalThis['createMiniTranslator']?.(device, image, upload),
-		'spatial': globalThis['webgpuMiniSpatialShaders'] === true ? await globalThis['createMiniSpatial']?.(device, image, upload, render, sceneDepth, images, samplers, depthLinearSamplers) : null,
+		'spatial': globalThis['webgpuMiniSpatialShaders'] === true ? await globalThis['createMiniSpatial']?.(device, image, upload, render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly) : null,
 		configure(id) {
 			context = document.querySelector(id)?.getContext('webgpu');
 			if (!context) return 0;
@@ -263,9 +271,9 @@ Module['initWebGPUMini'] = async function () {
 			samplers.delete(id);
 		},
 		clearAtlas(id, w, h, shortDepth, value, x = 0, y = 0, width = w, height = h) {
-			const atlas = image(id, w, h, 1, shortDepth ? 'depth16unorm' : 'depth32float');
+			const atlas = depthOnly.image(id, w, h, shortDepth);
 			if (!width || !height) return;
-			const attachment = {view: atlas.createView(), depthLoadOp: 'load', depthStoreOp: 'store'};
+			const attachment = depthOnly.attachment(atlas);
 			if (!x && !y && width === w && height === h) {
 				attachment.depthLoadOp = 'clear';
 				attachment.depthClearValue = value;
@@ -282,15 +290,14 @@ Module['initWebGPUMini'] = async function () {
 			}, attachment);
 		},
 		cast(id, w, h, shortDepth, depthOp, writeDepth, dataPtr, vbPtr, vbSize, stride, ibPtr, ibSize, wide, count, first, base, rects, raster) {
-			const atlas = image(id, w, h, 1, shortDepth ? 'depth16unorm' : 'depth32float');
+			const atlas = depthOnly.image(id, w, h, shortDepth);
 			const buffers = [{arrayStride: stride, attributes: [{shaderLocation: 0, offset: 0, format: 'float32x3'}]}];
 			const p = pipeline(null, buffers, {format: atlas.format, depthWriteEnabled: !!writeDepth, depthCompare: compare[depthOp]}, undefined, 'frag', raster);
 			const ubo = upload(dataPtr, 192, GPUBufferUsage.UNIFORM);
 			const vb = upload(vbPtr, vbSize, GPUBufferUsage.VERTEX);
 			const ib = ibPtr ? upload(ibPtr, ibSize, GPUBufferUsage.INDEX) : null;
 			render(null, null, p, [{buffer: ubo}], (pass) => {
-				pass.setViewport(rects[0], rects[1], rects[2], rects[3], 0, 1);
-				pass.setScissorRect(rects[4], rects[5], rects[6], rects[7]);
+				depthOnly.setRects(pass, rects);
 				pass.setVertexBuffer(0, vb);
 				if (ib) {
 					pass.setIndexBuffer(ib, wide ? 'uint32' : 'uint16');
@@ -298,7 +305,7 @@ Module['initWebGPUMini'] = async function () {
 				} else {
 					pass.draw(count, 1, first);
 				}
-			}, {view: atlas.createView(), depthLoadOp: 'load', depthStoreOp: 'store'});
+			}, depthOnly.attachment(atlas));
 			vb.destroy();
 			ib?.destroy();
 			ubo.destroy();

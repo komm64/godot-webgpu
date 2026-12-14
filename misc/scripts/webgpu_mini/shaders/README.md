@@ -94,10 +94,13 @@ replacement for the material's vertex or fragment logic.
 
 The experimental path targets one opaque Mobile color pass, full viewport,
 triangle lists, ordinary uncompressed position/normal/UV streams, reverse-Z
-depth and stock face culling. It retains the Mini post-process and uses
-the [shared rectangle-aware depth-only caster](../../../../platform/web/webgpu_mini.md)
-for spot and directional cascade atlases. Use it only for trusted local
-projects. Stock comparison samples keep their comparison sampler.
+depth and stock face culling. The current sidecar also translates the shadow
+caster's actual vertex and, when present, fragment stage. The
+[shared rectangle-aware depth pass](../../../../platform/web/webgpu_mini.md)
+preserves zero color attachments, including coverage changes from alpha
+discard. The compiler WASM is unchanged; both stage kinds use the same
+SPIR-V-to-WGSL frontend. Use it only for trusted local projects. Stock
+comparison samples keep their comparison sampler.
 For the Mobile raw shadow-atlas reads at set 1 binding 4, with the linear
 clamp sampler at set 1 binding 14, WebGPU cannot bind a regular filtering
 sampler to a depth view. The adapter replaces just the supported explicit
@@ -108,11 +111,15 @@ is used.
 
 The four-tap GPU oracle is independent of the directional fixture, which
 uses actual comparison sampling (PCF) rather than that raw-depth path.
-Arbitrary caster vertex/alpha semantics, omni shadows, active descriptor
-arrays, Vulkan input attachments, transparent materials and compressed
-geometry are not supported. This is not a default mode or a performance
-solution: the prototype uploads bindings per draw. With the flag absent,
-the fixed B2 receiver stays selected.
+Translated casters have been exercised with deformation and alpha scissor
+within the supported vertex streams, not arbitrary materials. Additional
+vertex locations (such as UV2), omni shadows, active descriptor arrays,
+Vulkan input attachments, transparent materials and compressed geometry
+are outside the supported subset. This is not a default mode or a
+performance solution: the prototype uploads bindings per draw. A B5
+sidecar remains usable with the legacy fixed caster; use the current
+sidecar for translated shadows. With the flag absent, the fixed B2
+receiver stays selected.
 See the companion verification bundle for the exact runnable fixtures.
 
 Run the focused four-tap check with an offline glslangValidator installation:

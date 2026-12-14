@@ -103,6 +103,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 
 	uint32_t serial = 1;
 	bool spatial_enabled = false;
+	bool spatial_depth_enabled = false;
 	Target screen{ 0, 0, true, {} };
 	RenderingShaderContainerFormatVulkan format;
 	Capabilities capabilities;
@@ -283,12 +284,33 @@ class MiniDriver final : public RenderingDeviceDriver {
 				rect.position.x, rect.position.y, rect.size.x, rect.size.y);
 	}
 
+	bool depth_draw_rects(int32_t (&r_rects)[8]) const {
+		const Rect2i &viewport = state.viewport;
+		const Rect2i scissor = state.render_area.intersection(state.scissor);
+		if (viewport.size.x <= 0 || viewport.size.y <= 0 || scissor.size.x <= 0 || scissor.size.y <= 0) {
+			return false;
+		}
+		// Keep the viewport independent of the clipped scissor: clamping the
+		// viewport would move the projection instead of cropping rasterization.
+		ERR_FAIL_COND_V(!Rect2i(Point2i(), Size2i(state.target->width, state.target->height)).encloses(viewport), false);
+		r_rects[0] = viewport.position.x;
+		r_rects[1] = viewport.position.y;
+		r_rects[2] = viewport.size.x;
+		r_rects[3] = viewport.size.y;
+		r_rects[4] = scissor.position.x;
+		r_rects[5] = scissor.position.y;
+		r_rects[6] = scissor.size.x;
+		r_rects[7] = scissor.size.y;
+		return true;
+	}
+
 	void draw(uint32_t count, uint32_t first, int32_t base, bool indexed);
 	bool draw_spatial(Program &program, uint32_t dst, uint32_t depth, bool clear_color, bool clear_depth, uint32_t count, uint32_t first, int32_t base, bool indexed);
 
 public:
 	Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override {
 		spatial_enabled = EM_ASM_INT({ return !!Module["wgMini"]["spatial"]; });
+		spatial_depth_enabled = EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsDepthOnly"] === true; });
 		return OK;
 	}
 	BufferID buffer_create(uint64_t p_size, BitField<BufferUsageBits> p_usage, MemoryAllocationType p_allocation_type, uint64_t p_frames_drawn) override {
@@ -975,10 +997,17 @@ RenderingContextDriver *create_webgpu_mini() {
 
 
 bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bool clear_color, bool clear_depth, uint32_t count, uint32_t first, int32_t base, bool indexed) {
-	// Limit the experiment to the opaque Mobile color pass and stock 4.7.2 streams.
+	// Reuse stock bindings and vertex streams for both color and depth-only
+	// stages. Only single-view triangle draws in the first subpass are supported.
 	const auto &target = *state.target;
-	if (!program.mobile_opaque || program.primitive != RENDER_PRIMITIVE_TRIANGLES || !count || state.subpass != 0) {
+	const Route *depth_only = dst ? nullptr : current_depth_only_route();
+	const bool supported = dst ? program.mobile_opaque : depth_only && program.mini_depth_raster;
+	if (!supported || program.primitive != RENDER_PRIMITIVE_TRIANGLES || !count || state.subpass != 0) {
 		unsupported("translated Mobile render pass");
+		return false;
+	}
+	int32_t rects[8];
+	if (depth_only && !depth_draw_rects(rects)) {
 		return false;
 	}
 	if (program.mobile_id == UINT32_MAX) {
@@ -1078,10 +1107,12 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	stream_data[14] = uint32_t(base);
 	return EM_ASM_INT({
 		return Module["wgMini"]["spatial"]["draw"]($0, $1, $2, $3, $4, $5 ? HEAPF32.subarray($5 / 4, $5 / 4 + 4) : null, $6, $7, $8,
-				HEAPU32.subarray($9 / 4, $9 / 4 + $10), HEAPU32.subarray($11 / 4, $11 / 4 + 15), $12, $13);
+				HEAPU32.subarray($9 / 4, $9 / 4 + $10), HEAPU32.subarray($11 / 4, $11 / 4 + 15), $12, $13,
+				$14, $15 ? HEAP32.subarray($15 / 4, $15 / 4 + 8) : null);
 	}, program.mobile_id, dst, depth, target.width, target.height, clear_color ? &state.clear : nullptr,
 			clear_depth ? &state.clear_depth : nullptr, program.depth_compare, program.depth_write,
-			bind.ptr(), bind.size(), stream_data, state.mobile_push, program.mobile_raster);
+			bind.ptr(), bind.size(), stream_data, state.mobile_push, program.mobile_raster,
+			depth_only && depth_only->depth_format == DATA_FORMAT_D16_UNORM, depth_only ? rects : nullptr);
 }
 
 void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed) {
@@ -1120,7 +1151,13 @@ void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed
 		return;
 	}
 	Program &program = *state.program;
-	if (dst && depth && !program.mobile_vertex.is_empty() && !program.mobile_fragment.is_empty()) {
+	const bool translate_caster = !dst && spatial_depth_enabled && current_depth_only_route() &&
+			shader.begins_with("SceneForwardMobileShaderRD:");
+	if (depth && (translate_caster || (dst && !program.mobile_vertex.is_empty() && !program.mobile_fragment.is_empty()))) {
+		if (program.mobile_vertex.is_empty()) {
+			unsupported("missing generated Mobile caster vertex stage");
+			return;
+		}
 		if (draw_spatial(program, dst, depth, clear_color, clear_depth, count, first, base, indexed)) {
 			state.drawn++;
 		}
@@ -1172,19 +1209,10 @@ void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed
 			unsupported("depth-only Mobile draw state");
 			return;
 		}
-		const Rect2i &viewport = state.viewport;
-		const Rect2i scissor = state.render_area.intersection(state.scissor);
-		if (viewport.size.x <= 0 || viewport.size.y <= 0 || scissor.size.x <= 0 || scissor.size.y <= 0) {
+		int32_t rects[8];
+		if (!depth_draw_rects(rects)) {
 			return;
 		}
-		// Keep the viewport independent of the clipped scissor: clamping the
-		// viewport would move the projection instead of cropping rasterization.
-		const Size2i size(t.width, t.height);
-		ERR_FAIL_COND(!Rect2i(Point2i(), size).encloses(viewport));
-		const int32_t rects[] = {
-			viewport.position.x, viewport.position.y, viewport.size.x, viewport.size.y,
-			scissor.position.x, scissor.position.y, scissor.size.x, scissor.size.y,
-		};
 		// Reuse the tail of the caster-only Scene constants for the stock
 		// orthographic shadow pancake flag (RenderSceneDataRD::UBO, 4.7.2).
 		constexpr uint32_t flags_offset = 2700;

@@ -117,19 +117,28 @@ The [sidecar](../../misc/scripts/webgpu_mini/shaders/README.md) translates
 Godot-generated SPIR-V for the existing custom offscreen RD path and an
 explicitly opt-in, opaque Mobile `ShaderMaterial` experiment. The latter
 executes the material's actual vertex and fragment stages. Spot and
-directional cascade receivers use the stock shader logic and share the
-same Mini depth-only caster path. Mobile's recognized raw-depth lookup
+directional cascade receivers use the stock shader logic. With the current
+sidecar, shadow casters also use the actual Mobile stages. A caster may
+use only a vertex stage or a fragment stage with no color targets to
+preserve raster discard (e.g. alpha scissor). Mobile's raw-depth lookup
 is lowered separately to four bilinearly interpolated depth reads. This
 is not general material or lighting support.
 
 The caster path follows RD's render area, viewport and independently
-clipped scissor. It preserves reverse-Z and uses the fixed opaque position
-transform, face winding and orthographic pancake mode. A full-area clear
+clipped scissor, depth format and face winding. Translated draws keep
+stock vertex/discard code, material bindings and push constants; they
+use the shared depth attachment, viewport and scissor operations, not a
+second atlas path. Without the current sidecar, the legacy fixed opaque
+caster transform (including orthographic pancake) remains available. A full-area clear
 uses the native depth load clear; a subregion needs a scissored depth-only
 triangle with load/store so adjacent atlas entries survive. This also
 handles clears in an empty list. There is no light-specific tile index
-or atlas size in the driver. Custom vertex/discard logic in shadow casters,
-omni/dual-paraboloid passes and general RD depth state remain outside scope.
+or atlas size in the driver. The translated caster accepts the same
+limited uncompressed position/normal/UV streams as the color experiment.
+Unsupported translated draws report the limitation instead of silently
+falling back to a different silhouette. Omni/dual-paraboloid passes,
+additional vertex attributes, multiview and general RD depth state remain
+outside the verified subset.
 
 Run the browser oracle for the exact Mini JS clear and caster helpers:
 
