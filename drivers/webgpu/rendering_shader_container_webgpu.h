@@ -40,9 +40,10 @@ class RenderingShaderContainerWebGPU : public RenderingShaderContainer {
 public:
 	// Format identifier for WebGPU shader containers.
 	static constexpr uint32_t FORMAT_WEBGPU = 0x57475055; // "WGPU"
-	static constexpr uint32_t FORMAT_VERSION = 3; // 3: stages with baked WGSL may omit SPIR-V.
+	static constexpr uint32_t FORMAT_VERSION = 4; // 4: budget-dependent stages retain SPIR-V and mark their WGSL.
 	static constexpr uint32_t NO_PUSH_CONSTANTS = UINT32_MAX;
 	static constexpr uint32_t HEADER_FLAG_HAS_WGSL = 1; // Each stage is followed by its WGSL.
+	static constexpr uint32_t HEADER_FLAG_BUDGET_AWARE = 2;
 
 	struct HeaderData {
 		uint32_t push_constant_bind_group = NO_PUSH_CONSTANTS; // UINT32_MAX = no push constants.
@@ -73,8 +74,9 @@ protected:
 public:
 	uint32_t get_push_constant_bind_group() const { return header_data.push_constant_bind_group; }
 	uint32_t get_push_constant_binding() const { return header_data.push_constant_binding; }
-	// Empty when the container has no WGSL for that stage.
-	CharString get_stage_wgsl(uint32_t p_index) const { return p_index < stage_wgsl.size() ? stage_wgsl[p_index] : CharString(); }
+	// Empty if the stage needs translation for the active device.
+	CharString get_stage_wgsl(uint32_t p_index) const;
+	bool is_texture_budget_compatible() const;
 	bool has_push_constants() const { return header_data.push_constant_bind_group != NO_PUSH_CONSTANTS; }
 
 	RenderingShaderContainerWebGPU();

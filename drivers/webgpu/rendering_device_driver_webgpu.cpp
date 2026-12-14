@@ -4381,7 +4381,12 @@ static WGPUShaderStage _stages_to_wgpu_visibility(uint32_t p_stage_mask) {
 
 RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) {
 	ERR_FAIL_COND_V(p_shader_container.is_null(), ShaderID());
-	ERR_FAIL_COND_V(Ref<RenderingShaderContainerWebGPU>(p_shader_container).is_null(), ShaderID());
+	const Ref<RenderingShaderContainerWebGPU> container = p_shader_container;
+	ERR_FAIL_COND_V(container.is_null(), ShaderID());
+	// Return a cache miss while ShaderRD can still recompile the group, not
+	// a pending shader that will fail when the first pipeline needs it.
+	ERR_FAIL_COND_V_MSG(!container->is_texture_budget_compatible(), ShaderID(),
+			vformat("WebGPU: shader '%s' has no usable WGSL or SPIR-V for the device's texture budget (%d). Re-bake with the matching editor and template.", String(container->shader_name.get_data()), spirv_preprocess::get_texture_budget()));
 	_creation_stats.shaders_requested++;
 
 	WGShader *shader = new WGShader();

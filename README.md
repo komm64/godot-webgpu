@@ -131,6 +131,11 @@ shaders to WGSL at export time, so the browser skips runtime WGSL translation (3
 engine commit, so an editor and a template from different commits fall back
 to translating in the browser.
 
+WebGPU shader container v4 retains SPIR-V for stages whose texture arrays
+depend on the adapter's texture limit. Re-export older bakes with the matching
+editor and template. On lower-limit adapters, old WGSL-only stages without a
+known texture budget require recompilation, so the first load may take longer.
+
 As in upstream, the baker bakes the shaders of exported materials (saved
 material resources and the materials in exported scenes). A material built
 in code, or a shader kept as a code string, is translated in the browser;

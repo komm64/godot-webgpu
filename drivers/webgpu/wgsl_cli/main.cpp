@@ -6,7 +6,7 @@
 // shader variants at build time.
 //
 // Usage:
-//   spirv_cross_convert_cli <file.spv>                       # single file → WGSL to stdout
+//   spirv_cross_convert_cli [--texture-budget N] <file.spv>                       # single file → WGSL to stdout
 //   spirv_cross_convert_cli --batch <file1.spv> <file2.spv>  # batch → JSON to stdout
 
 #include "../spirv_preprocess.h"
@@ -58,13 +58,14 @@ static std::string convert_spirv_to_wgsl(const std::vector<uint8_t> &p_spv_bytes
 	// overrides when the translator accepts them, otherwise freeze and mark the WGSL.
 	const bool has_spec_constants = spirv_preprocess::has_spec_constants(spv);
 	bool freeze = has_spec_constants && !spirv_preprocess::spec_constants_fit_overrides(spv);
-	std::string wgsl = convert_prepared(spirv_preprocess::prepare_for_tint(spv, freeze), r_error);
+	bool budget_dependent = false;
+	std::string wgsl = convert_prepared(spirv_preprocess::prepare_for_tint(spv, freeze, &budget_dependent), r_error);
 	if (wgsl.empty() && !freeze && has_spec_constants) {
 		freeze = true;
-		wgsl = convert_prepared(spirv_preprocess::prepare_for_tint(spv, true), r_error);
+		wgsl = convert_prepared(spirv_preprocess::prepare_for_tint(spv, true, &budget_dependent), r_error);
 	}
-	if (!wgsl.empty() && freeze) {
-		wgsl = spirv_preprocess::FROZEN_SPEC_CONSTANTS_MARKER + wgsl;
+	if (!wgsl.empty() && (freeze || budget_dependent)) {
+		wgsl = spirv_preprocess::wgsl_markers(freeze, budget_dependent) + wgsl;
 	}
 	return wgsl;
 }
@@ -203,11 +204,23 @@ static std::string convert_isolated(const std::vector<uint8_t> &p_spv_bytes, std
 
 static void print_usage() {
 	fprintf(stderr, "Usage:\n");
-	fprintf(stderr, "  spirv_cross_convert_cli <file.spv>                       Single file → WGSL to stdout\n");
+	fprintf(stderr, "  spirv_cross_convert_cli [--texture-budget N] <file.spv>                       Single file → WGSL to stdout\n");
 	fprintf(stderr, "  spirv_cross_convert_cli --batch <file1.spv> [file2.spv]  Batch → JSON to stdout\n");
 }
 
 int main(int argc, char *argv[]) {
+	if (argc >= 4 && strcmp(argv[1], "--texture-budget") == 0) {
+		char *end = nullptr;
+		const long budget = strtol(argv[2], &end, 10);
+		if (*end != 0 || budget < spirv_preprocess::MIN_TEXTURE_BUDGET || budget > spirv_preprocess::DEFAULT_TEXTURE_BUDGET) {
+			fprintf(stderr, "Expected a texture budget between 16 and 48.\n");
+			return 1;
+		}
+		spirv_preprocess::set_texture_budget(uint32_t(budget));
+		argc -= 2;
+		argv += 2;
+	}
+
 	if (argc < 2) {
 		print_usage();
 		return 1;

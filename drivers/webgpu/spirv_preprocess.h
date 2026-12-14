@@ -34,6 +34,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 namespace spirv_preprocess {
 
@@ -135,11 +136,12 @@ Vector<uint8_t> fix_nonfinite_literals(const Vector<uint8_t> &p_bytes);
 // textures per stage; the rest keep the old single-element flattening.
 inline constexpr uint32_t ARRAY_ELEMENTS_MAX = 16;
 inline constexpr uint32_t ARRAY_ELEMENT_BINDING_BASE = 600;
+inline constexpr uint32_t MIN_TEXTURE_BUDGET = 16;
 inline constexpr uint32_t DEFAULT_TEXTURE_BUDGET = 48;
 inline constexpr uint32_t array_element_binding(uint32_t p_binding, uint32_t p_index) {
 	return ARRAY_ELEMENT_BINDING_BASE + (p_binding / 2) * ARRAY_ELEMENTS_MAX + p_index;
 }
-Vector<uint8_t> expand_texture_arrays(const Vector<uint8_t> &p_bytes, uint32_t p_texture_budget);
+Vector<uint8_t> expand_texture_arrays(const Vector<uint8_t> &p_bytes, uint32_t p_texture_budget, bool *r_budget_dependent = nullptr);
 // Sampled textures a stage may use (maxSampledTexturesPerShaderStage), capped
 // at DEFAULT_TEXTURE_BUDGET. prepare_for_tint passes it to expand_texture_arrays.
 void set_texture_budget(uint32_t p_budget);
@@ -269,7 +271,7 @@ bool spec_constants_fit_overrides(const Vector<uint8_t> &p_bytes);
 // Specialization constants are kept for Tint to turn into WGSL overrides, so
 // pipelines can set them without translating the shader again, unless
 // p_freeze_spec_constants bakes in their default values instead.
-Vector<uint8_t> prepare_for_tint(const Vector<uint8_t> &p_bytes, bool p_freeze_spec_constants);
+Vector<uint8_t> prepare_for_tint(const Vector<uint8_t> &p_bytes, bool p_freeze_spec_constants, bool *r_budget_dependent = nullptr);
 
 // First line of WGSL translated with frozen specialization constants. The
 // driver translates such stages again for every specialization.
@@ -278,5 +280,11 @@ inline constexpr char FROZEN_SPEC_CONSTANTS_MARKER[] = "// Specialization consta
 inline bool has_frozen_spec_constants(const char *p_wgsl) {
 	return std::strncmp(p_wgsl, FROZEN_SPEC_CONSTANTS_MARKER, sizeof(FROZEN_SPEC_CONSTANTS_MARKER) - 1) == 0;
 }
+
+// Keep the marker with the WGSL across the precompiled table and both caches.
+// It follows the frozen-constants marker, which must stay on the first line.
+std::string wgsl_markers(bool p_frozen, bool p_budget_dependent);
+bool has_texture_budget(const char *p_wgsl);
+bool matches_texture_budget(const char *p_wgsl, uint32_t p_budget);
 
 } // namespace spirv_preprocess
