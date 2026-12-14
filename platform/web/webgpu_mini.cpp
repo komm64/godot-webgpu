@@ -56,6 +56,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 		uint32_t mobile_streams = 0;
 		bool mobile_opaque = false;
 		uint32_t mobile_raster = 0;
+		bool mini_depth_raster = false;
 		LocalVector<uint32_t> constants;
 	};
 	struct Route {
@@ -86,6 +87,9 @@ class MiniDriver final : public RenderingDeviceDriver {
 		uint64_t index_offset = 0;
 		bool wide = false;
 		Target *target = nullptr;
+		Rect2i render_area;
+		Rect2i viewport;
+		Rect2i scissor;
 		Color clear;
 		float clear_depth = 0.0f;
 		uint32_t drawn = 0;
@@ -253,6 +257,30 @@ class MiniDriver final : public RenderingDeviceDriver {
 			i += length;
 		}
 		return binding;
+	}
+
+	// RD depth-only attachments preserve the surrounding atlas across draw lists.
+	const Route *current_depth_only_route() const {
+		if (!state.pass || state.subpass >= state.pass->routes.size()) {
+			return nullptr;
+		}
+		const Route &route = state.pass->routes[state.subpass];
+		if (route.color != UINT32_MAX || route.depth >= state.target->images.size() ||
+				(route.depth_format != DATA_FORMAT_D16_UNORM && route.depth_format != DATA_FORMAT_D32_SFLOAT)) {
+			return nullptr;
+		}
+		return &route;
+	}
+
+	void clear_depth_rect(const Route &route, const Rect2i &rect, float value) {
+		if (rect.size.x <= 0 || rect.size.y <= 0) {
+			return;
+		}
+		const Target &target = *state.target;
+		EM_ASM({
+			Module["wgMini"].clearAtlas($0, $1, $2, $3, $4, $5, $6, $7, $8);
+		}, target.images[route.depth], target.width, target.height, route.depth_format == DATA_FORMAT_D16_UNORM, value,
+				rect.position.x, rect.position.y, rect.size.x, rect.size.y);
 	}
 
 	void draw(uint32_t count, uint32_t first, int32_t base, bool indexed);
@@ -629,6 +657,9 @@ public:
 	void command_begin_render_pass(CommandBufferID p_cmd_buffer, RenderPassID p_render_pass, FramebufferID p_framebuffer, CommandBufferType p_cmd_buffer_type, const Rect2i &p_rect, VectorView<RenderPassClearValue> p_clear_values) override {
 		state = State();
 		state.target = reinterpret_cast<Target *>(p_framebuffer.id);
+		state.render_area = p_rect;
+		state.viewport = p_rect;
+		state.scissor = p_rect;
 		if (!state.target->swap) {
 			state.pass = reinterpret_cast<Pass *>(p_render_pass.id);
 		}
@@ -639,14 +670,10 @@ public:
 			}
 			if (route.depth < p_clear_values.size()) {
 				state.clear_depth = p_clear_values[route.depth].depth;
-				// Mobile clears the atlas in an empty draw list, even when no caster remains.
-				if (route.color == UINT32_MAX && state.pass->load[route.depth] == ATTACHMENT_LOAD_OP_CLEAR) {
-					const Target &target = *state.target;
-					ERR_FAIL_INDEX(route.depth, target.images.size());
-					ERR_FAIL_COND(route.depth_format != DATA_FORMAT_D16_UNORM && route.depth_format != DATA_FORMAT_D32_SFLOAT);
-					EM_ASM({
-						Module["wgMini"].clearAtlas($0, $1, $2, $3, $4);
-					}, target.images[route.depth], target.width, target.height, route.depth_format == DATA_FORMAT_D16_UNORM, state.clear_depth);
+				// A render-pass load clear is scoped to the RD render area, not
+				// the dynamic viewport/scissor. It also applies to empty lists.
+				if (state.pass->load[route.depth] == ATTACHMENT_LOAD_OP_CLEAR && current_depth_only_route()) {
+					clear_depth_rect(route, state.render_area, state.clear_depth);
 				}
 			}
 		}
@@ -677,9 +704,36 @@ public:
 		finish_empty_scene();
 		state.subpass++;
 	}
-	void command_render_set_viewport(CommandBufferID p_cmd_buffer, VectorView<Rect2i> p_viewports) override {}
-	void command_render_set_scissor(CommandBufferID p_cmd_buffer, VectorView<Rect2i> p_scissors) override {}
-	void command_render_clear_attachments(CommandBufferID p_cmd_buffer, VectorView<AttachmentClear> p_attachment_clears, VectorView<Rect2i> p_rects) override { unsupported(__func__); }
+	void command_render_set_viewport(CommandBufferID p_cmd_buffer, VectorView<Rect2i> p_viewports) override {
+		if (current_depth_only_route()) {
+			ERR_FAIL_COND(p_viewports.size() != 1);
+			state.viewport = p_viewports[0];
+		}
+	}
+	void command_render_set_scissor(CommandBufferID p_cmd_buffer, VectorView<Rect2i> p_scissors) override {
+		if (current_depth_only_route()) {
+			ERR_FAIL_COND(p_scissors.size() != 1);
+			state.scissor = p_scissors[0];
+		}
+	}
+	void command_render_clear_attachments(CommandBufferID p_cmd_buffer, VectorView<AttachmentClear> p_attachment_clears, VectorView<Rect2i> p_rects) override {
+		const Route *route = current_depth_only_route();
+		if (!route) {
+			unsupported(__func__);
+			return;
+		}
+		for (uint32_t i = 0; i < p_attachment_clears.size(); i++) {
+			const auto &attachment = p_attachment_clears[i];
+			if (attachment.aspect != TEXTURE_ASPECT_DEPTH_BIT) {
+				unsupported("depth-only attachment clear aspect");
+				continue;
+			}
+			for (uint32_t j = 0; j < p_rects.size(); j++) {
+				// Attachment clears ignore dynamic scissor and viewport.
+				clear_depth_rect(*route, state.render_area.intersection(p_rects[j]), attachment.value.depth);
+			}
+		}
+	}
 	void command_bind_render_pipeline(CommandBufferID p_cmd_buffer, PipelineID p_pipeline) override { state.program = reinterpret_cast<Program *>(p_pipeline.id); }
 	void command_bind_render_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) override {
 		for (uint32_t i = 0; i < p_set_count; i++) {
@@ -734,6 +788,10 @@ public:
 				!p_blend_state.enable_logic_op && p_blend_state.attachments.size() == 1 &&
 				!p_blend_state.attachments[0].enable_blend;
 		program->mobile_raster = uint32_t(p_rasterization_state.cull_mode) | (uint32_t(p_rasterization_state.front_face) << 2);
+		program->mini_depth_raster = p_rasterization_state.cull_mode < POLYGON_CULL_MAX &&
+				!p_rasterization_state.wireframe && !p_rasterization_state.discard_primitives &&
+				!p_rasterization_state.enable_depth_clamp && !p_rasterization_state.depth_bias_enabled &&
+				p_multisample_state.sample_count == TEXTURE_SAMPLES_1 && !p_depth_stencil_state.enable_stencil;
 		program->depth_write = p_depth_stencil_state.enable_depth_write;
 		if (p_depth_stencil_state.enable_depth_test) {
 			program->depth_compare = p_depth_stencil_state.depth_compare_operator;
@@ -1109,13 +1167,39 @@ void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed
 	memcpy(data + 16, pass.uniform->data.ptr() + 176, 48);
 	memcpy(data + 28, pass.instance->data.ptr() + instance_offset, 48);
 	if (!dst) {
-		// One full-atlas opaque pass. The shared shadow material has no set 3.
+		const Route *route = current_depth_only_route();
+		if (!route || !program.mini_depth_raster) {
+			unsupported("depth-only Mobile draw state");
+			return;
+		}
+		const Rect2i &viewport = state.viewport;
+		const Rect2i scissor = state.render_area.intersection(state.scissor);
+		if (viewport.size.x <= 0 || viewport.size.y <= 0 || scissor.size.x <= 0 || scissor.size.y <= 0) {
+			return;
+		}
+		// Keep the viewport independent of the clipped scissor: clamping the
+		// viewport would move the projection instead of cropping rasterization.
+		const Size2i size(t.width, t.height);
+		ERR_FAIL_COND(!Rect2i(Point2i(), size).encloses(viewport));
+		const int32_t rects[] = {
+			viewport.position.x, viewport.position.y, viewport.size.x, viewport.size.y,
+			scissor.position.x, scissor.position.y, scissor.size.x, scissor.size.y,
+		};
+		// Reuse the tail of the caster-only Scene constants for the stock
+		// orthographic shadow pancake flag (RenderSceneDataRD::UBO, 4.7.2).
+		constexpr uint32_t flags_offset = 2700;
+		ERR_FAIL_COND(pass.uniform->data.size() < flags_offset + 4);
+		uint32_t scene_flags;
+		memcpy(&scene_flags, pass.uniform->data.ptr() + flags_offset, 4);
+		data[43] = (scene_flags & (1u << 6)) ? 1.0f : 0.0f;
+		const uint32_t target[] = { depth, t.width, t.height, route->depth_format == DATA_FORMAT_D16_UNORM };
 		EM_ASM({
-			Module["wgMini"].cast($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12);
-		}, depth, program.depth_compare, program.depth_write, data, position.buffer->data.ptr() + pos_offset,
+			Module["wgMini"].cast(...HEAPU32.subarray($0 / 4, $0 / 4 + 4), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+					$12, HEAP32.subarray($13 / 4, $13 / 4 + 8), $14);
+		}, target, program.depth_compare, program.depth_write, data, position.buffer->data.ptr() + pos_offset,
 				uint32_t(position.buffer->data.size() - pos_offset), program.position.stride,
 				indexed ? state.ib->data.ptr() + state.index_offset : nullptr, indexed ? uint32_t(state.ib->data.size() - state.index_offset) : 0,
-				state.wide, count, first, base);
+				state.wide, count, first, base, rects, program.mobile_raster);
 		state.drawn++;
 		return;
 	}

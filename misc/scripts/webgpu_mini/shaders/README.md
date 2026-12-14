@@ -94,9 +94,10 @@ replacement for the material's vertex or fragment logic.
 
 The experimental path targets one opaque Mobile color pass, full viewport,
 triangle lists, ordinary uncompressed position/normal/UV streams, reverse-Z
-depth and stock face culling. It still uses the existing Mini post-process
-and full-atlas opaque caster paths. Use it only for trusted local projects.
-The stock directional comparison samples keep their comparison sampler.
+depth and stock face culling. It retains the Mini post-process and uses
+the [shared rectangle-aware depth-only caster](../../../../platform/web/webgpu_mini.md)
+for spot and directional cascade atlases. Use it only for trusted local
+projects. Stock comparison samples keep their comparison sampler.
 For the Mobile raw shadow-atlas reads at set 1 binding 4, with the linear
 clamp sampler at set 1 binding 14, WebGPU cannot bind a regular filtering
 sampler to a depth view. The adapter replaces just the supported explicit
@@ -107,11 +108,11 @@ is used.
 
 The four-tap GPU oracle is independent of the directional fixture, which
 uses actual comparison sampling (PCF) rather than that raw-depth path.
-General shadow-atlas subregions (spot, omni and cascades), arbitrary caster
-vertex/alpha semantics, active descriptor arrays, Vulkan input attachments,
-transparent materials and compressed geometry are not supported. It is not
-a default mode or a performance solution: the prototype uploads bindings
-per draw. With the flag absent, the existing B2 Mobile path is unchanged.
+Arbitrary caster vertex/alpha semantics, omni shadows, active descriptor
+arrays, Vulkan input attachments, transparent materials and compressed
+geometry are not supported. This is not a default mode or a performance
+solution: the prototype uploads bindings per draw. With the flag absent,
+the fixed B2 receiver stays selected.
 See the companion verification bundle for the exact runnable fixtures.
 
 Run the focused four-tap check with an offline glslangValidator installation:
@@ -125,10 +126,3 @@ It compares browser readbacks against a CPU bilinear oracle (including
 out-of-range UVs and one-texel axes), verifies that nearest disagrees, and
 checks comparison-sampler preservation and rejection of other raw-depth
 shapes. It deliberately does not validate a spot-light shadow pass.
-
-The separate spot-light negative control is deliberately not a parity
-test to ship: on the same exported scene the reference draws a 1024×1024
-slice at (2048, 0) in a 4096×4096 depth atlas, with a per-slice depth
-clear. Mini instead submits the caster on the full atlas. The three
-moving-caster captures differ from the reference on 21,808 RGB pixels.
-This is a shadow-pass issue, distinct from interpreting a depth sample.

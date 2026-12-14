@@ -71,7 +71,8 @@ Module['initWebGPUMini'] = async function () {
 		let world = vec4f(position, 1.0) * scene.object;
 		let view = vec4f(world, 1.0) * scene.view;
 		let clip = scene.projection * vec4f(view, 1.0);
-		return vec4f(clip.x, -clip.y, clip.z, clip.w);
+		let z = select(clip.z, min(clip.z, 0.9999), scene.albedoLuminance.w != 0.0);
+		return vec4f(clip.x, -clip.y, z, clip.w);
 	}
 	@vertex fn receiver(@location(0) position: vec3f, @location(4) uv: vec2f, @location(1) oct: vec2f) -> LitVertex {
 		let world = vec4f(position, 1.0) * scene.object;
@@ -123,14 +124,17 @@ Module['initWebGPUMini'] = async function () {
 		return pixel;
 	}`;
 	const compare = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
-	function pipeline(format, buffers, depthStencil, exposure, variant = 'frag') {
-		const key = JSON.stringify([format, buffers, depthStencil, exposure, variant]);
+	function pipeline(format, buffers, depthStencil, exposure, variant = 'frag', raster = 0) {
+		const key = JSON.stringify([format, buffers, depthStencil, exposure, variant, raster]);
 		if (!pipelines.has(key)) {
 			const module = device.createShaderModule({code: buffers.length ? meshShader + shadowShader : copyShader});
 			const vert = !format ? 'caster' : variant === 'frag' ? 'vert' : 'receiver';
 			pipelines.set(key, device.createRenderPipeline({
 				layout: 'auto', vertex: {module, entryPoint: vert, buffers},
 				fragment: !format ? undefined : {module, entryPoint: variant, targets: [{format}], constants: buffers.length ? {} : {exposure}},
+				// Negating clip Y compensates for WebGPU's framebuffer transform,
+				// so the winding observed in the framebuffer still matches RD.
+				primitive: {cullMode: ['none', 'front', 'back'][raster & 3], frontFace: raster & 4 ? 'ccw' : 'cw'},
 				depthStencil,
 			}));
 		}
@@ -150,6 +154,24 @@ Module['initWebGPUMini'] = async function () {
 		}
 		pass.end();
 		queue.submit([encoder.finish()]);
+	}
+	const depthClearPipelines = new Map();
+	let depthClearValue;
+	function depthClearPipeline(format) {
+		if (!depthClearPipelines.has(format)) {
+			const module = device.createShaderModule({code: `
+				@group(0) @binding(0) var<uniform> depth: f32;
+				@vertex fn clearDepth(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+					let p = array<vec2f, 3>(vec2f(-1, -1), vec2f(-1, 3), vec2f(3, -1))[i];
+					return vec4f(p, depth, 1);
+				}`});
+			depthClearPipelines.set(format, device.createRenderPipeline({
+				layout: 'auto',
+				vertex: {module, entryPoint: 'clearDepth'},
+				depthStencil: {format, depthWriteEnabled: true, depthCompare: 'always'},
+			}));
+		}
+		return depthClearPipelines.get(format);
 	}
 	function sceneDepth(depth, ptr) {
 		return {
@@ -240,23 +262,35 @@ Module['initWebGPUMini'] = async function () {
 			depthLinearSamplers.delete(id);
 			samplers.delete(id);
 		},
-		clearAtlas(id, w, h, shortDepth, value) {
+		clearAtlas(id, w, h, shortDepth, value, x = 0, y = 0, width = w, height = h) {
 			const atlas = image(id, w, h, 1, shortDepth ? 'depth16unorm' : 'depth32float');
-			const encoder = device.createCommandEncoder();
-			encoder.beginRenderPass({colorAttachments: [], depthStencilAttachment: {
-				view: atlas.createView(), depthLoadOp: 'clear', depthClearValue: value, depthStoreOp: 'store',
-			}}).end();
-			queue.submit([encoder.finish()]);
+			if (!width || !height) return;
+			const attachment = {view: atlas.createView(), depthLoadOp: 'load', depthStoreOp: 'store'};
+			if (!x && !y && width === w && height === h) {
+				attachment.depthLoadOp = 'clear';
+				attachment.depthClearValue = value;
+				render(null, null, null, null, null, attachment);
+				return;
+			}
+			// A WebGPU load clear would also erase neighboring atlas tiles.
+			// Draw the requested value only inside the RD rectangle instead.
+			depthClearValue ??= device.createBuffer({size: 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+			queue.writeBuffer(depthClearValue, 0, new Float32Array([value]));
+			render(null, null, depthClearPipeline(atlas.format), [{buffer: depthClearValue}], (pass) => {
+				pass.setScissorRect(x, y, width, height);
+				pass.draw(3);
+			}, attachment);
 		},
-		cast(id, depthOp, writeDepth, dataPtr, vbPtr, vbSize, stride, ibPtr, ibSize, wide, count, first, base) {
-			const atlas = images.get(id);
-			if (!atlas) return this.unsupported('missing shadow target');
+		cast(id, w, h, shortDepth, depthOp, writeDepth, dataPtr, vbPtr, vbSize, stride, ibPtr, ibSize, wide, count, first, base, rects, raster) {
+			const atlas = image(id, w, h, 1, shortDepth ? 'depth16unorm' : 'depth32float');
 			const buffers = [{arrayStride: stride, attributes: [{shaderLocation: 0, offset: 0, format: 'float32x3'}]}];
-			const p = pipeline(null, buffers, {format: atlas.format, depthWriteEnabled: !!writeDepth, depthCompare: compare[depthOp]});
+			const p = pipeline(null, buffers, {format: atlas.format, depthWriteEnabled: !!writeDepth, depthCompare: compare[depthOp]}, undefined, 'frag', raster);
 			const ubo = upload(dataPtr, 192, GPUBufferUsage.UNIFORM);
 			const vb = upload(vbPtr, vbSize, GPUBufferUsage.VERTEX);
 			const ib = ibPtr ? upload(ibPtr, ibSize, GPUBufferUsage.INDEX) : null;
 			render(null, null, p, [{buffer: ubo}], (pass) => {
+				pass.setViewport(rects[0], rects[1], rects[2], rects[3], 0, 1);
+				pass.setScissorRect(rects[4], rects[5], rects[6], rects[7]);
 				pass.setVertexBuffer(0, vb);
 				if (ib) {
 					pass.setIndexBuffer(ib, wide ? 'uint32' : 'uint16');
@@ -326,6 +360,7 @@ Module['initWebGPUMini'] = async function () {
 			render(target, [0, 0, 0, 1], p, [texture.createView()], (pass) => pass.draw(3));
 		},
 		dispose() {
+			depthClearValue?.destroy();
 			maps.clear();
 			context?.unconfigure();
 			device.destroy();

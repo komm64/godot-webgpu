@@ -96,7 +96,8 @@ directional light buffer, first shadow matrix, and comparison sampler.
 The reverse-Z atlas is cleared to zero even when no caster remains,
 filled by a depth-only draw, and sampled by the receiver. Cascades,
 other light types, material-specific shadow semantics, ambient or PBR
-lighting, filter kernels, and layer masks are outside this subset.
+lighting, filter kernels, and layer masks are outside the fixed receiver
+subset. See the opt-in translated receiver below.
 
 With the companion test bundle:
 
@@ -115,11 +116,32 @@ SwiftShader, not a physical GPU.
 The [sidecar](../../misc/scripts/webgpu_mini/shaders/README.md) translates
 Godot-generated SPIR-V for the existing custom offscreen RD path and an
 explicitly opt-in, opaque Mobile `ShaderMaterial` experiment. The latter
-executes the material's actual vertex and fragment stages. Its one full-atlas
-directional shadow uses the existing opaque caster path and a translated
-receiver. Mobile's recognized raw-depth lookup is lowered separately to
-four bilinearly interpolated depth reads. This is not general material or
-lighting support, and the default fixed Mobile path stays intact.
+executes the material's actual vertex and fragment stages. Spot and
+directional cascade receivers use the stock shader logic and share the
+same Mini depth-only caster path. Mobile's recognized raw-depth lookup
+is lowered separately to four bilinearly interpolated depth reads. This
+is not general material or lighting support.
+
+The caster path follows RD's render area, viewport and independently
+clipped scissor. It preserves reverse-Z and uses the fixed opaque position
+transform, face winding and orthographic pancake mode. A full-area clear
+uses the native depth load clear; a subregion needs a scissored depth-only
+triangle with load/store so adjacent atlas entries survive. This also
+handles clears in an empty list. There is no light-specific tile index
+or atlas size in the driver. Custom vertex/discard logic in shadow casters,
+omni/dual-paraboloid passes and general RD depth state remain outside scope.
+
+Run the browser oracle for the exact Mini JS clear and caster helpers:
+
+```sh
+python3 misc/scripts/webgpu_mini/shadows/verify_depth_pass.py \
+  --engine-js platform/web/webgpu_mini.js --chrome "$CHROME"
+```
+
+The 16-bit and 32-bit depth probes read back neighboring regions after
+updates and verify separate viewport and scissor and reverse-Z ordering.
+These tests use software rendering; the prototype still submits each draw
+separately and is not a performance measurement.
 
 ## Hard limits
 
