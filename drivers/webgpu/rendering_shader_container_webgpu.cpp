@@ -170,6 +170,17 @@ CharString RenderingShaderContainerWebGPU::get_stage_wgsl(uint32_t p_index) cons
 	return stage_wgsl[p_index];
 }
 
+bool RenderingShaderContainerWebGPU::is_texture_budget_compatible() const {
+	// The common reader accepts older format versions. A v3 WGSL-only
+	// stage rejected by get_stage_wgsl() has no SPIR-V to translate instead.
+	for (int i = 0; i < shaders.size(); i++) {
+		if (shaders[i].code_compressed_bytes.is_empty() && get_stage_wgsl(i).length() == 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
 RenderingShaderContainerWebGPU::RenderingShaderContainerWebGPU() {
 }
 

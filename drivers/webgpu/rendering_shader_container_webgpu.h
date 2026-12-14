@@ -76,6 +76,7 @@ public:
 	uint32_t get_push_constant_binding() const { return header_data.push_constant_binding; }
 	// Empty if the stage needs translation for the active device.
 	CharString get_stage_wgsl(uint32_t p_index) const;
+	bool is_texture_budget_compatible() const;
 	bool has_push_constants() const { return header_data.push_constant_bind_group != NO_PUSH_CONSTANTS; }
 
 	RenderingShaderContainerWebGPU();
