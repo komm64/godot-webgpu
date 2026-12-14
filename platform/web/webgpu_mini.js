@@ -7,6 +7,7 @@ Module['initWebGPUMini'] = async function () {
 	const device = await adapter.requestDevice();
 	const { queue } = device;
 	const images = new Map();
+	const samplers = new Map();
 	const maps = new Map();
 	const reported = new Set();
 	const pipelines = new Map();
@@ -16,7 +17,8 @@ Module['initWebGPUMini'] = async function () {
 	function image(id, w, h, mips, format = 'rgba8unorm', layers = 1, volume = false) {
 		if (!images.has(id)) {
 			images.set(id, device.createTexture({
-				size: [w, h, layers], format, mipLevelCount: mips, dimension: volume ? '3d' : '2d',
+				size: [w, h, layers], format,
+				viewFormats: format === 'rgba8unorm' && !volume ? ['rgba8unorm-srgb'] : [], mipLevelCount: mips, dimension: volume ? '3d' : '2d',
 				usage: GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | (volume ? 0 : GPUTextureUsage.RENDER_ATTACHMENT),
 			}));
 		}
@@ -30,52 +32,133 @@ Module['initWebGPUMini'] = async function () {
 	}
 	const meshShader = `
 	struct Scene {
-		projection: mat4x4f, view: mat3x4f, object: mat3x4f, albedo: vec4f,
+		projection: mat4x4f, view: mat3x4f, object: mat3x4f, albedoLuminance: vec4f, uvTransform: vec4f,
+	};
+	struct Vertex {
+		@builtin(position) position: vec4f,
+		@location(0) uv: vec2f,
 	};
 	@group(0) @binding(0) var<uniform> scene: Scene;
-	@vertex fn vert(@location(0) position: vec3f) -> @builtin(position) vec4f {
+	@group(0) @binding(1) var albedoTexture: texture_2d<f32>;
+	@group(0) @binding(2) var albedoSampler: sampler;
+	@vertex fn vert(@location(0) position: vec3f, @location(4) uv: vec2f) -> Vertex {
+		let world = vec4f(position, 1.0) * scene.object;
+		let view = vec4f(world, 1.0) * scene.view;
+		let clip = scene.projection * vec4f(view, 1.0);
+		return Vertex(vec4f(clip.x, -clip.y, clip.z, clip.w), uv * scene.uvTransform.xy + scene.uvTransform.zw);
+	}
+	@fragment fn frag(input: Vertex) -> @location(0) vec4f {
+		let color = textureSample(albedoTexture, albedoSampler, input.uv).rgb * scene.albedoLuminance.rgb;
+		return vec4f(color / scene.albedoLuminance.w, 1.0);
+	}`;
+	// The first directional light through the first split's matrix, laid out
+	// exactly as in LightStorage::DirectionalLightData. No fabricated light data.
+	const shadowShader = `
+	struct DirectionalLight {
+		directionEnergy: vec4f, colorSize: vec4f, specularMaskSoftness: vec4f,
+		blendOpacityFade: vec4f, bake: vec4f, bias: vec4f, normalBias: vec4f,
+		transmittance: vec4f, zRange: vec4f, rangeBegin: vec4f, splits: vec4f, matrix: mat4x4f,
+	};
+	struct LitVertex {
+		@builtin(position) position: vec4f, @location(0) uv: vec2f,
+		@location(1) view: vec3f, @location(2) normal: vec3f,
+	};
+	@group(0) @binding(3) var<uniform> light: DirectionalLight;
+	@group(0) @binding(4) var shadowAtlas: texture_depth_2d;
+	@group(0) @binding(5) var shadowSampler: sampler_comparison;
+	@vertex fn caster(@location(0) position: vec3f) -> @builtin(position) vec4f {
 		let world = vec4f(position, 1.0) * scene.object;
 		let view = vec4f(world, 1.0) * scene.view;
 		let clip = scene.projection * vec4f(view, 1.0);
 		return vec4f(clip.x, -clip.y, clip.z, clip.w);
 	}
-	@fragment fn frag() -> @location(0) vec4f {
-		return scene.albedo;
+	@vertex fn receiver(@location(0) position: vec3f, @location(4) uv: vec2f, @location(1) oct: vec2f) -> LitVertex {
+		let world = vec4f(position, 1.0) * scene.object;
+		let view = vec4f(world, 1.0) * scene.view;
+		let clip = scene.projection * vec4f(view, 1.0);
+		let rg = oct * 2.0 - 1.0;
+		let z = 1.0 - abs(rg.x) - abs(rg.y);
+		let n = vec3f(rg - select(vec2f(-1), vec2f(1), rg >= vec2f(0)) * max(-z, 0.0), z);
+		// Inverse transpose (up to scale) for nonuniform object transforms.
+		let a = scene.object[0].xyz;
+		let b = scene.object[1].xyz;
+		let c = scene.object[2].xyz;
+		let cofactors = mat3x3f(cross(b, c), cross(c, a), cross(a, b));
+		let worldN = (n * cofactors) * sign(dot(a, cofactors[0]));
+		let viewN = normalize(vec4f(worldN, 0.0) * scene.view);
+		return LitVertex(vec4f(clip.x, -clip.y, clip.z, clip.w), uv * scene.uvTransform.xy + scene.uvTransform.zw, view, viewN);
+	}
+	fn lambert(input: LitVertex, visibility: f32) -> vec4f {
+		let color = textureSample(albedoTexture, albedoSampler, input.uv).rgb * scene.albedoLuminance.rgb;
+		let ndotl = max(0.0, dot(normalize(input.normal), light.directionEnergy.xyz));
+		let scale = visibility * ndotl * light.directionEnergy.w / (3.14159265 * scene.albedoLuminance.w);
+		return vec4f(color * light.colorSize.rgb * scale, 1.0);
+	}
+	@fragment fn lit(input: LitVertex) -> @location(0) vec4f {
+		return lambert(input, 1.0);
+	}
+	@fragment fn shadowed(input: LitVertex) -> @location(0) vec4f {
+		let n = normalize(input.normal);
+		let l = light.directionEnergy.xyz;
+		let offset = n * (1.0 - max(0.0, dot(l, -n))) * light.normalBias.x;
+		let v = input.view + offset - l * dot(l, offset) + l * light.bias.x;
+		let p = light.matrix * vec4f(v, 1.0);
+		let visible = textureSampleCompare(shadowAtlas, shadowSampler, p.xy / p.w, p.z / p.w);
+		let fade = smoothstep(-light.blendOpacityFade.z, -light.blendOpacityFade.w, -input.view.z);
+		return lambert(input, mix(1.0, visible, light.blendOpacityFade.y * (1.0 - fade)));
 	}`;
 	const copyShader = `
 	@group(0) @binding(0) var src: texture_2d<f32>;
+	override exposure: f32 = 0.0;
 	@vertex fn vert(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
 		return vec4f(array<vec2f, 3>(vec2f(-1,-1), vec2f(-1,3), vec2f(3,-1))[index], 0.0, 1.0);
 	}
 	@fragment fn frag(@builtin(position) position: vec4f) -> @location(0) vec4f {
-		return textureLoad(src, vec2i(position.xy), 0);
+		let pixel = textureLoad(src, vec2i(position.xy), 0);
+		if (exposure > 0.0) {
+			let c = exposure * pixel.rgb;
+			return vec4f(select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, 12.92 * c, c < vec3f(0.0031308)), pixel.a);
+		}
+		return pixel;
 	}`;
-	function pipeline(format, stride) {
-		const key = format + ':' + stride;
+	const compare = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
+	function pipeline(format, buffers, depthStencil, exposure, variant = 'frag') {
+		const key = JSON.stringify([format, buffers, depthStencil, exposure, variant]);
 		if (!pipelines.has(key)) {
-			const module = device.createShaderModule({code: stride ? meshShader : copyShader});
-			const buffers = stride ? [{arrayStride: stride, attributes: [{shaderLocation: 0, offset: 0, format: 'float32x3'}]}] : [];
+			const module = device.createShaderModule({code: buffers.length ? meshShader + shadowShader : copyShader});
+			const vert = !format ? 'caster' : variant === 'frag' ? 'vert' : 'receiver';
 			pipelines.set(key, device.createRenderPipeline({
-				layout: 'auto', vertex: {module, entryPoint: 'vert', buffers},
-				fragment: {module, entryPoint: 'frag', targets: [{format}]},
+				layout: 'auto', vertex: {module, entryPoint: vert, buffers},
+				fragment: !format ? undefined : {module, entryPoint: variant, targets: [{format}], constants: buffers.length ? {} : {exposure}},
+				depthStencil,
 			}));
 		}
 		return pipelines.get(key);
 	}
-	function render(target, color, stride, resource, draw) {
+	function render(target, color, p, resources, draw, depthStencilAttachment) {
 		const encoder = device.createCommandEncoder();
-		const pass = encoder.beginRenderPass({colorAttachments: [{
-			view: target.createView({mipLevelCount: 1}), loadOp: 'clear', storeOp: 'store', clearValue: color,
-		}]});
-		const p = pipeline(target.format, stride);
-		pass.setPipeline(p);
-		pass.setBindGroup(0, device.createBindGroup({layout: p.getBindGroupLayout(0), entries: [{binding: 0, resource}]}));
-		draw(pass);
+		const pass = encoder.beginRenderPass({colorAttachments: !target ? [] : [{
+			view: target.createView({mipLevelCount: 1}), loadOp: color ? 'clear' : 'load', storeOp: 'store', clearValue: color,
+		}], depthStencilAttachment});
+		if (p) {
+			pass.setPipeline(p);
+			pass.setBindGroup(0, device.createBindGroup({
+				layout: p.getBindGroupLayout(0), entries: resources.map((resource, binding) => ({binding, resource})),
+			}));
+			draw(pass);
+		}
 		pass.end();
 		queue.submit([encoder.finish()]);
 	}
+	function sceneDepth(depth, ptr) {
+		return {
+			view: depth.createView(), depthLoadOp: ptr ? 'clear' : 'load', depthStoreOp: 'store',
+			depthClearValue: ptr ? HEAPF32[ptr / 4] : undefined, stencilReadOnly: true,
+		};
+	}
 	Module['wgMini'] = {
 		pending: 0,
+		'translated': await globalThis['createMiniTranslator']?.(device, image, upload),
 		configure(id) {
 			context = document.querySelector(id)?.getContext('webgpu');
 			if (!context) return 0;
@@ -89,6 +172,12 @@ Module['initWebGPUMini'] = async function () {
 			}
 		},
 		realize: image,
+		clearScene(dst, w, h, depthID, clearPtr, depthPtr) {
+			const color = clearPtr ? HEAPF32.subarray(clearPtr / 4, clearPtr / 4 + 4) : undefined;
+			const target = image(dst, w, h, 1, 'rgb10a2unorm');
+			const depth = image(depthID, w, h, 1, 'depth24plus-stencil8');
+			render(target, color, null, null, null, sceneDepth(depth, depthPtr));
+		},
 		clear(id, colorPtr, first, levels) {
 			const texture = images.get(id);
 			const clearValue = HEAPF32.subarray(colorPtr / 4, colorPtr / 4 + 4);
@@ -135,12 +224,35 @@ Module['initWebGPUMini'] = async function () {
 			images.get(id)?.destroy();
 			images.delete(id);
 		},
-		mesh(dst, w, h, clearPtr, dataPtr, vbPtr, vbSize, stride, ibPtr, ibSize, wide, count, first, base) {
+		sampler(id, u, v, mag, min, mip, minLod, maxLod, op) {
+			const address = ['repeat', 'mirror-repeat', 'clamp-to-edge'];
+			const filter = ['nearest', 'linear'];
+			samplers.set(id, device.createSampler({
+				addressModeU: address[u], addressModeV: address[v], compare: op < 0 ? undefined : compare[op],
+				magFilter: filter[mag], minFilter: filter[min], mipmapFilter: filter[mip],
+				lodMinClamp: Math.max(0, minLod), lodMaxClamp: Math.max(0, maxLod),
+			}));
+		},
+		freeSampler(id) {
+			samplers.delete(id);
+		},
+		clearAtlas(id, w, h, shortDepth, value) {
+			const atlas = image(id, w, h, 1, shortDepth ? 'depth16unorm' : 'depth32float');
+			const encoder = device.createCommandEncoder();
+			encoder.beginRenderPass({colorAttachments: [], depthStencilAttachment: {
+				view: atlas.createView(), depthLoadOp: 'clear', depthClearValue: value, depthStoreOp: 'store',
+			}}).end();
+			queue.submit([encoder.finish()]);
+		},
+		cast(id, depthOp, writeDepth, dataPtr, vbPtr, vbSize, stride, ibPtr, ibSize, wide, count, first, base) {
+			const atlas = images.get(id);
+			if (!atlas) return this.unsupported('missing shadow target');
+			const buffers = [{arrayStride: stride, attributes: [{shaderLocation: 0, offset: 0, format: 'float32x3'}]}];
+			const p = pipeline(null, buffers, {format: atlas.format, depthWriteEnabled: !!writeDepth, depthCompare: compare[depthOp]});
+			const ubo = upload(dataPtr, 192, GPUBufferUsage.UNIFORM);
 			const vb = upload(vbPtr, vbSize, GPUBufferUsage.VERTEX);
 			const ib = ibPtr ? upload(ibPtr, ibSize, GPUBufferUsage.INDEX) : null;
-			const ubo = upload(dataPtr, 176, GPUBufferUsage.UNIFORM);
-			const color = HEAPF32.subarray(clearPtr / 4, clearPtr / 4 + 4);
-			render(image(dst, w, h, 1), color, stride, {buffer: ubo}, (pass) => {
+			render(null, null, p, [{buffer: ubo}], (pass) => {
 				pass.setVertexBuffer(0, vb);
 				if (ib) {
 					pass.setIndexBuffer(ib, wide ? 'uint32' : 'uint16');
@@ -148,16 +260,66 @@ Module['initWebGPUMini'] = async function () {
 				} else {
 					pass.draw(count, 1, first);
 				}
-			});
+			}, {view: atlas.createView(), depthLoadOp: 'load', depthStoreOp: 'store'});
 			vb.destroy();
 			ib?.destroy();
 			ubo.destroy();
 		},
-		blit(src, dst, w, h) {
+		mesh(dst, w, h, depthID, clearPtr, depthPtr, depthOp, writeDepth, dataPtr, albedoID, samplerID,
+				vbPtr, vbSize, stride, uvPtr, uvSize, uvStride, ibPtr, ibSize, wide, count, first,
+				lightPtr, normalPtr, normalSize, normalStride, atlasID, shadowSamplerID, base) {
+			const atlas = images.get(atlasID);
+			const shadowSampler = samplers.get(shadowSamplerID);
+			if (atlasID && (!atlas || !shadowSampler)) return this.unsupported('shadow atlas/sampler');
+			const albedo = images.get(albedoID);
+			const sampler = samplers.get(samplerID);
+			if (!albedo || !sampler || !['rgba8unorm', 'rgba8unorm-srgb'].includes(albedo.format)) {
+				return this.unsupported('albedo texture/sampler');
+			}
+			const vb = upload(vbPtr, vbSize, GPUBufferUsage.VERTEX);
+			const uv = upload(uvPtr, uvSize, GPUBufferUsage.VERTEX);
+			const ib = ibPtr ? upload(ibPtr, ibSize, GPUBufferUsage.INDEX) : null;
+			const ubo = upload(dataPtr, 192, GPUBufferUsage.UNIFORM);
+			const color = clearPtr ? HEAPF32.subarray(clearPtr / 4, clearPtr / 4 + 4) : undefined;
+			const target = image(dst, w, h, 1, 'rgb10a2unorm');
+			const depth = image(depthID, w, h, 1, 'depth24plus-stencil8');
+			const buffers = [
+				{arrayStride: stride, attributes: [{shaderLocation: 0, offset: 0, format: 'float32x3'}]},
+				{arrayStride: uvStride, attributes: [{shaderLocation: 4, offset: 0, format: 'float32x2'}]},
+			];
+			const light = lightPtr ? upload(lightPtr, 240, GPUBufferUsage.UNIFORM) : null;
+			const normals = normalPtr ? upload(normalPtr, normalSize, GPUBufferUsage.VERTEX) : null;
+			if (normals) buffers.push({arrayStride: normalStride, attributes: [{shaderLocation: 1, offset: 0, format: 'unorm16x2'}]});
+			const p = pipeline(target.format, buffers, {
+				format: depth.format, depthWriteEnabled: !!writeDepth, depthCompare: compare[depthOp],
+			}, undefined, atlasID ? 'shadowed' : lightPtr ? 'lit' : 'frag');
+			const entries = [{buffer: ubo}, albedo.createView({format: 'rgba8unorm-srgb'}), sampler];
+			if (light) entries.push({buffer: light});
+			if (atlasID) entries.push(atlas.createView(), shadowSampler);
+			render(target, color, p, entries, (pass) => {
+				pass.setVertexBuffer(0, vb);
+				pass.setVertexBuffer(1, uv);
+				if (normals) pass.setVertexBuffer(2, normals);
+				if (ib) {
+					pass.setIndexBuffer(ib, wide ? 'uint32' : 'uint16');
+					pass.drawIndexed(count, 1, first, base);
+				} else {
+					pass.draw(count, 1, first);
+				}
+			}, sceneDepth(depth, depthPtr));
+			vb.destroy();
+			uv.destroy();
+			normals?.destroy();
+			light?.destroy();
+			ib?.destroy();
+			ubo.destroy();
+		},
+		blit(src, dst, w, h, exposure) {
 			const texture = images.get(src);
 			if (!texture) return this.unsupported('unavailable blit source');
 			const target = dst ? image(dst, w, h, 1) : context.getCurrentTexture();
-			render(target, [0, 0, 0, 1], 0, texture.createView(), (pass) => pass.draw(3));
+			const p = pipeline(target.format, [], undefined, exposure);
+			render(target, [0, 0, 0, 1], p, [texture.createView()], (pass) => pass.draw(3));
 		},
 		dispose() {
 			maps.clear();

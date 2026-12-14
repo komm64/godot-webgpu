@@ -1,10 +1,12 @@
-// Experimental WebGPU backend. A single in-order queue; only unshaded Mobile meshes.
+// Experimental WebGPU backend. A single in-order queue; narrow Mobile mesh and custom RD paths.
 // Shader metadata uses stock Godot glslang + its SPIR-V container, not a Vulkan device.
 #include "drivers/vulkan/rendering_shader_container_vulkan.h"
 #include "servers/rendering/rendering_context_driver.h"
 #include "servers/rendering/rendering_device_driver.h"
 
 #include <emscripten.h>
+#include <thirdparty/misc/smolv.h>
+#include <thirdparty/spirv-headers/include/spirv/unified1/spirv.h>
 
 namespace {
 
@@ -17,23 +19,45 @@ class MiniDriver final : public RenderingDeviceDriver {
 		uint32_t serial = 0;
 		uint32_t refs = 1;
 	};
+	// Forward Mobile 4.7.2: material textures are separate from pass samplers.
+	static constexpr uint32_t sampler_first = 13;
+	static constexpr uint32_t sampler_count = 12;
 	struct Resources {
 		Bytes *uniform = nullptr;
 		Bytes *instance = nullptr;
+		Bytes *directional = nullptr;
 		Surface *image = nullptr;
+		Surface *shadow = nullptr;
+		uint32_t shadow_sampler = 0;
+		uint32_t samplers[sampler_count] = {};
 	};
-	// Programs retain the RD shader name for a narrow, hand-written WGSL lowering.
-	// No other SPIR-V semantics or user-provided shader code are translated.
-	struct Program {
+	struct Shader {
 		String name;
+		uint32_t sampler_binding = UINT32_MAX;
+		bool samples_depth = false;
+		uint32_t translated = 0;
+	};
+	struct Layout {
 		VertexAttribute position;
+		VertexAttribute normal;
+		VertexAttribute uv;
+	};
+	struct Program : Shader, Layout {
+		RenderPrimitive primitive = RENDER_PRIMITIVE_MAX;
+		CompareOperator depth_compare = COMPARE_OP_ALWAYS;
+		bool depth_write = false;
+		float luminance = 2.0f;
 	};
 	struct Route {
 		uint32_t input = UINT32_MAX;
 		uint32_t color = UINT32_MAX;
+		uint32_t depth = UINT32_MAX;
+		DataFormat color_format = DATA_FORMAT_MAX;
+		DataFormat depth_format = DATA_FORMAT_MAX;
 	};
 	struct Pass {
 		LocalVector<Route> routes;
+		LocalVector<AttachmentLoadOp> load;
 	};
 	struct Target {
 		uint32_t width = 0;
@@ -44,13 +68,19 @@ class MiniDriver final : public RenderingDeviceDriver {
 	struct State {
 		Program *program = nullptr;
 		Resources *sets[4] = {};
-		Bytes *vb = nullptr;
+		struct Stream {
+			Bytes *buffer = nullptr;
+			uint64_t offset = 0;
+		} vertex[32];
 		Bytes *ib = nullptr;
-		uint32_t vertex_offset = 0;
-		uint32_t index_offset = 0;
+		uint64_t index_offset = 0;
 		bool wide = false;
 		Target *target = nullptr;
 		Color clear;
+		float clear_depth = 0.0f;
+		uint32_t drawn = 0;
+		float luminance = 0.0f;
+		float exposure = 1.0f;
 		Pass *pass = nullptr;
 		uint32_t subpass = 0;
 		uint32_t instance = 0;
@@ -133,6 +163,78 @@ class MiniDriver final : public RenderingDeviceDriver {
 		}
 	}
 
+	// Use the stock Vulkan container only as a transport for glslang's output.
+	static PackedByteArray spirv(const RenderingShaderContainer &container, const RenderingShaderContainer::Shader &stage) {
+		PackedByteArray bytes = stage.code_compressed_bytes;
+		if (stage.code_decompressed_size) {
+			bytes.resize(stage.code_decompressed_size);
+			ERR_FAIL_COND_V(!container.decompress_code(stage.code_compressed_bytes.ptr(), stage.code_compressed_bytes.size(), stage.code_compression_flags, bytes.ptrw(), bytes.size()), PackedByteArray());
+		}
+		if (stage.code_compression_flags & RenderingShaderContainerVulkan::COMPRESSION_FLAG_SMOLV) {
+			PackedByteArray unpacked;
+			unpacked.resize(smolv::GetDecodedBufferSize(bytes.ptr(), bytes.size()));
+			ERR_FAIL_COND_V(unpacked.is_empty() || !smolv::Decode(bytes.ptr(), bytes.size(), unpacked.ptrw(), unpacked.size()), PackedByteArray());
+			return unpacked;
+		}
+		return bytes;
+	}
+
+	// All twelve samplers exist in set 1. Follow the direct OpLoad pair at
+	// OpSampledImage for texture_albedo (set 3, binding 1), not the first
+	// sampler declared in the module. Reject unknown patterns.
+	static uint32_t albedo_sampler(const PackedByteArray &code, bool &r_samples_depth) {
+		uint32_t binding = UINT32_MAX;
+		struct Descriptor {
+			uint32_t set = UINT32_MAX;
+			uint32_t binding = UINT32_MAX;
+		};
+		HashMap<uint32_t, Descriptor> ids;
+		const uint32_t *words = reinterpret_cast<const uint32_t *>(code.ptr());
+		const uint32_t count = code.size() / sizeof(uint32_t);
+		if (count < 5 || words[0] != SpvMagicNumber) {
+			return UINT32_MAX;
+		}
+		for (uint32_t i = 5; i < count;) {
+			const uint32_t *op = words + i;
+			const uint32_t length = op[0] >> 16;
+			if (!length || length > count - i) {
+				return UINT32_MAX;
+			}
+			switch (op[0] & 0xffff) {
+				case SpvOpDecorate:
+					if (length == 4 && op[2] == SpvDecorationDescriptorSet) {
+						ids[op[1]].set = op[3];
+					} else if (length == 4 && op[2] == SpvDecorationBinding) {
+						ids[op[1]].binding = op[3];
+					}
+					break;
+				case SpvOpLoad:
+					if (length >= 4 && ids.has(op[3])) {
+						const Descriptor desc = ids[op[3]];
+						ids[op[2]] = desc;
+					}
+					break;
+				case SpvOpImageSampleDrefImplicitLod:
+				case SpvOpImageSampleDrefExplicitLod:
+				case SpvOpImageSampleProjDrefImplicitLod:
+				case SpvOpImageSampleProjDrefExplicitLod:
+					r_samples_depth = true;
+					break;
+				case SpvOpSampledImage:
+					if (length == 5 && ids.has(op[3]) && ids.has(op[4])) {
+						const auto &image = ids[op[3]];
+						const auto &sampler = ids[op[4]];
+						if (image.set == 3 && image.binding == 1 && sampler.set == 1) {
+							binding = sampler.binding;
+						}
+					}
+					break;
+			}
+			i += length;
+		}
+		return binding;
+	}
+
 	void draw(uint32_t count, uint32_t first, int32_t base, bool indexed);
 
 public:
@@ -206,19 +308,36 @@ public:
 		r_raw_reinterpretation = false;
 		return true;
 	}
-	SamplerID sampler_create(const SamplerState &p_state) override { return SamplerID(serial++); }
-	void sampler_free(SamplerID p_sampler) override {}
+	SamplerID sampler_create(const SamplerState &p_state) override {
+		const uint32_t id = serial++;
+		if (p_state.repeat_u <= SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE && p_state.repeat_v <= SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE) {
+			EM_ASM({ Module["wgMini"].sampler($0, $1, $2, $3, $4, $5, $6, $7, $8); }, id, p_state.repeat_u, p_state.repeat_v, p_state.mag_filter, p_state.min_filter, p_state.mip_filter, p_state.min_lod, p_state.max_lod, p_state.enable_compare ? int(p_state.compare_op) : -1);
+		}
+		return SamplerID(id);
+	}
+	void sampler_free(SamplerID p_sampler) override {
+		EM_ASM({ Module["wgMini"].freeSampler($0); }, uint32_t(p_sampler.id));
+	}
 	bool sampler_is_format_supported_for_filter(DataFormat p_format, SamplerFilter p_filter) override { return true; }
 	VertexFormatID vertex_format_create(Span<VertexAttribute> p_vertex_attribs, const VertexAttributeBindingsMap &p_vertex_bindings) override {
-		VertexAttribute *position = memnew(VertexAttribute);
-		for (const VertexAttribute &a : p_vertex_attribs) {
-			if (a.location == 0) {
-				*position = a;
+		Layout *layout = memnew(Layout);
+		uint32_t index = 0;
+		for (VertexAttribute a : p_vertex_attribs) {
+			if (a.binding == UINT32_MAX) {
+				a.binding = index;
 			}
+			if (a.location == 0) {
+				layout->position = a;
+			} else if (a.location == 1) {
+				layout->normal = a;
+			} else if (a.location == 4) {
+				layout->uv = a;
+			}
+			index++;
 		}
-		return VertexFormatID(position);
+		return VertexFormatID(layout);
 	}
-	void vertex_format_free(VertexFormatID p_vertex_format) override { memdelete(reinterpret_cast<VertexAttribute *>(p_vertex_format.id)); }
+	void vertex_format_free(VertexFormatID p_vertex_format) override { memdelete(reinterpret_cast<Layout *>(p_vertex_format.id)); }
 	void command_pipeline_barrier(CommandBufferID p_cmd_buffer, BitField<PipelineStageBits> p_src_stages, BitField<PipelineStageBits> p_dst_stages, VectorView<MemoryAccessBarrier> p_memory_barriers, VectorView<BufferBarrier> p_buffer_barriers, VectorView<TextureBarrier> p_texture_barriers, VectorView<AccelerationStructureBarrier> p_acceleration_structure_barriers) override {}
 	// Single stream: upload, draw and download operations submit to the same queue
 	// as they are encountered. No secondary buffers or cross-queue dependencies.
@@ -267,9 +386,50 @@ public:
 	}
 	void framebuffer_free(FramebufferID p_framebuffer) override { memdelete(reinterpret_cast<Target *>(p_framebuffer.id)); }
 	ShaderID shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) override {
-		return ShaderID(memnew(String(String::utf8(p_shader_container->shader_name.get_data()))));
+		Shader *shader = memnew(Shader);
+		shader->name = String::utf8(p_shader_container->shader_name.get_data());
+		// GDScript's shader_create_from_spirv creates an anonymous shader. Named
+		// engine shader families stay on their own path, even with the sidecar.
+		if (shader->name.is_empty() && EM_ASM_INT({ return !!Module["wgMini"]["translated"]; })) {
+			const auto info = p_shader_container->get_shader_reflection();
+			if (info.pipeline_type == PIPELINE_TYPE_RASTERIZATION && info.vertex_input_mask == 1 && info.fragment_output_mask == 1 &&
+					!info.has_multiview && !info.push_constant_size && info.specialization_constants.is_empty() &&
+					info.uniform_sets.size() == 1 && info.uniform_sets[0].size() == 1 && info.uniform_sets[0][0].type == UNIFORM_TYPE_UNIFORM_BUFFER &&
+					p_shader_container->shaders.size() == 2) {
+				PackedByteArray vert;
+				PackedByteArray frag;
+				for (const auto &stage : p_shader_container->shaders) {
+					if (stage.shader_stage == SHADER_STAGE_VERTEX) {
+						vert = spirv(*p_shader_container.ptr(), stage);
+					} else if (stage.shader_stage == SHADER_STAGE_FRAGMENT) {
+						frag = spirv(*p_shader_container.ptr(), stage);
+					}
+				}
+				shader->translated = EM_ASM_INT({
+					return Module["wgMini"]["translated"]["compile"](HEAPU8.subarray($0, $0 + $1), HEAPU8.subarray($2, $2 + $3), $4);
+				}, vert.ptr(), uint32_t(vert.size()), frag.ptr(), uint32_t(frag.size()), info.uniform_sets[0][0].binding);
+				if (!shader->translated) {
+					memdelete(shader);
+					return ShaderID();
+				}
+			}
+		}
+		if (shader->name.begins_with("SceneForwardMobileShaderRD:")) {
+			for (const auto &stage : p_shader_container->shaders) {
+				if (stage.shader_stage == SHADER_STAGE_FRAGMENT) {
+					shader->sampler_binding = albedo_sampler(spirv(*p_shader_container.ptr(), stage), shader->samples_depth);
+				}
+			}
+		}
+		return ShaderID(shader);
 	}
-	void shader_free(ShaderID p_shader) override { memdelete(reinterpret_cast<String *>(p_shader.id)); }
+	void shader_free(ShaderID p_shader) override {
+		Shader *shader = reinterpret_cast<Shader *>(p_shader.id);
+		if (shader->translated) {
+			EM_ASM({ Module["wgMini"]["translated"]["free"]($0); }, shader->translated);
+		}
+		memdelete(shader);
+	}
 	void shader_destroy_modules(ShaderID p_shader) override {}
 	UniformSetID uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) override {
 		Resources *set = memnew(Resources);
@@ -282,7 +442,10 @@ public:
 			switch (u.type) {
 				case UNIFORM_TYPE_UNIFORM_BUFFER:
 				case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC:
-					if (!set->uniform) {
+					if (p_set_index == 0 && u.binding == 7) {
+						set->directional = reinterpret_cast<Bytes *>(resource);
+					}
+					if (!set->uniform || u.binding == 0) {
 						set->uniform = reinterpret_cast<Bytes *>(resource);
 					}
 					break;
@@ -292,9 +455,20 @@ public:
 						set->instance = reinterpret_cast<Bytes *>(resource);
 					}
 					break;
+				case UNIFORM_TYPE_SAMPLER:
+					if (p_set_index == 0 && u.binding == 2) {
+						set->shadow_sampler = uint32_t(resource);
+					}
+					if (p_set_index == 1 && u.binding >= sampler_first && u.binding < sampler_first + sampler_count) {
+						set->samplers[u.binding - sampler_first] = uint32_t(resource);
+					}
+					break;
 				case UNIFORM_TYPE_TEXTURE:
 				case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE:
-					if (!set->image) {
+					if (p_set_index == 1 && u.binding == 5) {
+						set->shadow = reinterpret_cast<Surface *>(resource);
+					}
+					if (p_set_index == 3 ? u.binding == 1 : !set->image) {
 						set->image = reinterpret_cast<Surface *>(resource);
 					}
 					break;
@@ -341,6 +515,15 @@ public:
 	void command_bind_push_constants(CommandBufferID p_cmd_buffer, ShaderID p_shader, uint32_t p_first_index, VectorView<uint32_t> p_data) override {
 		if (p_first_index == 0 && p_data.size() > 1) {
 			state.instance = p_data[1];
+			// Ubershader embeds sc_packed_2 after the ordinary DrawCall.
+			state.luminance = 0.0f;
+			if (p_data.size() == 8) {
+				memcpy(&state.luminance, &p_data[6], sizeof(float));
+			} else if (p_data.size() >= 11) {
+				// TonemapMobile push constants: multiplier and exposure.
+				memcpy(&state.luminance, &p_data[3], sizeof(float));
+				memcpy(&state.exposure, &p_data[10], sizeof(float));
+			}
 		}
 	}
 	bool pipeline_cache_create(const Vector<uint8_t> &p_data) override { return false; }
@@ -349,14 +532,24 @@ public:
 	Vector<uint8_t> pipeline_cache_serialize() override { return {}; }
 	RenderPassID render_pass_create(VectorView<Attachment> p_attachments, VectorView<Subpass> p_subpasses, VectorView<SubpassDependency> p_subpass_dependencies, uint32_t p_view_count, AttachmentReference p_fragment_density_map_attachment) override {
 		Pass *pass = memnew(Pass);
+		for (uint32_t i = 0; i < p_attachments.size(); i++) {
+			pass->load.push_back(p_attachments[i].load_op);
+		}
 		for (uint32_t i = 0; i < p_subpasses.size(); i++) {
 			auto &sp = p_subpasses[i];
 			Route route;
+			route.depth = sp.depth_stencil_reference.attachment;
+			if (route.depth < p_attachments.size()) {
+				route.depth_format = p_attachments[route.depth].format;
+			}
 			if (sp.input_references.size()) {
 				route.input = sp.input_references[0].attachment;
 			}
 			if (sp.color_references.size()) {
 				route.color = sp.color_references[0].attachment;
+				if (route.color < p_attachments.size()) {
+					route.color_format = p_attachments[route.color].format;
+				}
 			}
 			pass->routes.push_back(route);
 		}
@@ -369,12 +562,51 @@ public:
 		if (!state.target->swap) {
 			state.pass = reinterpret_cast<Pass *>(p_render_pass.id);
 		}
-		if (p_clear_values.size()) {
-			state.clear = p_clear_values[0].color;
+		if (state.pass && !state.pass->routes.is_empty()) {
+			const auto &route = state.pass->routes[0];
+			if (route.color < p_clear_values.size()) {
+				state.clear = p_clear_values[route.color].color;
+			}
+			if (route.depth < p_clear_values.size()) {
+				state.clear_depth = p_clear_values[route.depth].depth;
+				// Mobile clears the atlas in an empty draw list, even when no caster remains.
+				if (route.color == UINT32_MAX && state.pass->load[route.depth] == ATTACHMENT_LOAD_OP_CLEAR) {
+					const Target &target = *state.target;
+					ERR_FAIL_INDEX(route.depth, target.images.size());
+					ERR_FAIL_COND(route.depth_format != DATA_FORMAT_D16_UNORM && route.depth_format != DATA_FORMAT_D32_SFLOAT);
+					EM_ASM({
+						Module["wgMini"].clearAtlas($0, $1, $2, $3, $4);
+					}, target.images[route.depth], target.width, target.height, route.depth_format == DATA_FORMAT_D16_UNORM, state.clear_depth);
+				}
+			}
 		}
 	}
-	void command_end_render_pass(CommandBufferID p_cmd_buffer) override { state = State(); }
-	void command_next_render_subpass(CommandBufferID p_cmd_buffer, CommandBufferType p_cmd_buffer_type) override { state.subpass++; }
+	// A clear normally rides on the first draw. A completely culled frame
+	// still needs its attachments initialized before a later subpass reads them.
+	void finish_empty_scene() {
+		if (state.drawn || state.subpass || !state.pass || state.pass->routes.is_empty()) {
+			return;
+		}
+		const Route &route = state.pass->routes[0];
+		const Target &target = *state.target;
+		if (route.color < target.images.size() && route.depth < target.images.size()) {
+			const bool color = state.pass->load[route.color] == ATTACHMENT_LOAD_OP_CLEAR;
+			const bool depth = state.pass->load[route.depth] == ATTACHMENT_LOAD_OP_CLEAR;
+			if (color || depth) {
+				EM_ASM({
+					Module["wgMini"].clearScene($0, $1, $2, $3, $4, $5);
+				}, target.images[route.color], target.width, target.height, target.images[route.depth], color ? &state.clear : nullptr, depth ? &state.clear_depth : nullptr);
+			}
+		}
+	}
+	void command_end_render_pass(CommandBufferID p_cmd_buffer) override {
+		finish_empty_scene();
+		state = State();
+	}
+	void command_next_render_subpass(CommandBufferID p_cmd_buffer, CommandBufferType p_cmd_buffer_type) override {
+		finish_empty_scene();
+		state.subpass++;
+	}
 	void command_render_set_viewport(CommandBufferID p_cmd_buffer, VectorView<Rect2i> p_viewports) override {}
 	void command_render_set_scissor(CommandBufferID p_cmd_buffer, VectorView<Rect2i> p_scissors) override {}
 	void command_render_clear_attachments(CommandBufferID p_cmd_buffer, VectorView<AttachmentClear> p_attachment_clears, VectorView<Rect2i> p_rects) override { unsupported(__func__); }
@@ -398,9 +630,9 @@ public:
 	void command_render_draw_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) override { unsupported(__func__); }
 	void command_render_draw_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) override { unsupported(__func__); }
 	void command_render_bind_vertex_buffers(CommandBufferID p_cmd_buffer, uint32_t p_binding_count, const BufferID *p_buffers, const uint64_t *p_offsets, uint64_t p_dynamic_offsets) override {
-		if (p_binding_count) {
-			state.vb = bytes(p_buffers[0]);
-			state.vertex_offset = p_offsets[0];
+		ERR_FAIL_COND(p_binding_count > 32);
+		for (uint32_t i = 0; i < p_binding_count; i++) {
+			state.vertex[i] = { bytes(p_buffers[i]), p_offsets[i] };
 		}
 	}
 	void command_render_bind_index_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, IndexBufferFormat p_format, uint64_t p_offset) override {
@@ -411,10 +643,29 @@ public:
 	void command_render_set_blend_constants(CommandBufferID p_cmd_buffer, const Color &p_constants) override {}
 	void command_render_set_line_width(CommandBufferID p_cmd_buffer, float p_width) override {}
 	PipelineID render_pipeline_create(ShaderID p_shader, VertexFormatID p_vertex_format, RenderPrimitive p_render_primitive, PipelineRasterizationState p_rasterization_state, PipelineMultisampleState p_multisample_state, PipelineDepthStencilState p_depth_stencil_state, PipelineColorBlendState p_blend_state, VectorView<int32_t> p_color_attachments, BitField<PipelineDynamicStateFlags> p_dynamic_state, RenderPassID p_render_pass, uint32_t p_render_subpass, VectorView<PipelineSpecializationConstant> p_specialization_constants) override {
+		if (reinterpret_cast<Shader *>(p_shader.id)->translated) {
+			ERR_FAIL_COND_V(!p_vertex_format || p_render_primitive != RENDER_PRIMITIVE_TRIANGLES || p_render_subpass ||
+							p_rasterization_state.cull_mode != POLYGON_CULL_DISABLED || p_rasterization_state.wireframe || p_rasterization_state.discard_primitives ||
+							p_multisample_state.sample_count != TEXTURE_SAMPLES_1 || p_depth_stencil_state.enable_depth_test || p_depth_stencil_state.enable_depth_write ||
+							p_depth_stencil_state.enable_stencil || p_blend_state.enable_logic_op || p_blend_state.attachments.size() != 1 ||
+							p_blend_state.attachments[0].enable_blend,
+					PipelineID());
+		}
 		Program *program = memnew(Program);
-		program->name = *reinterpret_cast<String *>(p_shader.id);
+		static_cast<Shader &>(*program) = *reinterpret_cast<Shader *>(p_shader.id);
 		if (p_vertex_format) {
-			program->position = *reinterpret_cast<VertexAttribute *>(p_vertex_format.id);
+			static_cast<Layout &>(*program) = *reinterpret_cast<Layout *>(p_vertex_format.id);
+		}
+		program->primitive = p_render_primitive;
+		program->depth_write = p_depth_stencil_state.enable_depth_write;
+		if (p_depth_stencil_state.enable_depth_test) {
+			program->depth_compare = p_depth_stencil_state.depth_compare_operator;
+		}
+		for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
+			const auto &sc = p_specialization_constants[i];
+			if (sc.constant_id == 2 && sc.type == PIPELINE_SPECIALIZATION_CONSTANT_TYPE_FLOAT && sc.float_value > 0.0f) {
+				program->luminance = sc.float_value;
+			}
 		}
 		return PipelineID(program);
 	}
@@ -424,7 +675,7 @@ public:
 	void command_compute_dispatch_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset) override { unsupported(__func__); }
 	PipelineID compute_pipeline_create(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_specialization_constants) override {
 		Program *program = memnew(Program);
-		program->name = *reinterpret_cast<String *>(p_shader.id);
+		static_cast<Shader &>(*program) = *reinterpret_cast<Shader *>(p_shader.id);
 		return PipelineID(program);
 	}
 	AccelerationStructureID blas_create(VectorView<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags) override {
@@ -537,7 +788,7 @@ class MiniContext final : public RenderingContextDriver {
 
 public:
 	Error initialize() override {
-		device.name = "Browser WebGPU (experimental unshaded subset)";
+		device.name = "Browser WebGPU (experimental Mobile subset)";
 		return OK;
 	}
 	const Device &device_get(uint32_t p_device_index) const override { return device; }
@@ -587,12 +838,20 @@ void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed
 	auto &shader = state.program->name;
 	uint32_t dst = 0;
 	uint32_t src = 0;
+	uint32_t depth = 0;
+	bool clear_color = false;
+	bool clear_depth = false;
 	if (!t.swap) {
 		ERR_FAIL_NULL(state.pass);
 		ERR_FAIL_INDEX(state.subpass, state.pass->routes.size());
 		const auto &route = state.pass->routes[state.subpass];
 		if (route.color < t.images.size()) {
 			dst = t.images[route.color];
+			clear_color = !state.drawn && state.pass->load[route.color] != ATTACHMENT_LOAD_OP_LOAD;
+		}
+		if (route.depth < t.images.size()) {
+			depth = t.images[route.depth];
+			clear_depth = !state.drawn && state.pass->load[route.depth] != ATTACHMENT_LOAD_OP_LOAD;
 		}
 		if (route.input < t.images.size()) {
 			src = t.images[route.input];
@@ -603,30 +862,126 @@ void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed
 	}
 	if (shader.begins_with("BlitShaderRD:") || shader.begins_with("TonemapMobileShaderRD:") || shader.begins_with("TonemapShaderRD:")) {
 		ERR_FAIL_COND(!src || (!t.swap && !dst));
-		EM_ASM({ Module["wgMini"].blit($0, $1, $2, $3); }, src, dst, t.width, t.height);
+		const float scale = shader.begins_with("TonemapMobileShaderRD:") ? state.luminance * state.exposure : 0.0f;
+		EM_ASM({ Module["wgMini"].blit($0, $1, $2, $3, $4); }, src, dst, t.width, t.height, scale);
 		return;
 	}
-	if (!shader.begins_with("SceneForwardMobileShaderRD:") || !dst || state.program->position.format != DATA_FORMAT_R32G32B32_SFLOAT) {
+	const Program &program = *state.program;
+	if (program.translated) {
+		const auto &attr = program.position;
+		ERR_FAIL_COND(!dst || state.pass->routes[state.subpass].color_format != DATA_FORMAT_R8G8B8A8_UNORM ||
+				depth || indexed || !count || !state.sets[0] || !state.sets[0]->uniform || attr.binding >= 32 ||
+				attr.format != DATA_FORMAT_R32G32B32_SFLOAT || attr.frequency != VERTEX_FREQUENCY_VERTEX || attr.stride < 12 || attr.stride % 4);
+		const auto &stream = state.vertex[attr.binding];
+		ERR_FAIL_COND(!stream.buffer || stream.offset >= stream.buffer->data.size());
+		const uint64_t offset = stream.offset + attr.offset;
+		const uint64_t end = (uint64_t(first) + count - 1) * attr.stride + 12;
+		ERR_FAIL_COND(offset >= stream.buffer->data.size() || end > stream.buffer->data.size() - offset);
+		const auto &ubo = state.sets[0]->uniform->data;
+		EM_ASM({
+			Module["wgMini"]["translated"]["draw"]($0, $1, $2, $3, $4 ? HEAPF32.subarray($4 / 4, $4 / 4 + 4) : null, $5, $6, $7, $8, $9, $10, $11);
+		}, program.translated, dst, t.width, t.height, clear_color ? &state.clear : nullptr, ubo.ptr(), uint32_t(ubo.size()),
+				stream.buffer->data.ptr() + offset, uint32_t(end), attr.stride, count, first);
+		state.drawn++;
+		return;
+	}
+	if (!shader.begins_with("SceneForwardMobileShaderRD:") || !depth || program.primitive != RENDER_PRIMITIVE_TRIANGLES ||
+			program.position.format != DATA_FORMAT_R32G32B32_SFLOAT || program.position.binding >= 32) {
 		unsupported(shader.utf8().get_data());
 		return;
 	}
-	ERR_FAIL_COND(!state.sets[1] || !state.sets[3] || !state.vb || (indexed && !state.ib));
+	ERR_FAIL_COND(!state.sets[1] || (indexed && !state.ib));
 	const auto &pass = *state.sets[1];
-	const auto &material = *state.sets[3];
-	ERR_FAIL_COND(!pass.uniform || !pass.instance || !material.uniform);
-	// Fixed to the 4.7.2 mobile, single-precision, uncompressed StandardMaterial3D layout.
-	// SceneData: projection, inverse projection, inverse view (3 rows), view (3 rows).
-	// InstanceData: 224 bytes; the first three rows are the object transform.
-	constexpr uint32_t instance_bytes = 224;
-	const uint64_t instance_offset = uint64_t(state.instance) * instance_bytes;
-	ERR_FAIL_COND(pass.uniform->data.size() < 224 || pass.instance->data.size() < instance_offset + 48 || material.uniform->data.size() < 16);
-	float data[44];
+	ERR_FAIL_COND(!pass.uniform || !pass.instance);
+	const auto &position = state.vertex[program.position.binding];
+	ERR_FAIL_NULL(position.buffer);
+	const uint64_t pos_offset = position.offset + program.position.offset;
+	ERR_FAIL_COND(pos_offset + 12 > position.buffer->data.size());
+	ERR_FAIL_COND(indexed && (state.index_offset + (uint64_t(first) + count) * (state.wide ? 4 : 2) > state.ib->data.size()));
+	// 4.7.2 single-precision ABI. Both the caster and the receiver have
+	// their own SceneData (projection, inverse projection, inverse view, view)
+	// and 224-byte InstanceData records, starting with the object transform.
+	const uint64_t instance_offset = uint64_t(state.instance) * 224;
+	ERR_FAIL_COND(pass.uniform->data.size() < 224 || pass.instance->data.size() < instance_offset + 112);
+	float data[48] = {};
 	memcpy(data, pass.uniform->data.ptr(), 64);
 	memcpy(data + 16, pass.uniform->data.ptr() + 176, 48);
 	memcpy(data + 28, pass.instance->data.ptr() + instance_offset, 48);
+	if (!dst) {
+		// One full-atlas opaque pass. The shared shadow material has no set 3.
+		EM_ASM({
+			Module["wgMini"].cast($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12);
+		}, depth, program.depth_compare, program.depth_write, data, position.buffer->data.ptr() + pos_offset,
+				uint32_t(position.buffer->data.size() - pos_offset), program.position.stride,
+				indexed ? state.ib->data.ptr() + state.index_offset : nullptr, indexed ? uint32_t(state.ib->data.size() - state.index_offset) : 0,
+				state.wide, count, first, base);
+		state.drawn++;
+		return;
+	}
+	if (program.uv.format != DATA_FORMAT_R32G32_SFLOAT || program.uv.binding >= 32 ||
+			program.sampler_binding < sampler_first || program.sampler_binding >= sampler_first + sampler_count) {
+		unsupported("material UV or sampler");
+		return;
+	}
+	ERR_FAIL_NULL(state.sets[3]);
+	const auto &material = *state.sets[3];
+	const uint32_t sampler = pass.samplers[program.sampler_binding - sampler_first];
+	ERR_FAIL_COND(!material.uniform || !material.image || !sampler || material.uniform->data.size() != 128);
 	memcpy(data + 40, material.uniform->data.ptr(), 16);
-	const uint32_t offset = state.vertex_offset + state.program->position.offset;
-	ERR_FAIL_COND(offset >= state.vb->data.size());
-	ERR_FAIL_COND(indexed && state.index_offset >= state.ib->data.size());
-	EM_ASM({ Module["wgMini"].mesh($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13); }, dst, t.width, t.height, &state.clear, data, state.vb->data.ptr() + offset, state.vb->data.size() - offset, state.program->position.stride, indexed ? state.ib->data.ptr() + state.index_offset : nullptr, indexed ? state.ib->data.size() - state.index_offset : 0, state.wide, count, first, base);
+	data[43] = state.luminance > 0.0f ? state.luminance : program.luminance;
+	memcpy(data + 44, material.uniform->data.ptr() + 64, 8); // uv1_scale.xy
+	memcpy(data + 46, material.uniform->data.ptr() + 80, 8); // uv1_offset.xy
+
+	const auto &uv = state.vertex[program.uv.binding];
+	ERR_FAIL_NULL(uv.buffer);
+	const uint64_t uv_offset = uv.offset + program.uv.offset;
+	ERR_FAIL_COND(uv_offset + 8 > uv.buffer->data.size());
+
+	// This lowering covers a Lambert material with one directional light.
+	// Inspect the actual fragment module, not just the scene light count:
+	// depth comparisons are absent in the stock unshaded variant.
+	const uint8_t *light = nullptr;
+	const uint8_t *normals = nullptr;
+	uint32_t normal_bytes = 0;
+	uint32_t atlas = 0;
+	uint32_t compare_sampler = 0;
+	if (program.samples_depth) {
+		constexpr uint32_t light_count_offset = 2672; // RenderSceneDataRD::UBO, two render views.
+		ERR_FAIL_COND(pass.uniform->data.size() < light_count_offset + 4);
+		uint32_t light_count = 0;
+		memcpy(&light_count, pass.uniform->data.ptr() + light_count_offset, 4);
+		ERR_FAIL_COND(light_count != 1 || !state.sets[0] || !state.sets[0]->directional);
+		const auto &lights = state.sets[0]->directional->data;
+		ERR_FAIL_COND(lights.size() < 240); // DirectionalLightData through shadow_matrices[0].
+		light = lights.ptr();
+		float opacity = 0.0f;
+		memcpy(&opacity, light + 52, 4);
+		if (opacity > 0.001f) {
+			float splits[4];
+			memcpy(splits, light + 160, sizeof(splits));
+			ERR_FAIL_COND_MSG(splits[0] != splits[3], "Only one orthogonal shadow split is supported.");
+			ERR_FAIL_COND(!pass.shadow || !state.sets[0]->shadow_sampler);
+			atlas = pass.shadow->serial;
+			compare_sampler = state.sets[0]->shadow_sampler;
+		}
+		ERR_FAIL_COND(program.normal.format != DATA_FORMAT_R16G16B16A16_UNORM || program.normal.binding >= 32);
+		const auto &stream = state.vertex[program.normal.binding];
+		const uint64_t offset = stream.offset + program.normal.offset;
+		ERR_FAIL_COND(!stream.buffer || offset + 4 > stream.buffer->data.size());
+		normals = stream.buffer->data.ptr() + offset;
+		normal_bytes = uint32_t(stream.buffer->data.size() - offset);
+	}
+	// Emscripten 4.0.11 limits individual EM_ASM calls to 16 parameters.
+	const uint32_t streams[] = {
+		uint32_t(uintptr_t(position.buffer->data.ptr() + pos_offset)), uint32_t(position.buffer->data.size() - pos_offset), program.position.stride,
+		uint32_t(uintptr_t(uv.buffer->data.ptr() + uv_offset)), uint32_t(uv.buffer->data.size() - uv_offset), program.uv.stride,
+		indexed ? uint32_t(uintptr_t(state.ib->data.ptr() + state.index_offset)) : 0, indexed ? uint32_t(state.ib->data.size() - state.index_offset) : 0,
+		state.wide, count, first,
+		uint32_t(uintptr_t(light)), uint32_t(uintptr_t(normals)), normal_bytes, program.normal.stride, atlas, compare_sampler,
+	};
+	EM_ASM({
+		Module["wgMini"].mesh($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, ...HEAPU32.subarray($11 / 4, $11 / 4 + 17), $12);
+	}, dst, t.width, t.height, depth, clear_color ? &state.clear : nullptr, clear_depth ? &state.clear_depth : nullptr,
+			program.depth_compare, program.depth_write, data, material.image->serial, sampler, streams, base);
+	state.drawn++;
 }

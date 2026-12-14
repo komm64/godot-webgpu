@@ -40,8 +40,8 @@ python3 bench.py --godot /path/to/godot --chrome /path/to/chromium-headless-shel
 ```
 
 The revision is the prefix **printed by the template**, not the editor.
-For an uncommitted patch over stock it is `ed1daf0bf`; a committed branch
-build will show its own SHA. Record the ZIP, Wasm and project hashes too.
+An uncommitted experiment reports its base SHA; a committed branch build
+shows its own SHA. Record the ZIP, Wasm and project hashes too.
 The stock editor can export this project with the custom release template.
 Use project settings `rendering/renderer/rendering_method.web="mobile"`
 and `rendering/rendering_device/driver.web="webgpu"`. The default Web export
@@ -63,17 +63,22 @@ are not a performance comparison to optimized, prebaked or hardware builds.
   screen, and selects `RendererCompositorRD`. The normal scene, GDScript,
   Mobile render list and RD graph run. No private engine hooks are required
   in `core`, `scene` or `servers/rendering`.
-* Stock glslang builds SPIR-V on startup. The engine's own
-  `RenderingShaderContainerFormatVulkan` supplies reflection/serialization;
-  no Vulkan device or imported WebGPU translator is involved. Render
-  commands use **hand-written WGSL for a fixed subset** dispatched by RD
-  shader family. This is **not** a GLSL/SPIR-V to WGSL compiler.
-* The mesh path uploads actual position/index bytes and constructs an
-  aligned uniform from the scene projection/view, instance transform and
-  StandardMaterial3D albedo. Subpass color/input attachment identities
-  route the offscreen render through an identity pass and a canvas blit.
-  There is no frame image, test color, texture pattern or expected transform
-  embedded in the driver.
+* Stock glslang builds SPIR-V on startup. Godot's
+  `RenderingShaderContainerFormatVulkan` provides reflection and serialization;
+  there is no Vulkan device. Forward Mobile still uses **hand-written WGSL
+  for a fixed subset**, not a general engine shader translator. For albedo
+  the driver follows the fragment module's direct `OpLoad`/`OpSampledImage`
+  pair: material set 3 binding 1 selects the actual texture, and a binding
+  in pass set 1 selects the actual sampler. It does not assume all materials
+  use the same filtering or address modes.
+* Opaque StandardMaterial3D draws read the scene projection and view,
+  instance transform, material color, UV1 scale and offset, bound float3
+  position and float2 UV streams, and optional 16- or 32-bit indices. The
+  unshaded subset samples RGBA8 albedo via an sRGB view and tints in linear
+  space. Color and reverse-Z depth survive successive draws. The default
+  Mobile path uses an RGB10A2 intermediate, the scene luminance multiplier,
+  exposure and linear-to-sRGB conversion, then a canvas blit. No fixture
+  geometry, transform, sampled pattern or expected color is in the driver.
 * RD regions carry the upload and download offsets. The browser queue uses
   `writeTexture`, `copyTextureToBuffer` and `mapAsync`. The Wasm staging bytes
   are populated from the mapped GPU buffer, not the upload buffer. The Web
@@ -81,17 +86,52 @@ are not a performance comparison to optimized, prebaked or hardware builds.
   slot synchronously. This blocks subsequent frames until the map completes;
   it is not a general asynchronous scheduling solution.
 
+## Directional lighting and shadows
+
+The fixed Mobile lighting path handles one directional light, an opaque
+StandardMaterial3D Lambert receiver (specular disabled), uncompressed
+positions and octahedral normals. Use `SHADOW_ORTHOGONAL` and a single,
+full-size atlas. Stock RD supplies the caster projection, instance data,
+directional light buffer, first shadow matrix, and comparison sampler.
+The reverse-Z atlas is cleared to zero even when no caster remains,
+filled by a depth-only draw, and sampled by the receiver. Cascades,
+other light types, material-specific shadow semantics, ambient or PBR
+lighting, filter kernels, and layer masks are outside this subset.
+
+With the companion test bundle:
+
+```sh
+python3 shadows/check.py --chrome "$CHROME" --template "$ZIP" --expect "$REV" \
+  --out results/shadow --reference shadows/reference
+```
+
+The fixture checks the same PCK and seven GPU canvas frames. A shadow-only
+caster moves, the light reverses, the caster disappears, shadows are
+disabled, and the light changes energy. The validation used Chromium with
+SwiftShader, not a physical GPU.
+
+## Optional custom RD shader compilation
+
+The [sidecar](../../misc/scripts/webgpu_mini/shaders/README.md) translates
+real Godot-generated SPIR-V to WGSL for an explicitly limited offscreen
+RD pipeline. It is opt-in and built separately; it is **not** general
+`ShaderMaterial` support and does not replace the fixed Mobile shading path.
+
 ## Hard limits
 
-Only test one opaque, unshaded, uncompressed float3 triangle-list mesh,
-one instance, a solid base color, one full-size viewport and default post
-settings. Extra scene draws can clear earlier ones. GPU draw state is a
-subset: no lighting, depth testing, blending, material textures, skinning,
-MSAA, arbitrary subpasses, scissor/viewport transforms, custom shader
-semantics, HDR, color mapping, SMAA, or Forward+. The identity pass does not
-implement production tonemapping. A changed shader variant sharing a family
-name can produce a wrong result instead of an error. The uniform layout is
-pinned to the 4.7.2 single-precision ABI; review it on any update.
+The material fixture uses opaque, unshaded StandardMaterial3D, separate
+one-instance triangle-list draws, uncompressed attributes, unmipped RGBA8
+ImageTextures, nearest/linear filtering, repeat/clamp, one full-size viewport
+and default post settings. It checks crossing planes, swapped creation
+order and tilt, non-indexed and indexed geometry (including indices above
+65,535) and an empty frame after the objects disappear. This is not a
+test of MultiMesh, compressed imports, mip selection, anisotropy, arbitrary
+material features, blending, general culling, skinning, stencil, MSAA, general
+subpasses, scissor/viewport transforms, HDR, other tonemappers, SMAA or
+Forward+. The shader family and 128-byte material layout alone cannot
+identify every unsupported variant; a variant can silently render wrong.
+Review all fixed offsets and shader bindings on any change to the 4.7.2
+single-precision ABI.
 
 Most declared resources are metadata until used, and ordinary RD buffers
 have a CPU backing. Only selected formats/transfers are covered. Texture

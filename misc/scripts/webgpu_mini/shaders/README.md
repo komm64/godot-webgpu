@@ -1,0 +1,68 @@
+# Optional custom RD shader translator
+
+This experiment is separate from the hand-written Mobile mesh path. It accepts
+anonymous shaders created with Godot's ordinary `RDShaderSource` →
+`shader_compile_spirv_from_source` → `shader_create_from_spirv` API. The input
+is the actual pair of SPIR-V stages unpacked from Godot's Vulkan shader
+container. Nothing is matched against example shader strings, names or hashes.
+
+The engine keeps its existing shader reflection, draw ordering, attachments,
+buffer upload and asynchronous readback path. A separate, optional Emscripten
+module turns SPIR-V into WGSL when a compatible shader is created. The module
+has its own memory and exception handling. The engine still uses stock
+glslang. No additional WGSL compiler or example shader is embedded in the
+template. With no sidecar script loaded, the optional path stays off.
+
+## Reproduce
+
+From the repository root, build WebGPU Mini as usual. Activate Emscripten
+4.0.11 for the sidecar; use an official Godot 4.7.2 binary for the export
+and Python 3.12 with Playwright and a WebGPU-capable Chromium headless shell.
+Use a clean temporary location for the separate upstream checkout:
+
+```sh
+tools=misc/scripts/webgpu_mini/shaders
+work=$(mktemp -d)
+git clone --no-checkout https://github.com/Ludicon/spirv-cross-wgsl.git "$work/cross"
+bash "$tools/build.sh" "$work/cross" "$work/translator.js"
+python3 "$tools/verify.py" --godot /path/to/godot --chrome /path/to/chromium-headless-shell \
+  --template bin/godot.web.template_release.wasm32.nothreads.zip \
+  --sidecar "$work/translator.js" --expect "$(git rev-parse --short=9 HEAD)"
+```
+
+The build uses `git archive` at the exact public Ludicon revision
+`1eefa795159ab2f4a46eeb31f02ca50dae614d9f`, not a branch tip or local edits.
+The WGSL backend and SPIRV-Cross core are used under their MIT option;
+the build includes the copyright and license notices in the generated file.
+Keep those notices if distributing it. Do not commit the output.
+
+To run the same fixture against a full reference renderer, omit `--sidecar`
+and pass the corresponding template and expected revision. To try another
+project, include the generated JS as a normal script before engine startup
+and serve it with the Web export. No network fetches are necessary at runtime
+other than the local application files.
+
+## Scope and checks
+
+- One non-indexed triangle list, position at location 0 (float3, configurable
+  stride/offset), one std140 uniform buffer at set 0 with its actual reflected
+  binding, one RGBA8 UNORM offscreen target. Use normal writes, a full viewport
+  and no depth, culling, blending, instancing, push constants or specialization.
+  Only trusted shaders from your own project should be used. Other variants
+  are unsupported and not all unsupported state is diagnosed.
+- Four 32×24 draws change the UBO transform and color, exchange vertex axes,
+  branch on interpolated UVs and move the UBO from binding 3 to 7. Each vertex
+  record includes padding. The test checks all four GPU readbacks byte-for-byte
+  against a CPU oracle, and checks the sidecar's compile, draw and free counts.
+  A vertical inversion is observable: the quad is off center. SPIRV-Cross's
+  existing `flip_vert_y` option already handles the Vulkan/WebGPU convention.
+- This is not support for arbitrary `ShaderMaterial` or the full Mobile shader
+  family. No performance, real-GPU, threading or device-loss claims. Translation
+  is synchronous. Unrecognized layouts can still be unsupported by Mini.
+
+The fixture has a camera to keep the ordinary empty 3D viewport active;
+the four offscreen textures, not the displayed canvas, are the test outputs.
+To run the negative control repeat the Mini command without `--sidecar`. It
+must **fail**, with no translated draws and an incorrect image. A launch
+failure or script parse error is not a valid negative control. The old path
+can log an unsupported shader warning; it is not a second translator.
