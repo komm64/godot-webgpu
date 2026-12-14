@@ -116,14 +116,14 @@ def compute_spv_hash(spv_bytes):
 # ---------------------------------------------------------------------------
 
 
-def parse_glsl_file(filepath):
+def parse_glsl_file(filepath, repo_root="."):
     """Parse a .glsl file into per-stage source lists, resolving #include.
 
     Returns dict: { 'vertex': [lines], 'fragment': [lines], 'compute': [lines] }
     Stage source is None if not present.
     """
     stages = {"vertex": [], "fragment": [], "compute": []}
-    _parse_glsl_recursive(filepath, stages, set(), "")
+    _parse_glsl_recursive(filepath, stages, set(), "", repo_root)
     # Convert empty lists to None.
     for key in stages:
         if not stages[key]:
@@ -131,7 +131,7 @@ def parse_glsl_file(filepath):
     return stages
 
 
-def _parse_glsl_recursive(filepath, stages, included_files, current_stage):
+def _parse_glsl_recursive(filepath, stages, included_files, current_stage, repo_root):
     """Recursively parse a GLSL file, resolving includes and splitting stages."""
     try:
         with open(filepath, "r", encoding="utf-8") as f:
@@ -166,7 +166,8 @@ def _parse_glsl_recursive(filepath, stages, included_files, current_stage):
         if "#include " in stripped:
             include_name = stripped.replace("#include ", "").strip().strip('"')
             if include_name.startswith("thirdparty/"):
-                include_path = os.path.relpath(include_name)
+                # SCons reads SCsub with drivers/webgpu as its working directory.
+                include_path = os.path.join(repo_root, include_name)
             else:
                 include_path = os.path.normpath(
                     os.path.join(os.path.dirname(filepath), include_name)
@@ -175,7 +176,7 @@ def _parse_glsl_recursive(filepath, stages, included_files, current_stage):
             if stage_key not in included_files:
                 included_files.add(stage_key)
                 current_stage = _parse_glsl_recursive(
-                    include_path, stages, included_files, current_stage
+                    include_path, stages, included_files, current_stage, repo_root
                 )
             continue
 
@@ -810,7 +811,7 @@ def precompile_wgsl(repo_root, output_path, glslang_path="glslangValidator"):
             continue
 
         # Parse the GLSL file.
-        stages = parse_glsl_file(glsl_path)
+        stages = parse_glsl_file(glsl_path, repo_root)
 
         for variant_name, variant_defines, stage_types in variants:
             for stage_type in stage_types:
@@ -917,7 +918,7 @@ def precompile_inputs(env):
     for shader, _, _ in SHADER_REGISTRY:
         paths.add(shader)
         included = set()
-        _parse_glsl_recursive(os.path.join(root, shader), {}, included, "")
+        _parse_glsl_recursive(os.path.join(root, shader), {}, included, "", root)
         for item in included:
             paths.add(os.path.relpath(item.split(":", 1)[1], root))
     return [env.Value(signature.hex()), *(env.File("#" + name) for name in sorted(paths))]

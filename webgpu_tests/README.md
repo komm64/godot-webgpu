@@ -146,7 +146,7 @@ node screenshot_tests.mjs                      # subsequent runs compare
 
 ## CI
 
-For matching pull request paths, the check is `.github/workflows/webgpu_demo_check.yml` (see [demo_sweep](demo_sweep/)): it builds the web template from the pull request, exports representative godot-demo-projects and runs them in headless Chrome (Mesa lavapipe), failing on export errors, WebGPU or JS errors, or a demo that never draws a frame. The template precompiler runs the registered subset of shader stages through glslang and `spirv_cross_convert_cli`. Per-module failures are reported, not proof of a runtime rendering failure. An empty table or a failed batch command stops the build.
+For matching pull request paths, the check is `.github/workflows/webgpu_demo_check.yml` (see [demo_sweep](demo_sweep/)): it builds the web template from the pull request, exports representative godot-demo-projects and runs them in headless Chrome (Linux with Mesa lavapipe and a smaller set on macOS Metal), failing on export errors, WebGPU or JS errors, or a demo that never draws a frame. The template precompiler runs the registered subset of shader stages through glslang and `spirv_cross_convert_cli`. Per-module failures are reported, not proof of a runtime rendering failure. An empty table or a failed batch command stops the build.
 
 The other tests here are run locally (see above). They used to run in `webgpu_tests.yml` on the 4.6.2 branch; that workflow was removed on 4.7 (#20) because the demo check covers what the smoke test, scene smoketest and screenshot comparison did, and the rest don't test the C++ driver: the driver unit tests are JS models of its logic, and the shader corpus tests the native spirv-cross-wgsl converter on fixtures.
 

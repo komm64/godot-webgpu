@@ -43,7 +43,8 @@ No unrelated engine changes are included.
    filtered set of [godot-demo-projects](https://github.com/godotengine/godot-demo-projects)
    plus local checks with a stock editor, a single-threaded non-dynamic
    template and a patched WebGPU launch configuration. It runs them in
-   headless Chrome with Mesa lavapipe. The full local sweep, screenshot
+   headless Chrome with Mesa lavapipe and a smaller set on macOS Metal.
+   The full local sweep, screenshot
    review and previous-build comparison are separate from that CI job
    (see [demo_sweep](webgpu_tests/demo_sweep/)).
 

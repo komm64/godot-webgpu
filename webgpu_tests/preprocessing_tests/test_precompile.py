@@ -25,6 +25,19 @@ class PrecompileTests(unittest.TestCase):
                     with self.subTest(shader=file, variant=name, stage=stage):
                         self.assertIsNotNone(stages[keys[stage]])
 
+    def test_nested_dependencies_from_scsub_directory(self):
+        shader = ROOT / "servers/rendering/renderer_rd/shaders/effects/fsr_upscale.glsl"
+        cwd = os.getcwd()
+        try:
+            os.chdir(ROOT / "drivers/webgpu")
+            includes = set()
+            precompile._parse_glsl_recursive(shader, {}, includes, "", ROOT)
+            dependencies = {Path(name.split(":", 1)[1]) for name in includes}
+            self.assertIn(ROOT / "thirdparty/amd-fsr/ffx_a.h", dependencies)
+            self.assertTrue(all(path.is_file() for path in dependencies))
+        finally:
+            os.chdir(cwd)
+
     def test_batch_failure(self):
         for code, output in [(1, "{}"), (0, "{}"), (0, '{"input.spv":""}')]:
             result = subprocess.CompletedProcess([], code, stdout=output, stderr="")
