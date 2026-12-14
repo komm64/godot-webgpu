@@ -29,6 +29,7 @@ const Engine = (function () {
 	function Engine(initConfig) { // eslint-disable-line no-shadow
 		this.config = new InternalConfig(initConfig);
 		this.rtenv = null;
+		this.deviceReady = Promise.resolve();
 	}
 
 	/**
@@ -43,7 +44,13 @@ const Engine = (function () {
 	Engine.load = function (basePath, size) {
 		if (loadPromise == null) {
 			loadPath = basePath;
-			loadPromise = preloader.loadPromise(`${loadPath}.wasm`, size, true);
+			const request = preloader.loadPromise(`${loadPath}.wasm`, size, true);
+			loadPromise = request;
+			request.catch(function () {
+				if (loadPromise === request) {
+					Engine.unload();
+				}
+			});
 			requestAnimationFrame(preloader.animateProgress);
 		}
 		return loadPromise;
@@ -70,6 +77,7 @@ const Engine = (function () {
 			/**
 			 * Initialize the engine instance. Optionally, pass the base path to the engine to load it,
 			 * if it hasn't been loaded yet. See :js:meth:`Engine.load`.
+			 * After an initialization failure, retry with a base path to fetch a fresh module.
 			 *
 			 * @param {string=} basePath Base path of the engine to load.
 			 * @return {Promise} A ``Promise`` that resolves once the engine is loaded and initialized.
@@ -78,36 +86,55 @@ const Engine = (function () {
 				if (initPromise) {
 					return initPromise;
 				}
-				if (loadPromise == null) {
-					if (!basePath) {
-						initPromise = Promise.reject(new Error('A base path must be provided when calling `init` and the engine is not loaded.'));
-						return initPromise;
-					}
-					Engine.load(basePath, this.config.fileSizes[`${basePath}.wasm`]);
+				if (!basePath && !loadPromise) {
+					return Promise.reject(new Error('A base path must be provided when calling `init` and the engine is not loaded.'));
 				}
+
 				const me = this;
-				function doInit(promise) {
-					// Care! Promise chaining is bogus with old emscripten versions.
-					// This caused a regression with the Mono build (which uses an older emscripten version).
-					// Make sure to test that when refactoring.
-					return new Promise(function (resolve, reject) {
-						promise.then(function (response) {
-							const cloned = new Response(response.clone().body, { 'headers': [['content-type', 'application/wasm']] });
-							Godot(me.config.getModuleConfig(loadPath, cloned)).then(function (module) {
-								const paths = me.config.persistentPaths;
-								module['initFS'](paths).then(function (err) {
-									me.rtenv = module;
-									if (me.config.unloadAfterInit) {
-										Engine.unload();
-									}
-									resolve();
-								});
-							});
-						});
+				preloader.setProgressFunc(me.config.onProgress);
+
+				// The device must be available when Emscripten creates the module,
+				// including when a custom shell calls init() before start() or startGame().
+				if (me.config.renderingDriver === 'webgpu' && !me.config.preinitializedWebGPUDevice) {
+					me.deviceReady = Engine.requestWebGPUDevice().then(function (device) {
+						me.config.preinitializedWebGPUDevice = device;
 					});
+				} else {
+					me.deviceReady = Promise.resolve();
 				}
-				preloader.setProgressFunc(this.config.onProgress);
-				initPromise = doInit(loadPromise);
+
+				// Preserve explicit Engine.load() calls, but don't start new downloads
+				// on unsupported devices. Observe both promises immediately.
+				let request = loadPromise;
+				const loaded = request || me.deviceReady.then(function () {
+					request = Engine.load(basePath, me.config.fileSizes[`${basePath}.wasm`]);
+					return request;
+				});
+				initPromise = Promise.all([loaded, me.deviceReady]).then(function (results) {
+					const cloned = new Response(results[0].clone().body, { 'headers': [['content-type', 'application/wasm']] });
+					// Older Emscripten (Mono) modules are thenables. Don't chain
+					// their return value or resolve a promise with the module itself.
+					return new Promise(function (resolve, reject) {
+						const config = me.config.getModuleConfig(loadPath, cloned, reject);
+						Godot(config).then(function (module) {
+							Promise.resolve().then(function () {
+								return module['initFS'](me.config.persistentPaths);
+							}).then(function () {
+								me.rtenv = module;
+								if (me.config.unloadAfterInit && loadPromise === request) {
+									Engine.unload();
+								}
+								resolve();
+							}).catch(reject);
+						}, reject);
+					});
+				}).catch(function (err) {
+					if (loadPromise === request) {
+						Engine.unload();
+					}
+					initPromise = null;
+					throw err;
+				});
 				return initPromise;
 			},
 
@@ -198,29 +225,16 @@ const Engine = (function () {
 				// Add main-pack argument.
 				const exe = this.config.executable;
 				const pack = this.config.mainPack || `${exe}.pck`;
-				this.config.args = ['--main-pack', pack].concat(this.config.args);
-				// Start and init with execName as loadPath if not inited.
 				const me = this;
-
-				// If WebGPU rendering is requested, pre-initialize a GPUDevice
-				// before the WASM module starts (the C++ side expects it in
-				// Module.preinitializedWebGPUDevice).
-				// SPIR-V→WGSL conversion is handled by spirv-cross-wgsl, compiled directly
-				// into the engine WASM — no separate translator module needed.
-				let webgpuReady = Promise.resolve();
-				if (me.config.renderingDriver === 'webgpu' && !me.config.preinitializedWebGPUDevice) {
-					webgpuReady = Engine.requestWebGPUDevice().then(function (device) {
-						me.config.preinitializedWebGPUDevice = device;
-					});
-				}
-
-				return webgpuReady.then(function () {
-					return Promise.all([
-						me.init(exe),
-						me.preloadFile(pack, pack),
-					]).then(function () {
-						return me.start.apply(me);
-					});
+				const initialized = me.init(exe);
+				const packed = me.deviceReady.then(function () {
+					return preloader.loadPromise(pack, me.config.fileSizes[pack]);
+				});
+				return Promise.all([initialized, packed]).then(function (results) {
+					// Commit the pack and arguments only once both downloads succeeded.
+					// A failed initialization can then be retried without stale preloads.
+					preloader.preloadedFiles.push({ path: pack, buffer: results[1] });
+					return me.start({ 'args': ['--main-pack', pack].concat(me.config.args) });
 				});
 			},
 
@@ -285,7 +299,7 @@ const Engine = (function () {
 	 * Request a WebGPU device from the browser. Returns a Promise that resolves
 	 * to a ``GPUDevice``, or rejects if WebGPU is not available.
 	 *
-	 * This is called automatically by :js:meth:`startGame <Engine.prototype.startGame>`
+	 * This is called automatically by :js:meth:`init <Engine.prototype.init>`
 	 * when ``renderingDriver`` is ``'webgpu'``.
 	 *
 	 * @param {Object=} adapterOptions Optional ``GPURequestAdapterOptions``.

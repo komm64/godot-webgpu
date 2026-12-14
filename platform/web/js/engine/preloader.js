@@ -19,8 +19,11 @@ const Preloader = /** @constructor */ function () { // eslint-disable-line no-un
 		const reader = response.body.getReader();
 		return new Response(new ReadableStream({
 			start: function (controller) {
-				onloadprogress(reader, controller).then(function () {
+				return onloadprogress(reader, controller).then(function () {
 					controller.close();
+				}, function (err) {
+					load_status.done = true;
+					controller.error(err);
 				});
 			},
 		}), { headers: response.headers });
@@ -101,7 +104,10 @@ const Preloader = /** @constructor */ function () { // eslint-disable-line no-un
 	};
 
 	this.loadPromise = function (file, fileSize, raw = false) {
-		return retry(loadFetch.bind(null, file, loadingFiles, fileSize, raw), DOWNLOAD_ATTEMPTS_MAX);
+		return retry(loadFetch.bind(null, file, loadingFiles, fileSize, raw), DOWNLOAD_ATTEMPTS_MAX).catch(function (err) {
+			loadingFiles[file].done = true;
+			throw err;
+		});
 	};
 
 	this.preloadedFiles = [];
