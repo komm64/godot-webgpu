@@ -93,7 +93,8 @@ Module['initWebGPUMini'] = async function () {
 			images.set(id, device.createTexture({
 				size: [w, h, layers], format, sampleCount,
 				viewFormats: srgbAlias && !volume ? [format + '-srgb'] : [], mipLevelCount: mips, dimension: volume ? '3d' : '2d',
-				usage: sampleCount > 1 ? GPUTextureUsage.RENDER_ATTACHMENT :
+				usage: sampleCount > 1 ? GPUTextureUsage.RENDER_ATTACHMENT |
+					(format.startsWith('depth') ? GPUTextureUsage.TEXTURE_BINDING : 0) :
 					GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | (volume || compressed ? 0 : GPUTextureUsage.RENDER_ATTACHMENT),
 			}));
 		}
@@ -244,7 +245,7 @@ Module['initWebGPUMini'] = async function () {
 	function render(target, color, p, resources, draw, depthStencilAttachment) {
 		const encoder = device.createCommandEncoder();
 		const pass = encoder.beginRenderPass({colorAttachments: !target ? [] : [{
-			view: target.createView({mipLevelCount: 1}), loadOp: color ? 'clear' : 'load', storeOp: 'store', clearValue: color,
+			view: target.createView({mipLevelCount: 1}), loadOp: color ? 'clear' : 'load', storeOp: 'store', clearValue: color ?? undefined,
 		}], depthStencilAttachment});
 		if (p) {
 			pass.setPipeline(p);
@@ -255,6 +256,30 @@ Module['initWebGPUMini'] = async function () {
 		}
 		pass.end();
 		queue.submit([encoder.finish()]);
+	}
+	let depthResolvePipeline;
+	function getDepthResolvePipeline() {
+		if (!depthResolvePipeline) {
+			const module = device.createShaderModule({code: `
+				@group(0) @binding(0) var source: texture_depth_multisampled_2d;
+				@vertex fn vert(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+					let p = array<vec2f, 3>(vec2f(-1, -1), vec2f(-1, 3), vec2f(3, -1))[i];
+					return vec4f(p, 0, 1);
+				}
+				@fragment fn frag(@builtin(position) pos: vec4f) -> @location(0) f32 {
+					let count = textureNumSamples(source);
+					var sum = 0.0;
+					for (var i = 0u; i < count; i++) {
+						sum += textureLoad(source, vec2i(pos.xy), i);
+					}
+					return sum / f32(count);
+				}`});
+			depthResolvePipeline = device.createRenderPipeline({
+				label: 'RD multisample depth average', layout: 'auto', vertex: {module, entryPoint: 'vert'},
+				fragment: {module, entryPoint: 'frag', targets: [{format: 'r32float'}]},
+			});
+		}
+		return depthResolvePipeline;
 	}
 	const depthClearPipelines = new Map();
 	let depthClearValue;
@@ -322,6 +347,21 @@ Module['initWebGPUMini'] = async function () {
 			const target = image(dst, w, h, 1, 'rgb10a2unorm', 1, false, samples);
 			const depth = image(depthID, w, h, 1, 'depth24plus-stencil8', 1, false, samples);
 			render(target, color, null, null, null, sceneDepth(depth, depthPtr));
+		},
+		resolveDepth(src, dst, w, h, samples) {
+			const source = images.get(src);
+			if (!source || source.sampleCount !== samples || source.width !== w || source.height !== h ||
+					!source.format.startsWith('depth') || !(source.usage & GPUTextureUsage.TEXTURE_BINDING)) {
+				this.unsupported('unavailable multisampled depth source');
+				return 0;
+			}
+			const target = image(dst, w, h, 1, 'r32float');
+			if (target.format !== 'r32float' || target.sampleCount !== 1 || target.width !== w || target.height !== h) {
+				this.unsupported('invalid raster depth resolve target');
+				return 0;
+			}
+			render(target, null, getDepthResolvePipeline(), [source.createView({aspect: 'depth-only'})], pass => pass.draw(3));
+			return 1;
 		},
 		resolveScene(src, dst, w, h) {
 			const source = image(src, w, h, 1, 'rgb10a2unorm', 1, false, 4);

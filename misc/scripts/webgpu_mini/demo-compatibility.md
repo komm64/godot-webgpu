@@ -146,3 +146,36 @@ texture (breaks draw/alpha/depth order), reusing uploads by WASM pointer
 (identity does not prove unchanged content), and a long-lived upload
 ring requiring queue completion fences. No shared RD or scene code is
 changed. Legacy nontranslated drawing retains its immediate submission.
+
+## B11: distinguish color resolve, depth resolve and fullscreen input
+
+A WebGPU render-pass color resolve cannot write the R32F texture expected by
+Godot's Mobile raster depth resolver. Consume the explicitly bound single
+SAMPLER_WITH_TEXTURE pair's depth image, validate the requested four samples,
+and average the actual four per-sample depth values into the R32F attachment.
+Preserve RD's submission order and take a depth-only view, including when the
+producer also has stencil. Only multisampled depth images acquire sampling
+usage; multisampled color still follows the attachment resolve path.
+
+Using sample 0, min/max, or a resolved color resource would change the
+stock shader's result. A full WGSL compiler path for this one built-in
+would need to reinterpret the stock SPIR-V sampler2DMS as a WebGPU
+multisampled depth type from the view metadata (the SPIR-V declaration
+does not encode the actual D16/D24 attachment format). A small explicit
+average on the actual depth view avoids that format guess. The first route
+covers the full, single-view four-sample draw used by the stock effect;
+other shapes fail visibly.
+
+Fullscreen sampling is not the same as a Mobile subpass input. Ordinary
+tonemap and blit draw from the actual sampled resource at set 0, binding 0.
+A Mobile input-attachment subpass still takes its previous color attachment
+from the recorded route. Do not bind the first incidental texture (such as
+exposure, glow, or a LUT), mistake its sampler for the source, or read an
+attachment while writing it. Fixing source selection alone does not claim
+stock color/tone algorithm parity.
+
+Chromium/SwiftShader direct readback checked 462 pixels across D24+stencil,
+D16 and D32 at two producer values. Error from the analytical mean was
+at most 3.06×10⁻⁶. The previous producer batch was still pending when each
+resolve was requested; wrong sample count, extent, source and target were
+rejected. This is not a physical-GPU performance claim.

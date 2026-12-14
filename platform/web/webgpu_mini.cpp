@@ -31,6 +31,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 		Bytes *instance = nullptr;
 		Bytes *directional = nullptr;
 		Surface *image = nullptr;
+		Surface *sampled_zero = nullptr;
 		Surface *shadow = nullptr;
 		uint32_t shadow_sampler = 0;
 		uint32_t samplers[sampler_count] = {};
@@ -728,6 +729,10 @@ public:
 					break;
 				case UNIFORM_TYPE_TEXTURE:
 				case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE:
+					if (p_set_index == 0 && u.binding == 0 &&
+							(u.type == UNIFORM_TYPE_TEXTURE ? u.ids.size() == 1 : u.ids.size() == 2)) {
+						set->sampled_zero = reinterpret_cast<Surface *>(resource);
+					}
 					if (p_set_index == 1 && u.binding == 5) {
 						set->shadow = reinterpret_cast<Surface *>(resource);
 					}
@@ -782,7 +787,7 @@ public:
 		memdelete(program);
 	}
 	void command_bind_push_constants(CommandBufferID p_cmd_buffer, ShaderID p_shader, uint32_t p_first_index, VectorView<uint32_t> p_data) override {
-		if (spatial_enabled && p_first_index < 32 && p_data.size() <= 32 - p_first_index) {
+		if (p_first_index < 32 && p_data.size() <= 32 - p_first_index) {
 			if (!p_first_index) {
 				memset(state.raster_push, 0, sizeof(state.raster_push));
 			}
@@ -1467,13 +1472,39 @@ void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed
 			src = t.images[route.input];
 		}
 	}
-	if (!src && shader.begins_with("BlitShaderRD:") && state.sets[0] && state.sets[0]->image) {
-		src = state.sets[0]->image->serial;
+	const Surface *sampled = state.sets[0] ? state.sets[0]->sampled_zero : nullptr;
+	if (shader == "ResolveRasterShaderRD:0") {
+		// The stock Mobile effect reads the bound MSAA depth and writes the
+		// arithmetic mean to an R32F color attachment, not to another depth texture.
+		const Rect2i full(Point2i(), Size2i(t.width, t.height));
+		const uint32_t samples = state.raster_push[2]; // ResolvePushConstant.samples.
+		if (!dst || !sampled || sampled->serial == dst || sampled->desc.texture_type != TEXTURE_TYPE_2D ||
+				sampled->desc.width != t.width || sampled->desc.height != t.height ||
+				samples != 4 || sampled->desc.samples != TEXTURE_SAMPLES_4 ||
+				!state.pass->routes[state.subpass].color_only || state.pass->routes[state.subpass].samples != 1 ||
+				state.pass->routes[state.subpass].color_format != DATA_FORMAT_R32_SFLOAT ||
+				state.render_area != full || state.viewport != full || !state.scissor.encloses(full) ||
+				state.program->primitive != RENDER_PRIMITIVE_TRIANGLES || indexed || count != 3 || first || instance_count != 1 || first_instance) {
+			unsupported("raster depth resolve state");
+			return;
+		}
+		if (EM_ASM_INT({ return Module["wgMini"].resolveDepth($0, $1, $2, $3, $4); },
+					sampled->serial, dst, t.width, t.height, samples)) {
+			state.drawn++;
+		}
+		return;
 	}
-	if (shader.begins_with("BlitShaderRD:") || shader.begins_with("TonemapMobileShaderRD:") || shader.begins_with("TonemapShaderRD:")) {
-		ERR_FAIL_COND(!src || (!t.swap && !dst));
-		const float scale = shader.begins_with("TonemapMobileShaderRD:") ? state.luminance * state.exposure : 0.0f;
-		EM_ASM({ Module["wgMini"].blit($0, $1, $2, $3, $4); }, src, dst, t.width, t.height, scale);
+	const bool mobile_tonemap = shader.begins_with("TonemapMobileShaderRD:");
+	if (shader.begins_with("BlitShaderRD:") || mobile_tonemap || shader.begins_with("TonemapShaderRD:")) {
+		// Input-attachment Mobile passes identify their source in the route.
+		// The ordinary tonemap and blit shaders use sampled set 0, binding 0.
+		const uint32_t source = mobile_tonemap && src ? src : sampled ? sampled->serial : 0;
+		if (!source || (!t.swap && (!dst || source == dst))) {
+			unsupported("fullscreen color source or destination");
+			return;
+		}
+		const float scale = mobile_tonemap ? state.luminance * state.exposure : 0.0f;
+		EM_ASM({ Module["wgMini"].blit($0, $1, $2, $3, $4); }, source, dst, t.width, t.height, scale);
 		return;
 	}
 	Program &program = *state.program;
