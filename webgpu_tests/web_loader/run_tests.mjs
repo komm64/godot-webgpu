@@ -25,7 +25,13 @@ function fixture(options = {}) {
 				async requestAdapter() {
 					log.adapters++;
 					if (options.fail === 'adapter') return null;
-					return { features: new Set(), requestDevice: async () => device };
+					return {
+						features: new Set(),
+						async requestDevice() {
+							if (options.fail === 'device') throw new Error('device');
+							return device;
+						},
+					};
 				},
 			},
 		},
@@ -139,6 +145,40 @@ test('manual init can retry after a missing path or failed explicit load', async
 	options.fail = null;
 	await engine.init('game');
 	await engine.start();
+});
+
+test('device failure preserves an explicit load for a pathless retry', async () => {
+	const options = { fail: 'device' };
+	const { Engine, engine, log } = fixture(options);
+	const explicit = Engine.load('game');
+	await explicit;
+	await assert.rejects(engine.init(), /device/);
+	assert.equal(Engine.load('game'), explicit);
+	options.fail = null;
+	await engine.init();
+	assert.deepEqual(log.fetches, ['game.wasm']);
+});
+
+test('an explicit load started while acquiring the device is not owned by init', async () => {
+	const options = { fail: 'factory' };
+	const { Engine, engine, log } = fixture(options);
+	const initializing = engine.init('game');
+	const explicit = Engine.load('game');
+	await assert.rejects(initializing, /factory/);
+	assert.equal(Engine.load('game'), explicit);
+	options.fail = null;
+	await engine.init();
+	assert.deepEqual(log.fetches, ['game.wasm']);
+});
+
+test('a failed init releases the load it started itself', async () => {
+	const options = { fail: 'factory' };
+	const { engine, log } = fixture(options);
+	await assert.rejects(engine.init('game'), /factory/);
+	await assert.rejects(engine.init(), /base path/);
+	options.fail = null;
+	await engine.init('game');
+	assert.deepEqual(log.fetches, ['game.wasm', 'game.wasm']);
 });
 
 test('the export shell displays a WASM download failure instead of remaining on progress', { timeout: 3000 }, async () => {

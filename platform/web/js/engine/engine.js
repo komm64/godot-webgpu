@@ -136,7 +136,10 @@ const Engine = (function () {
 				// Preserve explicit Engine.load() calls, but don't start new downloads
 				// on unsupported devices. Observe both promises immediately.
 				let request = loadPromise;
+				let ownsRequest = false;
 				const loaded = request || me.deviceReady.then(function () {
+					// The caller may have loaded the engine while we waited for the device.
+					ownsRequest = loadPromise == null;
 					request = Engine.load(basePath, me.config.fileSizes[`${basePath}.wasm`]);
 					return request;
 				});
@@ -159,7 +162,7 @@ const Engine = (function () {
 						}, reject);
 					});
 				}).catch(function (err) {
-					if (loadPromise === request) {
+					if (ownsRequest && loadPromise === request) {
 						Engine.unload();
 					}
 					initPromise = null;
