@@ -12,10 +12,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
 import time
+import zipfile
 
 DEFAULT_CHROME_WIN = "C:/Program Files/Google/Chrome/Application/chrome.exe"
 SKIP_DIRS = {".godot", "addons", ".git"}
@@ -46,7 +48,13 @@ SAFARI_HOOK = """<script>
 (() => {
   const s = { gpu: [], js: [], log: [], frames: 0, rafCalls: 0, firstFrame: null };
   window.__sweep = s;
-  const t0 = performance.now();
+  s.stableFrames = 0;
+  window.__godotSweepPresent = () => {
+    const now = performance.now();
+    if (s.firstFrame === null) s.firstFrame = now;
+    s.frames++;
+    if (now - s.firstFrame >= 1000) s.stableFrames++;
+  };
   for (const level of ['log', 'info', 'warn', 'error']) {
     const orig = console[level];
     console[level] = function (...a) {
@@ -59,11 +67,7 @@ SAFARI_HOOK = """<script>
   if (raf) {
     window.requestAnimationFrame = function (cb) {
       s.rafCalls++;
-      return raf.call(window, function (ts) {
-        s.frames++;
-        if (s.firstFrame === null) s.firstFrame = performance.now() - t0;
-        return cb(ts);
-      });
+      return raf.call(window, cb);
     };
   }
   window.addEventListener('error', (e) => s.js.push(String((e && e.message) || e).slice(0, 300)));
@@ -147,12 +151,12 @@ def unsupported_reason(rel: str) -> str | None:
     return None
 
 
-def patch_project_godot(project_file: Path) -> None:
+def patch_project_godot(project_file: Path, renderer: str = "mobile") -> None:
     """Set WebGPU rendering keys under [rendering] without disturbing anything else."""
     text = project_file.read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
     target_keys = {
-        "renderer/rendering_method.web": 'renderer/rendering_method.web="mobile"',
+        "renderer/rendering_method.web": f'renderer/rendering_method.web="{renderer}"',
         "rendering_device/driver.web": 'rendering_device/driver.web="webgpu"',
     }
 
@@ -194,6 +198,8 @@ def patch_project_godot(project_file: Path) -> None:
 
 def write_export_presets(presets_file: Path, template_abs: str, bake: bool = False) -> None:
     escaped = template_abs.replace('"', '\\"')
+    with zipfile.ZipFile(template_abs) as template:
+        dlink = any(name.endswith(".side.wasm") for name in template.namelist())
     content = (
         "[preset.0]\n\n"
         'name="Web"\n'
@@ -203,7 +209,7 @@ def write_export_presets(presets_file: Path, template_abs: str, bake: bool = Fal
         "[preset.0.options]\n\n"
         f'custom_template/debug="{escaped}"\n'
         f'custom_template/release="{escaped}"\n'
-        "variant/extensions_support=true\n"
+        f"variant/extensions_support={str(dlink).lower()}\n"
         # Templates built with threads=no are named *.nothreads.*.
         f"variant/thread_support={'false' if '.nothreads.' in Path(template_abs).name else 'true'}\n"
         "vram_texture_compression/for_desktop=true\n"
@@ -212,6 +218,33 @@ def write_export_presets(presets_file: Path, template_abs: str, bake: bool = Fal
     if bake:
         content += "shader_baker/enabled=true\n"
     presets_file.write_text(content, encoding="utf-8")
+
+
+def verify_fork_export(index_html: Path) -> None:
+    """Check the fork's original launch config and a non-empty baked WebGPU cache."""
+    html = index_html.read_text(encoding="utf-8")
+    match = re.search(r"const\s+GODOT_CONFIG\s*=\s*(\{)", html)
+    if not match or json.JSONDecoder().raw_decode(html, match.start(1))[0].get("renderingDriver") != "webgpu":
+        raise ValueError("The unmodified export did not select WebGPU")
+    # Plain standalone v3/v4 packs in this smoke lane. Inspect directory entries,
+    # not strings embedded in game resources, and require an actual cache header.
+    with index_html.with_suffix(".pck").open("rb") as pack:
+        magic, version, flags, base, directory = struct.unpack("<4sI12xIQQ", pack.read(40))
+        if magic != b"GDPC" or version not in (3, 4) or flags & 5:
+            raise ValueError("Expected a standalone, unencrypted v3/v4 pack")
+        pack.seek(directory)
+        count, = struct.unpack("<I", pack.read(4))
+        for _ in range(count):
+            length, = struct.unpack("<I", pack.read(4))
+            name = pack.read(length).rstrip(b"\0")
+            offset, size, file_flags = struct.unpack("<QQ16xI", pack.read(36))
+            if not file_flags and b"shader_cache/" in name and name.endswith(b".webgpu.cache") and size > 12:
+                resume = pack.tell()
+                pack.seek(base + offset)
+                if pack.read(4) == b"GDSC":
+                    return
+                pack.seek(resume)
+    raise ValueError("No baked WebGPU shader cache in the exported pack")
 
 
 def patch_index_html(index_html: Path) -> None:
@@ -281,6 +314,7 @@ def export_demo(
     out_dir: Path,
     bake: bool = False,
     safari_hook: bool = False,
+    fork_forward_plus: bool = False,
 ) -> dict:
     work_dir = out_dir / "work" / name
     web_dir = out_dir / "web" / name
@@ -292,7 +326,8 @@ def export_demo(
         shutil.rmtree(web_dir)
 
     shutil.copytree(src_dir, work_dir, ignore=shutil.ignore_patterns(".godot", ".git"))
-    patch_project_godot(work_dir / "project.godot")
+    renderer = "forward_plus" if fork_forward_plus else "mobile"
+    patch_project_godot(work_dir / "project.godot", renderer)
     write_export_presets(work_dir / "export_presets.cfg", template_abs, bake=bake)
     web_dir.mkdir(parents=True, exist_ok=True)
 
@@ -308,7 +343,7 @@ def export_demo(
             export_cmd = [
                 godot_abs,
                 "--rendering-method",
-                "mobile",
+                renderer,
                 "--path",
                 work_abs,
                 "--export-release",
@@ -332,8 +367,16 @@ def export_demo(
         rc = 1
         all_logs.append(f"Export returned 0 but {index_html} was not created.")
 
+    if rc == 0 and fork_forward_plus:
+        try:
+            verify_fork_export(index_html)
+        except (OSError, ValueError, struct.error) as exc:
+            rc = 1
+            all_logs.append(f"Fork export validation failed: {exc}")
+
     if rc == 0:
-        patch_index_html(index_html)
+        if not fork_forward_plus:
+            patch_index_html(index_html)
         if safari_hook:
             inject_safari_hook(index_html)
         return {"name": name, "export_ok": True, "export_rc": 0}
@@ -482,6 +525,7 @@ def map_check_json(data: dict, out_dir: Path) -> dict:
     return {
         "first_frame_ms": data.get("first_frame_ms"),
         "frames": int(data.get("frames") or 0),
+        "stable_frames": int(data.get("stable_frames") or 0),
         "gpu_errors": int(data.get("gpu_errors") or 0),
         "js_errors": int(data.get("js_errors") or 0),
         "env_errors": int(data.get("env_errors") or 0),
@@ -743,12 +787,12 @@ def write_summary_md(out_dir: Path, results: list[dict], diffs: dict[str, dict] 
 
     if diffs is not None:
         lines.append(
-            "| Demo | Compare | Regressions | Export | Frames | First Frame (ms) | First Create (ms) | GPU Errors | JS Errors | Shot | First Errors |"
+            "| Demo | Compare | Regressions | Export | Presents (after 1s) | First Present (ms) | First Create (ms) | GPU Errors | JS Errors | Shot | First Errors |"
         )
         lines.append("| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |")
     else:
         lines.append(
-            "| Demo | Export | Frames | First Frame (ms) | First Create (ms) | GPU Errors | JS Errors | Shot | First Errors |"
+            "| Demo | Export | Presents (after 1s) | First Present (ms) | First Create (ms) | GPU Errors | JS Errors | Shot | First Errors |"
         )
         lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |")
 
@@ -768,11 +812,11 @@ def write_summary_md(out_dir: Path, results: list[dict], diffs: dict[str, dict] 
             status = diff["status"].upper()
             reasons = md_escape(", ".join(diff["reasons"])) if diff["reasons"] else "-"
             lines.append(
-                f"| {md_escape(item['name'])} | {status} | {reasons} | {exp} | {item['frames']} | {ff} | {fc} | {item['gpu_errors']} | {item['js_errors']} | {shot} | {errs} |"
+                f"| {md_escape(item['name'])} | {status} | {reasons} | {exp} | {item['frames']} ({item.get('stable_frames', 0)}) | {ff} | {fc} | {item['gpu_errors']} | {item['js_errors']} | {shot} | {errs} |"
             )
         else:
             lines.append(
-                f"| {md_escape(item['name'])} | {exp} | {item['frames']} | {ff} | {fc} | {item['gpu_errors']} | {item['js_errors']} | {shot} | {errs} |"
+                f"| {md_escape(item['name'])} | {exp} | {item['frames']} ({item.get('stable_frames', 0)}) | {ff} | {fc} | {item['gpu_errors']} | {item['js_errors']} | {shot} | {errs} |"
             )
 
     (out_dir / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -836,6 +880,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Visits per exported demo in the same browser profile to measure warm caches (default: 1).",
     )
     parser.add_argument("--compare", default=None, help="Previous results.json for regression comparison.")
+    parser.add_argument("--fork-forward-plus", action="store_true",
+                        help="Fork editor smoke lane: bake Forward+, require cache in PCK, never patch HTML (Chrome).")
     parser.add_argument("--strict", action="store_true", help="Exit with 1 if any demo fails (for CI).")
     return parser
 
@@ -854,6 +900,11 @@ def main(argv: list[str] | None = None) -> int:
     check_mjs = Path(__file__).resolve().parent / "check.mjs"
     check_safari_py = Path(__file__).resolve().parent / "check_safari.py"
     safari = args.browser == "safari"
+    if args.fork_forward_plus:
+        if safari:
+            parser.error("--fork-forward-plus requires Chrome to leave exported HTML untouched")
+        args.bake = True
+        args.strict = True
 
     if not demos_dir.is_dir():
         print(f"ERROR: --demos directory not found: {demos_dir}", file=sys.stderr)
@@ -877,6 +928,12 @@ def main(argv: list[str] | None = None) -> int:
     skipped = {name: unsupported_reason(rel) for name, rel, _ in demos if unsupported_reason(rel)}
     demos_to_export = [d for d in demos if d[0] not in skipped]
 
+    if args.strict:
+        missing = [f for f in args.filter or [] if not any(f in rel for _, rel, _ in demos_to_export)]
+        if not demos_to_export or missing:
+            print(f"ERROR: strict sweep needs runnable demos for every filter; missing: {missing}", file=sys.stderr)
+            return 1
+
     export_results: dict[str, dict] = {}
     jobs = max(1, args.jobs)
     repeat = max(1, args.repeat)
@@ -884,13 +941,14 @@ def main(argv: list[str] | None = None) -> int:
         for name, rel, src_dir in demos_to_export:
             print(f"[export] {rel} -> {name}", flush=True)
             export_results[name] = export_demo(
-                name, src_dir, godot_abs, template_abs, out_dir, bake=args.bake, safari_hook=safari
+                name, src_dir, godot_abs, template_abs, out_dir, bake=args.bake, safari_hook=safari,
+                fork_forward_plus=args.fork_forward_plus,
             )
     else:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             futs = {
                 pool.submit(
-                    export_demo, name, src_dir, godot_abs, template_abs, out_dir, args.bake, safari
+                    export_demo, name, src_dir, godot_abs, template_abs, out_dir, args.bake, safari, args.fork_forward_plus
                 ): (name, rel)
                 for name, rel, src_dir in demos_to_export
             }
@@ -944,6 +1002,7 @@ def main(argv: list[str] | None = None) -> int:
                         "export_rc": 0,
                         "first_frame_ms": check["first_frame_ms"],
                         "frames": check["frames"],
+                        "stable_frames": check.get("stable_frames", 0),
                         "gpu_errors": check["gpu_errors"],
                         "js_errors": check["js_errors"],
                         "env_errors": check.get("env_errors", 0),
@@ -978,7 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.compare and any_regressed:
         print("Regressions detected against baseline.", file=sys.stderr)
         return 1
-    if args.strict and any(is_failure(r) for r in results):
+    if args.strict and (not results or any(is_failure(r) for r in results)):
         print("Some demos failed.", file=sys.stderr)
         return 1
     return 0

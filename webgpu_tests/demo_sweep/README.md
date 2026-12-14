@@ -25,7 +25,7 @@ python webgpu_tests/demo_sweep/sweep.py \
 
 Key options:
 - `--filter <substring>`: Run only demos whose relative path contains `<substring>`. Repeat it to run several.
-- `--strict`: Exit with 1 if any demo fails (export failure, GPU or JS errors, or no frame). Used by CI.
+- `--strict`: Exit with 1 if no runnable demo is selected, a filter has no runnable match, or any demo fails (export failure, GPU or JS errors, or no frame). Used by CI.
 - `--jobs <N>`: Export up to `N` demos in parallel (default `1`).
 - `--bake`: Enable `shader_baker/enabled=true` in the Web export preset and export with `--rendering-method mobile` (without `--headless`, since shader baking needs a rendering device). Requires an editor built from the same commit as the template (this fork's editor, not stock Godot).
 - `--repeat <N>`: Visit each exported demo `N` times in the same browser profile to measure warm caches (default `1`). When `N > 1`, entries are named `<name>#<visit>` (`0..N-1`) and screenshots `shots/<name>_<visit>.png`.
@@ -40,7 +40,7 @@ Key options:
 Safari exposes no DevTools protocol, so `--browser safari` behaves differently:
 `check_safari.py` talks to `safaridriver` over W3C WebDriver, reads a small probe
 script (`window.__sweep`) that is injected into the exported `index.html`, and
-screenshots the viewport. The probe counts frames and records WebGPU
+screenshots the viewport. The probe counts engine presents and records WebGPU
 `uncapturederror` events and uncaught exceptions. The screenshot's pixel
 standard deviation is checked the same way as Chrome's canvas grab: `sd < 0.5`
 means the page is one color (blank).
@@ -54,9 +54,9 @@ failure rather than silently passing.
 
 Written under `--out`:
 - `work/<name>/`: Temporary patched copy of each demo (`project.godot` + `export_presets.cfg`).
-- `web/<name>/index.html`: Exported WebGPU build with `"renderingDriver":"webgpu"` patched into `GODOT_CONFIG`.
+- `web/<name>/index.html`: Exported WebGPU build with `"renderingDriver":"webgpu"` patched into `GODOT_CONFIG` (except in the fork smoke lane).
 - `shots/<name>.png`: Screenshot captured after `--seconds` (`shots/<name>_<visit>.png` when `--repeat > 1`).
-- `results.json`: Per-demo JSON records (`name`, `export_ok`, `export_rc`, `first_frame_ms`, `frames`, `gpu_errors`, `js_errors`, `env_errors`, `warnings`, `first_errors`, `shot`, `perf`, `create`, plus `export_log` on export failure). `create` holds every `[PERF] create` console line emitted by the driver.
+- `results.json`: Per-demo JSON records (`name`, `export_ok`, `export_rc`, `first_frame_ms`, `frames`, `stable_frames`, `gpu_errors`, `js_errors`, `env_errors`, `warnings`, `first_errors`, `shot`, `perf`, `create`, plus `export_log` on export failure). `create` holds every `[PERF] create` console line emitted by the driver.
 - `summary.md`: Markdown summary table sorted with failures (and regressions) first, including `First Create (ms)` (`at=<ms>` from the first `create` line, or `-` when absent).
 
 ## Error counts
@@ -83,8 +83,20 @@ Exits with code `1` if any demo regressed (or, with `--strict`, failed), or `0` 
 
 ## CI
 
-`.github/workflows/webgpu_demo_check.yml` runs on pull requests to `4.7` that touch the renderer, the WebGPU driver, or the web platform. It builds a nothreads template without dlink, exports 10 demos with the stock Godot editor of the same version, and runs them in headless Chrome on Mesa's lavapipe (Vulkan on the CPU) with `--strict`. The summary is shown on the run page, and screenshots are uploaded as an artifact.
+`.github/workflows/webgpu_demo_check.yml` runs on pull requests to `4.7` that touch the renderer, the WebGPU driver, or the web platform. It builds a nothreads template without dlink, exports a representative selection and local checks with the stock Godot editor of the same version, and runs them in headless Chrome on Mesa's lavapipe (Vulkan on the CPU) with `--strict`. The summary is shown on the run page, and screenshots are uploaded as an artifact.
 
 One more job, `demos-macos`, runs a smaller demo set in Chrome on Metal on `macos-latest`.
 
 There is no Safari job: GitHub's macOS runners expose an "Apple Paravirtual device" GPU without the `apple7` Metal family, and Safari's `requestAdapter()` returns null there, both in macOS Safari and in the iOS Simulator. Run `--browser safari` on a Mac with a real GPU instead. `probe_webgpu_safari.py` checks whether Safari gets an adapter (`--ios-sim iPad` for a booted iPad simulator).
+
+## Fork-editor smoke lane (separate from the stock-editor PR check)
+
+From the repository root, supply a **matching fork editor and template** and a display with a working RenderingDevice. The project copy selects Forward+ and enables shader baking. The exported HTML is not modified. The run rejects exports without WebGPU in the original launch config or a baked WebGPU cache in the plain PCK.
+
+```sh
+python3 webgpu_tests/demo_sweep/sweep.py --fork-forward-plus \
+  --godot "$FORK_EDITOR" --template "$WEB_TEMPLATE" --demos "$DEMOS" \
+  --out /tmp/forward-plus --filter 3d/squash_the_creeps --max-seconds 240
+```
+
+Both browsers require a template with the sweep present hook. Earlier templates cannot report presents and will time out. `first_frame_ms` is navigation to the first engine swapchain present, not compositor latency. `frames` counts these presents and `stable_frames` counts the subset at least one second after the first. Neither substitutes for image validation. Run `python3 webgpu_tests/demo_sweep/test_sweep.py` for browser-free regression probes (requires Node.js).

@@ -29,6 +29,7 @@ const c = document.querySelector('canvas');
 return {
   ready: true,
   frames: s.frames || 0,
+  stableFrames: s.stableFrames || 0,
   rafCalls: s.rafCalls || 0,
   log: (s.log || []).slice(-40),
   visibility: document.visibilityState,
@@ -207,6 +208,7 @@ def main() -> int:
 
         result["webgpu"] = bool(state.get("webgpu"))
         result["frames"] = int(state.get("frames") or 0)
+        result["stable_frames"] = int(state.get("stableFrames") or 0)
         result["first_frame_ms"] = (
             round(float(state["firstFrame"])) if state.get("firstFrame") is not None else None
         )
