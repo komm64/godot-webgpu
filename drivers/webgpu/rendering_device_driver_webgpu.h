@@ -434,6 +434,8 @@ public:
 	/// Get the copyable layout (row pitch, size) for a texture subresource.
 	/// WebGPU requires 256-byte row alignment for buffer↔texture copies.
 	virtual void texture_get_copyable_layout(TextureID p_texture, const TextureSubresource &p_subresource, TextureCopyableLayout *r_layout) override final;
+	virtual bool supports_input_attachments() const override final { return false; }
+	virtual bool requires_texture_source_fallback() const override final { return true; }
 	/// Read texture data back to CPU. Uses same persistent readback cache as buffer_get_data_direct.
 	/// Returns zeros on first call (1-frame latency), valid data on subsequent calls.
 	virtual Vector<uint8_t> texture_get_data(TextureID p_texture, uint32_t p_layer) override final;
