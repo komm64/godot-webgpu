@@ -609,7 +609,9 @@ public:
 		unsupported(__func__);
 		return {};
 	}
-	void command_buffer_end(CommandBufferID p_cmd_buffer) override {}
+	void command_buffer_end(CommandBufferID p_cmd_buffer) override {
+		EM_ASM({ Module["wgMini"].flushRaster(); });
+	}
 	void command_buffer_execute_secondary(CommandBufferID p_cmd_buffer, VectorView<CommandBufferID> p_secondary_cmd_buffers) override { unsupported(__func__); }
 	SwapChainID swap_chain_create(RenderingContextDriver::SurfaceID p_surface) override { return SwapChainID(serial++); }
 	Error swap_chain_resize(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, uint32_t p_desired_framebuffer_count) override { return OK; }
@@ -904,10 +906,12 @@ public:
 		}
 	}
 	void command_end_render_pass(CommandBufferID p_cmd_buffer) override {
+		EM_ASM({ Module["wgMini"].flushRaster(); });
 		finish_scene_subpass();
 		state = State();
 	}
 	void command_next_render_subpass(CommandBufferID p_cmd_buffer, CommandBufferType p_cmd_buffer_type) override {
+		EM_ASM({ Module["wgMini"].flushRaster(); });
 		finish_scene_subpass();
 		state.subpass++;
 	}

@@ -1,7 +1,7 @@
 
 // SPDX-License-Identifier: MIT
 // Loaded before engine startup, separately from the ordinary Mobile renderer.
-globalThis['createMiniTranslator'] = async function (device, image, upload) {
+globalThis['createMiniTranslator'] = async function (device, image, upload, submit = commands => device.queue.submit(commands)) {
 	const cross = await createMiniCross();
 	const programs = new Map();
 	let next = 1;
@@ -66,7 +66,7 @@ globalThis['createMiniTranslator'] = async function (device, image, upload) {
 				pass.setVertexBuffer(0, vertices);
 				pass.draw(count, 1, first);
 				pass.end();
-				device.queue.submit([encoder.finish()]);
+				submit([encoder.finish()]);
 			} finally {
 				vertices.destroy();
 				uniform.destroy();

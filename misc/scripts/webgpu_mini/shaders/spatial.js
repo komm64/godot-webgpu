@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Narrow Canvas, Mobile color, and depth passes. Use stock stage binaries
 // and RenderingDevice bindings rather than mirroring shaders or layouts.
-globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly, sampleView = (texture, options) => texture.createView(options)) => {
+globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly, sampleView = (texture, options) => texture.createView(options), batch) => {
 	const compiler = await createMiniCross();
 	const programs = new Map();
 	const layoutWarnings = new Set();
@@ -187,11 +187,12 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			const depth = !depthID ? null : target ? image(depthID, w, h, 1, 'depth24plus-stencil8', 1, false, sampleCount) : depthOnly.image(depthID, w, h, shortDepth);
 			const bound=new Map();
 			for(let i=0;i<packed.length;i+=5)bound.set(packed[i]+':'+packed[i+1],packed.subarray(i+2,i+5));
-			const layoutSets=[[],[],[],[]], buffers=[];
-			function buffer(ptr,size,usage) {
-				const q=upload(ptr,size,usage);
-				buffers.push(q);
-				return q;
+			const layoutSets = [[], [], [], []];
+			const ranges = [...vertices, ...(streams.index ? [streams.index] : [])];
+			function stage(ptr, size, alignment) {
+				const range = {ptr, size, alignment};
+				ranges.push(range);
+				return range;
 			}
 			try {
 				const layouts = vertices.map(v => v.layout);
@@ -217,10 +218,11 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				}
 				for(const [key,b] of program.bindings){
 					const x=bound.get(key);
-					let resource;
-					if(b.kind==='push' && key==='3:120')resource={buffer:buffer(push,128,GPUBufferUsage.UNIFORM)};
-					else if (!x)throw new Error('Missing stock Mobile binding '+key+' '+b.kind);
-					else if ((x[0]===1 && b.kind==='uniform') || (x[0]===2 && b.kind==='storage, read')) resource={buffer:buffer(x[1],x[2],x[0]===1?GPUBufferUsage.UNIFORM:GPUBufferUsage.STORAGE)};
+					let resource, staged;
+					if (b.kind === 'push' && key === '3:120') staged = stage(push, 128, device.limits.minUniformBufferOffsetAlignment);
+					else if (!x) throw new Error('Missing stock Mobile binding ' + key + ' ' + b.kind);
+					else if (x[0] === 1 && b.kind === 'uniform') staged = stage(x[1], x[2], device.limits.minUniformBufferOffsetAlignment);
+					else if (x[0] === 2 && b.kind === 'storage, read') staged = stage(x[1], x[2], device.limits.minStorageBufferOffsetAlignment);
 					else if (x[0]===3 && b.kind.startsWith('texture_') && !b.kind.startsWith('texture_storage_')) {
 						const tex=images.get(x[1]);
 						if(!tex)throw new Error('Texture was not realized at '+key);
@@ -243,37 +245,39 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 						resource=samplers.get(x[1]);
 						if(!resource)throw new Error('Missing GPU sampler '+key);
 					} else throw new Error('Unsupported translated Mobile resource '+key);
-					layoutSets[b.group].push({binding:b.binding,resource});
+					layoutSets[b.group].push({binding: b.binding, resource, staged});
 				}
-				const encoder=device.createCommandEncoder();
-				const pass=encoder.beginRenderPass({
+				// A sampled view may submit a lazy texture copy. Resolve all views
+				// before taking an upload span or touching the open pass.
+				const pass = batch.begin(target, depth, colorFormat, !!(color || depthPtr), ranges, () => ({
 					colorAttachments:target ? [{view:target.createView({format: colorFormat, mipLevelCount:1}),loadOp:color?'clear':'load',storeOp:'store',clearValue:color ?? undefined}] : [],
 					depthStencilAttachment:depth ? (target ? sceneDepth(depth,depthPtr) : depthOnly.attachment(depth)) : undefined,
-				});
+				}));
 				pass.setPipeline(pipeline);
 				if (!target || canvas) depthOnly.setRects(pass, rects);
 				if (program.canvas?.blend) pass.setBlendConstant(canvas.blendConstant);
-				for(let i=0;i<4;i++){
-					const resources=layoutSets[i];
-					if(resources.length)pass.setBindGroup(i,device.createBindGroup({layout:pipeline.getBindGroupLayout(i),entries:resources}));
+				for (let i = 0; i < 4; i++) {
+					const entries = layoutSets[i].map(({binding, resource, staged}) => ({
+						binding, resource: staged ? batch.upload(staged) : resource,
+					}));
+					pass.setBindGroup(i, entries.length ? device.createBindGroup({layout: pipeline.getBindGroupLayout(i), entries}) : null);
 				}
-				vertices.forEach(({ptr, size}, slot) => pass.setVertexBuffer(slot, buffer(ptr, size, GPUBufferUsage.VERTEX)));
+				vertices.forEach((view, slot) => {
+					const {buffer, offset, size} = batch.upload(view);
+					pass.setVertexBuffer(slot, buffer, offset, size);
+				});
 				if (streams.index) {
-					const {ptr, size, wide} = streams.index;
-					pass.setIndexBuffer(buffer(ptr, size, GPUBufferUsage.INDEX), wide ? 'uint32' : 'uint16');
+					const {buffer, offset, size} = batch.upload(streams.index);
+					pass.setIndexBuffer(buffer, streams.index.wide ? 'uint32' : 'uint16', offset, size);
 					pass.drawIndexed(streams.count, streams.instanceCount ?? 1, streams.first, streams.base, streams.firstInstance ?? 0);
 				} else {
 					pass.draw(streams.count, streams.instanceCount ?? 1, streams.first, streams.firstInstance ?? 0);
 				}
-				pass.end();
-				device.queue.submit([encoder.finish()]);
 				return 1;
 			} catch (error) {
 				program.failed = true;
 				console.warn('WebGPU mini: unsupported translated ' + (canvas ? 'Canvas' : 'Mobile') + ' draw: ' + error.message);
 				return 0;
-			} finally {
-				for (const q of buffers) q.destroy();
 			}
 		},
 	};

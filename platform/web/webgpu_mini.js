@@ -1,4 +1,66 @@
 // WebGPU operations for the single-queue, single-threaded RD experiment.
+//
+// RD uploads live in mutable WASM memory. Snapshot each referenced byte
+// range as the draw is recorded, then keep the mapped upload pages and pass
+// together until the next in-order submission boundary. Only read usages
+// (uniform, read-only storage, vertex and index) share these pages.
+function createMiniRasterBatch(device) {
+	const pageSize = 2 * 1024 * 1024, batchBytes = 32 * 1024 * 1024;
+	const align = (n, a) => Math.ceil(n / a) * a;
+	let active = null;
+
+	function flush() {
+		if (!active) return;
+		const {encoder, pass, pages} = active;
+		active = null;
+		try {
+			pass.end();
+			for (const page of pages) page.buffer.unmap();
+			device.queue.submit([encoder.finish()]);
+		} finally {
+			for (const page of pages) page.buffer.destroy();
+		}
+	}
+
+	return {
+		flush,
+		begin(target, depth, format, clear, ranges, descriptor) {
+			let bytes = 0;
+			for (const r of ranges) {
+				const size = align(r.size, 4);
+				if (size <= 0 || size > device.limits.maxBufferSize || r.ptr + r.size > HEAPU8.byteLength) {
+					throw new Error('raster upload exceeds buffer or heap limits');
+				}
+				bytes += size + (r.alignment ?? 4) - 1;
+			}
+			if (active && (active.target !== target || active.depth !== depth || active.format !== format ||
+					clear || active.bytes + bytes > batchBytes)) flush();
+			if (!active) {
+				const encoder = device.createCommandEncoder();
+				active = {target, depth, format, encoder, pass: encoder.beginRenderPass(descriptor()), pages: [], bytes: 0};
+			}
+			active.bytes += bytes;
+			return active.pass;
+		},
+		upload({ptr, size, alignment = 4}) {
+			const padded = align(size, 4);
+			let page = active.pages.at(-1);
+			let offset = page ? align(page.used, alignment) : 0;
+			if (!page || offset + padded > page.data.byteLength) {
+				const usage = GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX;
+				const buffer = device.createBuffer({size: Math.min(device.limits.maxBufferSize, Math.max(pageSize, padded)),
+					usage, mappedAtCreation: true});
+				page = {buffer, data: new Uint8Array(buffer.getMappedRange()), used: 0};
+				active.pages.push(page);
+				offset = 0;
+			}
+			page.data.set(HEAPU8.subarray(ptr, ptr + size), offset);
+			page.used = offset + padded;
+			return {buffer: page.buffer, offset, size: padded};
+		},
+	};
+}
+
 Module['initWebGPUMini'] = async function () {
 	const adapter = await navigator.gpu?.requestAdapter();
 	if (!adapter) {
@@ -6,7 +68,14 @@ Module['initWebGPUMini'] = async function () {
 	}
 	const optional = ['float32-filterable', 'texture-component-swizzle', 'texture-compression-bc'];
 	const device = await adapter.requestDevice({requiredFeatures: optional.filter(feature => adapter.features.has(feature))});
-	const { queue } = device;
+	// Any immediate operation on the device queue must come after the
+	// translated draws already recorded, including lazy compressed views.
+	const rasterBatch = createMiniRasterBatch(device);
+	const queue = {
+		submit: (...args) => { rasterBatch.flush(); device.queue.submit(...args); },
+		writeBuffer: (...args) => { rasterBatch.flush(); device.queue.writeBuffer(...args); },
+		writeTexture: (...args) => { rasterBatch.flush(); device.queue.writeTexture(...args); },
+	};
 	const images = new Map();
 	const compressedAliases = new Map();
 	const samplers = new Map();
@@ -223,8 +292,9 @@ Module['initWebGPUMini'] = async function () {
 		pending: 0,
 		'supportsBC': device.features.has('texture-compression-bc'),
 		'sampleView': sampleView,
-		'translated': await globalThis['createMiniTranslator']?.(device, image, upload),
-		'spatial': globalThis['webgpuMiniSpatialShaders'] === true ? await globalThis['createMiniSpatial']?.(device, image, upload, render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly, sampleView) : null,
+		flushRaster: rasterBatch.flush,
+		'translated': await globalThis['createMiniTranslator']?.(device, image, upload, queue.submit),
+		'spatial': globalThis['webgpuMiniSpatialShaders'] === true ? await globalThis['createMiniSpatial']?.(device, image, upload, render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly, sampleView, rasterBatch) : null,
 		configure(id) {
 			context = document.querySelector(id)?.getContext('webgpu');
 			if (!context) return 0;
@@ -307,6 +377,7 @@ Module['initWebGPUMini'] = async function () {
 			}
 		},
 		freeTexture(id) {
+			rasterBatch.flush();
 			const texture = images.get(id);
 			compressedAliases.get(texture)?.texture.destroy();
 			compressedAliases.delete(texture);
@@ -424,6 +495,7 @@ Module['initWebGPUMini'] = async function () {
 			render(target, [0, 0, 0, 1], p, [texture.createView()], (pass) => pass.draw(3));
 		},
 		dispose() {
+			rasterBatch.flush();
 			depthClearValue?.destroy();
 			maps.clear();
 			context?.unconfigure();

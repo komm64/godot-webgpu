@@ -112,3 +112,37 @@ buffer readback. The live RD test renders equivalent RGBA8 and BC3 quadrants:
 both gray patches read RGB (123,125,123) on the candidate. Release .17
 shows (123,125,123) uncompressed and (185,186,185) compressed in this test
 on SwiftShader. Do not treat the latter as the color target.
+
+## B10: record compatible translated draws together
+
+On the same current Platformer probe PCK, B9 had made 924 submissions and
+presented just three canvas frames when the first visible/input gate
+timed out in Chromium/SwiftShader. The GPU still drew scene/shadow geometry.
+Counted submissions and completed-game input are useful separate checks;
+this result is not a timing claim about hardware.
+
+One WebGPU render pass can encode consecutive supported draws to the same
+color/depth views, even when shaders, samplers, scissor rectangles, or
+blend constants change. Preserve RD's load/clear and explicit subpass and
+draw-list boundaries. Ordinary nontranslated operations still use one
+in-order queue. Flushing before immediate writes/submits and texture
+destruction ensures a shadow atlas partial clear, 4× resolve, lazy BC3
+view copy, and readback observe the already recorded draws. Resolve
+sampled views before taking a batch upload span, because an sRGB alias
+can kick off a copy and flush the pending pass.
+
+A bounded mapped upload arena snapshots each draw's bytes independently
+of subsequent writes to the same WASM pointer. Uniform/storage offsets
+use the adapter's indicated alignment. The vertex and index offsets are
+four-byte aligned, and all draws bind read-only spans of the same pages.
+Unmap before submission and destroy after submission. Larger input may
+force a fresh batch before the next draw; it never splits a draw or
+changes its attachment clear. This does not cache mutable RD pointers
+across draws or frames.
+
+Alternatives rejected: keeping an encoder for the entire frame (too easy
+to reorder explicit copies, clears and resolves), grouping by shader or
+texture (breaks draw/alpha/depth order), reusing uploads by WASM pointer
+(identity does not prove unchanged content), and a long-lived upload
+ring requiring queue completion fences. No shared RD or scene code is
+changed. Legacy nontranslated drawing retains its immediate submission.
