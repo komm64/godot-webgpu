@@ -141,6 +141,10 @@ material resources and the materials in exported scenes). A material built
 in code, or a shader kept as a code string, is translated in the browser;
 saving one material that uses the shader as a resource gets it baked.
 
+The first export after upgrading rebuilds older cache entries that lack
+per-resource shader dependencies. Later exports can reuse unchanged groups;
+a change to a nested shader include also invalidates its owning materials.
+
 Browsers without WebGPU support cannot run these exports.
 
 ## License

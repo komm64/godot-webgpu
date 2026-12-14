@@ -158,6 +158,7 @@ private:
 		uint64_t source_modified_time = 0;
 		String source_md5;
 		String saved_path;
+		Vector<String> plugin_data;
 		bool used = false;
 	};
 
