@@ -2856,7 +2856,7 @@ Vector<uint8_t> RenderingDeviceDriverWebGPU::texture_get_data(TextureID p_textur
 	// staging buffer each mip starts at a 256-byte aligned offset with 256-byte
 	// aligned rows (a WebGPU copy requirement).
 	struct MipLayout {
-		uint32_t w, h, row_pitch;
+		uint32_t w, h, depth, row_pitch;
 		uint64_t offset;
 	};
 	LocalVector<MipLayout> mips;
@@ -2866,11 +2866,12 @@ Vector<uint8_t> RenderingDeviceDriverWebGPU::texture_get_data(TextureID p_textur
 		MipLayout ml;
 		ml.w = MAX(tex->width >> m, 1u);
 		ml.h = MAX(tex->height >> m, 1u);
+		ml.depth = tex->dimension == WGPUTextureDimension_3D ? MAX(tex->depth >> m, 1u) : 1u;
 		ml.row_pitch = ((ml.w * gpu_bpp + 255) / 256) * 256;
 		ml.offset = buffer_size;
 		mips.push_back(ml);
-		buffer_size += (((uint64_t)ml.row_pitch * ml.h + 255) / 256) * 256;
-		result_size += (uint64_t)ml.w * ml.h * rd_bpp;
+		buffer_size += (uint64_t)ml.row_pitch * ml.h * ml.depth;
+		result_size += (uint64_t)ml.w * ml.h * ml.depth * rd_bpp;
 	}
 
 	// If a readback is in flight, deliver pending callbacks and then probe the
@@ -2902,19 +2903,18 @@ Vector<uint8_t> RenderingDeviceDriverWebGPU::texture_get_data(TextureID p_textur
 		uint8_t *dst = result.ptrw();
 
 		for (const MipLayout &ml : mips) {
-			const uint8_t *src = entry->shadow + ml.offset;
-			uint32_t tight_row = ml.w * rd_bpp;
-			if (gpu_bpp != rd_bpp) {
-				// Format was promoted or downgraded — convert GPU data back to
-				// the original Godot format (e.g. R32Float→R8, Float16→Float32).
-				texture_readback_convert(p_texture, src, ml.row_pitch, dst, tight_row, ml.w, ml.h);
-			} else {
-				// No format divergence — un-pad from staging to tightly packed output.
-				for (uint32_t y = 0; y < ml.h; y++) {
-					memcpy(dst + y * tight_row, src + y * ml.row_pitch, tight_row);
+			const uint32_t tight_row = ml.w * rd_bpp;
+			for (uint32_t z = 0; z < ml.depth; z++) {
+				const uint8_t *src = entry->shadow + ml.offset + (uint64_t)z * ml.row_pitch * ml.h;
+				if (gpu_bpp != rd_bpp) {
+					texture_readback_convert(p_texture, src, ml.row_pitch, dst, tight_row, ml.w, ml.h);
+				} else {
+					for (uint32_t y = 0; y < ml.h; y++) {
+						memcpy(dst + y * tight_row, src + y * ml.row_pitch, tight_row);
+					}
 				}
+				dst += (uint64_t)tight_row * ml.h;
 			}
-			dst += (uint64_t)tight_row * ml.h;
 		}
 
 		// Mark consumed; do NOT auto-requeue. Each top-level call (e.g.
@@ -2977,13 +2977,13 @@ Vector<uint8_t> RenderingDeviceDriverWebGPU::texture_get_data(TextureID p_textur
 		WGPUTexelCopyTextureInfo src_info = {};
 		src_info.texture = tex->gpu_handle();
 		src_info.mipLevel = tex->base_mipmap + m;
-		src_info.origin = { 0, 0, p_layer };
+		src_info.origin = { 0, 0, tex->dimension == WGPUTextureDimension_3D ? 0u : tex->base_layer + p_layer };
 		WGPUTexelCopyBufferInfo dst_info = {};
 		dst_info.buffer = entry->staging;
 		dst_info.layout.offset = ml.offset;
 		dst_info.layout.bytesPerRow = ml.row_pitch;
 		dst_info.layout.rowsPerImage = ml.h;
-		WGPUExtent3D extent = { ml.w, ml.h, 1 };
+		WGPUExtent3D extent = { ml.w, ml.h, ml.depth };
 		wgpuCommandEncoderCopyTextureToBuffer(encoder, &src_info, &dst_info, &extent);
 	}
 	WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(encoder, nullptr);
@@ -6677,11 +6677,8 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 			WARN_PRINT("WebGPU: failed to create shadow read texture for rw_storage split.");
 			continue;
 		}
-		// NOTE: We intentionally do NOT copy original→shadow here.
-		// The shadow will be populated by command_copy_buffer_to_texture
-		// (called from texture_update) before any compute dispatch reads it.
-		// An eager copy here races with later wgpuQueueWriteTexture on
-		// Firefox/wgpu, overwriting shadow data with zeros.
+		// The dispatch encoder snapshots this view just before use. Copying
+		// now would race with uploads or commands recorded after set creation.
 		// Create a view and bind it at the shadow slot.
 		WGPUTextureViewDescriptor vd = {};
 		vd.format = orig_tex->format;
@@ -7282,7 +7279,7 @@ void RenderingDeviceDriverWebGPU::_sync_atomic_image_buffers_for_compute_dispatc
 	_restore_compute_pass_after_encoder_break(p_cmd_buf, pipeline);
 }
 
-void RenderingDeviceDriverWebGPU::_sync_rw_storage_texture_shadows_after_compute_dispatch(WGCommandBuffer *p_cmd_buf) {
+void RenderingDeviceDriverWebGPU::_sync_rw_storage_texture_shadows_for_compute_dispatch(WGCommandBuffer *p_cmd_buf, bool p_before) {
 	ERR_FAIL_NULL(p_cmd_buf);
 	if (p_cmd_buf->active_encoder != WGCommandBuffer::COMPUTE) {
 		return;
@@ -7303,7 +7300,7 @@ void RenderingDeviceDriverWebGPU::_sync_rw_storage_texture_shadows_after_compute
 	WGPipelineWrapper *pipeline = p_cmd_buf->render_state.current_pipeline;
 
 	// End the compute pass so the following texture copies form a new WebGPU
-	// synchronization scope ordered after the dispatch that wrote the source.
+	// synchronization scope on the same encoder as the dispatch.
 	p_cmd_buf->end_active_encoder();
 
 	LocalVector<WGPUTexture> copied_shadows;
@@ -7314,6 +7311,12 @@ void RenderingDeviceDriverWebGPU::_sync_rw_storage_texture_shadows_after_compute
 		}
 		for (const WGUniformSet::RWShadowSync &sync : us->rw_shadow_syncs) {
 			if (!sync.source || !sync.shadow) {
+				continue;
+			}
+			if (p_before) {
+				// Capture uploads made before set creation, aliased writes and
+				// preceding copy/clear commands, including the first dispatch.
+				_copy_texture_to_rw_shadow(p_cmd_buf, sync.source, sync.shadow);
 				continue;
 			}
 			// Different shaders may bind the same read_write storage texture
@@ -7540,16 +7543,16 @@ void RenderingDeviceDriverWebGPU::command_copy_texture(CommandBufferID p_cmd_buf
 
 		WGPUTexelCopyTextureInfo src_copy = {};
 		src_copy.texture = src->gpu_handle();
-		src_copy.mipLevel = region.src_subresources.mipmap;
+		src_copy.mipLevel = src->base_mipmap + region.src_subresources.mipmap;
 		src_copy.origin = { (uint32_t)region.src_offset.x, (uint32_t)region.src_offset.y,
-			_texture_copy_origin_z(src, region.src_subresources.base_layer, (uint32_t)region.src_offset.z) };
+			_texture_copy_origin_z(src, src->base_layer + region.src_subresources.base_layer, (uint32_t)region.src_offset.z) };
 		src_copy.aspect = WGPUTextureAspect_All;
 
 		WGPUTexelCopyTextureInfo dst_copy = {};
 		dst_copy.texture = dst->gpu_handle();
-		dst_copy.mipLevel = region.dst_subresources.mipmap;
+		dst_copy.mipLevel = dst->base_mipmap + region.dst_subresources.mipmap;
 		dst_copy.origin = { (uint32_t)region.dst_offset.x, (uint32_t)region.dst_offset.y,
-			_texture_copy_origin_z(dst, region.dst_subresources.base_layer, (uint32_t)region.dst_offset.z) };
+			_texture_copy_origin_z(dst, dst->base_layer + region.dst_subresources.base_layer, (uint32_t)region.dst_offset.z) };
 		dst_copy.aspect = WGPUTextureAspect_All;
 
 		const uint32_t copy_depth = (src->dimension == WGPUTextureDimension_3D)
@@ -7890,114 +7893,83 @@ void RenderingDeviceDriverWebGPU::command_clear_color_texture(CommandBufferID p_
 			}
 		}
 	} else {
-		// Fallback for textures without RenderAttachment usage (e.g. storage-only
-		// compute textures). Uses wgpuQueueWriteTexture to fill with the clear color.
+		// Queue writes can overtake earlier commands in this encoder. Always
+		// record a copy, including for nonzero clears of storage-only textures.
 		ERR_FAIL_COND_MSG(!(tex->usage & WGPUTextureUsage_CopyDst),
 				"Cannot clear texture: texture has neither RenderAttachment nor CopyDst usage.");
-
-		uint32_t bpp = _wgpu_format_byte_size(tex->format);
-		ERR_FAIL_COND_MSG(bpp == 0,
-				"Cannot clear texture via writeTexture: unsupported format.");
-
-		bool is_zero = (p_color.r == 0.0f && p_color.g == 0.0f && p_color.b == 0.0f && p_color.a == 0.0f);
-
-		if (is_zero) {
-			// Record zero clears in command-buffer order via a reusable zero-initialized
-			// GPU buffer so clears between passes (e.g. SDFGI cascade voxelization) do
-			// not race ahead of earlier commands on the queue timeline.
-			for (uint32_t mip = p_subresources.base_mipmap; mip < p_subresources.base_mipmap + p_subresources.mipmap_count; mip++) {
-				const uint32_t w = MAX(1u, tex->width >> mip);
-				const uint32_t h = MAX(1u, tex->height >> mip);
-				const uint32_t bytes_per_row = ((w * bpp + 255u) / 256u) * 256u;
-				const uint64_t slice_size = (uint64_t)bytes_per_row * h;
-				if (!clear_zero_buffer || clear_zero_buffer_size < slice_size) {
+		const uint32_t bpp = _wgpu_format_byte_size(tex->format);
+		uint8_t texel[16] = {};
+		ERR_FAIL_COND_MSG(bpp == 0 || bpp > sizeof(texel), "Cannot clear texture: unsupported format.");
+		const bool is_zero = p_color.r == 0.0f && p_color.g == 0.0f && p_color.b == 0.0f && p_color.a == 0.0f;
+		if (!is_zero) {
+			_encode_clear_texel(tex->format, p_color, texel);
+		}
+		ERR_FAIL_COND(p_subresources.base_mipmap < tex->base_mipmap);
+		for (uint32_t mip = p_subresources.base_mipmap; mip < p_subresources.base_mipmap + p_subresources.mipmap_count; mip++) {
+			// RD passes absolute clear ranges, but a view's dimensions already
+			// reflect its first mip.
+			const uint32_t level = mip - tex->base_mipmap;
+			const uint32_t w = MAX(1u, tex->width >> level);
+			const uint32_t h = MAX(1u, tex->height >> level);
+			const uint32_t pitch = ((w * bpp + 255u) / 256u) * 256u;
+			const uint64_t size = (uint64_t)pitch * h;
+			WGPUBuffer buffer = clear_zero_buffer;
+			if (!is_zero || !buffer || clear_zero_buffer_size < size) {
+				WGPUBufferDescriptor bd = {};
+				bd.usage = WGPUBufferUsage_CopySrc;
+				bd.size = size;
+				bd.mappedAtCreation = !is_zero;
+				buffer = wgpuDeviceCreateBuffer(device, &bd);
+				ERR_FAIL_NULL_MSG(buffer, "WebGPU: failed to allocate staging buffer for texture clear.");
+				if (is_zero) {
 					if (clear_zero_buffer) {
 						wgpuBufferRelease(clear_zero_buffer);
 					}
-					WGPUBufferDescriptor bd = {};
-					bd.label = { "clear_zero_buffer", WGPU_STRLEN };
-					bd.usage = WGPUBufferUsage_CopySrc;
-					bd.size = slice_size;
-					clear_zero_buffer = wgpuDeviceCreateBuffer(device, &bd);
-					clear_zero_buffer_size = clear_zero_buffer ? slice_size : 0;
-				}
-				ERR_FAIL_NULL_MSG(clear_zero_buffer, "WebGPU: failed to allocate zero buffer for texture clear.");
-
-				WGPUTexelCopyBufferInfo src_buf = {};
-				src_buf.buffer = clear_zero_buffer;
-				src_buf.layout.offset = 0;
-				src_buf.layout.bytesPerRow = bytes_per_row;
-				src_buf.layout.rowsPerImage = h;
-
-				WGPUTexelCopyTextureInfo dst = {};
-				dst.texture = tex->gpu_handle();
-				dst.mipLevel = mip;
-				dst.aspect = WGPUTextureAspect_All;
-
-				WGPUExtent3D extent = { w, h, 1 };
-				if (tex->dimension == WGPUTextureDimension_3D) {
-					const uint32_t d = MAX(1u, tex->depth >> mip);
-					for (uint32_t z = 0; z < d; z++) {
-						dst.origin = { 0, 0, z };
-						wgpuCommandEncoderCopyBufferToTexture(cmd->encoder, &src_buf, &dst, &extent);
-					}
+					clear_zero_buffer = buffer;
+					clear_zero_buffer_size = size;
 				} else {
-					for (uint32_t layer = p_subresources.base_layer; layer < p_subresources.base_layer + p_subresources.layer_count; layer++) {
-						dst.origin = { 0, 0, layer };
-						wgpuCommandEncoderCopyBufferToTexture(cmd->encoder, &src_buf, &dst, &extent);
+					uint8_t *data = (uint8_t *)wgpuBufferGetMappedRange(buffer, 0, size);
+					if (!data) {
+						wgpuBufferUnmap(buffer);
+						wgpuBufferRelease(buffer);
+						ERR_FAIL_MSG("WebGPU: failed to map staging buffer for texture clear.");
 					}
+					for (uint32_t x = 0; x < w; x++) {
+						memcpy(data + x * bpp, texel, bpp);
+					}
+					for (uint32_t y = 1; y < h; y++) {
+						memcpy(data + (uint64_t)y * pitch, data, w * bpp);
+					}
+					wgpuBufferUnmap(buffer);
 				}
 			}
-			WGPUTexture handle = tex->gpu_handle();
-			if (rw_shadow_copy_map.has(handle)) {
-				for (const RWShadowCopyTarget &target : rw_shadow_copy_map[handle]) {
-					_copy_texture_to_rw_shadow(cmd, target.source, target.shadow);
-				}
+
+			WGPUTexelCopyBufferInfo src = {};
+			src.buffer = buffer;
+			src.layout.bytesPerRow = pitch;
+			src.layout.rowsPerImage = h;
+			WGPUTexelCopyTextureInfo dst = {};
+			dst.texture = tex->gpu_handle();
+			dst.mipLevel = mip;
+			dst.aspect = WGPUTextureAspect_All;
+			const bool volume = tex->dimension == WGPUTextureDimension_3D;
+			const uint32_t first = volume ? 0 : p_subresources.base_layer;
+			const uint32_t count = volume ? MAX(1u, tex->depth >> level) : p_subresources.layer_count;
+			WGPUExtent3D extent = { w, h, 1 };
+			for (uint32_t i = 0; i < count; i++) {
+				dst.origin = { 0, 0, first + i };
+				wgpuCommandEncoderCopyBufferToTexture(cmd->encoder, &src, &dst, &extent);
 			}
-		} else {
-			// Encode one texel of the clear color.
-			uint8_t texel[16] = {};
-			_encode_clear_texel(tex->format, p_color, texel);
-
-			for (uint32_t mip = p_subresources.base_mipmap; mip < p_subresources.base_mipmap + p_subresources.mipmap_count; mip++) {
-				for (uint32_t layer = p_subresources.base_layer; layer < p_subresources.base_layer + p_subresources.layer_count; layer++) {
-					uint32_t w = MAX(1u, tex->width >> mip);
-					uint32_t h = MAX(1u, tex->height >> mip);
-					uint32_t row_bytes = w * bpp;
-
-					// Fill a CPU buffer with the clear texel pattern.
-					Vector<uint8_t> data;
-					data.resize(row_bytes * h);
-					uint8_t *ptr = data.ptrw();
-
-					for (uint32_t y = 0; y < h; y++) {
-						for (uint32_t x = 0; x < w; x++) {
-							memcpy(ptr + y * row_bytes + x * bpp, texel, bpp);
-						}
-					}
-
-					WGPUTexelCopyTextureInfo dst = {};
-					dst.texture = tex->gpu_handle();
-					dst.mipLevel = mip;
-					dst.origin = { 0, 0, layer };
-					dst.aspect = WGPUTextureAspect_All;
-
-					WGPUTexelCopyBufferLayout layout = {};
-					layout.offset = 0;
-					layout.bytesPerRow = row_bytes;
-					layout.rowsPerImage = h;
-
-					WGPUExtent3D extent = { w, h, 1 };
-					if (tex->dimension == WGPUTextureDimension_3D) {
-						const uint32_t d = MAX(1u, tex->depth >> mip);
-						for (uint32_t z = 0; z < d; z++) {
-							dst.origin = { 0, 0, z };
-							wgpuQueueWriteTexture(queue, &dst, ptr, data.size(), &layout, &extent);
-						}
-					} else {
-						wgpuQueueWriteTexture(queue, &dst, ptr, data.size(), &layout, &extent);
-					}
-				}
+			if (!is_zero) {
+				// The encoder retains the resource. Release, never destroy or
+				// overwrite this allocation while a previous clear can read it.
+				wgpuBufferRelease(buffer);
+			}
+		}
+		WGPUTexture handle = tex->gpu_handle();
+		if (rw_shadow_copy_map.has(handle)) {
+			for (const RWShadowCopyTarget &target : rw_shadow_copy_map[handle]) {
+				_copy_texture_to_rw_shadow(cmd, target.source, target.shadow);
 			}
 		}
 	}
@@ -8390,9 +8362,9 @@ void RenderingDeviceDriverWebGPU::command_copy_texture_to_buffer(CommandBufferID
 
 		WGPUTexelCopyTextureInfo src_copy = {};
 		src_copy.texture = src->gpu_handle();
-		src_copy.mipLevel = region.texture_subresource.mipmap;
+		src_copy.mipLevel = src->base_mipmap + region.texture_subresource.mipmap;
 		src_copy.origin = { (uint32_t)region.texture_offset.x, (uint32_t)region.texture_offset.y,
-			_texture_copy_origin_z(src, region.texture_subresource.layer, (uint32_t)region.texture_offset.z) };
+			_texture_copy_origin_z(src, src->base_layer + region.texture_subresource.layer, (uint32_t)region.texture_offset.z) };
 		src_copy.aspect = WGPUTextureAspect_All;
 
 		// WGPUTexelCopyBufferInfo combines the buffer handle + layout (Dawn API)
@@ -10806,6 +10778,7 @@ void RenderingDeviceDriverWebGPU::command_compute_dispatch(CommandBufferID p_cmd
 	ERR_FAIL_COND(!cmd->compute_encoder);
 
 	_sync_atomic_image_buffers_for_compute_dispatch(cmd, false);
+	_sync_rw_storage_texture_shadows_for_compute_dispatch(cmd, true);
 
 	if (cmd->render_state.current_pipeline) {
 		_flush_push_constants(cmd, cmd->render_state.current_pipeline->shader);
@@ -10813,7 +10786,7 @@ void RenderingDeviceDriverWebGPU::command_compute_dispatch(CommandBufferID p_cmd
 
 	wgpuComputePassEncoderDispatchWorkgroups(cmd->compute_encoder, p_x_groups, p_y_groups, p_z_groups);
 	_sync_atomic_image_buffers_for_compute_dispatch(cmd, true);
-	_sync_rw_storage_texture_shadows_after_compute_dispatch(cmd);
+	_sync_rw_storage_texture_shadows_for_compute_dispatch(cmd, false);
 }
 
 void RenderingDeviceDriverWebGPU::command_compute_dispatch_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset) {
@@ -10824,6 +10797,7 @@ void RenderingDeviceDriverWebGPU::command_compute_dispatch_indirect(CommandBuffe
 	ERR_FAIL_COND(!cmd->compute_encoder);
 
 	_sync_atomic_image_buffers_for_compute_dispatch(cmd, false);
+	_sync_rw_storage_texture_shadows_for_compute_dispatch(cmd, true);
 
 	if (cmd->render_state.current_pipeline) {
 		_flush_push_constants(cmd, cmd->render_state.current_pipeline->shader);
@@ -10831,7 +10805,7 @@ void RenderingDeviceDriverWebGPU::command_compute_dispatch_indirect(CommandBuffe
 
 	wgpuComputePassEncoderDispatchWorkgroupsIndirect(cmd->compute_encoder, indirect->handle, p_offset);
 	_sync_atomic_image_buffers_for_compute_dispatch(cmd, true);
-	_sync_rw_storage_texture_shadows_after_compute_dispatch(cmd);
+	_sync_rw_storage_texture_shadows_for_compute_dispatch(cmd, false);
 }
 
 RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_specialization_constants) {
