@@ -425,7 +425,7 @@ void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
 
 	{
 		if (!RD::get_singleton()->get_driver_workarounds().create_on_calling_thread) {
-			p_data.version->variants.write[variant] = RD::get_singleton()->shader_create_from_bytecode_with_samplers(shader_data, p_data.version->variants[variant], immutable_samplers);
+			p_data.version->variants.write[variant] = RD::get_singleton()->shader_create_from_bytecode_with_samplers(shader_data, p_data.version->variants[variant], immutable_samplers, RenderingShaderContainer::BytecodeSource::RUNTIME);
 		}
 		p_data.version->variant_data.write[variant] = shader_data;
 	}
@@ -623,11 +623,13 @@ String ShaderRD::_get_cache_file_path(Version *p_version, int p_group, const Str
 bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
 	String api_safe_name = String(RD::get_singleton()->get_device_api_name()).validate_filename().to_lower();
 	Ref<FileAccess> f;
+	RenderingShaderContainer::BytecodeSource source = RenderingShaderContainer::BytecodeSource::USER_CACHE;
 	if (shader_cache_user_dir_valid) {
 		f = FileAccess::open(_get_cache_file_path(p_version, p_group, api_safe_name, true), FileAccess::READ);
 	}
 
 	if (f.is_null() && shader_cache_res_dir_valid) {
+		source = RenderingShaderContainer::BytecodeSource::RESOURCE_CACHE;
 		f = FileAccess::open(_get_cache_file_path(p_version, p_group, api_safe_name, false), FileAccess::READ);
 	}
 
@@ -681,7 +683,7 @@ bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
 		}
 		print_verbose(vformat("Loading cache for shader %s, variant %d", name, i));
 		{
-			RID shader = RD::get_singleton()->shader_create_from_bytecode_with_samplers(p_version->variant_data[variant_id], p_version->variants[variant_id], immutable_samplers);
+			RID shader = RD::get_singleton()->shader_create_from_bytecode_with_samplers(p_version->variant_data[variant_id], p_version->variants[variant_id], immutable_samplers, source);
 			if (shader.is_null()) {
 				for (uint32_t j = 0; j < i; j++) {
 					int variant_free_id = group_to_variant_map[p_group][j];
@@ -765,7 +767,7 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 			if (!variants_enabled[variant_id] || p_version->variant_data[variant_id].is_empty()) {
 				continue;
 			}
-			p_version->variants.write[variant_id] = RD::get_singleton()->shader_create_from_bytecode_with_samplers(p_version->variant_data[variant_id], p_version->variants[variant_id], immutable_samplers);
+			p_version->variants.write[variant_id] = RD::get_singleton()->shader_create_from_bytecode_with_samplers(p_version->variant_data[variant_id], p_version->variants[variant_id], immutable_samplers, RenderingShaderContainer::BytecodeSource::RUNTIME);
 		}
 	}
 

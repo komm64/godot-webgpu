@@ -291,6 +291,16 @@ public:
 		uint32_t code_decompressed_size = 0;
 	};
 
+	// Provenance belongs to this load, not to the serialized payload. A runtime
+	// container saved today can be a user-cache hit in a future session.
+	enum class BytecodeSource : uint8_t {
+		UNSPECIFIED,
+		RUNTIME,
+		USER_CACHE,
+		RESOURCE_CACHE,
+	};
+	BytecodeSource bytecode_source = BytecodeSource::UNSPECIFIED;
+
 	CharString shader_name;
 	Vector<Shader> shaders;
 

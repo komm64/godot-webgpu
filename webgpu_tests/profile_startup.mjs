@@ -7,7 +7,7 @@
  * FPS stabilization, scene load).
  *
  * Usage:
- *   node profile_startup.mjs [--duration <seconds>] [--output <json-path>]
+ *   node profile_startup.mjs [--warm] [--duration <seconds>] [--output <json-path>]
  */
 
 import { createServer } from 'http';
@@ -314,16 +314,35 @@ async function main() {
         viewport: { width: 1280, height: 720 },
     });
 
-    // Clear all caches / storage
-    await context.clearCookies();
+    // Enable WGSL counters on both pages, not the full ?webgpu_diag patches.
+    await context.addInitScript(() => { globalThis['godotWebGPUProfileWGSL'] = true; });
+
+    // A new non-persistent context starts with fresh origin storage. A warm
+    // run repeats a proven engine launch at this origin; it does not assert
+    // that IndexedDB persisted any particular entry or that the GPU is cold.
+    const cacheRun = process.argv.includes('--warm') ? 'warm' : 'cold';
+    if (cacheRun === 'warm') {
+        const prime = await context.newPage();
+        try {
+            await prime.addInitScript(() => { globalThis['godotWebGPUCacheState'] = 'cold'; });
+            await prime.goto(url, { waitUntil: 'domcontentloaded' });
+            await prime.waitForFunction(() => window._profiling && window._profiling.events.some(
+                event => event.type === 'perf' && event.msg.startsWith('[PERF] create.wgsl:')
+            ), null, { timeout: 120000 });
+            await prime.waitForTimeout(2000);
+        } finally {
+            await prime.close();
+        }
+    }
 
     const page = await context.newPage();
+    await page.addInitScript(state => { globalThis['godotWebGPUCacheState'] = state; }, cacheRun);
 
     // Collect console output
     const consoleMessages = [];
     page.on('console', (msg) => {
         const text = msg.text();
-        consoleMessages.push({ timestampMs: Date.now(), type: msg.type(), text: text.substring(0, 500) });
+        consoleMessages.push({ timestampMs: Date.now(), type: msg.type(), text: text.startsWith('[PERF] create') ? text : text.substring(0, 500) });
         // Print key messages
         if (text.includes('[PROFILER]') || text.includes('Godot Engine v') || text.includes('[PERF]') ||
             text.includes('DEVICE LOST') || text.includes('[SHADER]')) {
@@ -366,6 +385,7 @@ async function main() {
         console.error('No profiling data collected!');
     } else {
         profilingData.consoleMessages = consoleMessages;
+        profilingData.cacheRun = cacheRun;
         profilingData.durationSec = DURATION_SEC;
         profilingData.pageLoadStartEpoch = pageLoadStart;
 
