@@ -219,6 +219,8 @@ public:
 	// False while an async map started by buffer_initiate_async_map() has not
 	// delivered its data yet. Drivers whose fence_wait() blocks never need it.
 	virtual bool buffer_map_ready(BufferID p_buffer) { return true; }
+	// A fence wait cannot guarantee that a readback map completed.
+	virtual bool buffer_map_is_async() const { return false; }
 	// Direct queue write to a buffer, bypassing staging buffers entirely.
 	// Used for skeleton/bone updates that are fully written before any draws.
 	virtual void buffer_write_direct(BufferID p_buffer, uint64_t p_offset, uint64_t p_size, const void *p_data) {}

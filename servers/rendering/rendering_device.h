@@ -178,7 +178,7 @@ private:
 	};
 
 	Error _staging_buffer_allocate(StagingBuffers &p_staging_buffers, uint32_t p_amount, uint32_t p_required_align, uint32_t &r_alloc_offset, uint32_t &r_alloc_size, StagingRequiredAction &r_required_action, bool p_can_segment = true);
-	void _staging_buffer_execute_required_action(StagingBuffers &p_staging_buffers, StagingRequiredAction p_required_action);
+	Error _staging_buffer_execute_required_action(StagingBuffers &p_staging_buffers, StagingRequiredAction p_required_action);
 	Error _insert_staging_block(StagingBuffers &p_staging_buffers);
 
 	StagingBuffers upload_staging_buffers;
@@ -1809,6 +1809,7 @@ private:
 	// the frame's fence was waited on (WebGPU maps asynchronously and cannot
 	// block). Kept in order and flushed once the data arrives.
 	LocalVector<DownloadBatch> deferred_downloads;
+	bool flushing_deferred_download = false;
 
 	struct Frame : DownloadBatch {
 		// List in usage order, from last to free to first to free.
@@ -1902,7 +1903,7 @@ public:
 	void _stall_for_frame(uint32_t p_frame);
 	bool _download_batch_ready(const DownloadBatch &p_batch);
 	void _download_batch_hold_blocks(const DownloadBatch &p_batch, bool p_hold);
-	void _download_batch_flush(DownloadBatch &p_batch);
+	void _download_batch_flush(DownloadBatch &p_batch, bool p_held = false);
 	void _stall_for_previous_frames();
 	void _flush_and_stall_for_all_frames(bool p_begin_frame = true);
 
