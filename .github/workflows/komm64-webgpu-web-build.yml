@@ -66,7 +66,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}|${{ github.ref_name }}|${{ inputs.ref || '' }}|${{ inputs.target || '' }}|${{ inputs.threads || '' }}|${{ inputs.dlink || '' }}
+  group: ${{ github.workflow }}|${{ github.event_name }}|${{ github.ref_name }}|${{ inputs.ref || '' }}|${{ inputs.target || '' }}|${{ inputs.threads || '' }}|${{ inputs.dlink || '' }}
   cancel-in-progress: true
 
 # dev_mode / production はターゲット別 (SCONS_FLAGS で付与):
@@ -76,6 +76,8 @@ concurrency:
 # デバッグビルド (48MB & 低速) になっていた (pixtube 2026-07-10 発覚)
 env:
   EM_VERSION: 4.0.11
+  BUILD_PLATFORM: web
+  BUILD_TARGET: ${{ inputs.target }}
   SCONS_FLAGS: >-
     tests=no
     debug_symbols=no
@@ -95,7 +97,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          ref: ${{ !inputs.release && github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
           submodules: recursive
 
       - name: Set up Emscripten
@@ -133,8 +135,8 @@ jobs:
         uses: ./.github/actions/godot-build
         with:
           scons-flags: ${{ env.SCONS_FLAGS }}
-          platform: web
-          target: ${{ inputs.target }}
+          platform: ${{ env.BUILD_PLATFORM }}
+          target: ${{ env.BUILD_TARGET }}
 
       - name: Save build cache
         uses: ./.github/actions/godot-cache-save

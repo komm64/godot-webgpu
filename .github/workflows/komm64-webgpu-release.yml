@@ -1,6 +1,8 @@
 name: komm64 WebGPU Release
 
 on:
+  # Every manual run verifies candidates only, even when launched on a tag.
+  workflow_dispatch:
   push:
     tags:
       - 'v*-webgpu*'
@@ -9,12 +11,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: webgpu-release|${{ github.ref }}
+  group: webgpu-release|${{ github.event_name }}|${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   templates:
-    if: github.event.deleted == false
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
     strategy:
       fail-fast: false
       matrix:
@@ -28,10 +30,29 @@ jobs:
       dlink: ${{ matrix.dlink }}
 
   editor:
-    if: github.event.deleted == false
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
     uses: ./.github/workflows/komm64-webgpu-editor-build.yml
     with:
       release: true
+
+  dry-run:
+    needs: [templates, editor]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: webgpu-release-*
+          path: candidates
+
+      - name: Verify all five archives without publishing
+        run: |
+          python3 .github/scripts/webgpu_release.py collect
+          cat release/manifest.json
 
   publish:
     needs: [templates, editor]

@@ -94,7 +94,11 @@ templates (`threads=no`/`yes`, each with and without `dlink`) and the Windows
 editor (`komm64 WebGPU Editor Build`) to one Release. The tag workflow
 checks all five archives against the tagged commit before publishing them
 with `manifest.json` (commit, build flags and SHA-256 checksums). Manual
-builds only produce Actions artifacts, even when run from a tag.
+builds only produce Actions artifacts, even when run from a tag. Run
+`komm64 WebGPU Release` manually to rehearse all five builds and inspect
+the verified manifest in the dry-run job. Only a tag push can publish;
+an existing release is never overwritten.
+
 The `.dlink` templates
 load GDExtensions; set the export preset's `variant/extensions_support` to
 match the template. Without GDExtensions, the plain ones start faster

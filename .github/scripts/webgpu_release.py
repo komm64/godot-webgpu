@@ -1,4 +1,4 @@
-"""Stage one tagged build or verify the complete WebGPU release before publishing."""
+"""Stage and verify a WebGPU release or a read-only rehearsal."""
 
 import hashlib
 import json
@@ -26,7 +26,11 @@ def digest(path):
 
 
 def stage(tag, commit, variant):
-    _, name, flags = next(row for row in variants(tag) if row[0] == variant)
+    _, name, required = next(row for row in variants(tag) if row[0] == variant)
+    # These are also the platform and target passed to the SCons action.
+    flags = [f"platform={os.environ['BUILD_PLATFORM']}", f"target={os.environ['BUILD_TARGET']}"]
+    if flags != required[:2]:
+        raise ValueError(f"Build platform or target does not match {variant}")
     out = Path("candidate")
     out.mkdir()
     archive = out / name
@@ -39,7 +43,7 @@ def stage(tag, commit, variant):
     metadata = {
         "commit": commit,
         "file": name,
-        "flags": flags[:2] + os.environ["SCONS_FLAGS"].split(),
+        "flags": flags + os.environ["SCONS_FLAGS"].split(),
         "sha256": digest(archive),
     }
     (out / "build.json").write_text(json.dumps(metadata), encoding="utf-8")
@@ -76,12 +80,17 @@ def collect(tag, commit):
 
 
 if __name__ == "__main__":
-    if os.environ["GITHUB_EVENT_NAME"] != "push" or os.environ["GITHUB_REF_TYPE"] != "tag":
-        sys.exit("Expected a tag push")
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if sha != os.environ["GITHUB_SHA"]:
-        sys.exit("Checked-out commit differs from the tag push")
-    tag_name = os.environ["GITHUB_REF_NAME"]
+        sys.exit("Checked-out commit differs from the workflow commit")
+    event = os.environ["GITHUB_EVENT_NAME"]
+    if event == "workflow_dispatch":
+        # Branch names can contain path separators. Never label a rehearsal as a release.
+        tag_name = f"dry-run-{sha[:12]}"
+    elif event == "push" and os.environ["GITHUB_REF_TYPE"] == "tag":
+        tag_name = os.environ["GITHUB_REF_NAME"]
+    else:
+        sys.exit("Expected a tag push or a manual dry run")
     if sys.argv[1:] == ["collect"]:
         collect(tag_name, sha)
     elif len(sys.argv) == 3 and sys.argv[1] == "stage":
