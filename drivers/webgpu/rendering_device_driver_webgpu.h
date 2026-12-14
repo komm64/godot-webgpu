@@ -101,12 +101,9 @@ class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 		WGPUTexture shadow = nullptr;
 	};
 
-	// Source WGPUTexture → source-view/shadow pairs for read_write storage splits.
-	// When a source texture is updated (command_copy_buffer_to_texture), the new
-	// data is also copied to every registered shadow so compute shaders see
-	// the latest contents through the read-only shadow binding. Compute writes
-	// are synchronized only to shadows of the same source view; a single owning
-	// texture can also have smaller mip or layer views registered in this map.
+	// Only render shadows require eager copies on uploads and compute writes.
+	// A source handle can have several views; a post-dispatch copy must match
+	// the view that was written. Compute sets snapshot their own views on use.
 	HashMap<WGPUTexture, LocalVector<RWShadowCopyTarget>> rw_shadow_copy_map;
 
 	// Float copies of depth textures bound to float texture slots (a texture2D

@@ -6,5 +6,5 @@ layout(rgba8, set = 0, binding = 0) uniform image2D target;
 
 void main() {
 	ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
-	imageStore(target, pos, imageLoad(target, pos) + vec4(0.0, 1.0, 0.0, 0.0));
+	imageStore(target, pos, imageLoad(target, pos) + vec4(0.0, 64.0 / 255.0, 0.0, 0.0));
 }

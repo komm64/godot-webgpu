@@ -201,7 +201,7 @@ struct WGShader {
 	// Read-write storage texture splits: maps (set << 16 | write_binding) → read_shadow_binding.
 	// When readonly-and-readwrite-storage-textures is unavailable, read_write storage
 	// textures are split into separate write (original) + read (shadow) bindings.
-	// The shadow binding is synchronized from uploads and post-dispatch compute copies.
+	// Compute sets copy on dispatch; render sets receive eager copies.
 	HashMap<uint32_t, uint32_t> rw_storage_splits;
 
 	// Groups whose layout has a nearest sampler at DEPTH_NEAREST_SAMPLER_BINDING for
@@ -332,15 +332,14 @@ struct WGUniformSet {
 	LocalVector<WGPUTexture> rw_shadow_textures;
 	LocalVector<WGPUTextureView> rw_shadow_views;
 
-	// Source textures that must be copied into their split read shadows after
-	// a compute dispatch writes the storage texture.
+	// Compute sets snapshot these sources before each direct or indirect dispatch.
 	struct RWShadowSync {
 		WGTexture *source = nullptr;
 		WGPUTexture shadow = nullptr;
 	};
 	LocalVector<RWShadowSync> rw_shadow_syncs;
 
-	// Tracks which source→shadow registrations this uniform set created in
+	// Tracks which source→shadow registrations this render set created in
 	// rw_shadow_copy_map, so they can be deregistered when the set is freed.
 	struct RWShadowRegistration {
 		WGPUTexture source;

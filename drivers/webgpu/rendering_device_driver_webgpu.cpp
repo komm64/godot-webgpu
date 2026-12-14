@@ -6645,8 +6645,8 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 
 	// Add shadow read bindings for read_write storage texture splits.
 	// For each split, create a read-only shadow texture and bind it at the
-	// shadow read slot. The shadow is kept in sync by texture uploads and by
-	// post-dispatch source->shadow copies for compute writes.
+	// shadow read slot. Compute reads take a snapshot at dispatch. Render
+	// passes still need eager updates because they have no such hook.
 	for (const KeyValue<uint32_t, uint32_t> &kv : shader->rw_storage_splits) {
 		uint32_t split_grp = kv.key >> 16;
 		uint32_t write_bnd = kv.key & 0xFFFF;
@@ -6696,11 +6696,14 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 			entries.push_back(shadow_entry);
 			us->rw_shadow_textures.push_back(shadow_tex);
 			us->rw_shadow_views.push_back(shadow_view);
-			us->rw_shadow_syncs.push_back({ orig_tex, shadow_tex });
-			// Register in the driver-level map so future texture_update calls
-			// on the source also copy to this shadow.
-			rw_shadow_copy_map[orig_tex->gpu_handle()].push_back({ orig_tex, shadow_tex });
-			us->rw_shadow_registrations.push_back({ orig_tex->gpu_handle(), shadow_tex });
+			// RD includes shader stages in the uniform set format. A compute
+			// set cannot be reused as a render set, even after a BGL rebind.
+			if (shader->stage_modules[SHADER_STAGE_COMPUTE]) {
+				us->rw_shadow_syncs.push_back({ orig_tex, shadow_tex });
+			} else {
+				rw_shadow_copy_map[orig_tex->gpu_handle()].push_back({ orig_tex, shadow_tex });
+				us->rw_shadow_registrations.push_back({ orig_tex->gpu_handle(), shadow_tex });
+			}
 		} else {
 			wgpuTextureRelease(shadow_tex);
 		}
@@ -7281,27 +7284,21 @@ void RenderingDeviceDriverWebGPU::_sync_atomic_image_buffers_for_compute_dispatc
 
 void RenderingDeviceDriverWebGPU::_sync_rw_storage_texture_shadows_for_compute_dispatch(WGCommandBuffer *p_cmd_buf, bool p_before) {
 	ERR_FAIL_NULL(p_cmd_buf);
-	if (p_cmd_buf->active_encoder != WGCommandBuffer::COMPUTE) {
+	if (p_cmd_buf->active_encoder != WGCommandBuffer::COMPUTE || (!p_before && rw_shadow_copy_map.is_empty())) {
 		return;
 	}
 
-	bool needs_sync = false;
-	for (uint32_t i = 0; i < WGCommandBuffer::MAX_BIND_GROUPS; i++) {
-		const WGUniformSet *us = p_cmd_buf->last_bound_state[i].uniform_set;
-		if (us && !us->rw_shadow_syncs.is_empty()) {
-			needs_sync = true;
-			break;
-		}
-	}
-	if (!needs_sync) {
-		return;
-	}
-
+	// Only break the pass if a copy is actually needed. In particular, a
+	// render shadow of an unrelated view need not interrupt this dispatch.
 	WGPipelineWrapper *pipeline = p_cmd_buf->render_state.current_pipeline;
-
-	// End the compute pass so the following texture copies form a new WebGPU
-	// synchronization scope on the same encoder as the dispatch.
-	p_cmd_buf->end_active_encoder();
+	bool pass_ended = false;
+	auto copy_shadow = [&](const WGTexture *p_source, WGPUTexture p_shadow) {
+		if (!pass_ended) {
+			p_cmd_buf->end_active_encoder();
+			pass_ended = true;
+		}
+		_copy_texture_to_rw_shadow(p_cmd_buf, p_source, p_shadow);
+	};
 
 	LocalVector<WGPUTexture> copied_shadows;
 	for (uint32_t i = 0; i < WGCommandBuffer::MAX_BIND_GROUPS; i++) {
@@ -7316,14 +7313,11 @@ void RenderingDeviceDriverWebGPU::_sync_rw_storage_texture_shadows_for_compute_d
 			if (p_before) {
 				// Capture uploads made before set creation, aliased writes and
 				// preceding copy/clear commands, including the first dispatch.
-				_copy_texture_to_rw_shadow(p_cmd_buf, sync.source, sync.shadow);
+				copy_shadow(sync.source, sync.shadow);
 				continue;
 			}
-			// Different shaders may bind the same read_write storage texture
-			// through different uniform sets. Every set owns its own sampled
-			// shadow, so updating only the set used by the writer leaves the
-			// next shader reading stale data. Fan the write out to every shadow
-			// registered for this source texture.
+			// Only render sets are registered. The next compute dispatch
+			// snapshots its own view, including writes through an alias.
 			const LocalVector<RWShadowCopyTarget> *registered =
 					rw_shadow_copy_map.getptr(sync.source->gpu_handle());
 			if (!registered) {
@@ -7344,13 +7338,15 @@ void RenderingDeviceDriverWebGPU::_sync_rw_storage_texture_shadows_for_compute_d
 				if (already_copied) {
 					continue;
 				}
-				_copy_texture_to_rw_shadow(p_cmd_buf, sync.source, shadow);
+				copy_shadow(sync.source, shadow);
 				copied_shadows.push_back(shadow);
 			}
 		}
 	}
 
-	_restore_compute_pass_after_encoder_break(p_cmd_buf, pipeline);
+	if (pass_ended) {
+		_restore_compute_pass_after_encoder_break(p_cmd_buf, pipeline);
+	}
 }
 
 // =============================================================================
