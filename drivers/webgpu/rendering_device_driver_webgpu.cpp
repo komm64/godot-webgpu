@@ -7528,6 +7528,19 @@ void RenderingDeviceDriverWebGPU::_unpack_r4g4b4a4_copy(WGCommandBuffer *p_cmd, 
 	}
 }
 
+// RD passes view-relative subresources to texture_copy and readback. Unlike
+// Vulkan's image-relative copy commands, WebGPU must add the view base here,
+// exactly once. Internal copies with absolute indices use the owner (base 0).
+// Do not use this for clears: RD::_texture_clear_color already adds the base.
+static _FORCE_INLINE_ WGPUTexelCopyTextureInfo _texture_copy_from_view(const WGTexture *p_view, uint32_t p_mip, uint32_t p_layer, const Vector3i &p_offset) {
+	WGPUTexelCopyTextureInfo copy = {};
+	copy.texture = p_view->gpu_handle();
+	copy.mipLevel = p_view->base_mipmap + p_mip;
+	copy.origin = { (uint32_t)p_offset.x, (uint32_t)p_offset.y, _texture_copy_origin_z(p_view, p_view->base_layer + p_layer, (uint32_t)p_offset.z) };
+	copy.aspect = WGPUTextureAspect_All;
+	return copy;
+}
+
 void RenderingDeviceDriverWebGPU::command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) {
 	WGCommandBuffer *cmd = (WGCommandBuffer *)(p_cmd_buffer.id);
 	WGTexture *src = (WGTexture *)(p_src_texture.id);
@@ -7541,19 +7554,8 @@ void RenderingDeviceDriverWebGPU::command_copy_texture(CommandBufferID p_cmd_buf
 	for (uint32_t i = 0; i < p_regions.size(); i++) {
 		const TextureCopyRegion &region = p_regions[i];
 
-		WGPUTexelCopyTextureInfo src_copy = {};
-		src_copy.texture = src->gpu_handle();
-		src_copy.mipLevel = src->base_mipmap + region.src_subresources.mipmap;
-		src_copy.origin = { (uint32_t)region.src_offset.x, (uint32_t)region.src_offset.y,
-			_texture_copy_origin_z(src, src->base_layer + region.src_subresources.base_layer, (uint32_t)region.src_offset.z) };
-		src_copy.aspect = WGPUTextureAspect_All;
-
-		WGPUTexelCopyTextureInfo dst_copy = {};
-		dst_copy.texture = dst->gpu_handle();
-		dst_copy.mipLevel = dst->base_mipmap + region.dst_subresources.mipmap;
-		dst_copy.origin = { (uint32_t)region.dst_offset.x, (uint32_t)region.dst_offset.y,
-			_texture_copy_origin_z(dst, dst->base_layer + region.dst_subresources.base_layer, (uint32_t)region.dst_offset.z) };
-		dst_copy.aspect = WGPUTextureAspect_All;
+		const WGPUTexelCopyTextureInfo src_copy = _texture_copy_from_view(src, region.src_subresources.mipmap, region.src_subresources.base_layer, region.src_offset);
+		const WGPUTexelCopyTextureInfo dst_copy = _texture_copy_from_view(dst, region.dst_subresources.mipmap, region.dst_subresources.base_layer, region.dst_offset);
 
 		const uint32_t copy_depth = (src->dimension == WGPUTextureDimension_3D)
 				? (uint32_t)region.size.z
@@ -8360,12 +8362,7 @@ void RenderingDeviceDriverWebGPU::command_copy_texture_to_buffer(CommandBufferID
 			copy_h = ((copy_h + block_h - 1) / block_h) * block_h;
 		}
 
-		WGPUTexelCopyTextureInfo src_copy = {};
-		src_copy.texture = src->gpu_handle();
-		src_copy.mipLevel = src->base_mipmap + region.texture_subresource.mipmap;
-		src_copy.origin = { (uint32_t)region.texture_offset.x, (uint32_t)region.texture_offset.y,
-			_texture_copy_origin_z(src, src->base_layer + region.texture_subresource.layer, (uint32_t)region.texture_offset.z) };
-		src_copy.aspect = WGPUTextureAspect_All;
+		const WGPUTexelCopyTextureInfo src_copy = _texture_copy_from_view(src, region.texture_subresource.mipmap, region.texture_subresource.layer, region.texture_offset);
 
 		// WGPUTexelCopyBufferInfo combines the buffer handle + layout (Dawn API)
 		// Use the actual GPU texture's pixel size for bytesPerRow — promoted

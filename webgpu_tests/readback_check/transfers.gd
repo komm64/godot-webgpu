@@ -30,9 +30,10 @@ func _keep(rid: RID) -> RID:
 	return rid
 
 
-func _expect(texture: RID, expected: PackedByteArray, label: String) -> void:
+func _expect(texture: RID, expected: PackedByteArray, label: String, layer: int = 0) -> void:
 	remaining += 1
-	if rd.texture_get_data_async(texture, 0, _check.bind(expected, label)) != OK:
+	if rd.texture_get_data_async(texture, layer, _check.bind(expected, label)) != OK:
+		remaining -= 1
 		push_error("readback request failed: " + label)
 
 
@@ -74,6 +75,21 @@ func _record() -> void:
 	if rd.texture_get_data(view, 0) != _rgba(Color.BLUE, 4):
 		push_error("readback mismatch: sync layer 1 mip 1")
 	_expect(view, _rgba(Color.BLUE, 4), "layer 1 mip 1")
+
+	# Copy coordinates are relative to both views. Read the owner so a
+	# matching bug in the destination and readback cannot hide a bad copy.
+	var untouched := _rgba(Color.MAGENTA, 20)
+	var dst_array := _keep(rd.texture_create(fmt, RDTextureView.new(), [untouched, _rgba(Color.WHITE, 20)]))
+	var dst_view := _keep(rd.texture_create_shared_from_slice(RDTextureView.new(), dst_array, 1, 1))
+	if rd.texture_copy(view, dst_view, Vector3.ZERO, Vector3.ZERO, Vector3(2, 2, 1), 0, 0, 0, 0) != OK:
+		push_error("transfer checks: slice copy rejected")
+	_expect(dst_array, _rgba(Color.WHITE, 16) + _rgba(Color.BLUE, 4), "copy into layer 1 mip 1", 1)
+
+	# RD converts this range to absolute mip 1/layer 1 before calling the driver.
+	if rd.texture_clear(dst_view, Color.YELLOW, 0, 1, 0, 1) != OK:
+		push_error("transfer checks: slice clear rejected")
+	_expect(dst_array, _rgba(Color.WHITE, 16) + _rgba(Color.YELLOW, 4), "clear layer 1 mip 1", 1)
+	_expect(dst_array, untouched, "slice operations preserve layer 0")
 
 	fmt.texture_type = RenderingDevice.TEXTURE_TYPE_3D
 	fmt.array_layers = 1
