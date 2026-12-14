@@ -709,22 +709,39 @@ static WGPUTextureSampleType _texture_sample_type_for_format(WGPUTextureFormat p
 // priority, so too many at once take every core from the page's main thread.
 // Like native background pipeline compilation (low priority WorkerThreadPool
 // tasks), only a share of the cores compile at once; the rest wait in order.
+struct WGQueuedPipeline {
+	RenderingDeviceDriverWebGPU *owner;
+	WGPipelineWrapper *pipeline;
+};
+
 static struct {
-	RenderingDeviceDriverWebGPU *driver = nullptr;
 	uint32_t in_flight = 0;
 	uint32_t max = 1;
-	LocalVector<WGPipelineWrapper *> queue;
+	LocalVector<WGQueuedPipeline> queue;
 } _async_pipelines;
 
 RenderingDeviceDriverWebGPU::RenderingDeviceDriverWebGPU(RenderingContextDriverWebGPU *p_context_driver) {
 	context_driver = p_context_driver;
 	const int cores = OS::get_singleton()->get_processor_count();
 	const float ratio = GLOBAL_GET("threading/worker_pool/low_priority_thread_ratio");
-	_async_pipelines.driver = this;
 	_async_pipelines.max = CLAMP(int(cores * ratio), 1, MAX(cores - 1, 1));
 }
 
 RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
+	// Only queued work refers back to the driver. Cancel it before releasing
+	// any resources. In-flight callbacks own their wrappers, not this driver.
+	for (uint32_t i = _async_pipelines.queue.size(); i > 0; i--) {
+		const WGQueuedPipeline job = _async_pipelines.queue[i - 1];
+		if (job.owner == this) {
+			_async_pipelines.queue.remove_at(i - 1);
+			job.pipeline->queued = false;
+			job.pipeline->async_pending--;
+			if (job.pipeline->freed && !job.pipeline->async_pending) {
+				delete job.pipeline;
+			}
+		}
+	}
+
 	// Release push constant resources.
 	if (push_constant_bind_group) {
 		wgpuBindGroupRelease(push_constant_bind_group);
@@ -10086,7 +10103,7 @@ void RenderingDeviceDriverWebGPU::_pipeline_request_async(WGPipelineWrapper *p_p
 	if (_async_pipelines.in_flight >= _async_pipelines.max) {
 		p_pipeline->queued = true;
 		p_pipeline->async_pending++; // Not ready yet, and kept alive until it leaves the queue.
-		_async_pipelines.queue.push_back(p_pipeline);
+		_async_pipelines.queue.push_back({ this, p_pipeline });
 		return;
 	}
 	WGPipelineWrapper::Deferred *d = p_pipeline->deferred;
@@ -10103,16 +10120,20 @@ void RenderingDeviceDriverWebGPU::_pipeline_bump_async_priority(WGPipelineWrappe
 	if (!p_pipeline->queued) {
 		return;
 	}
-	const int64_t i = _async_pipelines.queue.find(p_pipeline);
-	if (i > 0) {
-		_async_pipelines.queue.remove_at(i);
-		_async_pipelines.queue.insert(0, p_pipeline);
+	for (uint32_t i = 1; i < _async_pipelines.queue.size(); i++) {
+		const WGQueuedPipeline job = _async_pipelines.queue[i];
+		if (job.pipeline == p_pipeline) {
+			_async_pipelines.queue.remove_at(i);
+			_async_pipelines.queue.insert(0, job);
+			break;
+		}
 	}
 }
 
 void RenderingDeviceDriverWebGPU::_pipeline_pump_async() {
 	while (_async_pipelines.in_flight < _async_pipelines.max && !_async_pipelines.queue.is_empty()) {
-		WGPipelineWrapper *pw = _async_pipelines.queue[0];
+		const WGQueuedPipeline job = _async_pipelines.queue[0];
+		WGPipelineWrapper *pw = job.pipeline;
 		_async_pipelines.queue.remove_at(0);
 		pw->queued = false;
 		pw->async_pending--;
@@ -10121,7 +10142,7 @@ void RenderingDeviceDriverWebGPU::_pipeline_pump_async() {
 				delete pw;
 			}
 		} else if (pw->deferred) { // Not built synchronously by a bind meanwhile.
-			_pipeline_request_async(pw);
+			job.owner->_pipeline_request_async(pw);
 		}
 	}
 }
@@ -10159,7 +10180,7 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_created(WGPUCreatePipelineAsy
 	if (pw->freed && pw->async_pending == 0) {
 		delete pw;
 	}
-	_async_pipelines.driver->_pipeline_pump_async();
+	_pipeline_pump_async();
 	web_jspi_wake(); // A bind may be waiting for it.
 }
 
@@ -10207,8 +10228,14 @@ bool RenderingDeviceDriverWebGPU::_pipeline_build(WGPipelineWrapper *p_pipeline)
 	const bool ok = p_pipeline->type == WGPipelineWrapper::RENDER
 			? _render_pipeline_build(p_pipeline, d->vertex_format, d->render_primitive, d->rasterization_state, d->multisample_state, d->depth_stencil_state, d->blend_state, d->color_attachments, d->render_pass, d->render_subpass, d->specialization_constants)
 			: _compute_pipeline_build(p_pipeline, d->specialization_constants);
+	if (!ok) {
+		// A later bind must not mistake a failed specialization for a
+		// successfully built pipeline merely because deferred was cleared.
+		p_pipeline->deferred = d;
+		return false;
+	}
 	delete d;
-	return ok;
+	return true;
 }
 
 bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pipeline, VertexFormatID p_vertex_format, RenderPrimitive p_render_primitive, const PipelineRasterizationState &p_rasterization_state, const PipelineMultisampleState &p_multisample_state, const PipelineDepthStencilState &p_depth_stencil_state, const PipelineColorBlendState &p_blend_state, VectorView<int32_t> p_color_attachments, RenderPassID p_render_pass, uint32_t p_render_subpass, VectorView<PipelineSpecializationConstant> p_specialization_constants, bool p_async) {
@@ -10223,10 +10250,8 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 	const WGRenderPass::SubpassInfo &subpass = rp->subpasses[p_render_subpass];
 
 	// --- Specialization constants ---
-	// If the base shader modules were compiled with WGSL override declarations
-	// (spirv_to_wgsl_with_overrides), we can pass specialization values as
-	// pipeline constants instead of creating specialized shader modules.
-	// This eliminates all runtime SPIR-V patching and Tint conversion.
+	// Each stage independently retains SPIR-V if its constants were frozen.
+	// A WGSL override in the other stage must not suppress retranslation.
 	WGPUShaderModule vertex_module = shader->stage_modules[SHADER_STAGE_VERTEX];
 	WGPUShaderModule fragment_module = shader->stage_modules[SHADER_STAGE_FRAGMENT];
 	WGPUShaderModule specialized_vertex = nullptr;
@@ -10239,58 +10264,58 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 	LocalVector<WGPUConstantEntry> vertex_constants;
 	LocalVector<WGPUConstantEntry> frag_constants;
 	LocalVector<CharString> constant_key_storage; // keep key strings alive
-	bool use_override_path = shader->has_override_declarations;
 	if (p_specialization_constants.size() > 0) {
-		if (use_override_path) {
-			// Override path: pass constants at pipeline creation, reuse base modules.
-			const HashSet<uint32_t> &vtx_ids = shader->stage_override_ids[SHADER_STAGE_VERTEX];
-			const HashSet<uint32_t> &frg_ids = shader->stage_override_ids[SHADER_STAGE_FRAGMENT];
-			for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
-				const PipelineSpecializationConstant &sc = p_specialization_constants[i];
-				bool in_vtx = vtx_ids.has(sc.constant_id);
-				bool in_frg = frg_ids.has(sc.constant_id);
-				if (!in_vtx && !in_frg) {
-					continue; // This constant ID doesn't exist in any stage's WGSL.
-				}
-				WGPUConstantEntry entry = {};
-				String key_str = itos(sc.constant_id);
-				CharString key_cs = key_str.utf8();
-				constant_key_storage.push_back(key_cs);
-				entry.key = { constant_key_storage[constant_key_storage.size() - 1].get_data(), WGPU_STRLEN };
-				switch (sc.type) {
-					case PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL:
-						entry.value = sc.bool_value ? 1.0 : 0.0;
-						break;
-					case PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT:
-						entry.value = (double)sc.int_value;
-						break;
-					case PIPELINE_SPECIALIZATION_CONSTANT_TYPE_FLOAT:
-						entry.value = (double)sc.float_value;
-						break;
-				}
-				if (in_vtx) {
-					vertex_constants.push_back(entry);
-				}
-				if (in_frg) {
-					frag_constants.push_back(entry);
-				}
+		const bool frozen_vertex = !shader->stage_spirv[SHADER_STAGE_VERTEX].is_empty();
+		const bool frozen_fragment = !shader->stage_spirv[SHADER_STAGE_FRAGMENT].is_empty();
+		const HashSet<uint32_t> &vtx_ids = shader->stage_override_ids[SHADER_STAGE_VERTEX];
+		const HashSet<uint32_t> &frg_ids = shader->stage_override_ids[SHADER_STAGE_FRAGMENT];
+		for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
+			const PipelineSpecializationConstant &sc = p_specialization_constants[i];
+			const bool in_vtx = !frozen_vertex && vtx_ids.has(sc.constant_id);
+			const bool in_frg = !frozen_fragment && frg_ids.has(sc.constant_id);
+			if (!in_vtx && !in_frg) {
+				continue; // This constant ID doesn't exist in any stage's WGSL.
 			}
-		} else {
-			// Legacy path: patch SPIR-V and create specialized modules via Tint.
-			if (!shader->stage_spirv[SHADER_STAGE_VERTEX].is_empty()) {
-				specialized_vertex = _create_module_with_spec_constants(
-						shader->stage_spirv[SHADER_STAGE_VERTEX], p_specialization_constants, SHADER_STAGE_VERTEX, shader);
+			WGPUConstantEntry entry = {};
+			String key_str = itos(sc.constant_id);
+			CharString key_cs = key_str.utf8();
+			constant_key_storage.push_back(key_cs);
+			entry.key = { constant_key_storage[constant_key_storage.size() - 1].get_data(), WGPU_STRLEN };
+			switch (sc.type) {
+				case PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL:
+					entry.value = sc.bool_value ? 1.0 : 0.0;
+					break;
+				case PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT:
+					entry.value = (double)sc.int_value;
+					break;
+				case PIPELINE_SPECIALIZATION_CONSTANT_TYPE_FLOAT:
+					entry.value = (double)sc.float_value;
+					break;
+			}
+			if (in_vtx) {
+				vertex_constants.push_back(entry);
+			}
+			if (in_frg) {
+				frag_constants.push_back(entry);
+			}
+		}
+
+		if (frozen_vertex) {
+			specialized_vertex = _create_module_with_spec_constants(
+					shader->stage_spirv[SHADER_STAGE_VERTEX], p_specialization_constants, SHADER_STAGE_VERTEX, shader);
+			ERR_FAIL_NULL_V_MSG(specialized_vertex, false, "WebGPU: vertex specialization failed.");
+			vertex_module = specialized_vertex;
+		}
+		if (frozen_fragment) {
+			specialized_fragment = _create_module_with_spec_constants(
+					shader->stage_spirv[SHADER_STAGE_FRAGMENT], p_specialization_constants, SHADER_STAGE_FRAGMENT, shader);
+			if (!specialized_fragment) {
 				if (specialized_vertex) {
-					vertex_module = specialized_vertex;
+					wgpuShaderModuleRelease(specialized_vertex);
 				}
+				ERR_FAIL_V_MSG(false, "WebGPU: fragment specialization failed.");
 			}
-			if (!shader->stage_spirv[SHADER_STAGE_FRAGMENT].is_empty()) {
-				specialized_fragment = _create_module_with_spec_constants(
-						shader->stage_spirv[SHADER_STAGE_FRAGMENT], p_specialization_constants, SHADER_STAGE_FRAGMENT, shader);
-				if (specialized_fragment) {
-					fragment_module = specialized_fragment;
-				}
-			}
+			fragment_module = specialized_fragment;
 		}
 	}
 
@@ -10346,7 +10371,7 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 	vertex_state.entryPoint = { "main", WGPU_STRLEN };
 	vertex_state.bufferCount = vb_layouts.size();
 	vertex_state.buffers = vb_layouts.ptr();
-	if (use_override_path && !vertex_constants.is_empty()) {
+	if (!vertex_constants.is_empty()) {
 		vertex_state.constantCount = vertex_constants.size();
 		vertex_state.constants = vertex_constants.ptr();
 	}
@@ -10630,7 +10655,7 @@ bool RenderingDeviceDriverWebGPU::_render_pipeline_build(WGPipelineWrapper *p_pi
 	frag.entryPoint = { "main", WGPU_STRLEN };
 	frag.targetCount = color_target_count;
 	frag.targets = color_targets.ptr();
-	if (use_override_path && !frag_constants.is_empty()) {
+	if (!frag_constants.is_empty()) {
 		frag.constantCount = frag_constants.size();
 		frag.constants = frag_constants.ptr();
 	}
@@ -10872,7 +10897,7 @@ void RenderingDeviceDriverWebGPU::_compute_pipeline_created(WGPUCreatePipelineAs
 	if (pw->freed && pw->async_pending == 0) {
 		delete pw;
 	}
-	_async_pipelines.driver->_pipeline_pump_async();
+	_pipeline_pump_async();
 	web_jspi_wake(); // A bind may be waiting for it.
 }
 
@@ -10921,9 +10946,8 @@ bool RenderingDeviceDriverWebGPU::_compute_pipeline_build(WGPipelineWrapper *p_p
 		} else if (!shader->stage_spirv[SHADER_STAGE_COMPUTE].is_empty()) {
 			specialized_compute = _create_module_with_spec_constants(
 					shader->stage_spirv[SHADER_STAGE_COMPUTE], p_specialization_constants, SHADER_STAGE_COMPUTE, shader);
-			if (specialized_compute) {
-				compute_module = specialized_compute;
-			}
+			ERR_FAIL_NULL_V_MSG(specialized_compute, false, "WebGPU: compute specialization failed.");
+			compute_module = specialized_compute;
 		}
 	}
 
