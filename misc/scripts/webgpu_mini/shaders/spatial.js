@@ -117,7 +117,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		}
 		return [...groups.values()];
 	}
-	function canvasPipeline(words) {
+	function colorPipeline(words) {
 		if (!words) return null;
 		// RD enum order. Dual-source blending is deliberately not advertised.
 		const ops = ['add', 'subtract', 'reverse-subtract', 'min', 'max'];
@@ -141,6 +141,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		supportsDepthOnly: !!depthOnly,
 		supportsColorMSAA4: true,
 		supportsCanvas: true,
+		supportsSceneColor: true,
 		supportsGeometryCompute: !!geometry,
 		compileGeometry(bytes) {
 			try {
@@ -197,9 +198,10 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				for (const buffer of buffers) buffer.destroy();
 			}
 		},
-		compile(vert, frag, opts, canvas) {
+		compile(vert, frag, opts, canvas, sceneColor = null) {
 			try {
-				const pipelineState = canvasPipeline(canvas);
+				if (canvas && sceneColor) throw new Error('conflicting color attachment state');
+				const pipelineState = colorPipeline(canvas ?? sceneColor);
 				const v = translate(vert, canvas), f = frag.byteLength ? translate(frag, canvas) : null;
 				const stages = f ? [v, f] : [v];
 				const bindings = entries(stages);
@@ -227,7 +229,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					constants[opts[i]] = opts[i + 1] ? d.getFloat32(0, true) : opts[i + 2];
 				}
 				const id = next++;
-				programs.set(id, {vert: stage(v, constants), frag: f ? stage(f, constants) : undefined, bindings, combined, depthLinear, inputs, canvas: pipelineState, pipeline: new Map()});
+				programs.set(id, {vert: stage(v, constants), frag: f ? stage(f, constants) : undefined, bindings, combined, depthLinear, inputs, canvas: !!canvas, color: pipelineState, pipeline: new Map()});
 				return id;
 			} catch (error) {
 				console.warn('WebGPU mini: unsupported translated ' + (canvas ? 'Canvas' : 'Mobile') + ' shader: ' + error.message);
@@ -245,7 +247,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			return programs.get(id).combined.get(group + ':' + binding) ?? -1;
 		},
 		free(id) { programs.delete(id); },
-		draw(id, dst, depthID, w, h, color, depthPtr, compare, write, packed, streams, push, raster, shortDepth, rects, sampleCount = 1, canvas = null) {
+		draw(id, dst, depthID, w, h, color, depthPtr, compare, write, packed, streams, push, raster, shortDepth, rects, sampleCount = 1, canvas = null, blendConstant = null) {
 			const program = programs.get(id);
 			if (program.failed) return 0;
 			let vertices;
@@ -283,10 +285,10 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					program.pipeline.set(key, device.createRenderPipeline({
 						layout: 'auto',
 						multisample: {count: sampleCount},
-						primitive: {topology: program.canvas?.topology ?? 'triangle-list', cullMode: ['none', 'front', 'back'][raster & 3], frontFace: raster & 4 ? 'ccw' : 'cw'},
+						primitive: {topology: program.color?.topology ?? 'triangle-list', cullMode: ['none', 'front', 'back'][raster & 3], frontFace: raster & 4 ? 'ccw' : 'cw'},
 						vertex: {...program.vert, buffers: layouts},
 						// A depth-only fragment stage can still discard fragments.
-						fragment: program.frag && {...program.frag, targets: target ? [{format: colorFormat, blend: program.canvas?.blend, writeMask: program.canvas?.writeMask}] : []},
+						fragment: program.frag && {...program.frag, targets: target ? [{format: colorFormat, blend: program.color?.blend, writeMask: program.color?.writeMask}] : []},
 						depthStencil: depth ? {format: depth.format, depthCompare: compares[compare], depthWriteEnabled: !!write} : undefined,
 					}));
 				}
@@ -307,7 +309,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					else if (x[0]===3 && b.kind.startsWith('texture_') && !b.kind.startsWith('texture_storage_')) {
 						const tex=images.get(x[1]);
 						if(!tex)throw new Error('Texture was not realized at '+key);
-						if (canvas && tex === target) throw new Error('Canvas draws cannot sample their active color attachment at ' + key);
+						if (tex === target || tex === depth) throw new Error('Cannot sample an attachment used by the current raster pass at ' + key);
 						const sampler = program.combined.get(key);
 						if (program.bindings.has(b.group + ':' + sampler) && ['r32float', 'rg32float', 'rgba32float'].includes(tex.format) &&
 								!device.features.has('float32-filterable')) {
@@ -337,7 +339,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				}));
 				pass.setPipeline(pipeline);
 				if (!target || canvas) depthOnly.setRects(pass, rects);
-				if (program.canvas?.blend) pass.setBlendConstant(canvas.blendConstant);
+				if (program.color?.blend) pass.setBlendConstant(canvas?.blendConstant ?? blendConstant ?? [0, 0, 0, 0]);
 				for (let i = 0; i < 4; i++) {
 					const entries = layoutSets[i].map(({binding, resource, staged}) => ({
 						binding, resource: staged ? batch.upload(staged) : resource,

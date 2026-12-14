@@ -66,9 +66,9 @@ class MiniDriver final : public RenderingDeviceDriver {
 		uint32_t raster_id = 0;
 		uint32_t raster_locations = 0;
 		uint32_t raster_samples = 1;
-		bool mobile_opaque = false;
+		bool mobile_color = false;
 		bool color_only_pipeline = false;
-		PipelineColorBlendState::Attachment color_only_blend;
+		PipelineColorBlendState::Attachment color_blend;
 		uint32_t raster_flags = 0;
 		bool mini_depth_raster = false;
 		LocalVector<uint32_t> constants;
@@ -139,6 +139,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 	bool spatial_enabled = false;
 	bool spatial_depth_enabled = false;
 	bool spatial_canvas_enabled = false;
+	bool spatial_scene_color_enabled = false;
 	bool spatial_msaa_enabled = false;
 	bool spatial_geometry_enabled = false;
 	bool spatial_layouts_enabled = false;
@@ -469,6 +470,8 @@ public:
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsDepthOnly"] === true; });
 		spatial_canvas_enabled = spatial_layouts_enabled &&
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsCanvas"] === true; });
+		spatial_scene_color_enabled = spatial_layouts_enabled &&
+				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsSceneColor"] === true; });
 		spatial_geometry_enabled = spatial_layouts_enabled &&
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsGeometryCompute"] === true; });
 		spatial_msaa_enabled = spatial_layouts_enabled &&
@@ -1084,18 +1087,19 @@ public:
 		program->primitive = p_render_primitive;
 		program->raster_samples = p_multisample_state.sample_count < TEXTURE_SAMPLES_MAX ? TEXTURE_SAMPLES_COUNT[p_multisample_state.sample_count] : 0;
 		const bool scene_layout = program->viewport_sky ?
-				!p_vertex_format && !p_depth_stencil_state.enable_depth_write &&
+				!p_vertex_format && p_depth_stencil_state.enable_depth_test && !p_depth_stencil_state.enable_depth_write &&
 						p_depth_stencil_state.depth_compare_operator == COMPARE_OP_GREATER_OR_EQUAL &&
 						!p_rasterization_state.enable_depth_clamp && !p_rasterization_state.depth_bias_enabled : bool(p_vertex_format);
-		program->mobile_opaque = spatial_enabled && scene_layout && !p_render_subpass &&
+		program->mobile_color = spatial_enabled && !program->color_only_raster() && scene_layout && !p_render_subpass &&
 				p_rasterization_state.cull_mode < POLYGON_CULL_MAX && !p_rasterization_state.wireframe &&
 				!p_rasterization_state.discard_primitives &&
 				(program->raster_samples == 1 || (spatial_msaa_enabled && program->raster_samples == 4)) &&
 				!p_multisample_state.enable_sample_shading && p_multisample_state.sample_mask.is_empty() &&
 				!p_multisample_state.enable_alpha_to_coverage && !p_multisample_state.enable_alpha_to_one &&
-				p_depth_stencil_state.enable_depth_test && !p_depth_stencil_state.enable_stencil &&
+				(p_depth_stencil_state.enable_depth_test || spatial_scene_color_enabled) &&
+				!p_depth_stencil_state.enable_stencil &&
 				!p_blend_state.enable_logic_op && p_blend_state.attachments.size() == 1 &&
-				!p_blend_state.attachments[0].enable_blend;
+				(!p_blend_state.attachments[0].enable_blend || spatial_scene_color_enabled);
 		program->raster_flags = uint32_t(p_rasterization_state.cull_mode) | (uint32_t(p_rasterization_state.front_face) << 2);
 		program->color_only_pipeline = spatial_canvas_enabled && program->color_only_raster() && !p_render_subpass &&
 				(p_render_primitive == RENDER_PRIMITIVE_TRIANGLES || p_render_primitive == RENDER_PRIMITIVE_LINES) &&
@@ -1108,14 +1112,16 @@ public:
 				!p_multisample_state.enable_alpha_to_one && !p_depth_stencil_state.enable_depth_test &&
 				!p_depth_stencil_state.enable_depth_write && !p_depth_stencil_state.enable_stencil &&
 				!p_blend_state.enable_logic_op && p_blend_state.attachments.size() == 1;
-		if (program->color_only_pipeline) {
-			program->color_only_blend = p_blend_state.attachments[0];
+		if (program->color_only_pipeline || program->mobile_color) {
+			program->color_blend = p_blend_state.attachments[0];
 		}
 		program->mini_depth_raster = p_rasterization_state.cull_mode < POLYGON_CULL_MAX &&
 				!p_rasterization_state.wireframe && !p_rasterization_state.discard_primitives &&
 				!p_rasterization_state.enable_depth_clamp && !p_rasterization_state.depth_bias_enabled &&
 				p_multisample_state.sample_count == TEXTURE_SAMPLES_1 && !p_depth_stencil_state.enable_stencil;
-		program->depth_write = p_depth_stencil_state.enable_depth_write;
+		// A disabled depth test leaves the shared depth attachment untouched.
+		// WebGPU expresses that RD pipeline as compare=always, no writes.
+		program->depth_write = p_depth_stencil_state.enable_depth_test && p_depth_stencil_state.enable_depth_write;
 		if (p_depth_stencil_state.enable_depth_test) {
 			program->depth_compare = p_depth_stencil_state.depth_compare_operator;
 		}
@@ -1373,7 +1379,7 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	const bool supported = program.color_only_raster() ?
 			program.color_only_pipeline && color_format && target.width && target.height &&
 					(!clear_color || state.render_area == Rect2i(Point2i(), Size2i(target.width, target.height))) :
-			program.primitive == RENDER_PRIMITIVE_TRIANGLES && (dst ? program.mobile_opaque &&
+			program.primitive == RENDER_PRIMITIVE_TRIANGLES && (dst ? program.mobile_color &&
 					route.samples == program.raster_samples && (route.samples == 1 || msaa) : depth_only && program.mini_depth_raster);
 	if (program.viewport_sky) {
 		const Rect2i full(Point2i(), Size2i(target.width, target.height));
@@ -1397,8 +1403,8 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	if (!program.raster_id) {
 		const auto &vert = program.raster_vertex;
 		const auto &frag = program.raster_fragment;
-		const auto &b = program.color_only_blend;
-		const uint32_t color_only_pipeline[] = {
+		const auto &b = program.color_blend;
+		const uint32_t color_pipeline[] = {
 			uint32_t(program.primitive == RENDER_PRIMITIVE_LINES),
 			uint32_t(b.write_r) | (uint32_t(b.write_g) << 1) | (uint32_t(b.write_b) << 2) | (uint32_t(b.write_a) << 3),
 			uint32_t(b.enable_blend),
@@ -1408,9 +1414,11 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 		program.raster_id = EM_ASM_INT({
 			return Module["wgMini"]["spatial"]["compile"](HEAPU8.subarray($0, $0 + $1),
 					HEAPU8.subarray($2, $2 + $3), HEAPU32.subarray($4 / 4, $4 / 4 + $5),
-					$6 ? HEAPU32.subarray($6 / 4, $6 / 4 + 9) : null);
+					$6 ? HEAPU32.subarray($6 / 4, $6 / 4 + 9) : null,
+					$7 ? HEAPU32.subarray($7 / 4, $7 / 4 + 9) : null);
 		}, vert.ptr(), uint32_t(vert.size()), frag.ptr(), uint32_t(frag.size()), program.constants.ptr(), program.constants.size(),
-				program.color_only_raster() ? color_only_pipeline : nullptr);
+				program.color_only_raster() ? color_pipeline : nullptr,
+				dst && program.mobile_color && spatial_scene_color_enabled ? color_pipeline : nullptr);
 		if (!program.raster_id) {
 			program.raster_id = UINT32_MAX;
 			return false;
@@ -1533,7 +1541,7 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	streams.push_back(first_instance);
 	streams.push_back(route.samples);
 	streams.push_back(uint32_t(uintptr_t(color_format)));
-	streams.push_back(program.color_only_raster() ? uint32_t(uintptr_t(&state.blend_constant)) : 0);
+	streams.push_back(uint32_t(uintptr_t(&state.blend_constant)));
 	uint32_t matched = 0;
 	uint64_t packed_bytes = 0;
 	LocalVector<PackedByteArray> repacked;
@@ -1624,7 +1632,8 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 		return Module["wgMini"]["spatial"]["draw"]($0, $1, $2, $3, $4, $5 ? HEAPF32.subarray($5 / 4, $5 / 4 + 4) : null, $6, $7, $8,
 				HEAPU32.subarray($9 / 4, $9 / 4 + $10), streams, $12, $13,
 				$14, $15 ? HEAP32.subarray($15 / 4, $15 / 4 + 8) : null, words[9],
-				words[10] ? { format: UTF8ToString(words[10]), blendConstant: HEAPF32.subarray(words[11] / 4, words[11] / 4 + 4) } : null);
+				words[10] ? { format: UTF8ToString(words[10]), blendConstant: HEAPF32.subarray(words[11] / 4, words[11] / 4 + 4) } : null,
+				HEAPF32.subarray(words[11] / 4, words[11] / 4 + 4));
 	}, program.raster_id, dst, depth, target.width, target.height, clear_color ? &state.clear : nullptr,
 			clear_depth ? &state.clear_depth : nullptr, program.depth_compare, program.depth_write,
 			bind.ptr(), bind.size(), streams.ptr(), state.raster_push, program.raster_flags,

@@ -10,7 +10,7 @@ scons platform=web webgpu_mini=yes target=template_release arch=wasm32 \
     module_gridmap_enabled=yes module_noise_enabled=yes \
     module_ogg_enabled=yes module_vorbis_enabled=yes \
     module_freetype_enabled=yes module_godot_physics_3d_enabled=yes \
-    module_godot_physics_2d_enabled=yes module_svg_enabled=no module_webp_enabled=yes \
+    module_godot_physics_2d_enabled=yes module_svg_enabled=yes module_webp_enabled=yes \
     disable_navigation_2d=yes disable_navigation_3d=yes disable_xr=yes \
     lto=none scu_build=yes scu_limit=10 optimize=none debug_symbols=no initial_memory=128 \
     -j"${JOBS:-5}"

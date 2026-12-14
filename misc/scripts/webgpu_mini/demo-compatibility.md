@@ -268,3 +268,37 @@ subresource. B14 and .17 matched 345,598 of 345,600 RGB pixels over the
 six visible states (maximum 1 per channel). This measures the scene sky
 and the capability boundary, not completeness of the reflection or
 volumetric producers or hardware performance.
+
+## B15: preserve Mobile alpha state and default theme icons
+
+Reuse the same conversion of RD color factors, blend operations, and
+write masks for a validated Mobile scene attachment as for Canvas.
+Keep the Canvas shader-lowering mode separate. A Mobile draw with
+depth testing disabled uses the current depth attachment with
+compare ALWAYS and no writes; a depth-tested pass keeps its actual
+compare and write settings. Preserve the renderer's existing sort,
+the shared color/depth pass, and the existing resolve boundary.
+The paired sidecar advertises the optional scene-color capability so
+an older sidecar keeps the previously supported opaque subset.
+Sampling an active attachment remains unsupported. This adds no
+special material, glyph shader, overlay canvas, or per-node ordering.
+
+Enable the stock SVG module in the small build. The default theme
+creates CheckButton and OptionButton artwork from SVG-backed
+DPITexture resources. Without that module the renderer sees blank
+icon pixels even when the UI control works. Restoring the producer is
+smaller than shipping special bitmap icons or patching the theme and
+consumers. Keep Jolt and optimization unchanged from B14; any Jolt
+experiment must use a separate artifact.
+
+The 1×/4× same-PCK browser oracle compared a real Label3D behind an
+occluder in both depth modes, two overlapping transparent materials
+with reversed render priorities, and the actual theme switch and
+arrow. The targeted pixel probes match .17 in all three captured
+states. Whole-frame RGB matches 248,643 of 248,832 pixels; all
+remaining differences are within one Canvas text-glyph region, not
+the scene labels or icon footprints. A direct paired-sidecar test
+changed nonzero blend constants between deferred draws at both sample
+counts, checked 256 RGB pixels exactly, and verified a later depth
+test still saw the original depth. These tests do not cover arbitrary
+screen/depth reads, custom render effects or particles.
