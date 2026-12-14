@@ -7,6 +7,15 @@ import path from 'node:path';
 const INIT_SCRIPT = `(() => {
   const sweep = { gpu: [], frames: 0, firstFrame: null, live: {} };
   window.__sweep = sweep;
+  // Count surface releases by the engine, not page animation callbacks.
+  // performance.now() in this document is relative to navigation.
+  sweep.stableFrames = 0;
+  window.__godotSweepPresent = () => {
+    const now = performance.now();
+    if (sweep.firstFrame === null) sweep.firstFrame = now;
+    sweep.frames++;
+    if (now - sweep.firstFrame >= 1000) sweep.stableFrames++;
+  };
 
   // Live GPU objects per type (created minus destroyed). Releasing a WebGPU
   // object only drops the JS reference; its memory waits for the garbage
@@ -139,31 +148,12 @@ const INIT_SCRIPT = `(() => {
     };
   }
 
-  function startFrameLoop() {
-    if (window.__sweepRafStarted) return;
-    window.__sweepRafStarted = true;
-    function tick() {
-      sweep.frames += 1;
-      if (sweep.grabWanted && sweep.grabId) sweep.grabWanted = false;
-      if (sweep.firstFrame === null) {
-        const canvas = document.getElementById('canvas') || document.querySelector('canvas');
-        if (canvas) {
-          const rect = canvas.getBoundingClientRect();
-          if (canvas.width > 0 && canvas.height > 0 && rect.width > 0 && rect.height > 0) {
-            sweep.firstFrame = Math.round(performance.now());
-          }
-        }
-      }
-      requestAnimationFrame(tick);
-    }
+  // Use rAF only to finish a screenshot request after same-frame submits.
+  function tick() {
+    if (sweep.grabWanted && sweep.grabId) sweep.grabWanted = false;
     requestAnimationFrame(tick);
   }
-
-  if (document.readyState === 'complete') {
-    startFrameLoop();
-  } else {
-    window.addEventListener('load', startFrameLoop, { once: true });
-  }
+  requestAnimationFrame(tick);
 })();`;
 
 function parseArgs(argv) {
@@ -558,7 +548,8 @@ async function main() {
   ].slice(0, 5);
 
   const output = {
-    first_frame_ms: typeof sweep.firstFrame === 'number' ? sweep.firstFrame : null,
+    first_frame_ms: typeof sweep.firstFrame === 'number' ? Math.round(sweep.firstFrame) : null,
+    stable_frames: sweep.stableFrames || 0,
     frames: typeof sweep.frames === 'number' ? sweep.frames : 0,
     gpu_errors: gpuCount,
     js_errors: js.errors.length,

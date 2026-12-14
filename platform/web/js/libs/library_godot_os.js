@@ -665,11 +665,16 @@ const GodotBootTrace = {
 
 	godot_js_boot_trace_enabled__sig: 'i',
 	godot_js_boot_trace_enabled: function () {
-		return GodotBootTrace.isEnabled() ? 1 : 0;
+		// The sweep installs its probe before the engine starts. Unlike
+		// ?webgpu_diag it only needs presents, even after trace collection stops.
+		return GodotBootTrace.isEnabled() || typeof globalThis['__godotSweepPresent'] === 'function' ? 1 : 0;
 	},
 
 	godot_js_boot_trace_note__sig: 'vii',
 	godot_js_boot_trace_note: function (p_site, p_arg) {
+		if (p_site === 4 && typeof globalThis['__godotSweepPresent'] === 'function') { // WEB_BOOT_TRACE_PRESENT
+			globalThis['__godotSweepPresent']();
+		}
 		GodotBootTrace.note(p_site, p_arg);
 	},
 };
