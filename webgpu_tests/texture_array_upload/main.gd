@@ -118,9 +118,13 @@ func _finish_if_done() -> void:
 		_check_bc1_next = false
 		if not _failed:
 			print("Texture array upload check: uncompressed cases passed")
-		# BC1 has 8 bytes per 4x4 block; this image has 3 blocks per row, 2 rows.
-		_check("BC1", RenderingDevice.DATA_FORMAT_BC1_RGBA_UNORM_BLOCK,
-				RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT, Vector2i(12, 8), 3, 1, 48, true)
+		var bc1 := RenderingDevice.DATA_FORMAT_BC1_RGBA_UNORM_BLOCK
+		var sampling := RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+		# Each 4x4 block is 8 bytes. Exercise short rows and multiple download regions.
+		_check("BC1", bc1, sampling, Vector2i(12, 8), 3, 1, 48, true)
+		_check("BC1 wide", bc1, sampling, Vector2i(132, 8), 2, 1, 528, true)
+		# Logical mips 12x8, 6x4, 3x2 and 1x1 occupy 6 + 2 + 1 + 1 blocks.
+		_check("BC1 mip chain", bc1, sampling, Vector2i(12, 8), 2, 4, 80, true)
 		if _queued != 0:
 			return
 	if not _failed and not _benchmark:

@@ -8404,16 +8404,13 @@ void RenderingDeviceDriverWebGPU::command_copy_texture_to_buffer(CommandBufferID
 
 		const WGPUTexelCopyTextureInfo src_copy = _texture_copy_from_view(src, region.texture_subresource.mipmap, region.texture_subresource.layer, region.texture_offset);
 
-		// WGPUTexelCopyBufferInfo combines the buffer handle + layout (Dawn API)
-		// Use the actual GPU texture's pixel size for bytesPerRow — promoted
-		// formats (R8→R32Float etc.) have a different bpp than the engine expects.
-		uint32_t gpu_bpp = wgpu_format_pixel_size(src->format);
-		uint32_t actual_row_bytes = copy_w * gpu_bpp;
+		// RD already aligned the staging pitch for blocks or promoted pixels.
+		// Use the same stride when writing the rows that RD will unpack.
 		WGPUTexelCopyBufferInfo dst_info = {};
 		dst_info.buffer = dst->handle;
 		dst_info.layout.offset = region.buffer_offset;
-		dst_info.layout.bytesPerRow = ((actual_row_bytes + 255) / 256) * 256;
-		dst_info.layout.rowsPerImage = (block_h > 1) ? (copy_h / block_h) : copy_h;
+		dst_info.layout.bytesPerRow = (uint32_t)region.row_pitch;
+		dst_info.layout.rowsPerImage = copy_h / block_h;
 
 		WGPUExtent3D extent = { copy_w, copy_h, (uint32_t)region.texture_region_size.z };
 
