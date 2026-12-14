@@ -48,9 +48,18 @@ function fixture(options = {}) {
 					if (options.fail === 'mount') throw new Error('mount');
 					return Promise.resolve();
 				},
-				initConfig(settings) { assert.equal(settings.canvas, canvas); },
-				copyToFS(path) { log.copies.push(path); },
-				callMain(args) { log.starts.push(Array.from(args)); },
+				initConfig(settings) {
+					assert.equal(settings.canvas, canvas);
+					if (options.fail === 'initConfig') throw new Error('initConfig');
+				},
+				copyToFS(path) {
+					if (options.fail === 'copyToFS' && path.endsWith('.pck')) throw new Error('copyToFS');
+					log.copies.push(path);
+				},
+				callMain(args) {
+					if (options.fail === 'callMain') throw new Error('callMain');
+					log.starts.push(Array.from(args));
+				},
 			};
 			// Like older Emscripten versions, then() need not return a promise.
 			return { then(ready) { config.instantiateWasm({}, () => ready(module)); } };
@@ -97,6 +106,30 @@ for (const fail of ['game.wasm', 'game.pck', 'invalid', 'buffered', 'stream', 'f
 		assert.deepEqual(log.starts, [['--main-pack', 'game.pck', '--verbose']]);
 	});
 }
+
+for (const fail of ['initConfig', 'copyToFS', 'callMain']) {
+	test(`${fail}: retry keeps user preloads and args, not the failed launch's pack`, { timeout: 3000 }, async () => {
+		const options = { fail };
+		const { engine, log } = fixture(options);
+		await engine.preloadFile(new Uint8Array([1]), 'extra.dat');
+		await assert.rejects(engine.startGame({ args: ['--quiet'] }), new RegExp(fail));
+		options.fail = null;
+		await engine.startGame({ mainPack: 'retry.pck' });
+		assert.deepEqual(log.starts, [['--main-pack', 'retry.pck', '--quiet']]);
+		// Only a failure inside callMain happens after the first pack was copied.
+		assert.deepEqual(log.copies, fail === 'callMain' ? ['extra.dat', 'game.pck', 'retry.pck'] : ['extra.dat', 'retry.pck']);
+	});
+}
+
+test('manual start after failed startGame does not inherit a pack', async () => {
+	const options = { fail: 'initConfig' };
+	const { engine, log } = fixture(options);
+	await assert.rejects(engine.startGame(), /initConfig/);
+	options.fail = null;
+	await engine.start();
+	assert.deepEqual(log.starts, [['--verbose']]);
+	assert.deepEqual(log.copies, []);
+});
 
 test('manual init can retry after a missing path or failed explicit load', async () => {
 	const options = { fail: 'game.wasm' };

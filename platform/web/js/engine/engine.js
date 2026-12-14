@@ -67,6 +67,36 @@ const Engine = (function () {
 		loadPromise = null;
 	};
 
+	// Both entry points call this from a promise continuation after init().
+	// Keep the automatic pack and its arguments local to this launch, even if
+	// configuration, a file copy or callMain throws and the caller retries.
+	function startRuntime(me, pack = null) {
+		if (!me.rtenv) {
+			throw new Error('The engine must be initialized before it can be started');
+		}
+		const config = me.config.getGodotConfig(function () {
+			me.rtenv = null;
+		});
+		me.rtenv['initConfig'](config);
+
+		if (me.config.gdextensionLibs.length > 0 && !me.rtenv['loadDynamicLibrary']) {
+			throw new Error('GDExtension libraries are not supported by this engine version. '
+				+ 'Enable "Extensions Support" for your export preset and/or build your custom template with "dlink_enabled=yes".');
+		}
+		for (const file of preloader.preloadedFiles) {
+			me.rtenv['copyToFS'](file.path, file.buffer);
+		}
+		preloader.preloadedFiles.length = 0;
+		let args = me.config.args;
+		if (pack) {
+			me.rtenv['copyToFS'](pack.path, pack.buffer);
+			args = ['--main-pack', pack.path].concat(args);
+		}
+		me.rtenv['callMain'](args);
+		initPromise = null;
+		me.installServiceWorker();
+	}
+
 	/**
 	 * Safe Engine constructor, creates a new prototype for every new instance to avoid prototype pollution.
 	 * @ignore
@@ -174,36 +204,7 @@ const Engine = (function () {
 				this.config.update(override);
 				const me = this;
 				return me.init().then(function () {
-					if (!me.rtenv) {
-						return Promise.reject(new Error('The engine must be initialized before it can be started'));
-					}
-
-					let config = {};
-					try {
-						config = me.config.getGodotConfig(function () {
-							me.rtenv = null;
-						});
-					} catch (e) {
-						return Promise.reject(e);
-					}
-					// Godot configuration.
-					me.rtenv['initConfig'](config);
-
-					// Preload GDExtension libraries.
-					if (me.config.gdextensionLibs.length > 0 && !me.rtenv['loadDynamicLibrary']) {
-						return Promise.reject(new Error('GDExtension libraries are not supported by this engine version. '
-							+ 'Enable "Extensions Support" for your export preset and/or build your custom template with "dlink_enabled=yes".'));
-					}
-					return new Promise(function (resolve, reject) {
-						for (const file of preloader.preloadedFiles) {
-							me.rtenv['copyToFS'](file.path, file.buffer);
-						}
-						preloader.preloadedFiles.length = 0; // Clear memory
-						me.rtenv['callMain'](me.config.args);
-						initPromise = null;
-						me.installServiceWorker();
-						resolve();
-					});
+					startRuntime(me);
 				});
 			},
 
@@ -222,7 +223,6 @@ const Engine = (function () {
 			 */
 			startGame: function (override) {
 				this.config.update(override);
-				// Add main-pack argument.
 				const exe = this.config.executable;
 				const pack = this.config.mainPack || `${exe}.pck`;
 				const me = this;
@@ -231,10 +231,7 @@ const Engine = (function () {
 					return preloader.loadPromise(pack, me.config.fileSizes[pack]);
 				});
 				return Promise.all([initialized, packed]).then(function (results) {
-					// Commit the pack and arguments only once both downloads succeeded.
-					// A failed initialization can then be retried without stale preloads.
-					preloader.preloadedFiles.push({ path: pack, buffer: results[1] });
-					return me.start({ 'args': ['--main-pack', pack].concat(me.config.args) });
+					startRuntime(me, { path: pack, buffer: results[1] });
 				});
 			},
 
