@@ -37,6 +37,7 @@
 #include "core/string/string_builder.h"
 #include "core/version.h"
 #include "editor/editor_node.h"
+#include "editor/file_system/editor_file_system.h"
 #include "scene/3d/label_3d.h"
 #include "scene/3d/sprite_3d.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
@@ -81,8 +82,68 @@ void ShaderBakerExportPlugin::_cleanup_container_format() {
 	}
 }
 
+String ShaderBakerExportPlugin::_get_shader_cache_directory() const {
+	return get_export_base_path().path_join("shader_baker").path_join(shader_cache_platform_name).path_join(shader_container_driver);
+}
+
+String ShaderBakerExportPlugin::_get_dependency_hash(const String &p_path) {
+	// An unchanged scene may reference a changed external material or shader include.
+	// Follow the editor's resolved dependencies, once per visited path even for cycles.
+	RBSet<String> seen;
+	LocalVector<String> pending;
+	pending.push_back(p_path);
+	while (!pending.is_empty()) {
+		String path = pending[pending.size() - 1];
+		pending.remove_at(pending.size() - 1);
+		if (seen.has(path)) {
+			continue;
+		}
+		seen.insert(path);
+		int index = -1;
+		EditorFileSystemDirectory *dir = EditorFileSystem::get_singleton()->find_file(path, &index);
+		if (dir) {
+			for (const String &dep : dir->get_file_deps(index)) {
+				pending.push_back(dep);
+			}
+		}
+		// Read each source at most once per export, even when shared between many scenes.
+		if (!dependency_hashes.has(path)) {
+			String hash = FileAccess::get_md5(path);
+			if (FileAccess::exists(path + ".import")) {
+				hash += FileAccess::get_md5(path + ".import");
+			}
+			dependency_hashes[path] = hash;
+		}
+	}
+	StringBuilder fingerprint;
+	for (const String &path : seen) {
+		fingerprint.append(path);
+		fingerprint.append(dependency_hashes[path]);
+	}
+	return fingerprint.as_string().md5_text();
+}
+
+bool ShaderBakerExportPlugin::_can_reuse_customized_file(const String &p_path, const String &p_data) {
+	const String directory = _get_shader_cache_directory();
+	return ShaderBakerDependencies::can_reuse(p_data, _get_dependency_hash(p_path), shader_container_driver, [&](const String &p_file) {
+		return FileAccess::get_size(directory.path_join(p_file)) > 0;
+	});
+}
+
+void ShaderBakerExportPlugin::_reuse_customized_file(const String &p_data) {
+	dependencies.reuse(p_data);
+}
+
+void ShaderBakerExportPlugin::_begin_customize_file() {
+	dependencies.begin_file();
+}
+
+String ShaderBakerExportPlugin::_end_customize_file(const String &p_path) {
+	return dependencies.end_file(_get_dependency_hash(p_path));
+}
+
 bool ShaderBakerExportPlugin::_initialize_cache_directory() {
-	shader_cache_export_path = get_export_base_path().path_join("shader_baker").path_join(shader_cache_platform_name).path_join(shader_container_driver);
+	shader_cache_export_path = _get_shader_cache_directory();
 
 	if (!DirAccess::dir_exists_absolute(shader_cache_export_path)) {
 		Error err = DirAccess::make_dir_recursive_absolute(shader_cache_export_path);
@@ -113,6 +174,7 @@ bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportP
 	}
 
 	if (Engine::get_singleton()->is_generate_spirv_debug_info_enabled()) {
+		_cleanup_container_format();
 		WARN_PRINT("Shader baker can't generate a compatible shader when run with --generate-spirv-debug-info. Restart the editor without this argument if you want to bake shaders.");
 		return false;
 	}
@@ -128,6 +190,9 @@ bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportP
 	to_hash.append(GODOT_VERSION_NUMBER);
 	to_hash.append("[GodotVersionHash]");
 	to_hash.append(GODOT_VERSION_HASH);
+	to_hash.append("[ShaderDependenciesV1]");
+	to_hash.append(shader_cache_platform_name);
+	to_hash.append(shader_container_driver);
 	to_hash.append("[Renderer]");
 	to_hash.append(shader_cache_renderer_name);
 	customization_configuration_hash = to_hash.as_string().hash64();
@@ -195,7 +260,8 @@ bool ShaderBakerExportPlugin::_begin_customize_scenes(const Ref<EditorExportPlat
 
 void ShaderBakerExportPlugin::_end_customize_resources() {
 	if (!_initialize_cache_directory()) {
-		return;
+		// Still join the workers and discard this export's ownership records.
+		tasks_cancelled = true;
 	}
 
 	// Run a progress bar that waits for all shader baking tasks to finish.
@@ -251,35 +317,45 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 	}
 
 	if (!tasks_cancelled) {
-		String file_cache_path = shader_cache_export_path.path_join("file_cache");
-		Ref<FileAccess> cache_list_access = FileAccess::open(file_cache_path, FileAccess::READ_WRITE);
-		if (cache_list_access.is_null()) {
-			cache_list_access = FileAccess::open(file_cache_path, FileAccess::WRITE);
-		}
-
-		if (cache_list_access.is_valid()) {
-			String cache_list_line;
-			while (cache_list_line = cache_list_access->get_line(), !cache_list_line.is_empty()) {
-				// Only add if it wasn't already added.
-				if (!shader_paths_processed.has(cache_list_line)) {
-					PackedByteArray cache_file_bytes = FileAccess::get_file_as_bytes(shader_cache_export_path.path_join(cache_list_line));
-					if (!cache_file_bytes.is_empty()) {
-						add_file(shader_cache_user_dir.path_join(cache_list_line), cache_file_bytes, false);
-					}
-				}
-
-				shader_paths_processed.erase(cache_list_line);
+		// The old flat manifest has no ownership information. Only replay paths
+		// requested by current cache hits, preferring freshly baked groups.
+		dependencies.pack_reused([&](const String &p_path) {
+			PackedByteArray bytes = FileAccess::get_file_as_bytes(shader_cache_export_path.path_join(p_path));
+			if (bytes.is_empty()) {
+				return false;
 			}
+			add_file(shader_cache_user_dir.path_join(p_path), bytes, false);
+			return true;
+		});
 
-			for (const String &shader_path : shader_paths_processed) {
-				cache_list_access->store_line(shader_path);
+		Ref<FileAccess> manifest = FileAccess::open(shader_cache_export_path.path_join("file_cache"), FileAccess::WRITE);
+		if (manifest.is_valid()) {
+			for (const String &path : dependencies.get_live()) {
+				manifest->store_line(path);
 			}
-
-			cache_list_access->close();
 		}
 	}
 
-	shader_paths_processed.clear();
+	_clear_bake();
+}
+
+void ShaderBakerExportPlugin::_export_end() {
+	// A failed export can return before _end_customize_resources(). Do not let
+	// its tasks or dependencies carry over into the next export.
+	if (shader_container_format) {
+		tasks_cancelled = true;
+		for (const ShaderGroupItem &group_item : shader_group_items) {
+			for (WorkerThreadPool::TaskID task_id : group_item.variant_tasks) {
+				WorkerThreadPool::get_singleton()->wait_for_task_completion(task_id);
+			}
+		}
+		_clear_bake();
+	}
+}
+
+void ShaderBakerExportPlugin::_clear_bake() {
+	dependencies.clear();
+	dependency_hashes.clear();
 	shader_work_results.clear();
 	shader_group_items.clear();
 
@@ -395,11 +471,11 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 		}
 
 		String cache_path = p_shader->version_get_cache_file_relative_path(p_version, i, shader_container_driver);
-		if (shader_paths_processed.has(cache_path)) {
+		// Capture ownership before global compilation deduplication.
+		if (!dependencies.record(cache_path)) {
 			continue;
 		}
 
-		shader_paths_processed.insert(cache_path);
 		groups_to_compile.insert(i);
 
 		group_items[i].cache_path = cache_path;
