@@ -77,6 +77,7 @@ protected:
 	String shader_cache_export_path;
 	ShaderBakerDependencies dependencies;
 	HashMap<String, String> dependency_hashes;
+	bool has_untracked_shader = false;
 	HashMap<String, WorkResult> shader_work_results;
 	Mutex shader_work_results_mutex;
 	LocalVector<ShaderGroupItem> shader_group_items;

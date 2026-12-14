@@ -41,6 +41,9 @@ class ShaderBakerDependencies {
 	RBSet<String> live;
 
 public:
+	// Empty means the input cannot be tracked reliably, never a reusable hash.
+	static String shader_fingerprint(const String &p_path);
+
 	void begin_file() { current.clear(); }
 
 	bool record(const String &p_path) {
@@ -53,6 +56,9 @@ public:
 	}
 
 	String end_file(const String &p_fingerprint) const {
+		if (p_fingerprint.is_empty()) {
+			return String();
+		}
 		String data = p_fingerprint + "\n" + itos(current.size());
 		for (const String &path : current) {
 			data += "\n" + path;
@@ -63,7 +69,7 @@ public:
 	template <typename CheckFile>
 	static bool can_reuse(const String &p_data, const String &p_fingerprint, const String &p_driver, CheckFile p_exists) {
 		const Vector<String> fields = p_data.split("\n");
-		if (fields.size() < 2 || fields[0] != p_fingerprint || fields[1] != itos(fields.size() - 2)) {
+		if (p_fingerprint.is_empty() || fields.size() < 2 || fields[0] != p_fingerprint || fields[1] != itos(fields.size() - 2)) {
 			return false;
 		}
 		for (int i = 2; i < fields.size(); i++) {

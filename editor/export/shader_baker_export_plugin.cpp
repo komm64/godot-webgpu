@@ -43,6 +43,7 @@
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/rendering_shader_container.h"
+#include "servers/rendering/shader_preprocessor.h"
 
 // Ensure that AlphaCut is the same between the two classes so we can share the code to detect transparency.
 static_assert(ENUM_MEMBERS_EQUAL(SpriteBase3D::ALPHA_CUT_DISABLED, Label3D::ALPHA_CUT_DISABLED));
@@ -86,6 +87,35 @@ String ShaderBakerExportPlugin::_get_shader_cache_directory() const {
 	return get_export_base_path().path_join("shader_baker").path_join(shader_cache_platform_name).path_join(shader_container_driver);
 }
 
+String ShaderBakerDependencies::shader_fingerprint(const String &p_path) {
+	// EditorFileSystem does not report #include edges. Resolve them with the
+	// same preprocessor as Shader::set_code (including nested/conditional ones).
+	Error err;
+	const String code = FileAccess::get_file_as_string(p_path, &err);
+	if (err != OK) {
+		return String();
+	}
+	if (!code.contains("#")) {
+		return code.md5_text();
+	}
+
+	ShaderPreprocessor preprocessor;
+	String expanded;
+	HashSet<Ref<ShaderInclude>> includes;
+	if (preprocessor.preprocess(code, p_path, expanded, nullptr, nullptr, nullptr, &includes) != OK) {
+		return String();
+	}
+	// An open editor may still hold a stale ShaderInclude. Do not pair that
+	// expansion with newer bytes on disk or persist it as a reusable row.
+	for (const Ref<ShaderInclude> &include : includes) {
+		if (!include->get_path().has_extension("gdshaderinc") ||
+				FileAccess::get_file_as_string(include->get_path(), &err) != include->get_code() || err != OK) {
+			return String();
+		}
+	}
+	return code.md5_text() + expanded.md5_text();
+}
+
 String ShaderBakerExportPlugin::_get_dependency_hash(const String &p_path) {
 	// An unchanged scene may reference a changed external material or shader include.
 	// Follow the editor's resolved dependencies, once per visited path even for cycles.
@@ -106,13 +136,20 @@ String ShaderBakerExportPlugin::_get_dependency_hash(const String &p_path) {
 				pending.push_back(dep);
 			}
 		}
-		// Read each source at most once per export, even when shared between many scenes.
+		// Fingerprint each dependency once per export, even across shared scenes.
 		if (!dependency_hashes.has(path)) {
-			String hash = FileAccess::get_md5(path);
+			String hash = path.has_extension("gdshader") ? ShaderBakerDependencies::shader_fingerprint(path) : FileAccess::get_md5(path);
 			if (FileAccess::exists(path + ".import")) {
-				hash += FileAccess::get_md5(path + ".import");
+				const String import_hash = FileAccess::get_md5(path + ".import");
+				if (import_hash.is_empty() || hash.is_empty()) {
+					return String();
+				}
+				hash += import_hash;
 			}
 			dependency_hashes[path] = hash;
+		}
+		if (dependency_hashes[path].is_empty()) {
+			return String();
 		}
 	}
 	StringBuilder fingerprint;
@@ -135,11 +172,12 @@ void ShaderBakerExportPlugin::_reuse_customized_file(const String &p_data) {
 }
 
 void ShaderBakerExportPlugin::_begin_customize_file() {
+	has_untracked_shader = false;
 	dependencies.begin_file();
 }
 
 String ShaderBakerExportPlugin::_end_customize_file(const String &p_path) {
-	return dependencies.end_file(_get_dependency_hash(p_path));
+	return has_untracked_shader ? String() : dependencies.end_file(_get_dependency_hash(p_path));
 }
 
 bool ShaderBakerExportPlugin::_initialize_cache_directory() {
@@ -190,7 +228,7 @@ bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportP
 	to_hash.append(GODOT_VERSION_NUMBER);
 	to_hash.append("[GodotVersionHash]");
 	to_hash.append(GODOT_VERSION_HASH);
-	to_hash.append("[ShaderDependenciesV1]");
+	to_hash.append("[ShaderDependenciesV2]");
 	to_hash.append(shader_cache_platform_name);
 	to_hash.append(shader_container_driver);
 	to_hash.append("[Renderer]");
@@ -365,6 +403,16 @@ void ShaderBakerExportPlugin::_clear_bake() {
 Ref<Resource> ShaderBakerExportPlugin::_customize_resource(const Ref<Resource> &p_resource, const String &p_path) {
 	RendererRD::MaterialStorage *singleton = RendererRD::MaterialStorage::get_singleton();
 	DEV_ASSERT(singleton != nullptr);
+
+	Ref<ShaderMaterial> shader_material = p_resource;
+	if (shader_material.is_valid()) {
+		const Ref<Shader> shader = shader_material->get_shader();
+		// Embedded or generated code can include files without a standalone
+		// .gdshader in the dependency graph. Revisit only the affected owner.
+		if (shader.is_valid() && (shader->is_built_in() || !shader->get_path().has_extension("gdshader")) && shader->get_code().contains("#")) {
+			has_untracked_shader = true;
+		}
+	}
 
 	Ref<Material> material = p_resource;
 	if (material.is_valid()) {

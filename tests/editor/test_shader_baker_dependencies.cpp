@@ -34,7 +34,10 @@ TEST_FORCE_LINK(test_shader_baker_dependencies)
 
 #ifdef TOOLS_ENABLED
 
+#include "core/io/dir_access.h"
+#include "core/io/file_access.h"
 #include "editor/export/shader_baker_dependencies.h"
+#include "tests/test_utils.h"
 
 namespace TestShaderBakerDependencies {
 
@@ -108,6 +111,49 @@ TEST_CASE("[ShaderBaker] Empty rows are hits; legacy, incomplete and missing gro
 	const String row = cache.end_file("source");
 	CHECK_FALSE(cache.can_reuse(row, "source", "vulkan", exists));
 	CHECK_FALSE(cache.can_reuse(row, "source", "webgpu", [](const String &) { return false; }));
+}
+
+TEST_CASE("[ShaderBaker] A nested shader include edit invalidates the owner even when its source is unchanged") {
+	const String shader = TestUtils::get_temp_path("baker.gdshader");
+	const String nested = TestUtils::get_temp_path("baker_nested.gdshaderinc");
+	const String leaf = TestUtils::get_temp_path("baker_leaf.gdshaderinc");
+	auto write = [](const String &p_path, const String &p_text) {
+		Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::WRITE);
+		REQUIRE(file.is_valid());
+		file->store_string(p_text);
+	};
+	write(shader, "shader_type canvas_item;\n#include \"baker_nested.gdshaderinc\"\nvoid fragment() { COLOR = vec4(tint); }\n");
+	write(nested, "#include \"baker_leaf.gdshaderinc\"\n");
+	write(leaf, "const float tint = 0.25;\n");
+
+	ShaderBakerDependencies cache;
+	auto exists = [](const String &) { return true; };
+	auto fingerprint = [&]() { return ShaderBakerDependencies::shader_fingerprint(shader); };
+	const String initial = fingerprint();
+	REQUIRE_FALSE(initial.is_empty());
+	cache.begin_file();
+	cache.record("shader/old.webgpu.cache");
+	const String row = cache.end_file(initial);
+	REQUIRE(cache.can_reuse(row, fingerprint(), "webgpu", exists));
+
+	// A same-size change to the leaf alone must not replay the old group.
+	write(leaf, "const float tint = 0.50;\n");
+	const String changed = fingerprint();
+	REQUIRE_FALSE(changed.is_empty());
+	CHECK_FALSE(cache.can_reuse(row, changed, "webgpu", exists));
+	cache.clear();
+	cache.begin_file();
+	cache.record("shader/new.webgpu.cache");
+	const String updated_row = cache.end_file(changed);
+	CHECK(cache.can_reuse(updated_row, fingerprint(), "webgpu", exists));
+	CHECK_FALSE(cache.get_live().has("shader/old.webgpu.cache"));
+
+	REQUIRE(DirAccess::remove_absolute(leaf) == OK);
+	CHECK(fingerprint().is_empty());
+	CHECK_FALSE(cache.can_reuse(updated_row, fingerprint(), "webgpu", exists));
+	CHECK(cache.end_file(fingerprint()).is_empty());
+	CHECK(DirAccess::remove_absolute(nested) == OK);
+	CHECK(DirAccess::remove_absolute(shader) == OK);
 }
 
 } // namespace TestShaderBakerDependencies
