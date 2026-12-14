@@ -1792,13 +1792,6 @@ void RenderingDeviceDriverWebGPU::buffer_flush(BufferID p_buffer, uint32_t p_use
 	}
 }
 
-void RenderingDeviceDriverWebGPU::buffer_write_direct(BufferID p_buffer, uint64_t p_offset, uint64_t p_size, const void *p_data) {
-	WGBuffer *buf = (WGBuffer *)(p_buffer.id);
-	ERR_FAIL_NULL(buf);
-	uint64_t aligned_size = (p_size + 3) & ~3ULL;
-	wgpuQueueWriteBuffer(queue, buf->handle, p_offset, p_data, aligned_size);
-}
-
 uint64_t RenderingDeviceDriverWebGPU::buffer_get_device_address(BufferID p_buffer) {
 	return 0; // No device addresses in WebGPU.
 }
@@ -11499,7 +11492,6 @@ uint64_t RenderingDeviceDriverWebGPU::api_trait_get(ApiTrait p_trait) {
 		// the loading spike. 16 MB is generous for per-frame dynamic
 		// updates; overflow stalls briefly and reuses blocks.
 		case API_TRAIT_STAGING_BUFFER_MAX_SIZE_MB: return 16;
-		case API_TRAIT_SKELETON_BUFFER_DIRECT_WRITE: return 1;
 		// Force dual-paraboloid shadows for omni lights. Cubemap shadows
 		// require 6 render pass encoder cycles + 2 copy-to-atlas ops per
 		// light; dual-paraboloid uses 2 passes directly into the atlas,

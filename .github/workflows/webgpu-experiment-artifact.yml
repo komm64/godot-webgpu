@@ -1,0 +1,17 @@
+name: WebGPU comparison template
+
+on:
+  push:
+    branches: [experiments/webgpu-shared-a-no-atlas]
+
+permissions:
+  contents: read
+
+jobs:
+  build-a-ablation:
+    uses: ./.github/workflows/komm64-webgpu-web-build.yml
+    with:
+      target: template_release
+      threads: 'no'
+      dlink: 'no'
+      release: false

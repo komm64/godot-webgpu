@@ -375,8 +375,6 @@ public:
 	// Upload a shadow range, skipping the wgpuQueueWriteBuffer when the bytes are
 	// byte-identical to the last upload for this buffer (redundant-upload skip).
 	void _buffer_flush_range(WGBuffer *p_buf, uint64_t p_offset, uint64_t p_size);
-	/// Direct queue write bypassing staging buffers (for skeleton/bone updates).
-	virtual void buffer_write_direct(BufferID p_buffer, uint64_t p_offset, uint64_t p_size, const void *p_data) override final;
 	/// WebGPU: initiate async buffer map so it completes by next frame.
 	virtual void buffer_initiate_async_map(BufferID p_buffer) override final;
 	virtual bool buffer_map_ready(BufferID p_buffer) override final;

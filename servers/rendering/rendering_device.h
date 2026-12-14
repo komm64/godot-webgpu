@@ -268,8 +268,6 @@ public:
 	 * @return				Status result of the operation.
 	 */
 	Error buffer_update(RID p_buffer, uint32_t p_offset, uint32_t p_size, const void *p_data, bool p_skip_check = false);
-	void buffer_update_direct(RID p_buffer, uint32_t p_offset, uint32_t p_size, const void *p_data);
-	bool supports_buffer_direct_write();
 	bool supports_input_attachments() const { return driver->supports_input_attachments(); }
 	bool requires_texture_source_fallback() const { return driver->requires_texture_source_fallback(); }
 	bool force_omni_dual_paraboloid_shadows();

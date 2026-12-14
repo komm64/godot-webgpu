@@ -221,9 +221,6 @@ public:
 	virtual bool buffer_map_ready(BufferID p_buffer) { return true; }
 	// A fence wait cannot guarantee that a readback map completed.
 	virtual bool buffer_map_is_async() const { return false; }
-	// Direct queue write to a buffer, bypassing staging buffers entirely.
-	// Used for skeleton/bone updates that are fully written before any draws.
-	virtual void buffer_write_direct(BufferID p_buffer, uint64_t p_offset, uint64_t p_size, const void *p_data) {}
 
 	// Returns the actual pixel size of texture data on the GPU, when it differs
 	// from the engine's format pixel size (e.g. WebGPU promotes R8→R32Float for
@@ -995,12 +992,6 @@ public:
 		// avoids wasting memory after the loading spike subsides. The pool
 		// handles overflow correctly via stall-and-reuse.
 		API_TRAIT_STAGING_BUFFER_MAX_SIZE_MB,
-		// If non-zero, skeleton bone buffer updates use direct queue writes
-		// (e.g. wgpuQueueWriteBuffer) instead of going through staging buffers
-		// and command encoder copies. This halves bridge crossings on backends
-		// like WebGPU where each API call crosses a WASM→JS boundary. Safe
-		// because skeleton data is fully updated before any draw commands.
-		API_TRAIT_SKELETON_BUFFER_DIRECT_WRITE,
 		// If non-zero, omni light shadows are forced to dual-paraboloid mode
 		// regardless of the configured shadow mode. This avoids expensive
 		// cubemap rendering (6 render pass encoder cycles + 2 copy operations
