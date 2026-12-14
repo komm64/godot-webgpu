@@ -306,8 +306,9 @@ env.drivers_sources += spirv_cross_obj
 
 # Generate precompiled SPIR-V → WGSL lookup table at build time.
 # The generated header is #included by rendering_device_driver_webgpu.cpp.
-env.CommandNoCache(
+compiled_table = env.CommandNoCache(
     "#drivers/webgpu/wgsl_precompiled.gen.h",
     "#drivers/webgpu/wgsl_precompile.py",
     env.Run(wgsl_precompile.build_wgsl_precompiled),
 )
+env.Depends(compiled_table, wgsl_precompile.precompile_inputs(env))

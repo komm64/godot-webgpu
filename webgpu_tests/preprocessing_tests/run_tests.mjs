@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// SPIR-V preprocessing pass tests for the Tint-based WGSL conversion pipeline.
+// SPIR-V preprocessing pass tests for the spirv-cross-wgsl WGSL conversion pipeline.
 //
-// Tests all 12 SPIR-V preprocessing passes via tint_convert_cli end-to-end.
+// Tests all 12 SPIR-V preprocessing passes via spirv_cross_convert_cli end-to-end.
 //
 // Usage: node run_tests.mjs
 
@@ -47,10 +47,10 @@ function skip(msg) {
   skipped++;
 }
 
-function findTintCli() {
+function findWgslCli() {
   const locations = [
-    join(REPO_ROOT, "bin", "tint_convert_cli"),
-    join(REPO_ROOT, "drivers", "webgpu", "tint_convert_cli"),
+    join(REPO_ROOT, "bin", "spirv_cross_convert_cli"),
+    join(REPO_ROOT, "drivers", "webgpu", "spirv_cross_convert_cli"),
   ];
   for (const p of locations) {
     if (existsSync(p)) return p;
@@ -58,19 +58,19 @@ function findTintCli() {
   return null;
 }
 
-const TINT_CLI = findTintCli();
-if (!TINT_CLI) {
-  console.log("tint_convert_cli not found — skipping preprocessing tests");
-  process.exit(0);
+const WGSL_CLI = findWgslCli();
+if (!WGSL_CLI) {
+  console.error("spirv_cross_convert_cli not found; run bash drivers/webgpu/wgsl_cli/build.sh");
+  process.exit(1);
 }
 
-// Convert SPIR-V bytes to WGSL via tint_convert_cli.
+// Convert SPIR-V bytes to WGSL via spirv_cross_convert_cli.
 // Returns { wgsl, error } — wgsl is null on failure.
 function convertToWgsl(spvBytes) {
   const tmp = join(tmpdir(), `preprocess_test_${Date.now()}_${Math.random().toString(36).slice(2)}.spv`);
   try {
     writeFileSync(tmp, spvBytes);
-    const wgsl = execFileSync(TINT_CLI, [tmp], { encoding: "utf-8", timeout: 30000 });
+    const wgsl = execFileSync(WGSL_CLI, [tmp], { encoding: "utf-8", timeout: 30000 });
     return { wgsl, error: null };
   } catch (e) {
     return { wgsl: null, error: e.stderr || e.message || "unknown error" };
@@ -83,7 +83,7 @@ function convertToWgsl(spvBytes) {
 function convertFixture(name) {
   const spvPath = join(FIXTURES_DIR, name);
   try {
-    const wgsl = execFileSync(TINT_CLI, [spvPath], { encoding: "utf-8", timeout: 30000 });
+    const wgsl = execFileSync(WGSL_CLI, [spvPath], { encoding: "utf-8", timeout: 30000 });
     return { wgsl, error: null };
   } catch (e) {
     return { wgsl: null, error: e.stderr || e.message || "unknown error" };
@@ -391,21 +391,22 @@ console.log("\n=== Test 1: freeze_spec_constant_ops ===");
 }
 
 {
-  // 1b. Chained spec constant operations are evaluated.
+  // 1b. Representable chained operations retain the individual overrides.
   const r = convertFixture("chained_spec_ops.spv");
   assert(r.wgsl !== null, "chained_spec_ops.spv converts successfully");
   if (r.wgsl) {
-    assert(!r.wgsl.includes("override"), "chained ops folded — no 'override' in WGSL");
+    assert([0, 1, 2].every(id => r.wgsl.includes(`@id(${id}) override`)), "chained ops retain their three external overrides");
     assert(r.wgsl.includes("@compute"), "chained_spec_ops.spv has @compute entry point");
   }
 }
 
 {
-  // 1c. Many overrides (24 spec constants) all fold correctly.
+  // 1c. All 24 spec IDs remain independently configurable.
   const r = convertFixture("many_overrides.spv");
   assert(r.wgsl !== null, "many_overrides.spv converts successfully");
   if (r.wgsl) {
-    assert(!r.wgsl.includes("override"), "24 spec constants folded — no 'override'");
+    const ids = new Set(Array.from(r.wgsl.matchAll(/@id\((\d+)\)\s+override/g), m => Number(m[1])));
+    assert(ids.size === 24 && [...ids].every(id => id >= 0 && id < 24), "24 external override IDs preserved");
   }
 }
 
@@ -648,10 +649,7 @@ console.log("\n=== Test 7: negate_position_y ===");
   if (r.wgsl) {
     assert(r.wgsl.includes("@vertex"), "vertex entry point present");
     assert(r.wgsl.includes("@builtin(position)"), "position builtin present");
-    // The Y-negation shows as: (*ptr).y = -((*ptr).y)
-    // or similar pattern with negation of the y component.
-    const hasNegY = r.wgsl.includes(".y = -(") || r.wgsl.includes(".y = -(") ||
-                    r.wgsl.includes("negate") || r.wgsl.includes(").y)");
+    const hasNegY = /gl_Position\.y\s*=\s*-\(?gl_Position\.y\)?;/.test(r.wgsl);
     assert(hasNegY, "Y-negation pattern present in vertex output");
   }
 }
@@ -916,7 +914,7 @@ console.log("\n=== Test 15: Batch mode ===");
   // 15a. Batch conversion of multiple fixtures produces valid JSON.
   const fixtures = FIXTURES.slice(0, 5).map(f => join(FIXTURES_DIR, f));
   try {
-    const output = execFileSync(TINT_CLI, ["--batch", ...fixtures], {
+    const output = execFileSync(WGSL_CLI, ["--batch", ...fixtures], {
       encoding: "utf-8", timeout: 60000,
     });
     const result = JSON.parse(output);
@@ -936,7 +934,7 @@ console.log("\n=== Test 15: Batch mode ===");
   // 15b. Batch mode with all 13 fixtures.
   const fixtures = FIXTURES.map(f => join(FIXTURES_DIR, f));
   try {
-    const output = execFileSync(TINT_CLI, ["--batch", ...fixtures], {
+    const output = execFileSync(WGSL_CLI, ["--batch", ...fixtures], {
       encoding: "utf-8", timeout: 60000,
     });
     const result = JSON.parse(output);
@@ -962,7 +960,7 @@ console.log("\n=== Test 16: WGSL output validation ===");
   if (r.wgsl) {
     assert(r.wgsl.includes("@vertex"), "vertex WGSL has @vertex");
     assert(r.wgsl.includes("@builtin(position)"), "vertex WGSL has position builtin");
-    assert(r.wgsl.includes("vec4<f32>"), "vertex WGSL has vec4<f32> return type");
+    assert(/@builtin\(position\)\s+\w+\s*:\s*vec4(?:f|<f32>)/.test(r.wgsl), "vertex position is a float vec4");
   }
 }
 
@@ -996,11 +994,11 @@ console.log("\n=== Test 16: WGSL output validation ===");
 }
 
 {
-  // 16e. diagnostic(off, derivative_uniformity) present (Tint default).
+  // 16e. diagnostic(off, derivative_uniformity) present (the translator default).
   const r = convertFixture("basic_fragment.spv");
   if (r.wgsl) {
     assert(r.wgsl.includes("diagnostic(off, derivative_uniformity)"),
-      "Tint adds diagnostic directive");
+      "the translator adds diagnostic directive");
   }
 }
 
@@ -1261,13 +1259,13 @@ console.log("\n=== Test 20: fix_nonfinite_literals 64-bit ===");
     ...encodeInst(Op.FunctionEnd),
   ]);
   const r = convertToWgsl(spv);
-  // Tint may or may not support f64 — the important thing is no crash.
+  // the translator may or may not support f64 — the important thing is no crash.
   // If it converts, verify no infinity in output.
   if (r.wgsl) {
     const lower = r.wgsl.toLowerCase();
     assert(!lower.includes("infinity"), "f64: no infinity in output");
   }
-  // If it fails, that's OK — f64 support depends on Tint capabilities.
+  // If it fails, that's OK — f64 support depends on the translator capabilities.
   assert(true, "f64 infinity: no crash");
 }
 
@@ -1312,8 +1310,9 @@ console.log("\n=== Test 21: Pass interaction ===");
   const rv = convertFixture("per_stage_overrides_vert.spv");
   const rf = convertFixture("per_stage_overrides_frag.spv");
   if (rv.wgsl && rf.wgsl) {
-    assert(!rv.wgsl.includes("override"), "pass interaction: vert spec constants folded");
-    assert(!rf.wgsl.includes("override"), "pass interaction: frag spec constants folded");
+    assert(rv.wgsl.includes("@id(0) override") && !rv.wgsl.includes("@id(1)"), "vertex-only spec ID");
+    assert(rf.wgsl.includes("@id(1) override") && rf.wgsl.includes("@id(2) override") &&
+      !rf.wgsl.includes("@id(0)"), "fragment-only spec IDs");
   }
 }
 

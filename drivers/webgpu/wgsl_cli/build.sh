@@ -21,7 +21,7 @@ SHIM_DIR="drivers/webgpu/wgsl_cli"
 CLI_DIR="$BUILD_DIR/cli"
 CLI_NAME="spirv_cross_convert_cli"
 
-JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+JOBS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
 CXX="${CXX:-c++}"
 
 # Parse args.
@@ -52,8 +52,28 @@ SPIRV_TOOLS_INCLUDES=(
 )
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Compile function: skip if .o is newer than source.
+# Reuse objects only within one content/flags/compiler generation per
+# component. A new key cannot reuse stale objects even after a failed build.
 # ─────────────────────────────────────────────────────────────────────────────
+keys=$(python3 "$SHIM_DIR/inputs.py" "$CXX")
+read -r tools_key cross_key cli_key <<< "$keys"
+pending=()
+join_jobs() {
+    local failed=0 pid
+    for pid in "${pending[@]}"; do
+        wait "$pid" || failed=1
+    done
+    pending=()
+    return "$failed"
+}
+
+queue_job() {
+    pending+=("$!")
+    if (( ${#pending[@]} >= JOBS )); then
+        join_jobs
+    fi
+}
+
 compile_one() {
     local src="$1"
     local obj="$2"
@@ -61,12 +81,16 @@ compile_one() {
     shift 3
     local flags=("$@")
 
-    if [[ -f "$obj" && "$obj" -nt "$src" ]]; then
+    if [[ -f "$obj" && -f "$obj.key" && "$(<"$obj.key")" == "$key" ]]; then
         return 0
     fi
 
     mkdir -p "$(dirname "$obj")"
-    $CXX -c "$src" -o "$obj" -std="$std" $COMMON_FLAGS "${flags[@]}"
+    $CXX -c "$src" -o "$obj.tmp" -std="$std" $COMMON_FLAGS "${flags[@]}"
+    # Invalidate the stamp before replacing the object in case of interruption.
+    : > "$obj.key"
+    mv "$obj.tmp" "$obj"
+    echo "$key" > "$obj.key"
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -74,6 +98,7 @@ compile_one() {
 # ─────────────────────────────────────────────────────────────────────────────
 echo "[1/4] Compiling SPIRV-Tools..."
 
+key="$tools_key"
 SPIRV_TOOLS_OBJS=()
 # Collect all .cpp files from the SCsub list (everything under source/).
 while IFS= read -r src; do
@@ -83,12 +108,9 @@ while IFS= read -r src; do
     SPIRV_TOOLS_OBJS+=("$obj")
     # Run in parallel via background jobs.
     compile_one "$src" "$obj" "c++17" "${SPIRV_TOOLS_INCLUDES[@]}" &
-    # Limit parallelism.
-    if (( $(jobs -r | wc -l) >= JOBS )); then
-        wait -n 2>/dev/null || true
-    fi
+    queue_job
 done < <(find "$SPIRV_TOOLS_DIR/source" -name '*.cpp' -not -name '*test*' -not -name '*_test.cpp' -not -path '*/test/*' | sort)
-wait
+join_jobs
 
 echo "  ${#SPIRV_TOOLS_OBJS[@]} objects"
 
@@ -97,16 +119,15 @@ echo "  ${#SPIRV_TOOLS_OBJS[@]} objects"
 # ─────────────────────────────────────────────────────────────────────────────
 echo "[2/4] Compiling spirv-cross-wgsl..."
 
+key="$cross_key"
 SPIRV_CROSS_OBJS=()
 for src in "$SPIRV_CROSS_WGSL_DIR"/*.cpp; do
     obj="$BUILD_DIR/spirv_cross_wgsl/$(basename "${src%.cpp}").o"
     SPIRV_CROSS_OBJS+=("$obj")
     compile_one "$src" "$obj" "c++17" -fexceptions -DSPIRV_CROSS_NAMESPACE_OVERRIDE=spirv_cross_wgsl &
-    if (( $(jobs -r | wc -l) >= JOBS )); then
-        wait -n 2>/dev/null || true
-    fi
+    queue_job
 done
-wait
+join_jobs
 
 echo "  ${#SPIRV_CROSS_OBJS[@]} objects"
 
@@ -115,6 +136,7 @@ echo "  ${#SPIRV_CROSS_OBJS[@]} objects"
 # ─────────────────────────────────────────────────────────────────────────────
 echo "[3/4] Compiling CLI sources..."
 
+key="$cli_key"
 # spirv_preprocess.cpp — compiled with shim include path (before repo root so
 # the shim core/templates/ is found instead of Godot's).
 compile_one "drivers/webgpu/spirv_preprocess.cpp" \
@@ -122,6 +144,7 @@ compile_one "drivers/webgpu/spirv_preprocess.cpp" \
     "c++17" \
     -I"$SHIM_DIR" \
     "${SPIRV_TOOLS_INCLUDES[@]}" &
+queue_job
 
 # spirv_cross_wgsl_wrapper.cpp — C++17 with exceptions and the namespace override.
 compile_one "drivers/webgpu/spirv_cross_wgsl_wrapper.cpp" \
@@ -129,6 +152,7 @@ compile_one "drivers/webgpu/spirv_cross_wgsl_wrapper.cpp" \
     "c++17" \
     -fexceptions -DSPIRV_CROSS_NAMESPACE_OVERRIDE=spirv_cross_wgsl \
     -I"." -I"drivers/webgpu/" &
+queue_job
 
 compile_one "drivers/webgpu/wgsl_cli/main.cpp" \
     "$CLI_DIR/main.o" \
@@ -136,20 +160,17 @@ compile_one "drivers/webgpu/wgsl_cli/main.cpp" \
     -I"$SHIM_DIR" \
     -I"drivers/webgpu/" \
     "${SPIRV_TOOLS_INCLUDES[@]}" &
+queue_job
 
-wait
+join_jobs
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 4. Link
 # ─────────────────────────────────────────────────────────────────────────────
 echo "[4/4] Linking $CLI_NAME..."
 
-# Filter to only .o files that were successfully compiled.
-LINK_OBJS=("$CLI_DIR/main.o" "$CLI_DIR/spirv_preprocess.o" "$CLI_DIR/spirv_cross_wgsl_wrapper.o")
-for obj in "${SPIRV_TOOLS_OBJS[@]}" "${SPIRV_CROSS_OBJS[@]}"; do
-    [[ -f "$obj" ]] && LINK_OBJS+=("$obj")
-done
-
+LINK_OBJS=("$CLI_DIR/main.o" "$CLI_DIR/spirv_preprocess.o" "$CLI_DIR/spirv_cross_wgsl_wrapper.o"
+    "${SPIRV_TOOLS_OBJS[@]}" "${SPIRV_CROSS_OBJS[@]}")
 echo "  Linking ${#LINK_OBJS[@]} objects..."
 
 mkdir -p bin

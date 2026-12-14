@@ -43,11 +43,14 @@ The SPIR-V preprocessing passes (C++):
 - **Emscripten 4.0.11** — Web template build (`~/emsdk`)
 - **SCons + Python** — Godot build system
 
-### 1. Shader Corpus (fast, no build needed)
+### 1. Shader corpus and preprocessing (host tool only)
 
-Tests 9 hand-crafted GLSL fixtures through the spirv-cross-wgsl CLI (if available):
+Run from the repository root. Build the converter before testing: a skipped corpus is not a validation result.
 
 ```bash
+python3 webgpu_tests/preprocessing_tests/test_precompile.py
+bash drivers/webgpu/wgsl_cli/build.sh
+node webgpu_tests/preprocessing_tests/run_tests.mjs
 cd webgpu_tests/shader_corpus
 ./compile_fixtures.sh    # GLSL → SPIR-V (requires glslangValidator)
 node run_tests.mjs       # SPIR-V → WGSL validation (skips gracefully if no WGSL CLI)
@@ -69,9 +72,8 @@ GODOT_DUMP_SPIRV=/tmp/spirv_dump bin/godot.macos.editor.dev.arm64 \
 node webgpu_tests/shader_corpus/validate_spirv_dump.mjs /tmp/spirv_dump/
 ```
 
-The validator uses an **expected failures baseline** (`shader_corpus/expected_failures.json`) — shader variants compiled by the Vulkan editor that the WebGPU runtime never uses (different code paths). CI fails only on **regressions** (new failures beyond the baseline).
+`shader_corpus/expected_failures.json` is a historical offline baseline. Do not infer runtime coverage or compatibility from the list alone. Review new failures against the current translator before updating it:
 
-To update the baseline after intentional changes:
 ```bash
 node webgpu_tests/shader_corpus/validate_spirv_dump.mjs /tmp/spirv_dump/ --update-baseline
 ```
@@ -83,12 +85,12 @@ End-to-end validation: exports the test project, serves it in headless Chrome, v
 ```bash
 # Build the web template
 source ~/emsdk/emsdk_env.sh
-scons platform=web target=template_release dlink_enabled=yes webgpu=yes opengl3=no threads=no -j$(sysctl -n hw.ncpu)
+scons platform=web target=template_release dlink_enabled=no webgpu=yes opengl3=no threads=no -j$(sysctl -n hw.ncpu)
 
-# Install template (macOS — adjust path for Linux)
-mkdir -p ~/Library/Application\ Support/Godot/export_templates/4.6.2.stable
-cp bin/godot.web.template_release.wasm32.nothreads.dlink.zip \
-   ~/Library/Application\ Support/Godot/export_templates/4.6.2.stable/web_nothreads_release.zip
+# Install the non-dlink template (macOS; use your editor’s version directory)
+mkdir -p ~/Library/Application\ Support/Godot/export_templates/4.7.2.stable
+cp bin/godot.web.template_release.wasm32.nothreads.zip \
+   ~/Library/Application\ Support/Godot/export_templates/4.7.2.stable/web_nothreads_release.zip
 
 # Export
 bin/godot.macos.editor.arm64 --headless --path webgpu_tests/test_project \
@@ -144,9 +146,9 @@ node screenshot_tests.mjs                      # subsequent runs compare
 
 ## CI
 
-The per-PR check is `.github/workflows/webgpu_demo_check.yml` (see [demo_sweep](demo_sweep/)): it builds the web template from the pull request, exports representative godot-demo-projects and runs them in headless Chrome (Mesa lavapipe), failing on export errors, WebGPU or JS errors, or a demo that never draws a frame. The template build itself runs every engine shader variant through Tint (WGSL precompile) and prints the failures.
+For matching pull request paths, the check is `.github/workflows/webgpu_demo_check.yml` (see [demo_sweep](demo_sweep/)): it builds the web template from the pull request, exports representative godot-demo-projects and runs them in headless Chrome (Linux with Mesa lavapipe and a smaller set on macOS Metal), failing on export errors, WebGPU or JS errors, or a demo that never draws a frame. The template precompiler runs the registered subset of shader stages through glslang and `spirv_cross_convert_cli`. Per-module failures are reported, not proof of a runtime rendering failure. An empty table or a failed batch command stops the build.
 
-The other tests here are run locally (see above). They used to run in `webgpu_tests.yml` on the 4.6.2 branch; that workflow was removed on 4.7 (#20) because the demo check covers what the smoke test, scene smoketest and screenshot comparison did, and the rest don't test the C++ driver: the driver unit tests are JS models of its logic, and the shader corpus tests the pinned Tint on fixtures.
+The other tests here are run locally (see above). They used to run in `webgpu_tests.yml` on the 4.6.2 branch; that workflow was removed on 4.7 (#20) because the demo check covers what the smoke test, scene smoketest and screenshot comparison did, and the rest don't test the C++ driver: the driver unit tests are JS models of its logic, and the shader corpus tests the native spirv-cross-wgsl converter on fixtures.
 
 ## SPIR-V Dump (Engine Integration)
 
@@ -177,29 +179,13 @@ See [test_project/README.md](test_project/README.md) for the full shader list.
 
 ## Expected Failures
 
-`shader_corpus/expected_failures.json` tracks shader variants that fail Tint validation offline but work at runtime. These are Vulkan-only variants the WebGPU path never uses:
-
-| Category | Count | Reason |
-|----------|-------|--------|
-| ComparisonSamplingMismatch | 14 | Soft shadow variants with depth comparison pattern |
-| UnsupportedStorageClass(11) | 3 | Image storage class (Vulkan-only) |
-| UnsupportedBuiltIn(23) | 2 | PointSize (not in WebGPU) |
-| InvalidId | 3 | Spec constant cascade in Tonemap/TAA |
-| InvalidImage | 3 | SDFGI image type issues |
-| InvalidBinaryOperandTypes | 2 | 64-bit integer multiply in SDFGI/Cluster |
-| Other | 5 | InvalidTypeWidth (16-bit FSR), IncompleteData, BuiltinArgs |
-
-The validator **passes** as long as no new failures appear beyond this baseline. If you add new shaders that legitimately can't convert offline, update the baseline:
-
-```bash
-node webgpu_tests/shader_corpus/validate_spirv_dump.mjs /tmp/spirv_dump/ --update-baseline
-```
+See the offline baseline above. Record the editor revision and target when comparing results; the previous list is not evidence that all failures are Vulkan-only.
 
 ## Troubleshooting
 
 **"No .spv files found"** — You ran with `--headless`. Use `--quit-after 10` instead (shaders need rendering to compile).
 
-**"tint_convert_cli not found"** — The shader corpus and SPIR-V dump validator use a standalone Tint CLI for offline validation. If it's not available, the tests skip gracefully — runtime Tint (linked into the engine WASM) handles all conversion.
+**"spirv_cross_convert_cli not found"** — Run `bash drivers/webgpu/wgsl_cli/build.sh` from the repository root. The preprocessing harness fails if this tool is absent; the corpus and dump validator may skip instead.
 
 **New shader failures after engine changes** — Run validation, review the new errors. If they're Vulkan-only variants, update the baseline. If they affect WebGPU runtime, fix the GLSL or SPIR-V preprocessing.
 

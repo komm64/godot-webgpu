@@ -116,14 +116,14 @@ def compute_spv_hash(spv_bytes):
 # ---------------------------------------------------------------------------
 
 
-def parse_glsl_file(filepath):
+def parse_glsl_file(filepath, repo_root="."):
     """Parse a .glsl file into per-stage source lists, resolving #include.
 
     Returns dict: { 'vertex': [lines], 'fragment': [lines], 'compute': [lines] }
     Stage source is None if not present.
     """
     stages = {"vertex": [], "fragment": [], "compute": []}
-    _parse_glsl_recursive(filepath, stages, set(), "")
+    _parse_glsl_recursive(filepath, stages, set(), "", repo_root)
     # Convert empty lists to None.
     for key in stages:
         if not stages[key]:
@@ -131,7 +131,7 @@ def parse_glsl_file(filepath):
     return stages
 
 
-def _parse_glsl_recursive(filepath, stages, included_files, current_stage):
+def _parse_glsl_recursive(filepath, stages, included_files, current_stage, repo_root):
     """Recursively parse a GLSL file, resolving includes and splitting stages."""
     try:
         with open(filepath, "r", encoding="utf-8") as f:
@@ -166,7 +166,8 @@ def _parse_glsl_recursive(filepath, stages, included_files, current_stage):
         if "#include " in stripped:
             include_name = stripped.replace("#include ", "").strip().strip('"')
             if include_name.startswith("thirdparty/"):
-                include_path = os.path.relpath(include_name)
+                # SCons reads SCsub with drivers/webgpu as its working directory.
+                include_path = os.path.join(repo_root, include_name)
             else:
                 include_path = os.path.normpath(
                     os.path.join(os.path.dirname(filepath), include_name)
@@ -175,7 +176,7 @@ def _parse_glsl_recursive(filepath, stages, included_files, current_stage):
             if stage_key not in included_files:
                 included_files.add(stage_key)
                 current_stage = _parse_glsl_recursive(
-                    include_path, stages, included_files, current_stage
+                    include_path, stages, included_files, current_stage, repo_root
                 )
             continue
 
@@ -394,7 +395,7 @@ SHADER_REGISTRY = [
      GENERAL_DEFINES_NONE, [("default", "", [VERT, FRAG])]),
 
     ("servers/rendering/renderer_rd/shaders/effects/cube_to_octmap.glsl",
-     GENERAL_DEFINES_NONE, [("default", "", [COMP])]),
+     GENERAL_DEFINES_NONE, [("default", "", [VERT, FRAG])]),
 
     # ── Tone Mapper ─────────────────────────────────────────────────
     ("servers/rendering/renderer_rd/shaders/effects/tonemap_mobile.glsl",
@@ -568,7 +569,7 @@ SHADER_REGISTRY = [
 
     # ── Cluster ─────────────────────────────────────────────────────
     ("servers/rendering/renderer_rd/shaders/cluster_debug.glsl",
-     GENERAL_DEFINES_NONE, [("default", "", [VERT, FRAG])]),
+     GENERAL_DEFINES_NONE, [("default", "", [COMP])]),
     ("servers/rendering/renderer_rd/shaders/cluster_render.glsl",
      GENERAL_DEFINES_NONE, [("default", "", [VERT, FRAG])]),
     ("servers/rendering/renderer_rd/shaders/cluster_store.glsl",
@@ -656,7 +657,7 @@ def compile_glsl_to_spirv(glsl_source, stage, glslang_path="glslangValidator"):
         )
 
         if result.returncode != 0:
-            return None, result.stderr
+            return None, (result.stderr + "\n" + result.stdout).strip()
 
         with open(spv_path, "rb") as f:
             spv_bytes = f.read()
@@ -702,8 +703,7 @@ def convert_spirv_batch(spv_files, wgsl_cli_path):
         sys.exit(1)
 
     if result.returncode != 0:
-        print(f"Batch conversion failed: {result.stderr}", file=sys.stderr)
-        return {}
+        raise RuntimeError(f"Batch conversion failed ({result.returncode}): {result.stderr or result.stdout}")
 
     results = json.loads(result.stdout)
     output = {}
@@ -712,8 +712,10 @@ def convert_spirv_batch(spv_files, wgsl_cli_path):
         if isinstance(val, dict) and "error" in val:
             print(f"  Translation error for {key}: {val['error']}", file=sys.stderr)
             output[key] = None
-        else:
+        elif isinstance(val, str) and val.strip():
             output[key] = val
+        else:
+            raise RuntimeError(f"Missing or malformed converter result for {key}")
 
     return output
 
@@ -791,6 +793,7 @@ def precompile_wgsl(repo_root, output_path, glslang_path="glslangValidator"):
 
     total = 0
     compiled = 0
+    missing_stages = 0
     failed_compile = 0
     failed_convert = 0
     entries = []  # (spv_hash, wgsl)
@@ -808,7 +811,7 @@ def precompile_wgsl(repo_root, output_path, glslang_path="glslangValidator"):
             continue
 
         # Parse the GLSL file.
-        stages = parse_glsl_file(glsl_path)
+        stages = parse_glsl_file(glsl_path, repo_root)
 
         for variant_name, variant_defines, stage_types in variants:
             for stage_type in stage_types:
@@ -820,8 +823,8 @@ def precompile_wgsl(repo_root, output_path, glslang_path="glslangValidator"):
                 stage_lines = stages.get(stage_key) if stage_key else None
 
                 if stage_lines is None:
-                    print(f"  SKIP: {glsl_rel}:{variant_name}:{stage_type} (no stage)")
-                    failed_compile += 1
+                    print(f"  SKIP: {glsl_rel}:{variant_name}:{stage_type} (missing stage)", file=sys.stderr)
+                    missing_stages += 1
                     continue
 
                 # Assemble complete GLSL.
@@ -837,8 +840,8 @@ def precompile_wgsl(repo_root, output_path, glslang_path="glslangValidator"):
 
                 # Save SPIR-V for batch WGSL conversion.
                 key = f"{glsl_rel}:{variant_name}:{stage_type}"
-                spv_path = os.path.join(tempfile.gettempdir(), f"wgsl_pre_{hash(key) & 0xFFFFFFFF:08x}.spv")
-                with open(spv_path, "wb") as f:
+                with tempfile.NamedTemporaryFile(suffix=".spv", delete=False) as f:
+                    spv_path = f.name
                     f.write(spv_bytes)
                 spv_batch.append((key, spv_path))
                 spv_data[key] = spv_bytes
@@ -846,9 +849,13 @@ def precompile_wgsl(repo_root, output_path, glslang_path="glslangValidator"):
     # Batch convert all SPIR-V to WGSL.
     if spv_batch:
         print(f"[WGSL Precompile] Converting {len(spv_batch)} SPIR-V modules to WGSL...")
-        wgsl_results = convert_spirv_batch(spv_batch, wgsl_cli)
+        try:
+            wgsl_results = convert_spirv_batch(spv_batch, wgsl_cli)
+        finally:
+            for _, spv_path in spv_batch:
+                os.unlink(spv_path)
 
-        for key, spv_path in spv_batch:
+        for key, _ in spv_batch:
             wgsl = wgsl_results.get(key)
             if wgsl is None:
                 failed_convert += 1
@@ -859,16 +866,11 @@ def precompile_wgsl(repo_root, output_path, glslang_path="glslangValidator"):
                     entries.append((spv_hash, wgsl))
                 compiled += 1
 
-            # Clean up temp SPIR-V file.
-            try:
-                os.unlink(spv_path)
-            except OSError:
-                pass
-
-    # Generate the output header.
+    print(f"[WGSL Precompile] Results: {compiled} compiled, {missing_stages} missing stages, "
+          f"{failed_compile} glsl failures, {failed_convert} translation failures")
+    if not entries:
+        raise RuntimeError("No shaders were precompiled; refusing to generate an empty WGSL table.")
     generate_precompiled_header(entries, output_path)
-
-    print(f"[WGSL Precompile] Results: {compiled} compiled, {failed_compile} glsl failures, {failed_convert} translation failures")
     print(f"[WGSL Precompile] Unique entries: {len(entries)} (from {total} total modules)")
     print(f"[WGSL Precompile] Output: {output_path}")
 
@@ -878,6 +880,48 @@ def precompile_wgsl(repo_root, output_path, glslang_path="glslangValidator"):
 # ---------------------------------------------------------------------------
 # scons builder entry point
 # ---------------------------------------------------------------------------
+
+
+def _wsl_glslang(glslang, repo_root, host_env):
+    glslang_arg = str(glslang)
+    if os.path.isabs(glslang_arg):
+        path_result = subprocess.run(
+            ["bash", "-lc", 'wslpath -a "$1"', "wslpath", glslang_arg],
+            cwd=repo_root,
+            env=host_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if path_result.returncode != 0:
+            print("[WGSL Precompile] ERROR: could not translate GLSLANG path for WSL", file=sys.stderr)
+            sys.exit(1)
+        glslang_arg = path_result.stdout.strip()
+
+    return glslang_arg
+
+
+def precompile_inputs(env):
+    """Content signature for translator sources, host tools and nested GLSL includes."""
+    root = env.Dir("#").abspath
+    host_env = _host_tool_environment()
+    glslang = str(env.get("GLSLANG", "glslangValidator"))
+    helper = "drivers/webgpu/wgsl_cli/inputs.py"
+    if os.name == "nt":
+        glslang = _wsl_glslang(glslang, root, host_env)
+        command = ["bash", "-lc", f"python3 {helper} c++ {shlex.quote(glslang)}"]
+    else:
+        command = [sys.executable, helper, "c++", glslang]
+    signature = subprocess.check_output(command, cwd=root, env=host_env, timeout=60).strip()
+    # Follow the same include rules as compilation, not a hard-coded shader glob.
+    paths = set()
+    for shader, _, _ in SHADER_REGISTRY:
+        paths.add(shader)
+        included = set()
+        _parse_glsl_recursive(os.path.join(root, shader), {}, included, "", root)
+        for item in included:
+            paths.add(os.path.relpath(item.split(":", 1)[1], root))
+    return [env.Value(signature.hex()), *(env.File("#" + name) for name in sorted(paths))]
 
 
 def build_wgsl_precompiled(target, source, env):
@@ -924,21 +968,7 @@ def build_wgsl_precompiled(target, source, env):
         # native Windows Python.
         precompile_script = _relative_posix_path(__file__, repo_root)
         output_arg = _relative_posix_path(output, repo_root)
-        glslang_arg = str(glslang)
-        if os.path.isabs(glslang_arg):
-            path_result = subprocess.run(
-                ["bash", "-lc", 'wslpath -a "$1"', "wslpath", glslang_arg],
-                cwd=repo_root,
-                env=host_env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            if path_result.returncode != 0:
-                print("[WGSL Precompile] ERROR: could not translate GLSLANG path for WSL", file=sys.stderr)
-                sys.exit(1)
-            glslang_arg = path_result.stdout.strip()
-
+        glslang_arg = _wsl_glslang(glslang, repo_root, host_env)
         command = _wsl_precompile_command(precompile_script, output_arg, glslang_arg)
         result = subprocess.run(
             ["bash", "-lc", command],
@@ -969,7 +999,4 @@ if __name__ == "__main__":
     )
     glslang = sys.argv[3] if len(sys.argv) > 3 else "glslangValidator"
 
-    count = precompile_wgsl(repo_root, output, glslang)
-    if count == 0:
-        print("WARNING: No shaders were precompiled!", file=sys.stderr)
-        sys.exit(1)
+    precompile_wgsl(repo_root, output, glslang)

@@ -38,11 +38,15 @@ No unrelated engine changes are included.
    `buffer_map_ready()`), rather than avoided by the renderer.
 5. **Priorities.** First what breaks in existing projects and demos, then
    shared-code changes that affect other platforms.
-6. **Verify on every demo.** Each change is checked against all of
-   [godot-demo-projects](https://github.com/godotengine/godot-demo-projects):
-   every demo is exported with a stable Godot editor and the built template,
-   run in headless Chrome, and its GPU validation errors and screenshot are
-   compared with the previous build (`webgpu_tests/demo_sweep/`).
+6. **Check representative demos on pull requests.** For matching paths,
+   [WebGPU Demo Check](.github/workflows/webgpu_demo_check.yml) exports a
+   filtered set of [godot-demo-projects](https://github.com/godotengine/godot-demo-projects)
+   plus local checks with a stock editor, a single-threaded non-dynamic
+   template and a patched WebGPU launch configuration. It runs them in
+   headless Chrome with Mesa lavapipe and a smaller set on macOS Metal.
+   The full local sweep, screenshot
+   review and previous-build comparison are separate from that CI job
+   (see [demo_sweep](webgpu_tests/demo_sweep/)).
 
 ## Credits
 
@@ -75,7 +79,9 @@ projects move to them.
 ## Building the web export template
 
 Requirements:
-- Emscripten 4.0.10 or newer
+- Emscripten 4.0.11 (tested by CI). Use 4.0.10 or later for the
+  `emdawnwebgpu` port; the generic Web detection floor of 4.0.0 is not
+  a WebGPU compatibility check.
 - `glslangValidator`
 - A host C++ compiler, used to build `bin/spirv_cross_convert_cli` (the build-time
   SPIR-V → WGSL precompiler)
