@@ -30,6 +30,14 @@
 
 #pragma once
 
+// Emscripten imports implemented by library_godot_jspi.js.
+extern "C" {
+extern int godot_js_jspi_main_loop_start(void (*p_callback)());
+extern void godot_js_jspi_main_loop_stop();
+extern void godot_js_jspi_wait();
+extern void godot_js_jspi_wake();
+}
+
 // Waiting on the main thread with JavaScript Promise Integration (JSPI).
 // The browser keeps running while the frame waits; where JSPI is unavailable
 // web_jspi_can_wait() is false and callers keep their synchronous path.
