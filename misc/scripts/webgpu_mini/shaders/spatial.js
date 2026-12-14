@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Narrow Canvas, Mobile color, and depth passes. Use stock stage binaries
 // and RenderingDevice bindings rather than mirroring shaders or layouts.
-globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly, sampleView = (texture, options) => texture.createView(options), batch) => {
+globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly, sampleView = (texture, options) => texture.createView(options), batch, geometry) => {
 	const compiler = await createMiniCross();
 	const programs = new Map();
 	const layoutWarnings = new Set();
+	// Binding and access contract of the stock SkeletonShaderRD stages.
+	const geometryInputs = [[0, 2], [1, 0], [1, 1], [1, 2], [2, 0]];
 	let next = 1;
 	const compares = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
 
@@ -94,16 +96,16 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		const groups = new Map(), bindings = new Map(), locations = new Set(inputs);
 		// A stock mesh often uses implicit bindings for multiple attributes in
 		// the same interleaved buffer. Coalesce aliases, not merely binding IDs.
-		for (const {location, binding, stride, instanced, offset, format, ptr, size, repacked} of attributes) {
+		for (const {location, binding, stride, instanced, offset, format, ptr, size, repacked, gpu = 0} of attributes) {
 			if (!locations.delete(location)) throw new Error('unexpected or repeated vertex attribute ' + location);
 			const stepMode = instanced ? 'instance' : 'vertex';
-			const key = [ptr, stride, stepMode].join(':');
+			const key = [gpu, ptr, stride, stepMode].join(':');
 			// Repacked streams have already been split from their RD binding.
 			if (!repacked) {
 				if (bindings.has(binding) && bindings.get(binding) !== key) throw new Error('inconsistent vertex binding ' + binding);
 				bindings.set(binding, key);
 			}
-			if (!groups.has(key)) groups.set(key, {ptr, size, layout: {arrayStride: stride, stepMode, attributes: []}});
+			if (!groups.has(key)) groups.set(key, {ptr, size, gpu, layout: {arrayStride: stride, stepMode, attributes: []}});
 			const group = groups.get(key);
 			group.size = Math.max(size, group.size);
 			group.layout.attributes.push({shaderLocation: location, offset, format});
@@ -139,6 +141,62 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		supportsDepthOnly: !!depthOnly,
 		supportsColorMSAA4: true,
 		supportsCanvas: true,
+		supportsGeometryCompute: !!geometry,
+		compileGeometry(bytes) {
+			try {
+				const source = translate(bytes, false);
+				const expected = new Map(geometryInputs.map(([g, b]) => [g + ':' + b, 'storage, read']));
+				expected.set('0:1', 'storage, read_write');
+				expected.set('3:120', 'push');
+				if (!/@workgroup_size\s*\(\s*64\s*,\s*1\s*,\s*1\s*\)/.test(source.code) ||
+						source.metadata.bindings.some(([g, b, kind]) => {
+					const key = g + ':' + b;
+					return expected.get(key) !== kind || !expected.delete(key);
+				}) || expected.size || source.metadata.overrides.length) {
+					throw new Error('unexpected stock skeleton resource layout');
+				}
+				const pipeline = device.createComputePipeline({
+					label: 'RD skeleton geometry', layout: 'auto', compute: {module: device.createShaderModule({code: source.code})},
+				});
+				const id = next++;
+				programs.set(id, {geometryPipeline: pipeline});
+				return id;
+			} catch (error) {
+				console.warn('WebGPU mini: unsupported skeleton shader: ' + error.message);
+				return 0;
+			}
+		},
+		dispatchGeometry(id, groups, dst, size, push, sources) {
+			const buffers = [];
+			const stageBuffer = (ptr, count, usage) => {
+				const buffer = upload(ptr, count, usage);
+				buffers.push(buffer);
+				return {buffer};
+			};
+			try {
+				const pipeline = programs.get(id).geometryPipeline;
+				const entries = [[], [], [], []];
+				const out = geometry.written(dst, size);
+				entries[0].push({binding: 1, resource: {buffer: out}});
+				geometryInputs.forEach(([group, binding], i) => {
+					entries[group].push({binding, resource: stageBuffer(sources[2 * i], sources[2 * i + 1], GPUBufferUsage.STORAGE)});
+				});
+				entries[3].push({binding: 120, resource: stageBuffer(push, 96, GPUBufferUsage.UNIFORM)});
+				const encoder = device.createCommandEncoder();
+				const pass = encoder.beginComputePass();
+				pass.setPipeline(pipeline);
+				entries.forEach((bindings, i) => pass.setBindGroup(i, device.createBindGroup({layout: pipeline.getBindGroupLayout(i), entries: bindings})));
+				pass.dispatchWorkgroups(groups, 1, 1);
+				pass.end();
+				geometry.submit([encoder.finish()]);
+				return 1;
+			} catch (error) {
+				console.warn('WebGPU mini: unsupported skeleton dispatch: ' + error.message);
+				return 0;
+			} finally {
+				for (const buffer of buffers) buffer.destroy();
+			}
+		},
 		compile(vert, frag, opts, canvas) {
 			try {
 				const pipelineState = canvasPipeline(canvas);
@@ -206,7 +264,12 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			const bound=new Map();
 			for(let i=0;i<packed.length;i+=5)bound.set(packed[i]+':'+packed[i+1],packed.subarray(i+2,i+5));
 			const layoutSets = [[], [], [], []];
-			const ranges = [...vertices, ...(streams.index ? [streams.index] : [])];
+			const ranges = [...vertices.filter(v => !v.gpu), ...(streams.index ? [streams.index] : [])];
+			const deviceVertices = vertices.map(v => v.gpu ? geometry?.read(v.gpu) : null);
+			if (vertices.some((v, i) => v.gpu && (!deviceVertices[i] || v.ptr + v.size > deviceVertices[i].size))) {
+				console.warn('WebGPU mini: missing or out-of-range GPU-owned geometry');
+				return 0;
+			}
 			function stage(ptr, size, alignment) {
 				const range = {ptr, size, alignment};
 				ranges.push(range);
@@ -282,8 +345,12 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					pass.setBindGroup(i, entries.length ? device.createBindGroup({layout: pipeline.getBindGroupLayout(i), entries}) : null);
 				}
 				vertices.forEach((view, slot) => {
-					const {buffer, offset, size} = batch.upload(view);
-					pass.setVertexBuffer(slot, buffer, offset, size);
+					if (view.gpu) {
+						pass.setVertexBuffer(slot, deviceVertices[slot], view.ptr, view.size);
+					} else {
+						const {buffer, offset, size} = batch.upload(view);
+						pass.setVertexBuffer(slot, buffer, offset, size);
+					}
 				});
 				if (streams.index) {
 					const {buffer, offset, size} = batch.upload(streams.index);

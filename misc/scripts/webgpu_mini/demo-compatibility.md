@@ -195,3 +195,40 @@ do not treat its result as equivalent to the stock shader. This also
 does not add sky, the general compute path, or skinned vertex updates.
 The browser tests distinguish character physics and visible rendering:
 a responsive probe alone is insufficient if the model is not drawn.
+
+## B12: carry stock skeletal deformation from compute into raster
+
+Godot updates each dirty mesh-instance surface with its own SkeletonShaderRD
+dispatch. The generated vertex buffer is storage binding 0:1; the other
+five storage bindings are read-only source/morph/bone data. Match that
+signature, the fixed 64-wide workgroup and the stock 96-byte push block.
+Translate the actual 2D/3D compute stages instead of recreating their skin
+weights, normal encodings or blend-shape arithmetic in C++/JavaScript.
+
+Only the stock compute output becomes a persistent GPU storage+vertex
+buffer. Keep it by the RD buffer's stable ID, submit the compute after
+any pending earlier raster draws, and bind the result directly in later
+translated draw lists through the same queue. Read-only arguments still
+use CPU snapshots; source bytes do not masquerade as computed output.
+Destroy the GPU allocation with its owner, including an allocation made
+before a failed dispatch. Motion-vector surfaces may use separate buffer
+IDs without reusing the wrong pose.
+
+This narrow bridge does not claim arbitrary compute or a general GPU
+buffer backend. CPU mapping/copy of GPU-owned geometry and fixed raster
+fallback are refused rather than reading stale bytes. An overlapping or
+unaligned GPU vertex record that cannot be bound natively is also refused.
+The actual Platformer Robot's two and Enemy's three imported surfaces have
+bones, normals and tangents, so their packed eight-byte normal/tangent
+stride is native. Do not repack or silently drop lanes for those meshes.
+For other layouts a future bounded GPU repack can preserve the real lanes.
+
+Alternatives rejected: hand-copying the shader equations into a CPU skin
+implementation, readback and re-upload per pose, and a demo-specific static
+mesh. All impose synchronization or visual/maintenance drift. The direct
+GPU test checks nine XYZ components (maximum error 8.59e-8), six packed
+normal/tangent result words, and two translated raster draws on opposite
+sides using the same GPU buffer before and after the next compute submit.
+No shared renderer or scene sources are changed. Rendering was tested in
+Chromium/SwiftShader; the minimal template still uses its built Godot
+physics engine, so performance and exact Jolt trajectory are separate gates.

@@ -13,6 +13,9 @@ namespace {
 class MiniDriver final : public RenderingDeviceDriver {
 	struct Bytes {
 		LocalVector<uint8_t> data;
+		uint32_t serial = 0;
+		bool storage_vertex = false;
+		bool gpu_geometry = false;
 	};
 	struct Surface {
 		TextureFormat desc;
@@ -46,6 +49,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 		bool color_only_raster() const { return canvas || tonemap; }
 		PackedByteArray raster_vertex;
 		PackedByteArray raster_fragment;
+		PackedByteArray skeleton_compute;
 	};
 	struct Layout {
 		VertexAttribute position;
@@ -116,12 +120,20 @@ class MiniDriver final : public RenderingDeviceDriver {
 		uint32_t raster_push[32] = {};
 	} state;
 
+	struct ComputeState {
+		Program *program = nullptr;
+		Resources *sets[3] = {};
+		uint32_t push[24] = {}; // SkeletonShader::PushConstant.
+		bool valid_push = false;
+	} compute;
+
 	uint32_t serial = 1;
 	bool supports_bc3 = false;
 	bool spatial_enabled = false;
 	bool spatial_depth_enabled = false;
 	bool spatial_canvas_enabled = false;
 	bool spatial_msaa_enabled = false;
+	bool spatial_geometry_enabled = false;
 	bool spatial_layouts_enabled = false;
 	Target screen{ 0, 0, true, {} };
 	RenderingShaderContainerFormatVulkan format;
@@ -237,6 +249,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 	}
 
 	void transfer(TextureID texture, BufferID buffer, VectorView<BufferTextureCopyRegion> regions, bool download) {
+		ERR_FAIL_COND_MSG(bytes(buffer)->gpu_geometry, "Mini cannot transfer GPU-owned geometry through a CPU texture staging buffer.");
 		Surface *s = surface(texture);
 		if (!realize(s)) {
 			return;
@@ -449,6 +462,8 @@ public:
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsDepthOnly"] === true; });
 		spatial_canvas_enabled = spatial_layouts_enabled &&
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsCanvas"] === true; });
+		spatial_geometry_enabled = spatial_layouts_enabled &&
+				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsGeometryCompute"] === true; });
 		spatial_msaa_enabled = spatial_layouts_enabled &&
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsColorMSAA4"] === true; });
 		if (spatial_enabled && !spatial_layouts_enabled) {
@@ -459,6 +474,8 @@ public:
 	BufferID buffer_create(uint64_t p_size, BitField<BufferUsageBits> p_usage, MemoryAllocationType p_allocation_type, uint64_t p_frames_drawn) override {
 		ERR_FAIL_COND_V(p_size > UINT32_MAX, BufferID());
 		Bytes *b = memnew(Bytes);
+		b->serial = serial++;
+		b->storage_vertex = p_usage.has_flag(BUFFER_USAGE_STORAGE_BIT) && p_usage.has_flag(BUFFER_USAGE_VERTEX_BIT);
 		b->data.resize(p_size);
 		memset(b->data.ptr(), 0, p_size);
 		return BufferID(b);
@@ -466,10 +483,16 @@ public:
 	bool buffer_set_texel_format(BufferID p_buffer, DataFormat p_format) override { return true; }
 	void buffer_free(BufferID p_buffer) override {
 		EM_ASM({ Module["wgMini"].unmap($0); }, uint32_t(p_buffer.id));
+		if (spatial_geometry_enabled && bytes(p_buffer)->storage_vertex) {
+			EM_ASM({ Module["wgMini"].freeGeometry($0); }, bytes(p_buffer)->serial);
+		}
 		memdelete(bytes(p_buffer));
 	}
 	uint64_t buffer_get_allocation_size(BufferID p_buffer) override { return bytes(p_buffer)->data.size(); }
-	uint8_t *buffer_map(BufferID p_buffer) override { return bytes(p_buffer)->data.ptr(); }
+	uint8_t *buffer_map(BufferID p_buffer) override {
+		ERR_FAIL_COND_V_MSG(bytes(p_buffer)->gpu_geometry, nullptr, "Mini cannot map GPU-owned skinned geometry on the CPU.");
+		return bytes(p_buffer)->data.ptr();
+	}
 	void buffer_unmap(BufferID p_buffer) override {}
 	uint8_t *buffer_persistent_map_advance(BufferID p_buffer, uint64_t p_frames_drawn) override { return buffer_map(p_buffer); }
 	uint64_t buffer_get_dynamic_offsets(Span<BufferID> p_buffers) override { return 0; }
@@ -669,6 +692,13 @@ public:
 				}
 			}
 		}
+		if (spatial_geometry_enabled && (shader->name == "SkeletonShaderRD:0" || shader->name == "SkeletonShaderRD:1")) {
+			for (const auto &stage : p_shader_container->shaders) {
+				if (stage.shader_stage == SHADER_STAGE_COMPUTE) {
+					shader->skeleton_compute = spirv(*p_shader_container.ptr(), stage);
+				}
+			}
+		}
 		shader->canvas = shader->name.begins_with("CanvasShaderRD:");
 		// These variants read an ordinary sampled texture (not a subpass
 		// input attachment). Their push blocks require packed float arrays.
@@ -758,6 +788,7 @@ public:
 	uint32_t uniform_sets_get_dynamic_offsets(VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count) const override { return 0; }
 	void command_uniform_set_prepare_for_use(CommandBufferID p_cmd_buffer, UniformSetID p_uniform_set, ShaderID p_shader, uint32_t p_set_index) override {}
 	void command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) override {
+		ERR_FAIL_COND_MSG(bytes(p_buffer)->gpu_geometry, "Mini cannot clear GPU-owned geometry through CPU memory.");
 		ERR_FAIL_COND(p_offset > buffer_get_allocation_size(p_buffer));
 		const uint64_t available = buffer_get_allocation_size(p_buffer) - p_offset;
 		if (p_size == BUFFER_WHOLE_SIZE) {
@@ -767,6 +798,8 @@ public:
 		memset(buffer_map(p_buffer) + p_offset, 0, p_size);
 	}
 	void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) override {
+		ERR_FAIL_COND_MSG(bytes(p_src_buffer)->gpu_geometry || bytes(p_dst_buffer)->gpu_geometry,
+				"Mini cannot copy GPU-owned geometry through CPU memory.");
 		for (uint32_t i = 0; i < p_regions.size(); i++) {
 			auto &r = p_regions[i];
 			ERR_FAIL_COND(r.src_offset + r.size > buffer_get_allocation_size(p_src_buffer));
@@ -795,6 +828,13 @@ public:
 		memdelete(program);
 	}
 	void command_bind_push_constants(CommandBufferID p_cmd_buffer, ShaderID p_shader, uint32_t p_first_index, VectorView<uint32_t> p_data) override {
+		if (p_shader.id && !reinterpret_cast<Shader *>(p_shader.id)->skeleton_compute.is_empty()) {
+			compute.valid_push = p_first_index == 0 && p_data.size() == 24;
+			if (compute.valid_push) {
+				for (uint32_t i = 0; i < p_data.size(); ++i) compute.push[i] = p_data[i];
+			}
+			return;
+		}
 		if (p_first_index < 32 && p_data.size() <= 32 - p_first_index) {
 			if (!p_first_index) {
 				memset(state.raster_push, 0, sizeof(state.raster_push));
@@ -1050,9 +1090,73 @@ public:
 		}
 		return PipelineID(program);
 	}
-	void command_bind_compute_pipeline(CommandBufferID p_cmd_buffer, PipelineID p_pipeline) override {}
-	void command_bind_compute_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) override {}
-	void command_compute_dispatch(CommandBufferID p_cmd_buffer, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) override { unsupported(__func__); }
+	void command_bind_compute_pipeline(CommandBufferID p_cmd_buffer, PipelineID p_pipeline) override {
+		compute.program = reinterpret_cast<Program *>(p_pipeline.id);
+	}
+	void command_bind_compute_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) override {
+		if (!p_shader.id || reinterpret_cast<Shader *>(p_shader.id)->skeleton_compute.is_empty()) {
+			return;
+		}
+		ERR_FAIL_COND(p_first_set_index > 3 || p_set_count > 3 - p_first_set_index || p_set_count > p_uniform_sets.size() || p_dynamic_offsets);
+		for (uint32_t i = 0; i < p_set_count; ++i) {
+			compute.sets[p_first_set_index + i] = reinterpret_cast<Resources *>(p_uniform_sets[i].id);
+		}
+	}
+	void command_compute_dispatch(CommandBufferID p_cmd_buffer, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) override {
+		Program *program = compute.program;
+		if (!program || program->skeleton_compute.is_empty()) {
+			unsupported(__func__);
+			return;
+		}
+		const uint32_t vertex_count = compute.push[4];
+		const uint64_t stride_words = uint64_t(compute.push[5]) + compute.push[10];
+		ERR_FAIL_COND(!compute.valid_push || !vertex_count || !stride_words || stride_words > 6 || compute.push[10] > 2 ||
+				p_x_groups != (uint64_t(vertex_count) + 63) / 64 || p_y_groups != 1 || p_z_groups != 1);
+		if (program->raster_id == UINT32_MAX) {
+			return;
+		}
+		if (!program->raster_id) {
+			const auto &code = program->skeleton_compute;
+			program->raster_id = EM_ASM_INT({
+				return Module["wgMini"]["spatial"]["compileGeometry"](HEAPU8.subarray($0, $0 + $1));
+			}, code.ptr(), uint32_t(code.size()));
+			if (!program->raster_id) {
+				program->raster_id = UINT32_MAX;
+				return;
+			}
+		}
+
+		// Only the stock skeleton manifest's single writable buffer may become
+		// GPU-owned. The other five storage inputs are immutable per dispatch.
+		const uint32_t expected[][2] = { { 0, 1 }, { 0, 2 }, { 1, 0 }, { 1, 1 }, { 1, 2 }, { 2, 0 } };
+		Bytes *buffers[6] = {};
+		for (uint32_t i = 0; i < 6; ++i) {
+			const auto *set = compute.sets[expected[i][0]];
+			ERR_FAIL_NULL(set);
+			for (const BoundUniform &u : set->reflected) {
+				if (u.binding == expected[i][1] && u.type == UNIFORM_TYPE_STORAGE_BUFFER && u.ids.size() == 1) {
+					buffers[i] = reinterpret_cast<Bytes *>(u.ids[0].id);
+					break;
+				}
+			}
+			ERR_FAIL_NULL(buffers[i]);
+		}
+		const uint64_t vertex_bytes = uint64_t(vertex_count) * stride_words * sizeof(uint32_t);
+		Bytes *dst = buffers[0];
+		ERR_FAIL_COND(!dst->storage_vertex || vertex_bytes > dst->data.size() || vertex_bytes > buffers[2]->data.size());
+		uint32_t input[10];
+		for (uint32_t i = 1; i < 6; ++i) {
+			ERR_FAIL_COND(buffers[i] == dst || buffers[i]->gpu_geometry || !buffers[i]->data.size() || buffers[i]->data.size() % 4);
+			input[(i - 1) * 2] = uint32_t(uintptr_t(buffers[i]->data.ptr()));
+			input[(i - 1) * 2 + 1] = buffers[i]->data.size();
+		}
+		if (EM_ASM_INT({
+				return Module["wgMini"]["spatial"]["dispatchGeometry"]($0, $1, $2, $3, $4,
+						HEAPU32.subarray($5 / 4, $5 / 4 + 10));
+			}, program->raster_id, p_x_groups, dst->serial, uint32_t(dst->data.size()), compute.push, input)) {
+			dst->gpu_geometry = true;
+		}
+	}
 	void command_compute_dispatch_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset) override { unsupported(__func__); }
 	PipelineID compute_pipeline_create(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_specialization_constants) override {
 		Program *program = memnew(Program);
@@ -1332,6 +1436,7 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	uint32_t index_bytes = 0;
 	if (indexed) {
 		ERR_FAIL_NULL_V(state.ib, false);
+		ERR_FAIL_COND_V(state.ib->gpu_geometry, false);
 		const uint32_t index_size = state.wide ? 4 : 2;
 		const uint64_t size = state.ib->data.size();
 		const uint64_t needed = (uint64_t(first) + count) * index_size;
@@ -1390,12 +1495,18 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 		const uint64_t last = instanced ? max_instance : max_vertex;
 		uint64_t needed = last * attr.stride + attr.offset + width;
 		ERR_FAIL_COND_V(stream.offset > available || needed > available - stream.offset, false);
-		const uint8_t *data = stream.buffer->data.ptr() + stream.offset;
+		const bool gpu = stream.buffer->gpu_geometry;
+		const uint8_t *data = gpu ? nullptr : stream.buffer->data.ptr() + stream.offset;
+		uint64_t gpu_offset = stream.offset;
 		uint32_t stride = attr.stride;
 		uint32_t offset = attr.offset;
 		const bool copy_records = stride % 4 || (stride && width > stride);
 		const bool rebase = !copy_records && (offset % MIN(width, 4u) ||
 				uint64_t(offset) + width > (stride ? stride : 2048));
+		if (gpu && (copy_records || (gpu_offset + (rebase ? offset : 0)) % 4)) {
+			unsupported("GPU-owned geometry vertex layout needs repacking");
+			return false;
+		}
 		if (copy_records) {
 			// Stock Mobile can request an 8-byte normal at stride 4. Keep
 			// all lanes from the padded source, not an inferred two-lane format.
@@ -1413,7 +1524,11 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 			data = dst;
 			offset = 0;
 		} else if (rebase) {
-			data += offset;
+			if (gpu) {
+				gpu_offset += offset;
+			} else {
+				data += offset;
+			}
 			needed -= offset;
 			offset = 0;
 		}
@@ -1423,8 +1538,9 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 		streams.push_back(uint32_t(instanced) | (uint32_t(copy_records || rebase) << 1));
 		streams.push_back(offset);
 		streams.push_back(uint32_t(uintptr_t(format_name)));
-		streams.push_back(uint32_t(uintptr_t(data)));
+		streams.push_back(gpu ? uint32_t(gpu_offset) : uint32_t(uintptr_t(data)));
 		streams.push_back(uint32_t(needed));
+		streams.push_back(gpu ? stream.buffer->serial : 0);
 		matched |= 1u << attr.location;
 	}
 	if (matched != program.raster_locations) {
@@ -1436,10 +1552,10 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 		const a = $11 >>> 2;
 		const words = HEAPU32.subarray(a, a + HEAPU32[a]);
 		const attributes = [];
-		for (let i = 12; i < words.length; i += 8) {
+		for (let i = 12; i < words.length; i += 9) {
 			attributes.push({
 				location: words[i], binding: words[i + 1], stride: words[i + 2],
-				instanced: !!(words[i + 3] & 1), repacked: !!(words[i + 3] & 2), offset: words[i + 4], format: UTF8ToString(words[i + 5]), ptr: words[i + 6], size: words[i + 7],
+				instanced: !!(words[i + 3] & 1), repacked: !!(words[i + 3] & 2), offset: words[i + 4], format: UTF8ToString(words[i + 5]), ptr: words[i + 6], size: words[i + 7], gpu: words[i + 8],
 			});
 		}
 		const index = words[1] ? ({ptr: words[1], size: words[2], wide: !!words[3]}) : null;
@@ -1551,7 +1667,7 @@ void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed
 				depth || indexed || !count || !state.sets[0] || !state.sets[0]->uniform || attr.binding >= 32 ||
 				attr.format != DATA_FORMAT_R32G32B32_SFLOAT || attr.frequency != VERTEX_FREQUENCY_VERTEX || attr.stride < 12 || attr.stride % 4);
 		const auto &stream = state.vertex[attr.binding];
-		ERR_FAIL_COND(!stream.buffer || stream.offset >= stream.buffer->data.size());
+		ERR_FAIL_COND(!stream.buffer || stream.buffer->gpu_geometry || stream.offset >= stream.buffer->data.size());
 		const uint64_t offset = stream.offset + attr.offset;
 		const uint64_t end = (uint64_t(first) + count - 1) * attr.stride + 12;
 		ERR_FAIL_COND(offset >= stream.buffer->data.size() || end > stream.buffer->data.size() - offset);
@@ -1573,6 +1689,7 @@ void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed
 	ERR_FAIL_COND(!pass.uniform || !pass.instance);
 	const auto &position = state.vertex[program.position.binding];
 	ERR_FAIL_NULL(position.buffer);
+	ERR_FAIL_COND(position.buffer->gpu_geometry);
 	const uint64_t pos_offset = position.offset + program.position.offset;
 	ERR_FAIL_COND(pos_offset + 12 > position.buffer->data.size());
 	ERR_FAIL_COND(indexed && (state.index_offset + (uint64_t(first) + count) * (state.wide ? 4 : 2) > state.ib->data.size()));

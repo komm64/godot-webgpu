@@ -78,6 +78,19 @@ Module['initWebGPUMini'] = async function () {
 	};
 	const images = new Map();
 	const compressedAliases = new Map();
+	const geometryBuffers = new Map();
+	const geometry = {
+		read: id => geometryBuffers.get(id),
+		written(id, size) {
+			let buffer = geometryBuffers.get(id);
+			if (!buffer) {
+				buffer = device.createBuffer({size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC});
+				geometryBuffers.set(id, buffer);
+			}
+			return buffer;
+		},
+		submit: queue.submit,
+	};
 	const samplers = new Map();
 	const depthLinearSamplers = new Set();
 	const maps = new Map();
@@ -319,7 +332,7 @@ Module['initWebGPUMini'] = async function () {
 		'sampleView': sampleView,
 		flushRaster: rasterBatch.flush,
 		'translated': await globalThis['createMiniTranslator']?.(device, image, upload, queue.submit),
-		'spatial': globalThis['webgpuMiniSpatialShaders'] === true ? await globalThis['createMiniSpatial']?.(device, image, upload, render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly, sampleView, rasterBatch) : null,
+		'spatial': globalThis['webgpuMiniSpatialShaders'] === true ? await globalThis['createMiniSpatial']?.(device, image, upload, render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly, sampleView, rasterBatch, geometry) : null,
 		configure(id) {
 			context = document.querySelector(id)?.getContext('webgpu');
 			if (!context) return 0;
@@ -415,6 +428,13 @@ Module['initWebGPUMini'] = async function () {
 			for (const [dst, token] of maps) {
 				if (token.bufferID === bufferID) maps.delete(dst);
 			}
+		},
+		freeGeometry(id) {
+			const buffer = geometryBuffers.get(id);
+			if (!buffer) return;
+			rasterBatch.flush();
+			buffer.destroy();
+			geometryBuffers.delete(id);
 		},
 		freeTexture(id) {
 			rasterBatch.flush();
@@ -537,6 +557,8 @@ Module['initWebGPUMini'] = async function () {
 		dispose() {
 			rasterBatch.flush();
 			depthClearValue?.destroy();
+			for (const buffer of geometryBuffers.values()) buffer.destroy();
+			geometryBuffers.clear();
 			maps.clear();
 			context?.unconfigure();
 			device.destroy();
