@@ -34,6 +34,7 @@
 #include "spirv_preprocess.h"
 #include "spirv_cross_wgsl_wrapper.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
