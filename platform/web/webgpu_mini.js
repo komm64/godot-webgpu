@@ -4,9 +4,14 @@
 // range as the draw is recorded, then keep the mapped upload pages and pass
 // together until the next in-order submission boundary. Only read usages
 // (uniform, read-only storage, vertex and index) share these pages.
+// Snapshot host bytes while recording. Reuse GPU pages only across separate
+// queue submissions, with an ordered write before each consuming submission.
 function createMiniRasterBatch(device) {
 	const pageSize = 2 * 1024 * 1024, batchBytes = 32 * 1024 * 1024;
+	const maxPooledPages = 8;
+	const usage = GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX;
 	const align = (n, a) => Math.ceil(n / a) * a;
+	const reusable = [];
 	let active = null;
 
 	function flush() {
@@ -15,11 +20,28 @@ function createMiniRasterBatch(device) {
 		active = null;
 		try {
 			pass.end();
-			for (const page of pages) page.buffer.unmap();
-			device.queue.submit([encoder.finish()]);
+			const commands = encoder.finish();
+			for (const page of pages) {
+				device.queue.writeBuffer(page.buffer, 0, page.data, 0, page.used);
+			}
+			device.queue.submit([commands]);
 		} finally {
-			for (const page of pages) page.buffer.destroy();
+			for (const page of pages) {
+				if (!page.pooled) page.buffer.destroy();
+			}
 		}
+	}
+
+	function acquire(padded) {
+		const capacity = Math.min(device.limits.maxBufferSize, Math.max(pageSize, padded));
+		const canPool = capacity === pageSize && active.pooledPages < maxPooledPages;
+		const slot = canPool ? active.pooledPages++ : -1;
+		let storage = canPool ? reusable[slot] : null;
+		if (!storage) {
+			storage = {buffer: device.createBuffer({size: capacity, usage}), data: new Uint8Array(capacity)};
+			if (canPool) reusable[slot] = storage;
+		}
+		return {...storage, used: 0, pooled: canPool};
 	}
 
 	return {
@@ -37,7 +59,7 @@ function createMiniRasterBatch(device) {
 					clear || active.bytes + bytes > batchBytes)) flush();
 			if (!active) {
 				const encoder = device.createCommandEncoder();
-				active = {target, depth, format, encoder, pass: encoder.beginRenderPass(descriptor()), pages: [], bytes: 0};
+				active = {target, depth, format, encoder, pass: encoder.beginRenderPass(descriptor()), pages: [], bytes: 0, pooledPages: 0};
 			}
 			active.bytes += bytes;
 			return active.pass;
@@ -47,14 +69,13 @@ function createMiniRasterBatch(device) {
 			let page = active.pages.at(-1);
 			let offset = page ? align(page.used, alignment) : 0;
 			if (!page || offset + padded > page.data.byteLength) {
-				const usage = GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX;
-				const buffer = device.createBuffer({size: Math.min(device.limits.maxBufferSize, Math.max(pageSize, padded)),
-					usage, mappedAtCreation: true});
-				page = {buffer, data: new Uint8Array(buffer.getMappedRange()), used: 0};
+				page = acquire(padded);
 				active.pages.push(page);
 				offset = 0;
 			}
+			page.data.fill(0, page.used, offset);
 			page.data.set(HEAPU8.subarray(ptr, ptr + size), offset);
+			page.data.fill(0, offset + size, offset + padded);
 			page.used = offset + padded;
 			return {buffer: page.buffer, offset, size: padded};
 		},
