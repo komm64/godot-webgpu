@@ -396,3 +396,31 @@ changed-pixel footprint matched .17 (2,311 pixels above threshold);
 the unchanged right region had zero changed pixels. The shapes and
 live update matched, not every light color or shadow edge. The
 panoramic/omni conversion is not established by these tests.
+## B20: keep stock 2D particle simulation, copy and Canvas input
+
+Compile the actual generated process stage for each material, with one
+optional pinned Khronos normalizer to lower the dynamically indexed
+collision texture descriptors to explicit WebGPU bindings. Run the
+ordinary stock unsorted 2D instance copy, retaining the material's
+userdata stride, original push data and inactive transform sentinel.
+Canvas already reads these instance records; bind the GPU-owned storage
+directly instead of making a CPU particle system, an extra vertex copy
+or a demo-specific trail. Queue CPU uploads before actual dependent GPU
+work. CPU readback remains an explicit limitation rather than a
+successful-looking stale read.
+
+Do not advertise RGB32Float texture support. Godot's image-format
+negotiation already converts RGBF to RGBAF without discarding the
+curve's RGB channel values. This restores the actual stock CurveTexture
+sampling in Dodge without adding a competing conversion path.
+
+One identical-PCK two-emitter fixture verified both ordinary
+ParticleProcessMaterial (one userdata lane) and a distinct authored
+particle shader (zero lanes), through real keyboard input and visible
+movement. It recorded 94 process dispatches, 74 instance copies and 74
+Canvas reads of persistent GPU buffers, without GPU or page errors.
+The untouched official Dodge PCK matched .17's visible decaying ghost
+trail after Start and D (49 process dispatches and 35 copy/Canvas reads;
+no targeted, JavaScript or WebGPU errors). The animated captures are
+not pixel-exact timing comparisons. Only tested unsorted 2D cases
+are claimed; 3D, sorted modes, and CPU readback remain outside scope.

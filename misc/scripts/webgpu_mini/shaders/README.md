@@ -132,3 +132,31 @@ It compares browser readbacks against a CPU bilinear oracle (including
 out-of-range UVs and one-texel axes), verifies that nearest disagrees, and
 checks comparison-sampler preservation and rejection of other raw-depth
 shapes. It deliberately does not validate a spot-light shadow pass.
+
+### Optional stock 2D particles compiler
+
+The same translated sidecar can opt into the stock particle process and
+unsorted instance-copy route. It runs the generated shader for each
+material, not an embedded particle shader. Build the optional Khronos
+normalizer from a local godot-webgpu .17 reference checkout at
+254ee83f69dcc26d5614478a10261a34c16d09bb using Emscripten:
+
+    python3 particles/build_optimizer.py /path/to/godot-webgpu-0.17 /tmp/particle-opt.js
+    ./build.sh /path/to/spirv-cross-wgsl /tmp/translator-core.js
+    cat /tmp/particle-opt.js /tmp/translator-core.js > translator.js
+
+Use the resulting translator.js in the same Web export setup as above;
+nothing changes in a game project or exported PCK. Without the normalizer
+this opt-in path is unavailable. It lowers the generated stock collision
+texture descriptor array into explicit descriptors using Khronos'
+variable-index expansion, dead-code elimination and scalar replacement,
+and keeps the original material bindings. The normalizer is not involved
+in Canvas, Mobile material, skinning or other non-particle compilation.
+
+The experimental copy route currently handles unsorted 2D instances.
+Generated GPU storage stays authoritative from process to copy to Canvas.
+CPU updates are ordered with GPU consumption, but synchronous CPU
+readback (for example the explicit current-AABB query) remains
+unsupported rather than returning stale coordinates. Sorted particles,
+3D instances, and collision/subemitter behavior have not been fully
+verified. The browser must support standard-layout uniform buffers.

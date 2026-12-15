@@ -112,6 +112,19 @@ Module['initWebGPUMini'] = async function () {
 			}
 			return buffer;
 		},
+		storage(id, size, initial) {
+			let buffer = geometryBuffers.get(id);
+			if (!buffer) {
+				if (!initial || !size || size % 4 || size > device.limits.maxStorageBufferBindingSize) {
+					throw new Error('invalid persistent particle buffer');
+				}
+				buffer = device.createBuffer({label: 'RD persistent storage', size,
+					usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC});
+				queue.writeBuffer(buffer, 0, HEAPU8.subarray(initial, initial + size));
+				geometryBuffers.set(id, buffer);
+			}
+			return buffer;
+		},
 		submit: queue.submit,
 	};
 	const samplers = new Map();
@@ -539,6 +552,25 @@ Module['initWebGPUMini'] = async function () {
 			for (const [dst, token] of maps) {
 				if (token.bufferID === bufferID) maps.delete(dst);
 			}
+		},
+		copyParticleStorage(dst, dstOffset, src, srcOffset, size) {
+			const target = geometryBuffers.get(dst);
+			const from = src && geometryBuffers.get(src);
+			if (!target || (src && !from)) throw new Error('missing persistent particle buffer');
+			if (from) {
+				const command = device.createCommandEncoder();
+				command.copyBufferToBuffer(from, srcOffset, target, dstOffset, size);
+				queue.submit([command.finish()]);
+			} else {
+				queue.writeBuffer(target, dstOffset, HEAPU8.subarray(srcOffset, srcOffset + size));
+			}
+		},
+		clearParticleStorage(dst, offset, size) {
+			const target = geometryBuffers.get(dst);
+			if (!target) throw new Error('missing persistent particle buffer');
+			const command = device.createCommandEncoder();
+			command.clearBuffer(target, offset, size);
+			queue.submit([command.finish()]);
 		},
 		freeGeometry(id) {
 			const buffer = geometryBuffers.get(id);

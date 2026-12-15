@@ -3,6 +3,8 @@
 // and RenderingDevice bindings rather than mirroring shaders or layouts.
 globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly, sampleView = (texture, options) => texture.createView(options), batch, geometry) => {
 	const compiler = await createMiniCross();
+	const particleLowerer = typeof globalThis.createMiniParticleLowerer === 'function' ?
+		await globalThis.createMiniParticleLowerer() : null;
 	const programs = new Map();
 	const layoutWarnings = new Set();
 	// Binding and access contract of the stock SkeletonShaderRD stages.
@@ -11,12 +13,12 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 	const baseAttachmentRange = {baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1};
 	const compares = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
 
-	function translate(bytes, canvas, subpass = false) {
+	function translate(bytes, canvas, subpass = false, particleCopy = false) {
 		const ptr = compiler._malloc(bytes.byteLength);
 		if (!ptr) throw new Error('could not allocate the shader');
 		try {
 			compiler.HEAPU8.set(bytes, ptr);
-			const q = compiler._translate_mobile(ptr, bytes.byteLength / 4, (canvas ? 1 : 0) | (subpass ? 2 : 0));
+			const q = compiler._translate_mobile(ptr, bytes.byteLength / 4, (canvas ? 1 : 0) | (subpass ? 2 : 0) | (particleCopy ? 4 : 0));
 			if (!q) throw new Error(compiler.UTF8ToString(compiler._translation_error()));
 			const code = compiler.UTF8ToString(q);
 			const metadata = JSON.parse(compiler.UTF8ToString(compiler._translation_manifest()));
@@ -153,6 +155,112 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		supportsTextureSlices: true,
 		supportsSceneDepthViews: true,
 		supportsGeometryCompute: !!geometry,
+		supportsParticles: !!particleLowerer && !!geometry?.storage &&
+			navigator.gpu.wgslLanguageFeatures?.has('uniform_buffer_standard_layout') === true,
+		compileParticle(bytes, copy) {
+			try {
+				if (!copy) {
+					const ptr = particleLowerer._malloc(bytes.byteLength);
+					if (!ptr) throw new Error('particle optimizer allocation failed');
+					try {
+						particleLowerer.HEAPU8.set(bytes, ptr);
+						const count = particleLowerer._lower_particle_descriptors(ptr, bytes.byteLength / 4);
+						if (!count) throw new Error(particleLowerer.UTF8ToString(particleLowerer._lowering_error()));
+						const start = particleLowerer._lowering_result();
+						bytes = particleLowerer.HEAPU8.subarray(start, start + 4 * count);
+					} finally {
+						particleLowerer._free(ptr);
+					}
+				}
+				const translated = translate(bytes, false, false, copy);
+				const bindings = entries([translated]);
+				if (translated.metadata.overrides.length ||
+						!/@workgroup_size\s*\(\s*64\s*,\s*1\s*,\s*1\s*\)/.test(translated.code) ||
+						bindings.get('3:120')?.kind !== 'push' ||
+						(!copy && bindings.get('1:1')?.kind !== 'storage, read_write') ||
+						(copy && (bindings.get('0:1')?.kind !== 'storage, read' ||
+								bindings.get('0:2')?.kind !== 'storage, read_write'))) {
+					throw new Error('unexpected stock particle compute layout');
+				}
+				const comb = combinedSamplerSlots([translated], bindings);
+				const pipeline = device.createComputePipeline({
+					label: copy ? 'RD particle instance copy' : 'RD particle process',
+					layout: 'auto', compute: {module: device.createShaderModule({code: translated.code})},
+				});
+				const id = next++;
+				programs.set(id, {particle: pipeline, bindings, combined: comb});
+				return id;
+			} catch (error) {
+				console.warn('WebGPU mini: unsupported particle stage: ' + error.message);
+				return 0;
+			}
+		},
+		particleAccess(id, group, binding) {
+			const kind = programs.get(id).bindings.get(group + ':' + binding)?.kind;
+			return !kind ? 0 : kind === 'storage, read_write' ? 2 : 1;
+		},
+		dispatchParticle(id, groups, push, pushSize, packed) {
+			const scratch = [];
+			try {
+				const program = programs.get(id);
+				const pipeline = program.particle;
+				const records = new Map();
+				for (let i = 0; i < packed.length; i += 6) records.set(packed[i] + ':' + packed[i+1], packed.subarray(i+2, i+6));
+				const sets = [[], [], [], []];
+				function stageBuffer(ptr, size, usage) {
+					const buffer = upload(ptr, size, usage);
+					scratch.push(buffer);
+					return {buffer};
+				}
+				for (const [key, b] of program.bindings) {
+					const x = records.get(key);
+					let resource;
+					if (b.kind === 'push' && key === '3:120') {
+						resource = stageBuffer(push, pushSize, GPUBufferUsage.UNIFORM);
+					} else if (!x) {
+						throw new Error('missing particle resource ' + key);
+					} else if (x[0] === 1 && b.kind === 'uniform') {
+						resource = stageBuffer(x[1], x[2], GPUBufferUsage.UNIFORM);
+					} else if (x[0] === 2 && b.kind === 'storage, read') {
+						resource = stageBuffer(x[1], x[2], GPUBufferUsage.STORAGE);
+					} else if (x[0] === 5 && b.kind.startsWith('storage, read')) {
+						resource = {buffer: geometry.storage(x[1], x[2], x[3])};
+					} else if (x[0] === 3 && ['texture_2d<f32>', 'texture_3d<f32>'].includes(b.kind)) {
+						const slice = images.slice?.(x[1]);
+						const tex = slice?.texture ?? images.get(x[1]);
+						const dimension = b.kind.includes('3d') ? '3d' : '2d';
+						if (!tex || tex.dimension !== dimension || tex.format.startsWith('depth') ||
+								(tex.format.endsWith('32float') && !device.features.has('float32-filterable'))) {
+							throw new Error('unsupported particle texture ' + key);
+						}
+						resource = sampledView(tex, dimension, x[2], slice?.range);
+					} else if (x[0] === 4 && b.kind === 'sampler') {
+						resource = samplers.get(x[1]);
+					}
+					if (!resource) throw new Error('unsupported particle resource ' + key + ' (' + b.kind + ')');
+					sets[b.group].push({binding: b.binding, resource});
+				}
+				const command = device.createCommandEncoder();
+				const pass = command.beginComputePass();
+				pass.setPipeline(pipeline);
+				sets.forEach((entries, group) => {
+					if (entries.length) pass.setBindGroup(group, device.createBindGroup({layout: pipeline.getBindGroupLayout(group), entries}));
+				});
+				pass.dispatchWorkgroups(groups, 1, 1);
+				pass.end();
+				geometry.submit([command.finish()]);
+				return 1;
+			} catch (error) {
+				const message = 'unsupported particle dispatch: ' + error.message;
+				if (!layoutWarnings.has(message)) {
+					layoutWarnings.add(message);
+					console.warn('WebGPU mini: ' + message);
+				}
+				return 0;
+			} finally {
+				for (const buffer of scratch) buffer.destroy();
+			}
+		},
 		compileGeometry(bytes) {
 			try {
 				const source = translate(bytes, false);
@@ -338,6 +446,11 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					else if (!x) throw new Error('Missing stock Mobile binding ' + key + ' ' + b.kind);
 					else if (x[0] === 1 && b.kind === 'uniform') staged = stage(x[1], x[2], device.limits.minUniformBufferOffsetAlignment);
 					else if (x[0] === 2 && b.kind === 'storage, read') staged = stage(x[1], x[2], device.limits.minStorageBufferOffsetAlignment);
+					else if (x[0] === 5 && b.kind === 'storage, read') {
+						const buffer = geometry?.read(x[1]);
+						if (!buffer || buffer.size < x[2]) return 0;
+						resource = {buffer, size: x[2]};
+					}
 					else if (x[0]===3 && b.kind.startsWith('texture_') && !b.kind.startsWith('texture_storage_')) {
 						const sourceSlice = images.slice?.(x[1]);
 						const tex = sourceSlice?.texture ?? images.get(x[1]);

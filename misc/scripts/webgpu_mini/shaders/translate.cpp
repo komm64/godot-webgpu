@@ -554,7 +554,7 @@ extern "C" const char *translation_manifest() {
 	return manifest.c_str();
 }
 
-static const char *translate_impl(const uint32_t *words, uint32_t count, bool raster, bool canvas = false, bool subpass = false) {
+static const char *translate_impl(const uint32_t *words, uint32_t count, bool raster, bool canvas = false, bool subpass = false, bool particle_copy = false) {
 	manifest.clear();
 	try {
 		if (raster && (count < 5 || words[1] < 0x00010400)) {
@@ -581,8 +581,15 @@ static const char *translate_impl(const uint32_t *words, uint32_t count, bool ra
 		options.vertex.flip_vert_y = true;
 		compiler.set_common_options(options);
 		result = compiler.compile();
-		if (!compiler.get_warnings().empty()) {
-			result = compiler.get_warnings().front().message;
+		for (const auto &warning : compiler.get_warnings()) {
+			// Stock copy deliberately bitcasts -INF for inactive particles.
+			// Keep unrelated/non-run-time nonfinite and all other diagnostics fatal.
+			if (particle_copy && warning.kind == spirv_cross::WGSL_WARNING_NON_FINITE_CONSTANT &&
+					warning.message.find("in function '") != std::string::npos &&
+					result.find("spvNonFinite(0xff800000u") != std::string::npos) {
+				continue;
+			}
+			result = warning.message;
 			return nullptr;
 		}
 		manifest = compiler.binding_manifest();
@@ -599,5 +606,5 @@ extern "C" const char *translate(const uint32_t *words, uint32_t count) {
 }
 
 extern "C" const char *translate_mobile(const uint32_t *words, uint32_t count, uint32_t flags) {
-	return translate_impl(words, count, true, (flags & 1) != 0, (flags & 2) != 0);
+	return translate_impl(words, count, true, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0);
 }
