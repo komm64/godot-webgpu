@@ -151,6 +151,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		supportsSceneColor: true,
 		supportsSubpassColor: true,
 		supportsTextureSlices: true,
+		supportsSceneDepthViews: true,
 		supportsGeometryCompute: !!geometry,
 		compileGeometry(bytes) {
 			try {
@@ -256,7 +257,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			return programs.get(id).combined.get(group + ':' + binding) ?? -1;
 		},
 		free(id) { programs.delete(id); },
-		draw(id, dst, depthID, w, h, color, depthPtr, compare, write, packed, streams, push, raster, shortDepth, rects, sampleCount = 1, canvas = null, blendConstant = null) {
+		draw(id, dst, depthID, w, h, color, depthPtr, compare, write, packed, streams, push, raster, shortDepth, rects, sampleCount = 1, canvas = null, blendConstant = null, depth32 = false) {
 			const program = programs.get(id);
 			if (program.failed) return 0;
 			let vertices;
@@ -283,7 +284,17 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				}
 				return 0;
 			}
-			const depth = !depthID ? null : target ? image(depthID, w, h, 1, 'depth24plus-stencil8', 1, false, sampleCount) : depthOnly.image(depthID, w, h, shortDepth);
+			const sceneDepthFormat = depth32 ? 'depth32float' : 'depth24plus-stencil8';
+			const depth = !depthID ? null : target ? image(depthID, w, h, 1, sceneDepthFormat, 1, false, sampleCount) : depthOnly.image(depthID, w, h, shortDepth);
+			if (depth && target && (depth.format !== sceneDepthFormat || depth.width !== w ||
+					depth.height !== h || depth.sampleCount !== sampleCount)) {
+				const message = 'Scene depth does not match its render pass';
+				if (!layoutWarnings.has(message)) {
+					layoutWarnings.add(message);
+					console.warn('WebGPU mini: ' + message);
+				}
+				return 0;
+			}
 			const bound=new Map();
 			for(let i=0;i<packed.length;i+=5)bound.set(packed[i]+':'+packed[i+1],packed.subarray(i+2,i+5));
 			const layoutSets = [[], [], [], []];
@@ -351,6 +362,22 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 								throw new Error('unsupported sampleable depth view at ' + key);
 							}
 							resource = tex.createView({...sourceSlice?.range, dimension: '2d', aspect: 'depth-only'});
+						} else if (tex.format.startsWith('depth')) {
+							// Mobile's screen-depth descriptor is a float texture:
+							// normally a back-depth R32F resolve, or stock D16 when
+							// no back-depth exists. Vulkan permits both views, but
+							// a WebGPU color binding cannot accept a depth texture.
+							if (key === '1:9' && b.kind === 'texture_2d<f32>' && !sourceSlice && !x[2]) {
+								resource = images.screenDepthView?.(tex);
+							}
+							if (!resource) {
+								const message = 'Unsupported depth resource for a float raster binding at ' + key;
+								if (!layoutWarnings.has(message)) {
+									layoutWarnings.add(message);
+									console.warn('WebGPU mini: ' + message);
+								}
+								return 0;
+							}
 						} else {
 							resource = sampledView(tex, dimension, x[2], sourceSlice?.range);
 						}

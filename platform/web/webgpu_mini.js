@@ -79,6 +79,7 @@ Module['initWebGPUMini'] = async function () {
 	const images = new Map();
 	const slices = new Map();
 	const compressedAliases = new Map();
+	const depthColorViews = new WeakMap();
 	const geometryBuffers = new Map();
 	const geometry = {
 		read: id => geometryBuffers.get(id),
@@ -295,6 +296,49 @@ Module['initWebGPUMini'] = async function () {
 		}
 		return depthResolvePipeline;
 	}
+	let depthColorPipeline;
+	function screenDepthView(source) {
+		if (!device.features.has('float32-filterable') || source.format !== 'depth16unorm' ||
+				source.dimension !== '2d' || source.depthOrArrayLayers !== 1 ||
+				source.mipLevelCount !== 1 || source.sampleCount !== 1 ||
+				!(source.usage & GPUTextureUsage.TEXTURE_BINDING)) return undefined;
+		let alias = depthColorViews.get(source);
+		if (!alias) {
+			const texture = device.createTexture({
+				label: 'RD sampleable screen depth', size: [source.width, source.height], format: 'r32float',
+				usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+			});
+			alias = {texture, view: texture.createView(), dirty: true};
+			depthColorViews.set(source, alias);
+		}
+		if (alias.dirty) {
+			if (!depthColorPipeline) {
+				const module = device.createShaderModule({code: `
+					@group(0) @binding(0) var source: texture_depth_2d;
+					@vertex fn vert(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+						let p = array<vec2f, 3>(vec2f(-1, -1), vec2f(-1, 3), vec2f(3, -1))[i];
+						return vec4f(p, 0, 1);
+					}
+					@fragment fn frag(@builtin(position) pos: vec4f) -> @location(0) f32 {
+						return textureLoad(source, vec2i(pos.xy), 0);
+					}`});
+				depthColorPipeline = device.createRenderPipeline({
+					layout: 'auto', vertex: {module, entryPoint: 'vert'},
+					fragment: {module, entryPoint: 'frag', targets: [{format: 'r32float'}]},
+				});
+			}
+			// Native depth sampling provides precisely the stored depth; no
+			// assumed default value or transfer function. The immediate submit
+			// follows any draws which had already sampled the previous contents.
+			render(alias.texture, null, depthColorPipeline, [source.createView({aspect: 'depth-only'})], pass => pass.draw(3));
+			alias.dirty = false;
+		}
+		return alias.view;
+	}
+	function depthChanged(texture) {
+		const alias = depthColorViews.get(texture);
+		if (alias) alias.dirty = true;
+	}
 	const depthClearPipelines = new Map();
 	let depthClearValue;
 	function depthClearPipeline(format) {
@@ -315,16 +359,21 @@ Module['initWebGPUMini'] = async function () {
 	}
 	const depthOnly = {
 		image: (id, w, h, shortDepth) => image(id, w, h, 1, shortDepth ? 'depth16unorm' : 'depth32float'),
-		attachment: (texture) => ({view: texture.createView(), depthLoadOp: 'load', depthStoreOp: 'store'}),
+		attachment(texture) {
+			depthChanged(texture);
+			return {view: texture.createView(), depthLoadOp: 'load', depthStoreOp: 'store'};
+		},
 		setRects(pass, rects) {
 			pass.setViewport(rects[0], rects[1], rects[2], rects[3], 0, 1);
 			pass.setScissorRect(rects[4], rects[5], rects[6], rects[7]);
 		},
 	};
 	function sceneDepth(depth, ptr) {
+		depthChanged(depth);
 		return {
 			view: depth.createView(), depthLoadOp: ptr ? 'clear' : 'load', depthStoreOp: 'store',
-			depthClearValue: ptr ? HEAPF32[ptr / 4] : undefined, stencilReadOnly: true,
+			depthClearValue: ptr ? HEAPF32[ptr / 4] : undefined,
+			stencilReadOnly: depth.format.includes('stencil') ? true : undefined,
 		};
 	}
 	Module['wgMini'] = {
@@ -334,7 +383,7 @@ Module['initWebGPUMini'] = async function () {
 		flushRaster: rasterBatch.flush,
 		'translated': await globalThis['createMiniTranslator']?.(device, image, upload, queue.submit),
 		'spatial': globalThis['webgpuMiniSpatialShaders'] === true ? await globalThis['createMiniSpatial']?.(device, image, upload, render, sceneDepth, {
-			get: id => images.get(id), slice: id => slices.get(id),
+			get: id => images.get(id), slice: id => slices.get(id), screenDepthView,
 		}, samplers, depthLinearSamplers, depthOnly, sampleView, rasterBatch, geometry) : null,
 		configure(id) {
 			context = document.querySelector(id)?.getContext('webgpu');
@@ -379,11 +428,27 @@ Module['initWebGPUMini'] = async function () {
 			}]}).end();
 			queue.submit([encoder.finish()]);
 		},
-		clearScene(dst, w, h, depthID, clearPtr, depthPtr, samples) {
+		clearScene(dst, w, h, depthID, clearPtr, depthPtr, samples, depth32) {
+			const slice = slices.get(dst);
 			const color = clearPtr ? HEAPF32.subarray(clearPtr / 4, clearPtr / 4 + 4) : undefined;
-			const target = image(dst, w, h, 1, 'rgb10a2unorm', 1, false, samples);
-			const depth = image(depthID, w, h, 1, 'depth24plus-stencil8', 1, false, samples);
-			render(target, color, null, null, null, sceneDepth(depth, depthPtr));
+			const format = 'rgb10a2unorm';
+			const target = slice?.texture ?? image(dst, w, h, 1, format, 1, false, samples);
+			const depthFormat = depth32 ? 'depth32float' : 'depth24plus-stencil8';
+			const depth = image(depthID, w, h, 1, depthFormat, 1, false, samples);
+			const range = slice?.range;
+			if (target.format !== format || target.sampleCount !== samples ||
+					Math.max(1, target.width >> (range?.baseMipLevel ?? 0)) !== w ||
+					Math.max(1, target.height >> (range?.baseMipLevel ?? 0)) !== h ||
+					depth.format !== depthFormat || depth.sampleCount !== samples || depth.width !== w || depth.height !== h) {
+				this.unsupported('scene clear attachment shape');
+				return;
+			}
+			const encoder = device.createCommandEncoder();
+			encoder.beginRenderPass({colorAttachments: [{
+				view: target.createView({...range, dimension: '2d', format, mipLevelCount: 1}),
+				loadOp: color ? 'clear' : 'load', storeOp: 'store', clearValue: color,
+			}], depthStencilAttachment: sceneDepth(depth, depthPtr)}).end();
+			queue.submit([encoder.finish()]);
 		},
 		resolveDepth(src, dst, w, h, samples) {
 			const source = images.get(src);
@@ -428,6 +493,7 @@ Module['initWebGPUMini'] = async function () {
 				queue.writeTexture(view, HEAPU8.subarray(ptr, ptr + size), layout, extent);
 				const alias = compressedAliases.get(view.texture);
 				if (alias) alias.dirty = true;
+				depthChanged(view.texture);
 				return;
 			}
 			const dst = device.createBuffer({size: Math.ceil(size / 4) * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
@@ -465,6 +531,8 @@ Module['initWebGPUMini'] = async function () {
 			const texture = images.get(id);
 			compressedAliases.get(texture)?.texture.destroy();
 			compressedAliases.delete(texture);
+			depthColorViews.get(texture)?.texture.destroy();
+			depthColorViews.delete(texture);
 			texture?.destroy();
 			images.delete(id);
 		},

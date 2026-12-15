@@ -37,6 +37,11 @@ class MiniDriver final : public RenderingDeviceDriver {
 					(!slice.id || (!slice.layer && !slice.mip && slice.layers == 1 && slice.mips == 1)) &&
 					!srgb_view && !swizzle;
 		}
+		bool is_writable_color_slice(uint32_t width, uint32_t height) const {
+			return slice.id && slice.layers == 1 && slice.mips == 1 &&
+					MAX(1u, desc.width >> slice.mip) == width &&
+					MAX(1u, desc.height >> slice.mip) == height && !srgb_view && !swizzle;
+		}
 		uint32_t texture_binding() const { return slice.id ? slice.id : serial; }
 	};
 	// Forward Mobile 4.7.2: material textures are separate from pass samplers.
@@ -65,7 +70,8 @@ class MiniDriver final : public RenderingDeviceDriver {
 		bool radiance_seed = false;
 		bool octmap_effect = false;
 		bool single_source_copy = false;
-		bool color_only_raster() const { return canvas || tonemap || octmap_effect || single_source_copy; }
+		bool cube_octmap = false;
+		bool color_only_raster() const { return canvas || tonemap || octmap_effect || single_source_copy || cube_octmap; }
 		PackedByteArray raster_vertex;
 		PackedByteArray raster_fragment;
 		PackedByteArray skeleton_compute;
@@ -162,6 +168,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 	bool spatial_scene_color_enabled = false;
 	bool spatial_subpass_color_enabled = false;
 	bool spatial_slices_enabled = false;
+	bool spatial_scene_depth_views = false;
 	bool spatial_msaa_enabled = false;
 	bool spatial_geometry_enabled = false;
 	bool spatial_layouts_enabled = false;
@@ -487,14 +494,24 @@ class MiniDriver final : public RenderingDeviceDriver {
 		if (!color) {
 			return 0;
 		}
-		if (color->slice.id && (color->slice.layers != 1 || color->slice.mips != 1 ||
-				MAX(1u, color->desc.width >> color->slice.mip) != target.width ||
-				MAX(1u, color->desc.height >> color->slice.mip) != target.height ||
-				color->srgb_view || color->swizzle || !realize(color))) {
+		if (color->slice.id && (!color->is_writable_color_slice(target.width, target.height) || !realize(color))) {
 			unsupported("color-only raster attachment view");
 			return 0;
 		}
 		return color->texture_binding();
+	}
+
+	bool scene_attachment_views(const Target &target, const Route &route) const {
+		if (!target.base_2d(route.depth)) {
+			return false;
+		}
+		if (route.depth_format == DATA_FORMAT_D32_SFLOAT) {
+			const Surface *color = target.surfaces[route.color];
+			return spatial_scene_depth_views && route.samples == 1 && color &&
+					(target.base_2d(route.color) || color->is_writable_color_slice(target.width, target.height)) &&
+					state.render_area == Rect2i(Point2i(), Size2i(target.width, target.height));
+		}
+		return target.base_2d(route.color) && (route.samples == 1 || supports_msaa_route(route));
 	}
 
 	bool supports_msaa_route(const Route &route) const {
@@ -521,6 +538,8 @@ public:
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsSubpassColor"] === true; });
 		spatial_slices_enabled = spatial_canvas_enabled &&
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsTextureSlices"] === true; });
+		spatial_scene_depth_views = spatial_slices_enabled &&
+				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsSceneDepthViews"] === true; });
 		spatial_geometry_enabled = spatial_layouts_enabled &&
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsGeometryCompute"] === true; });
 		spatial_msaa_enabled = spatial_layouts_enabled &&
@@ -813,6 +832,7 @@ public:
 				shader->name.begins_with("OctmapRoughnessRasterShaderRD:") ||
 				shader->name.begins_with("OctmapFilterRasterShaderRD:"));
 		shader->single_source_copy = spatial_slices_enabled && shader->name == "CopyToFbShaderRD:0";
+	shader->cube_octmap = spatial_scene_depth_views && shader->name == "CubeToOctmapShaderRD:0";
 	const bool mobile_scene = shader->name.begins_with("SceneForwardMobileShaderRD:");
 		if (mobile_scene || shader->viewport_sky || (spatial_canvas_enabled && shader->color_only_raster())) {
 			for (const auto &stage : p_shader_container->shaders) {
@@ -1003,7 +1023,8 @@ public:
 						sp.input_references.is_empty() && route.depth < p_attachments.size() &&
 						p_attachments[route.color].samples == p_attachments[route.depth].samples &&
 						route.color_format == DATA_FORMAT_A2B10G10R10_UNORM_PACK32 &&
-						route.depth_format == DATA_FORMAT_D24_UNORM_S8_UINT &&
+						(route.depth_format == DATA_FORMAT_D24_UNORM_S8_UINT ||
+								(spatial_scene_depth_views && route.samples == 1 && route.depth_format == DATA_FORMAT_D32_SFLOAT)) &&
 						sp.depth_resolve_reference.attachment == AttachmentReference::UNUSED;
 				route.can_resolve = route.scene_color_depth && route.samples == 4 && route.resolve < p_attachments.size() &&
 						p_attachments[route.resolve].samples == TEXTURE_SAMPLES_1 && p_attachments[route.resolve].format == route.color_format;
@@ -1035,8 +1056,7 @@ public:
 				if (!route.scene_color_depth) {
 					state.rejected_scene = true;
 					unsupported(vformat("Mobile color/depth attachment route: %s + %s", FORMAT_NAMES[route.color_format], FORMAT_NAMES[route.depth_format]).utf8().get_data());
-				} else if (!target.base_2d(route.color) || !target.base_2d(route.depth) ||
-						(route.samples == 4 && !supports_msaa_route(route))) {
+				} else if (!scene_attachment_views(target, route)) {
 					state.rejected_scene = true;
 					unsupported("Mobile color/depth attachment view, resolve or render area");
 				}
@@ -1078,9 +1098,13 @@ public:
 			const bool color = state.pass->load[route.color] == ATTACHMENT_LOAD_OP_CLEAR;
 			const bool depth = state.pass->load[route.depth] == ATTACHMENT_LOAD_OP_CLEAR;
 			if (color || depth) {
-				EM_ASM({
-					Module["wgMini"].clearScene($0, $1, $2, $3, $4, $5, $6);
-				}, target.images[route.color], target.width, target.height, target.images[route.depth], color ? &state.clear : nullptr, depth ? &state.clear_depth : nullptr, route.samples);
+				const bool depth32 = route.depth_format == DATA_FORMAT_D32_SFLOAT;
+				const uint32_t dst = depth32 ? color_target(target, route) : target.images[route.color];
+				if (dst) {
+					EM_ASM({
+						Module["wgMini"].clearScene($0, $1, $2, $3, $4, $5, $6, !!$7);
+					}, dst, target.width, target.height, target.images[route.depth], color ? &state.clear : nullptr, depth ? &state.clear_depth : nullptr, route.samples, depth32);
+				}
 			}
 		}
 		// WebGPU resolves when a pass ends. Issue one load-and-resolve pass
@@ -1491,6 +1515,13 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	if (program.color_only_raster() && color_only && !depth && route.samples == 1) {
 		dst = color_target(target, route);
 	}
+	const bool depth32 = dst && depth && route.depth_format == DATA_FORMAT_D32_SFLOAT && route.scene_color_depth;
+	if (depth32) {
+		dst = color_target(target, route);
+		if (!dst) {
+			return false;
+		}
+	}
 	const char *color_format = program.color_only_raster() && color_only && dst && !depth && route.samples == 1 ?
 			color_only_target_format(route.color_format) : nullptr;
 	const bool supported = program.color_only_raster() ?
@@ -1654,7 +1685,7 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	}
 	const uint64_t max_instance = uint64_t(first_instance) + instance_count - 1;
 	ERR_FAIL_COND_V(max_vertex > UINT32_MAX || max_instance > UINT32_MAX, false);
-	// WASM layout ABI v2. Header, then records of location, binding, stride,
+	// WASM layout ABI v3. Header, then records of location, binding, stride,
 	// frequency, offset, WebGPU format, buffer base and validated byte count.
 	LocalVector<uint32_t> streams;
 	streams.push_back(0); // Filled with total word count below.
@@ -1669,6 +1700,7 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	streams.push_back(route.samples);
 	streams.push_back(uint32_t(uintptr_t(color_format)));
 	streams.push_back(uint32_t(uintptr_t(&state.blend_constant)));
+	streams.push_back(uint32_t(depth32));
 	uint32_t matched = 0;
 	uint64_t packed_bytes = 0;
 	LocalVector<PackedByteArray> repacked;
@@ -1748,7 +1780,7 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 		const a = $11 >>> 2;
 		const words = HEAPU32.subarray(a, a + HEAPU32[a]);
 		const attributes = [];
-		for (let i = 12; i < words.length; i += 9) {
+		for (let i = 13; i < words.length; i += 9) {
 			attributes.push({
 				location: words[i], binding: words[i + 1], stride: words[i + 2],
 				instanced: !!(words[i + 3] & 1), repacked: !!(words[i + 3] & 2), offset: words[i + 4], format: UTF8ToString(words[i + 5]), ptr: words[i + 6], size: words[i + 7], gpu: words[i + 8],
@@ -1760,7 +1792,7 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 				HEAPU32.subarray($9 / 4, $9 / 4 + $10), streams, $12, $13,
 				$14, $15 ? HEAP32.subarray($15 / 4, $15 / 4 + 8) : null, words[9],
 				words[10] ? { format: UTF8ToString(words[10]), blendConstant: HEAPF32.subarray(words[11] / 4, words[11] / 4 + 4) } : null,
-				HEAPF32.subarray(words[11] / 4, words[11] / 4 + 4));
+				HEAPF32.subarray(words[11] / 4, words[11] / 4 + 4), !!words[12]);
 	}, program.raster_id, dst, depth, target.width, target.height, clear_color ? &state.clear : nullptr,
 			clear_depth ? &state.clear_depth : nullptr, program.depth_compare, program.depth_write,
 			bind.ptr(), bind.size(), streams.ptr(), state.raster_push, program.raster_flags,
@@ -1818,15 +1850,16 @@ void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed
 		}
 		return;
 	}
-	if (state.program->single_source_copy) {
-		// Keep the actual stock index buffer and push constants: the vertex
-		// stage places the quad in its requested atlas section. The same
-		// shader reads the previous disjoint mip when generating each level.
+	if (state.program->single_source_copy || state.program->cube_octmap) {
+		// Reuse the stock indexed copy and its push constants, irrespective
+		// of whether the source is one 2D slice or a full sampled cube.
+		const bool cube = state.program->cube_octmap;
+		const DataFormat target_format = cube ? DATA_FORMAT_A2B10G10R10_UNORM_PACK32 : DATA_FORMAT_R8G8B8A8_UNORM;
 		if (t.swap || !dst || depth || !indexed || count != 6 || base || first ||
 				instance_count != 1 || first_instance ||
-				state.pass->routes[state.subpass].color_format != DATA_FORMAT_R8G8B8A8_UNORM ||
+				state.pass->routes[state.subpass].color_format != target_format ||
 				state.program->raster_vertex.is_empty() || state.program->raster_fragment.is_empty()) {
-			unsupported("single-source RGBA8 raster copy state");
+			unsupported(cube ? "cube-to-octmap raster copy state" : "single-source RGBA8 raster copy state");
 		} else if (draw_spatial(*state.program, dst, depth, clear_color, clear_depth, count, first, base, indexed, instance_count, first_instance)) {
 			state.drawn++;
 		}
