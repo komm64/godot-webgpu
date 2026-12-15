@@ -77,6 +77,7 @@ Module['initWebGPUMini'] = async function () {
 		writeTexture: (...args) => { rasterBatch.flush(); device.queue.writeTexture(...args); },
 	};
 	const images = new Map();
+	const slices = new Map();
 	const compressedAliases = new Map();
 	const geometryBuffers = new Map();
 	const geometry = {
@@ -332,7 +333,9 @@ Module['initWebGPUMini'] = async function () {
 		'sampleView': sampleView,
 		flushRaster: rasterBatch.flush,
 		'translated': await globalThis['createMiniTranslator']?.(device, image, upload, queue.submit),
-		'spatial': globalThis['webgpuMiniSpatialShaders'] === true ? await globalThis['createMiniSpatial']?.(device, image, upload, render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly, sampleView, rasterBatch, geometry) : null,
+		'spatial': globalThis['webgpuMiniSpatialShaders'] === true ? await globalThis['createMiniSpatial']?.(device, image, upload, render, sceneDepth, {
+			get: id => images.get(id), slice: id => slices.get(id),
+		}, samplers, depthLinearSamplers, depthOnly, sampleView, rasterBatch, geometry) : null,
 		configure(id) {
 			context = document.querySelector(id)?.getContext('webgpu');
 			if (!context) return 0;
@@ -346,12 +349,33 @@ Module['initWebGPUMini'] = async function () {
 			}
 		},
 		realize: image,
+		defineSlice(id, backing, baseArrayLayer, arrayLayerCount, baseMipLevel, mipLevelCount) {
+			if (slices.has(id)) return 1;
+			const texture = images.get(backing);
+			if (!texture || texture.dimension !== '2d' ||
+					baseArrayLayer + arrayLayerCount > texture.depthOrArrayLayers ||
+					baseMipLevel + mipLevelCount > texture.mipLevelCount) {
+				this.unsupported('texture subresource outside realized image');
+				return 0;
+			}
+			slices.set(id, {texture, range: {baseArrayLayer, arrayLayerCount, baseMipLevel, mipLevelCount}});
+			return 1;
+		},
+		freeSlice(id) { slices.delete(id); },
 		clearColor(dst, w, h, format, clearPtr) {
-			const target = image(dst, w, h, 1, format);
+			const slice = slices.get(dst);
+			const target = slice?.texture ?? image(dst, w, h, 1, format);
+			const range = slice?.range;
+			if (range && (target.format !== format || target.sampleCount !== 1 ||
+					Math.max(1, target.width >> range.baseMipLevel) !== w ||
+					Math.max(1, target.height >> range.baseMipLevel) !== h)) {
+				this.unsupported('color clear subresource does not match its render pass');
+				return;
+			}
 			const color = HEAPF32.subarray(clearPtr / 4, clearPtr / 4 + 4);
 			const encoder = device.createCommandEncoder();
 			encoder.beginRenderPass({colorAttachments: [{
-				view: target.createView({format, mipLevelCount:1}), loadOp: 'clear', storeOp: 'store', clearValue: color,
+				view: target.createView({...range, dimension:'2d', format, mipLevelCount:1}), loadOp: 'clear', storeOp: 'store', clearValue: color,
 			}]}).end();
 			queue.submit([encoder.finish()]);
 		},

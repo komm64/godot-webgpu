@@ -339,3 +339,43 @@ the scene. The paired B15 compiler rejected that resource array; the
 stock no-sort copy shader also hit its nonfinite-constant diagnostic.
 Repairing those producer/consumer contracts is not equivalent to
 drawing an approximation of the trail.
+
+## B17: use Godot's raster sky-radiance path and draw into real texture slices
+
+Do not advertise RGB10A2 as a WebGPU storage texture. Stock Mobile already
+selects raster octahedral downsampling and GGX roughness filtering when
+its radiance format is renderable but not storage-capable. Translate the
+original depthless single-view sky seed (SkyShaderRD:3) and stock octmap
+raster shaders. The seed has a nominal RD depth test, which is inert on
+this verified color-only pass. No scene or material changes are needed;
+the scene shader samples the produced radiance with the stock bindings.
+
+Give an RD texture slice its own logical binding identity and retain the
+backing WebGPU texture. Use exact mip and layer ranges when sampling,
+rendering or clearing a color view, and compare both intervals to admit
+disjoint feedback-free views. The proposal avoids an additional texture
+and copy for every mip, and also avoids allowing arbitrary feedback.
+Check dimensions, supported color formats, attachment scope and the
+actual view extent. Scope this milestone to whole-rectangle single-view
+sky/roughness effects; local probe capture faces (including D32), their
+cube-to-octmap step, and auxiliary half/quarter sky inputs are still out
+of scope. The viewport background remains its independent B14 pass.
+
+One same exported PCK (SHA-256 prefix 6cba9c4a) uses a user cubemap sky,
+fixed nonzero ambient color, no direct lights, and metallic spheres at
+two roughness values. Switching only Environment.reflected_light_source
+off made both regions exactly black, with the viewport sky unchanged.
+Both 256×160 captures are pixel-identical to .17 (81,920 RGB pixels
+total); the experiment exercised real RGB10A2 radiance layer/mip draws.
+The previous driver could not produce those reflections. A separate
+diagnostic read back nonzero RGB10A2 data across four roughness layers
+and observed the same backing array bound to the scene shader. The
+untouched official Platformer also passed the stock browser input and
+presentation smoke on SwiftShader, but that check does not establish
+image parity with its numerous local probes or physical-GPU performance.
+
+The size-optimized Jolt build retained the exact two-frame radiance result.
+On the RTX 2060, the B17 beta ran the official Platformer, but the stock
+robot face remained nearly black, as in B16. The complete stock scene
+remains a separate acceptance test; the new capability is proven for the
+sky-only radiance path without a local probe atlas.

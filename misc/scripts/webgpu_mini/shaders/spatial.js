@@ -8,6 +8,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 	// Binding and access contract of the stock SkeletonShaderRD stages.
 	const geometryInputs = [[0, 2], [1, 0], [1, 1], [1, 2], [2, 0]];
 	let next = 1;
+	const baseAttachmentRange = {baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1};
 	const compares = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
 
 	function translate(bytes, canvas, subpass = false) {
@@ -75,8 +76,8 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		}
 		return slots;
 	}
-	function sampledView(tex, dimension, flags) {
-		const desc = {dimension, format: flags & 1 ? tex.format + '-srgb' : undefined};
+	function sampledView(tex, dimension, flags, range) {
+		const desc = {...range, dimension, format: flags & 1 ? tex.format + '-srgb' : undefined};
 		const packed = flags >>> 1;
 		if (packed) {
 			if (!device.features.has('texture-component-swizzle')) {
@@ -91,6 +92,12 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			desc.usage = GPUTextureUsage.TEXTURE_BINDING;
 		}
 		return sampleView(tex,desc);
+	}
+	function overlaps(a, b) {
+		if (!a || !b) return true;
+		const intersects = (x, n, y, m) => x < y + m && y < x + n;
+		return intersects(a.baseArrayLayer, a.arrayLayerCount, b.baseArrayLayer, b.arrayLayerCount) &&
+			intersects(a.baseMipLevel, a.mipLevelCount, b.baseMipLevel, b.mipLevelCount);
 	}
 	function vertexBuffers(inputs, attributes) {
 		const groups = new Map(), bindings = new Map(), locations = new Set(inputs);
@@ -143,6 +150,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		supportsCanvas: true,
 		supportsSceneColor: true,
 		supportsSubpassColor: true,
+		supportsTextureSlices: true,
 		supportsGeometryCompute: !!geometry,
 		compileGeometry(bytes) {
 			try {
@@ -262,7 +270,19 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				return 0;
 			}
 			const colorFormat = canvas?.format ?? 'rgb10a2unorm';
-			const target = dst ? image(dst, w, h, 1, colorFormat, 1, false, sampleCount) : null;
+			const targetSlice = images.slice?.(dst);
+			const target = targetSlice?.texture ?? (dst ? image(dst, w, h, 1, colorFormat, 1, false, sampleCount) : null);
+			const targetRange = targetSlice?.range ?? baseAttachmentRange;
+			if (targetSlice && (target.format !== colorFormat || target.sampleCount !== sampleCount ||
+					Math.max(1, target.width >> targetRange.baseMipLevel) !== w ||
+					Math.max(1, target.height >> targetRange.baseMipLevel) !== h)) {
+				const message = 'Color raster view does not match its backing subresource';
+				if (!layoutWarnings.has(message)) {
+					layoutWarnings.add(message);
+					console.warn('WebGPU mini: ' + message);
+				}
+				return 0;
+			}
 			const depth = !depthID ? null : target ? image(depthID, w, h, 1, 'depth24plus-stencil8', 1, false, sampleCount) : depthOnly.image(depthID, w, h, shortDepth);
 			const bound=new Map();
 			for(let i=0;i<packed.length;i+=5)bound.set(packed[i]+':'+packed[i+1],packed.subarray(i+2,i+5));
@@ -308,9 +328,17 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					else if (x[0] === 1 && b.kind === 'uniform') staged = stage(x[1], x[2], device.limits.minUniformBufferOffsetAlignment);
 					else if (x[0] === 2 && b.kind === 'storage, read') staged = stage(x[1], x[2], device.limits.minStorageBufferOffsetAlignment);
 					else if (x[0]===3 && b.kind.startsWith('texture_') && !b.kind.startsWith('texture_storage_')) {
-						const tex=images.get(x[1]);
+						const sourceSlice = images.slice?.(x[1]);
+						const tex = sourceSlice?.texture ?? images.get(x[1]);
 						if(!tex)throw new Error('Texture was not realized at '+key);
-						if (tex === target || tex === depth) throw new Error('Cannot sample an attachment used by the current raster pass at ' + key);
+						if ((tex === target && overlaps(sourceSlice?.range, targetRange)) || tex === depth) {
+							const message = 'Cannot sample an overlapping raster attachment at ' + key;
+							if (!layoutWarnings.has(message)) {
+								layoutWarnings.add(message);
+								console.warn('WebGPU mini: ' + message);
+							}
+							return 0;
+						}
 						const sampler = program.combined.get(key);
 						if (program.bindings.has(b.group + ':' + sampler) && ['r32float', 'rg32float', 'rgba32float'].includes(tex.format) &&
 								!device.features.has('float32-filterable')) {
@@ -322,9 +350,9 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 									!['depth16unorm', 'depth32float'].includes(tex.format)) {
 								throw new Error('unsupported sampleable depth view at ' + key);
 							}
-							resource = tex.createView({dimension: '2d', aspect: 'depth-only'});
+							resource = tex.createView({...sourceSlice?.range, dimension: '2d', aspect: 'depth-only'});
 						} else {
-							resource = sampledView(tex, dimension, x[2]);
+							resource = sampledView(tex, dimension, x[2], sourceSlice?.range);
 						}
 					} else if(x[0]===4 && b.kind.startsWith('sampler')) {
 						resource=samplers.get(x[1]);
@@ -334,8 +362,9 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				}
 				// A sampled view may submit a lazy texture copy. Resolve all views
 				// before taking an upload span or touching the open pass.
-				const pass = batch.begin(target, depth, colorFormat, !!(color || depthPtr), ranges, () => ({
-					colorAttachments:target ? [{view:target.createView({format: colorFormat, mipLevelCount:1}),loadOp:color?'clear':'load',storeOp:'store',clearValue:color ?? undefined}] : [],
+				const pass = batch.begin(targetSlice ?? target, depth, colorFormat, !!(color || depthPtr), ranges, () => ({
+					colorAttachments:target ? [{view:target.createView({...targetRange, format: colorFormat, dimension: '2d'}),
+						loadOp:color?'clear':'load',storeOp:'store',clearValue:color ?? undefined}] : [],
 					depthStencilAttachment:depth ? (target ? sceneDepth(depth,depthPtr) : depthOnly.attachment(depth)) : undefined,
 				}));
 				pass.setPipeline(pipeline);

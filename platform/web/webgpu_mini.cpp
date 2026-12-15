@@ -17,13 +17,27 @@ class MiniDriver final : public RenderingDeviceDriver {
 		bool storage_vertex = false;
 		bool gpu_geometry = false;
 	};
+	struct Slice {
+		uint32_t id = 0;
+		uint32_t layer = 0;
+		uint32_t layers = 0;
+		uint32_t mip = 0;
+		uint32_t mips = 0;
+	};
 	struct Surface {
 		TextureFormat desc;
 		uint32_t serial = 0;
 		uint32_t refs = 1;
 		Surface *view_of = nullptr;
+		Slice slice;
 		bool srgb_view = false;
 		uint32_t swizzle = 0;
+		bool is_base_2d() const {
+			return desc.texture_type == TEXTURE_TYPE_2D && desc.array_layers == 1 && desc.depth == 1 &&
+					(!slice.id || (!slice.layer && !slice.mip && slice.layers == 1 && slice.mips == 1)) &&
+					!srgb_view && !swizzle;
+		}
+		uint32_t texture_binding() const { return slice.id ? slice.id : serial; }
 	};
 	// Forward Mobile 4.7.2: material textures are separate from pass samplers.
 	static constexpr uint32_t sampler_first = 13;
@@ -48,7 +62,9 @@ class MiniDriver final : public RenderingDeviceDriver {
 		bool tonemap = false;
 		bool subpass_tonemap = false;
 		bool viewport_sky = false;
-		bool color_only_raster() const { return canvas || tonemap; }
+		bool radiance_seed = false;
+		bool octmap_effect = false;
+		bool color_only_raster() const { return canvas || tonemap || octmap_effect; }
 		PackedByteArray raster_vertex;
 		PackedByteArray raster_fragment;
 		PackedByteArray skeleton_compute;
@@ -97,6 +113,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 		bool swap = false;
 		LocalVector<uint32_t> images;
 		LocalVector<uint8_t> base_2d_images;
+		LocalVector<Surface *> surfaces;
 		bool base_2d(uint32_t attachment) const {
 			return attachment < images.size() && base_2d_images[attachment];
 		}
@@ -143,6 +160,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 	bool spatial_canvas_enabled = false;
 	bool spatial_scene_color_enabled = false;
 	bool spatial_subpass_color_enabled = false;
+	bool spatial_slices_enabled = false;
 	bool spatial_msaa_enabled = false;
 	bool spatial_geometry_enabled = false;
 	bool spatial_layouts_enabled = false;
@@ -256,6 +274,12 @@ class MiniDriver final : public RenderingDeviceDriver {
 		}
 		const bool volume = d.texture_type == TEXTURE_TYPE_3D;
 		EM_ASM({ Module["wgMini"].realize($0, $1, $2, $3, UTF8ToString($4), $5, $6); }, s->serial, d.width, d.height, d.mipmaps, name, volume ? d.depth : d.array_layers, volume);
+		if (s->slice.id) {
+			const auto &v = s->slice;
+			return EM_ASM_INT({
+				return Module["wgMini"].defineSlice($0, $1, $2, $3, $4, $5);
+			}, v.id, s->serial, v.layer, v.layers, v.mip, v.mips);
+		}
 		return true;
 	}
 
@@ -455,6 +479,23 @@ class MiniDriver final : public RenderingDeviceDriver {
 		}
 	}
 
+	// Color-only raster can bind an actual subresource. Other legacy paths
+	// retain their physical base-image identity.
+	uint32_t color_target(const Target &target, const Route &route) {
+		Surface *color = route.color < target.surfaces.size() ? target.surfaces[route.color] : nullptr;
+		if (!color) {
+			return 0;
+		}
+		if (color->slice.id && (color->slice.layers != 1 || color->slice.mips != 1 ||
+				MAX(1u, color->desc.width >> color->slice.mip) != target.width ||
+				MAX(1u, color->desc.height >> color->slice.mip) != target.height ||
+				color->srgb_view || color->swizzle || !realize(color))) {
+			unsupported("color-only raster attachment view");
+			return 0;
+		}
+		return color->texture_binding();
+	}
+
 	bool supports_msaa_route(const Route &route) const {
 		const Target &target = *state.target;
 		return spatial_msaa_enabled && route.can_resolve && target.base_2d(route.resolve) &&
@@ -477,6 +518,8 @@ public:
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsSceneColor"] === true; });
 		spatial_subpass_color_enabled = spatial_canvas_enabled &&
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsSubpassColor"] === true; });
+		spatial_slices_enabled = spatial_canvas_enabled &&
+				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsTextureSlices"] === true; });
 		spatial_geometry_enabled = spatial_layouts_enabled &&
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsGeometryCompute"] === true; });
 		spatial_msaa_enabled = spatial_layouts_enabled &&
@@ -539,6 +582,10 @@ public:
 			view->desc = base->desc;
 			view->serial = base->serial;
 			view->view_of = base;
+			view->slice = parent->slice;
+			if (view->slice.id) {
+				view->slice.id = serial++;
+			}
 			view->srgb_view = srgb;
 			view->swizzle = swizzle;
 			base->refs++;
@@ -547,10 +594,32 @@ public:
 		parent->refs++;
 		return p_original_texture;
 	}
-	TextureID texture_create_shared_from_slice(TextureID p_original_texture, const TextureView &p_view, TextureSliceType p_slice_type, uint32_t p_layer, uint32_t p_layers, uint32_t p_mipmap, uint32_t p_mipmaps) override { return texture_create_shared(p_original_texture, p_view); }
+	TextureID texture_create_shared_from_slice(TextureID p_original_texture, const TextureView &p_view, TextureSliceType p_slice_type, uint32_t p_layer, uint32_t p_layers, uint32_t p_mipmap, uint32_t p_mipmaps) override {
+		if (!spatial_slices_enabled || p_slice_type == TEXTURE_SLICE_3D) {
+			return texture_create_shared(p_original_texture, p_view);
+		}
+		Surface *base = surface(p_original_texture);
+		const auto &d = base->desc;
+		ERR_FAIL_COND_V(base->slice.id || d.depth != 1 || p_layer >= d.array_layers || !p_layers ||
+				p_layers > d.array_layers - p_layer || p_mipmap >= d.mipmaps || !p_mipmaps ||
+				p_mipmaps > d.mipmaps - p_mipmap, TextureID());
+		Surface *view = memnew(Surface);
+		view->desc = d; // Preserve the real backing allocation.
+		view->serial = base->serial;
+		view->slice = { serial++, p_layer, p_layers, p_mipmap, p_mipmaps };
+		view->view_of = base;
+		const DataFormat srgb = srgb_alias(d.format);
+		view->srgb_view = srgb != DATA_FORMAT_MAX && p_view.format == srgb;
+		view->swizzle = view_swizzle(p_view, d.format);
+		base->refs++;
+		return TextureID(view);
+	}
 	void texture_free(TextureID p_texture) override {
 		Surface *s = surface(p_texture);
 		if (!--s->refs) {
+			if (s->slice.id) {
+				EM_ASM({ Module["wgMini"].freeSlice($0); }, s->slice.id);
+			}
 			if (s->view_of) {
 				texture_free(TextureID(s->view_of));
 			} else {
@@ -582,11 +651,17 @@ public:
 			return supports_bc3 ? BitField<TextureUsageBits>(TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_CAN_UPDATE_BIT |
 					TEXTURE_USAGE_CAN_COPY_FROM_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT) : BitField<TextureUsageBits>();
 		}
-		// Bits accepted for virtual Mobile resources, not a general device capability query.
-		return BitField<TextureUsageBits>(TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_CAN_UPDATE_BIT |
+			// Bits accepted for virtual Mobile resources, not a general device capability query.
+		BitField<TextureUsageBits> usages(TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_CAN_UPDATE_BIT |
 				TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
 				TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | TEXTURE_USAGE_TRANSIENT_BIT |
-				TEXTURE_USAGE_STORAGE_BIT | TEXTURE_USAGE_CAN_COPY_FROM_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT);
+				TEXTURE_USAGE_CAN_COPY_FROM_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT);
+		// RGB10A2 is renderable but is not a WebGPU storage texture format.
+		// Stock Mobile already chooses its raster octmap effects in this case.
+		if (p_format != DATA_FORMAT_A2B10G10R10_UNORM_PACK32) {
+			usages.set_flag(TEXTURE_USAGE_STORAGE_BIT);
+		}
+		return usages;
 	}
 	bool texture_can_make_shared_with_format(TextureID p_texture, DataFormat p_format, bool &r_raw_reinterpretation) override {
 		r_raw_reinterpretation = false;
@@ -673,15 +748,13 @@ public:
 		t->width = p_width;
 		t->height = p_height;
 		for (uint32_t i = 0; i < p_attachments.size(); i++) {
-			const Surface *image = p_attachments[i] ? surface(p_attachments[i]) : nullptr;
+			Surface *image = p_attachments[i] ? surface(p_attachments[i]) : nullptr;
 			t->images.push_back(image ? image->serial : 0);
-			// Mini's raster view selects only mip zero of a single 2D image.
-			// Shared slices retain the backing descriptor, so a layered face
-			// or a smaller mip is not representable as that view.
-			t->base_2d_images.push_back(image && image->desc.texture_type == TEXTURE_TYPE_2D &&
-					image->desc.array_layers == 1 && image->desc.depth == 1 &&
-					image->desc.width == p_width && image->desc.height == p_height &&
-					!image->srgb_view && !image->swizzle);
+			t->surfaces.push_back(image);
+			// Mobile's combined color/depth route uses the physical base 2D view,
+			// including equivalent RD aliases but not arbitrary slices.
+			t->base_2d_images.push_back(image && image->is_base_2d() &&
+					image->desc.width == p_width && image->desc.height == p_height);
 		}
 		return FramebufferID(t);
 	}
@@ -733,6 +806,11 @@ public:
 		// Variant zero is the single-view background. The render route,
 		// not the shader name, distinguishes a viewport from a cube face.
 		shader->viewport_sky = spatial_enabled && shader->name == "SkyShaderRD:0";
+		shader->radiance_seed = spatial_slices_enabled && shader->name == "SkyShaderRD:3";
+		shader->octmap_effect = spatial_slices_enabled && (shader->radiance_seed ||
+				shader->name.begins_with("OctmapDownsamplerRasterShaderRD:") ||
+				shader->name.begins_with("OctmapRoughnessRasterShaderRD:") ||
+				shader->name.begins_with("OctmapFilterRasterShaderRD:"));
 		const bool mobile_scene = shader->name.begins_with("SceneForwardMobileShaderRD:");
 		if (mobile_scene || shader->viewport_sky || (spatial_canvas_enabled && shader->color_only_raster())) {
 			for (const auto &stage : p_shader_container->shaders) {
@@ -987,9 +1065,11 @@ public:
 				state.pass->load[route.color] == ATTACHMENT_LOAD_OP_CLEAR &&
 				state.render_area == Rect2i(Point2i(), Size2i(target.width, target.height))) {
 			if (const char *format = color_only_target_format(route.color_format)) {
-				EM_ASM({
-					Module["wgMini"].clearColor($0, $1, $2, UTF8ToString($3), $4);
-				}, target.images[route.color], target.width, target.height, format, &state.clear);
+				if (const uint32_t dst = color_target(target, route)) {
+					EM_ASM({
+						Module["wgMini"].clearColor($0, $1, $2, UTF8ToString($3), $4);
+					}, dst, target.width, target.height, format, &state.clear);
+				}
 			}
 		}
 		if (!state.drawn && (route.samples == 1 || msaa) && route.color < target.images.size() && route.depth < target.images.size()) {
@@ -1122,7 +1202,7 @@ public:
 				p_rasterization_state.line_width == 1.0f &&
 				program->raster_samples == 1 && !p_multisample_state.enable_sample_shading &&
 				p_multisample_state.sample_mask.is_empty() && !p_multisample_state.enable_alpha_to_coverage &&
-				!p_multisample_state.enable_alpha_to_one && !p_depth_stencil_state.enable_depth_test &&
+				!p_multisample_state.enable_alpha_to_one && (!p_depth_stencil_state.enable_depth_test || program->radiance_seed) &&
 				!p_depth_stencil_state.enable_depth_write && !p_depth_stencil_state.enable_stencil &&
 				!p_blend_state.enable_logic_op && p_blend_state.attachments.size() == 1;
 		if (program->color_only_pipeline || program->mobile_color) {
@@ -1396,6 +1476,19 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 				state.render_area == full && state.viewport == full && state.scissor.encloses(full);
 	}
 	const bool color_only = program.subpass_tonemap ? subpass_color : route.color_only;
+	if (program.octmap_effect) {
+		const Rect2i full(Point2i(), Size2i(target.width, target.height));
+		Surface *color = route.color < target.surfaces.size() ? target.surfaces[route.color] : nullptr;
+		if (!color_only || !color || !color->slice.id || depth || indexed || count != 3 || first ||
+				instance_count != 1 || first_instance || state.render_area != full || state.viewport != full ||
+				!state.scissor.encloses(full)) {
+			unsupported("octmap raster pass state");
+			return false;
+		}
+	}
+	if (program.color_only_raster() && color_only && !depth && route.samples == 1) {
+		dst = color_target(target, route);
+	}
 	const char *color_format = program.color_only_raster() && color_only && dst && !depth && route.samples == 1 ?
 			color_only_target_format(route.color_format) : nullptr;
 	const bool supported = program.color_only_raster() ?
@@ -1447,9 +1540,10 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 		}
 		program.raster_locations = EM_ASM_INT({ return Module["wgMini"]["spatial"]["streams"]($0); }, program.raster_id);
 	}
-	// Sky set 2 is produced by radiance and half/quarter-resolution passes
-	// which Mini cannot yet draw. A sampled sky material texture is separate.
-	if (program.viewport_sky && EM_ASM_INT({
+	// Prevent a seed from reading its own output and reject dependent sky
+	// variants until Mini implements their half/quarter-resolution inputs.
+	// A sampled user sky material texture is a separate resource.
+	if ((program.viewport_sky || program.radiance_seed) && EM_ASM_INT({
 			const auto_api = Module["wgMini"]["spatial"];
 			return auto_api.needs($0, 2, 0) || auto_api.needs($0, 2, 1) || auto_api.needs($0, 2, 2);
 		}, program.raster_id)) {
@@ -1481,7 +1575,7 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 				Surface *tex = reinterpret_cast<Surface *>(u.ids[1].id);
 				ERR_FAIL_NULL_V(tex, false);
 				ERR_FAIL_COND_V(!realize(tex), false);
-				resource_record(set, u.binding, 3, tex->serial, view_flags(*tex));
+				resource_record(set, u.binding, 3, tex->texture_binding(), view_flags(*tex));
 				resource_record(set, uint32_t(sampler_binding), 4, uint32_t(u.ids[0].id), 0);
 				continue;
 			}
@@ -1503,7 +1597,8 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 				} break;
 				case UNIFORM_TYPE_INPUT_ATTACHMENT: {
 					const Surface *tex = reinterpret_cast<Surface *>(id);
-					ERR_FAIL_COND_V(!subpass_color || set || u.binding || !tex || tex->serial != target.images[route.input], false);
+					ERR_FAIL_COND_V(!subpass_color || set || u.binding || !tex ||
+							!tex->is_base_2d() || tex->serial != target.images[route.input], false);
 					// The preceding color subpass has already realized the
 					// source and, for 4x MSAA, flushed the native resolve.
 					kind = 3;
@@ -1514,7 +1609,7 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 					ERR_FAIL_NULL_V(tex, false);
 					ERR_FAIL_COND_V(!realize(tex), false);
 					kind = 3;
-					resource = tex->serial;
+					resource = tex->texture_binding();
 					size = view_flags(*tex); // For a texture binding this word selects view, not size.
 				} break;
 				case UNIFORM_TYPE_SAMPLER: {
@@ -1723,7 +1818,7 @@ void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed
 	}
 	// Standalone tonemap is a stock color-only draw with sampled inputs.
 	// Reuse the translated raster path rather than approximating its curve.
-	if (!t.swap && state.program->tonemap && !state.program->raster_vertex.is_empty() &&
+	if (!t.swap && (state.program->tonemap || state.program->octmap_effect) && !state.program->raster_vertex.is_empty() &&
 			!state.program->raster_fragment.is_empty() && !indexed && count == 3 &&
 			!first && instance_count == 1 && !first_instance &&
 			draw_spatial(*state.program, dst, depth, clear_color, clear_depth, count, first, base, indexed, instance_count, first_instance)) {
