@@ -5244,6 +5244,8 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 						else if (info.fmt == "rg8sint") tf = WGPUTextureFormat_RG8Sint;
 						else if (info.fmt == "bgra8unorm") tf = WGPUTextureFormat_BGRA8Unorm;
 						else if (info.fmt == "rg11b10ufloat") tf = WGPUTextureFormat_RG11B10Ufloat;
+						else if (info.fmt == "rgb10a2unorm") tf = WGPUTextureFormat_RGB10A2Unorm;
+						else if (info.fmt == "rgb10a2uint") tf = WGPUTextureFormat_RGB10A2Uint;
 						wgsl_storage_tex_format[key] = tf;
 					}
 				}
@@ -5564,6 +5566,8 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 									else if (strncmp(fmt, "rgba16unorm,", 12) == 0) tf = WGPUTextureFormat_RGBA16Float; // Fallback
 									else if (strncmp(fmt, "bgra8unorm,", 11) == 0) tf = WGPUTextureFormat_BGRA8Unorm;
 									else if (strncmp(fmt, "rg11b10ufloat,", 14) == 0) tf = WGPUTextureFormat_RG11B10Ufloat;
+									else if (strncmp(fmt, "rgb10a2unorm,", 13) == 0) tf = WGPUTextureFormat_RGB10A2Unorm;
+									else if (strncmp(fmt, "rgb10a2uint,", 12) == 0) tf = WGPUTextureFormat_RGB10A2Uint;
 									wgsl_storage_tex_format[key] = tf;
 									// Parse access mode (after comma, skip space)
 									const char *acc = comma + 1;
