@@ -46,6 +46,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 		uint32_t translated = 0;
 		bool canvas = false;
 		bool tonemap = false;
+		bool subpass_tonemap = false;
 		bool viewport_sky = false;
 		bool color_only_raster() const { return canvas || tonemap; }
 		PackedByteArray raster_vertex;
@@ -81,6 +82,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 		uint32_t samples = 1;
 		bool can_resolve = false;
 		bool color_only = false;
+		bool color_input = false;
 		bool scene_color_depth = false;
 		DataFormat color_format = DATA_FORMAT_MAX;
 		DataFormat depth_format = DATA_FORMAT_MAX;
@@ -140,6 +142,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 	bool spatial_depth_enabled = false;
 	bool spatial_canvas_enabled = false;
 	bool spatial_scene_color_enabled = false;
+	bool spatial_subpass_color_enabled = false;
 	bool spatial_msaa_enabled = false;
 	bool spatial_geometry_enabled = false;
 	bool spatial_layouts_enabled = false;
@@ -472,6 +475,8 @@ public:
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsCanvas"] === true; });
 		spatial_scene_color_enabled = spatial_layouts_enabled &&
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsSceneColor"] === true; });
+		spatial_subpass_color_enabled = spatial_canvas_enabled &&
+				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsSubpassColor"] === true; });
 		spatial_geometry_enabled = spatial_layouts_enabled &&
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsGeometryCompute"] === true; });
 		spatial_msaa_enabled = spatial_layouts_enabled &&
@@ -718,11 +723,13 @@ public:
 			}
 		}
 		shader->canvas = shader->name.begins_with("CanvasShaderRD:");
-		// These variants read an ordinary sampled texture (not a subpass
-		// input attachment). Their push blocks require packed float arrays.
-		shader->tonemap = (shader->name.begins_with("TonemapShaderRD:") ||
-								  shader->name == "TonemapMobileShaderRD:0" || shader->name == "TonemapMobileShaderRD:1") &&
+		shader->subpass_tonemap = spatial_subpass_color_enabled &&
+				(shader->name == "TonemapMobileShaderRD:2" || shader->name == "TonemapMobileShaderRD:3");
+		// Stock tonemap push blocks require packed float arrays in uniform storage.
+		shader->tonemap = (shader->subpass_tonemap || shader->name.begins_with("TonemapShaderRD:") ||
+				shader->name == "TonemapMobileShaderRD:0" || shader->name == "TonemapMobileShaderRD:1") &&
 				EM_ASM_INT({ return navigator.gpu.wgslLanguageFeatures?.has("uniform_buffer_standard_layout") === true; });
+		shader->subpass_tonemap &= shader->tonemap;
 		// Variant zero is the single-view background. The render route,
 		// not the shader name, distinguishes a viewport from a cube face.
 		shader->viewport_sky = spatial_enabled && shader->name == "SkyShaderRD:0";
@@ -902,8 +909,12 @@ public:
 				route.color = sp.color_references[0].attachment;
 				if (route.color < p_attachments.size()) {
 					route.color_format = p_attachments[route.color].format;
-					route.color_only = p_view_count == 1 && route.depth == AttachmentReference::UNUSED &&
-							sp.color_references.size() == 1 && !sp.resolve_references.size() && !sp.input_references.size();
+				const bool single_color = p_view_count == 1 && route.depth == AttachmentReference::UNUSED &&
+						sp.color_references.size() == 1 && sp.resolve_references.is_empty();
+				route.color_only = single_color && sp.input_references.is_empty();
+				route.color_input = single_color && sp.input_references.size() == 1 && route.input < p_attachments.size() &&
+						route.input != route.color && p_attachments[route.input].samples == TEXTURE_SAMPLES_1 &&
+						p_attachments[route.input].format == DATA_FORMAT_A2B10G10R10_UNORM_PACK32;
 				route.samples = p_attachments[route.color].samples < TEXTURE_SAMPLES_MAX ? TEXTURE_SAMPLES_COUNT[p_attachments[route.color].samples] : 0;
 				if (sp.resolve_references.size() == 1) {
 					route.resolve = sp.resolve_references[0].attachment;
@@ -1007,6 +1018,7 @@ public:
 		EM_ASM({ Module["wgMini"].flushRaster(); });
 		finish_scene_subpass();
 		state.subpass++;
+		state.drawn = 0;
 	}
 	void command_render_set_viewport(CommandBufferID p_cmd_buffer, VectorView<Rect2i> p_viewports) override {
 		ERR_FAIL_COND(p_viewports.size() != 1);
@@ -1101,7 +1113,8 @@ public:
 				!p_blend_state.enable_logic_op && p_blend_state.attachments.size() == 1 &&
 				(!p_blend_state.attachments[0].enable_blend || spatial_scene_color_enabled);
 		program->raster_flags = uint32_t(p_rasterization_state.cull_mode) | (uint32_t(p_rasterization_state.front_face) << 2);
-		program->color_only_pipeline = spatial_canvas_enabled && program->color_only_raster() && !p_render_subpass &&
+		const bool color_subpass = program->subpass_tonemap ? p_render_subpass == 1 : !p_render_subpass;
+		program->color_only_pipeline = spatial_canvas_enabled && program->color_only_raster() && color_subpass &&
 				(p_render_primitive == RENDER_PRIMITIVE_TRIANGLES || p_render_primitive == RENDER_PRIMITIVE_LINES) &&
 				p_rasterization_state.cull_mode < POLYGON_CULL_MAX &&
 				!p_rasterization_state.enable_depth_clamp && !p_rasterization_state.depth_bias_enabled &&
@@ -1374,7 +1387,16 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	const Route *depth_only = dst ? nullptr : current_depth_only_route();
 	const Route &route = state.pass->routes[state.subpass];
 	const bool msaa = supports_msaa_route(route);
-	const char *color_format = program.color_only_raster() && route.color_only && dst && !depth && route.samples == 1 ?
+	bool subpass_color = false;
+	if (program.subpass_tonemap && state.subpass == 1 && route.color_input) {
+		const Route &producer = state.pass->routes[0];
+		const Rect2i full(Point2i(), Size2i(target.width, target.height));
+		subpass_color = producer.scene_color_depth && target.base_2d(route.input) && target.base_2d(route.color) &&
+				route.input == (producer.samples == 4 ? producer.resolve : producer.color) &&
+				state.render_area == full && state.viewport == full && state.scissor.encloses(full);
+	}
+	const bool color_only = program.subpass_tonemap ? subpass_color : route.color_only;
+	const char *color_format = program.color_only_raster() && color_only && dst && !depth && route.samples == 1 ?
 			color_only_target_format(route.color_format) : nullptr;
 	const bool supported = program.color_only_raster() ?
 			program.color_only_pipeline && color_format && target.width && target.height &&
@@ -1389,7 +1411,7 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 			return false;
 		}
 	}
-	if (!supported || !count || !instance_count || state.subpass != 0) {
+	if (!supported || !count || !instance_count || (state.subpass != 0 && !subpass_color)) {
 		unsupported(program.color_only_raster() ? "translated color-only render pass" : "translated Mobile render pass");
 		return false;
 	}
@@ -1415,10 +1437,10 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 			return Module["wgMini"]["spatial"]["compile"](HEAPU8.subarray($0, $0 + $1),
 					HEAPU8.subarray($2, $2 + $3), HEAPU32.subarray($4 / 4, $4 / 4 + $5),
 					$6 ? HEAPU32.subarray($6 / 4, $6 / 4 + 9) : null,
-					$7 ? HEAPU32.subarray($7 / 4, $7 / 4 + 9) : null);
+					$7 ? HEAPU32.subarray($7 / 4, $7 / 4 + 9) : null, !!$8);
 		}, vert.ptr(), uint32_t(vert.size()), frag.ptr(), uint32_t(frag.size()), program.constants.ptr(), program.constants.size(),
 				program.color_only_raster() ? color_pipeline : nullptr,
-				dst && program.mobile_color && spatial_scene_color_enabled ? color_pipeline : nullptr);
+				dst && program.mobile_color && spatial_scene_color_enabled ? color_pipeline : nullptr, subpass_color);
 		if (!program.raster_id) {
 			program.raster_id = UINT32_MAX;
 			return false;
@@ -1478,6 +1500,14 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 					kind = (u.type == UNIFORM_TYPE_UNIFORM_BUFFER || u.type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC) ? 1 : 2;
 					resource = uint32_t(uintptr_t(buffer->data.ptr()));
 					size = uint32_t(buffer->data.size());
+				} break;
+				case UNIFORM_TYPE_INPUT_ATTACHMENT: {
+					const Surface *tex = reinterpret_cast<Surface *>(id);
+					ERR_FAIL_COND_V(!subpass_color || set || u.binding || !tex || tex->serial != target.images[route.input], false);
+					// The preceding color subpass has already realized the
+					// source and, for 4x MSAA, flushed the native resolve.
+					kind = 3;
+					resource = tex->serial;
 				} break;
 				case UNIFORM_TYPE_TEXTURE: {
 					Surface *tex = reinterpret_cast<Surface *>(id);

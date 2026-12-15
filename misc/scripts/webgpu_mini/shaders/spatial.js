@@ -10,12 +10,12 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 	let next = 1;
 	const compares = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
 
-	function translate(bytes, canvas) {
+	function translate(bytes, canvas, subpass = false) {
 		const ptr = compiler._malloc(bytes.byteLength);
 		if (!ptr) throw new Error('could not allocate the shader');
 		try {
 			compiler.HEAPU8.set(bytes, ptr);
-			const q = compiler._translate_mobile(ptr, bytes.byteLength / 4, !!canvas);
+			const q = compiler._translate_mobile(ptr, bytes.byteLength / 4, (canvas ? 1 : 0) | (subpass ? 2 : 0));
 			if (!q) throw new Error(compiler.UTF8ToString(compiler._translation_error()));
 			const code = compiler.UTF8ToString(q);
 			const metadata = JSON.parse(compiler.UTF8ToString(compiler._translation_manifest()));
@@ -142,6 +142,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		supportsColorMSAA4: true,
 		supportsCanvas: true,
 		supportsSceneColor: true,
+		supportsSubpassColor: true,
 		supportsGeometryCompute: !!geometry,
 		compileGeometry(bytes) {
 			try {
@@ -198,11 +199,11 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				for (const buffer of buffers) buffer.destroy();
 			}
 		},
-		compile(vert, frag, opts, canvas, sceneColor = null) {
+		compile(vert, frag, opts, canvas, sceneColor = null, subpass = false) {
 			try {
 				if (canvas && sceneColor) throw new Error('conflicting color attachment state');
 				const pipelineState = colorPipeline(canvas ?? sceneColor);
-				const v = translate(vert, canvas), f = frag.byteLength ? translate(frag, canvas) : null;
+				const v = translate(vert, canvas), f = frag.byteLength ? translate(frag, canvas, subpass) : null;
 				const stages = f ? [v, f] : [v];
 				const bindings = entries(stages);
 				const combined = combinedSamplerSlots(stages, bindings);

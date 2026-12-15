@@ -302,3 +302,40 @@ changed nonzero blend constants between deferred draws at both sample
 counts, checked 256 RGB pixels exactly, and verified a later depth
 test still saw the original depth. These tests do not cover arbitrary
 screen/depth reads, custom render effects or particles.
+
+## B16: translate the Mobile color input subpass
+
+Use the same Godot TonemapMobileShaderRD stage for a single-view viewport
+as for the ordinary sampled-source route. The sidecar lowers the active
+color input attachment at set 0, binding 0 to a 2D texture and its direct
+read to an unfiltered mip-zero load at the actual framebuffer coordinate.
+Keep the stock shader's specialization constants, push constants, LUT
+descriptors, exposure, debanding and color-space operations. Do not
+replace the AgX or Linear curve with another implementation or approximate
+an input attachment with a filterable UV sample.
+
+Only admit a whole-view color postprocess pass whose RD input is precisely
+the previous supported scene color (the single-sample attachment or its
+4× resolve). Check its format, view identities, shader binding and active
+attachment boundaries separately. The previous pass already flushes
+and resolves through the existing code. The translated program uses the
+same color-only raster path, and the paired sidecar advertises the new
+capability. Other subpass shapes retain the existing fallback; there is
+no new support for multiview, per-sample inputs, arbitrary user-defined
+input attachments, or unsupported reflection producers.
+
+One same-PCK scene compared the released .17 path with Linear and AgX,
+1× and 4×, and a live 1D color-correction LUT. All 122,880 visible RGB
+pixels in five saved states were identical. The candidate executed 86
+stock translated input-attachment draws and 33 native MSAA resolves;
+the previous prototype repeated the same output colors while the
+application changed the tonemapping curve and LUT. This checks display
+color for the supported pass, not shader startup or performance parity.
+
+The independent Dodge particle investigation remains separate. The
+stock process shader includes a dynamically indexed array of seven
+3D resources and a source-emission atomic even without colliders in
+the scene. The paired B15 compiler rejected that resource array; the
+stock no-sort copy shader also hit its nonfinite-constant diagnostic.
+Repairing those producer/consumer contracts is not equivalent to
+drawing an approximation of the trail.

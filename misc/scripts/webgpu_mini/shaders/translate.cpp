@@ -172,6 +172,76 @@ public:
 		omit_depth_sampler = !sampler_needed;
 	}
 
+	// The Mini render driver ends the producer pass and supplies its resolved
+	// color texture. A Vulkan input attachment read then maps to an unfiltered
+	// load at this fragment's integer framebuffer coordinate, not a UV sample.
+	void select_subpass_color() {
+		using namespace spirv_cross;
+		using namespace spv;
+		const auto active = get_active_interface_variables();
+		const auto reflected = get_shader_resources(active);
+		if (get_entry_point().model != ExecutionModelFragment ||
+				!get_execution_mode_bitset().get(ExecutionModeOriginUpperLeft) ||
+				reflected.subpass_inputs.size() != 1) {
+			throw std::runtime_error("Mobile subpass: expected one fragment color input");
+		}
+		const auto &res = reflected.subpass_inputs.front();
+		const auto &type = get_variable_data_type(get<SPIRVariable>(res.id));
+		const auto &sample = get<SPIRType>(type.image.type);
+		if (!has_decoration(res.id, DecorationInputAttachmentIndex) ||
+				get_decoration(res.id, DecorationInputAttachmentIndex) != 0 ||
+				!has_decoration(res.id, DecorationDescriptorSet) || get_decoration(res.id, DecorationDescriptorSet) != 0 ||
+				!has_decoration(res.id, DecorationBinding) || get_decoration(res.id, DecorationBinding) != 0 ||
+				type.basetype != SPIRType::Image || type.image.dim != DimSubpassData ||
+				type.image.ms || type.image.arrayed || !type.array.empty() ||
+				sample.basetype != SPIRType::Float || sample.width != 32) {
+			throw std::runtime_error("Mobile subpass: unsupported color attachment interface");
+		}
+		bool frag_position = false;
+		for (const auto id : active) {
+			if (has_decoration(id, DecorationBuiltIn)) {
+				const auto builtin = get_decoration(id, DecorationBuiltIn);
+				if (builtin == BuiltInViewIndex || builtin == BuiltInSampleId) {
+					throw std::runtime_error("Mobile subpass: multiview or per-sample input is unsupported");
+				}
+				frag_position |= builtin == BuiltInFragCoord;
+			}
+		}
+		if (!frag_position) {
+			throw std::runtime_error("Mobile subpass: fragment coordinate is not available");
+		}
+
+		std::unordered_set<uint32_t> loads;
+		for_each_instruction([&](const Instruction &i, const uint32_t *words) {
+			if (i.op == OpLoad && i.length == 3 && words[2] == res.id) {
+				loads.insert(words[1]);
+			}
+		});
+		for_each_instruction([&](const Instruction &i, const uint32_t *words) {
+			for (uint32_t n = 0; n < i.length; ++n) {
+				if (words[n] == res.id && !(i.op == OpLoad && i.length == 3 && n == 2)) {
+					throw std::runtime_error("Mobile subpass: unsupported attachment alias");
+				}
+				if (!loads.count(words[n]) || (i.op == OpLoad && n == 1)) {
+					continue;
+				}
+				if (i.op != OpImageRead || i.length != 4 || n != 2) {
+					throw std::runtime_error("Mobile subpass: expected a direct single-sample attachment read");
+				}
+				const auto &output = get<SPIRType>(words[0]);
+				if (output.basetype != SPIRType::Float || output.width != 32 || output.vecsize != 4 ||
+						output.columns != 1 || !output.array.empty()) {
+					throw std::runtime_error("Mobile subpass: expected a vec4f color result");
+				}
+				subpass_reads.insert(words[1]);
+			}
+		});
+		if (subpass_reads.empty()) {
+			throw std::runtime_error("Mobile subpass: no attachment reads found");
+		}
+		subpass_color = res.id;
+	}
+
 	std::string binding_manifest() const {
 		// Names are intentionally excluded. Only backend resource-type tokens and
 		// numeric fields cross the ABI. Host cannot see user-defined identifiers.
@@ -234,6 +304,8 @@ protected:
 	static constexpr const char *depth_helper = "spvMiniDepthLinearClampLodZero";
 	uint32_t depth_image = 0;
 	uint32_t depth_sampler = 0;
+	uint32_t subpass_color = 0;
+	std::unordered_set<uint32_t> subpass_reads;
 	std::unordered_set<uint32_t> raw_depth_samples;
 	std::vector<uint32_t> vertex_locations;
 	bool omit_depth_sampler = false;
@@ -264,6 +336,25 @@ protected:
 				callback(i, stream(i));
 			}
 		});
+	}
+
+	std::string type_to_glsl(const spirv_cross::SPIRType &type, uint32_t id = 0) override {
+		if (subpass_color && type.basetype == spirv_cross::SPIRType::Image && type.image.dim == spv::DimSubpassData) {
+			return "texture_2d<f32>";
+		}
+		return CompilerWGSL::type_to_glsl(type, id);
+	}
+
+	void emit_instruction(const spirv_cross::Instruction &i) override {
+		if (subpass_color && i.op == spv::OpImageRead && i.length == 4) {
+			const uint32_t *words = stream(i);
+			if (subpass_reads.count(words[1])) {
+				emit_op(words[0], words[1], "textureLoad(" + to_name(subpass_color) + ", vec2i(" +
+						builtin_to_glsl(spv::BuiltInFragCoord, spv::StorageClassInput) + ".xy), 0)", false);
+				return;
+			}
+		}
+		CompilerWGSL::emit_instruction(i);
 	}
 
 	void emit_sampled_image_op(uint32_t result_type, uint32_t result_id, uint32_t image_id, uint32_t sampler_id) override {
@@ -463,7 +554,7 @@ extern "C" const char *translation_manifest() {
 	return manifest.c_str();
 }
 
-static const char *translate_impl(const uint32_t *words, uint32_t count, bool raster, bool canvas = false) {
+static const char *translate_impl(const uint32_t *words, uint32_t count, bool raster, bool canvas = false, bool subpass = false) {
 	manifest.clear();
 	try {
 		if (raster && (count < 5 || words[1] < 0x00010400)) {
@@ -474,7 +565,9 @@ static const char *translate_impl(const uint32_t *words, uint32_t count, bool ra
 		if (raster) {
 			compiler.allow_split_combined_samplers();
 			compiler.select_raster_vertex_inputs();
-			if (!canvas) {
+			if (subpass) {
+				compiler.select_subpass_color();
+			} else if (!canvas) {
 				compiler.select_mobile_depth_linear_clamp();
 			}
 		}
@@ -505,6 +598,6 @@ extern "C" const char *translate(const uint32_t *words, uint32_t count) {
 	return translate_impl(words, count, false);
 }
 
-extern "C" const char *translate_mobile(const uint32_t *words, uint32_t count, uint32_t canvas) {
-	return translate_impl(words, count, true, canvas != 0);
+extern "C" const char *translate_mobile(const uint32_t *words, uint32_t count, uint32_t flags) {
+	return translate_impl(words, count, true, (flags & 1) != 0, (flags & 2) != 0);
 }
