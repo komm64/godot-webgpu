@@ -379,3 +379,20 @@ On the RTX 2060, the B17 beta ran the official Platformer, but the stock
 robot face remained nearly black, as in B16. The complete stock scene
 remains a separate acceptance test; the new capability is proven for the
 sky-only radiance path without a local probe atlas.
+
+## B18: use the stock projector atlas copy
+
+Translate the original single-source CopyToFbShaderRD:0 and bind the
+stock indexed quad and section push constants. The destination is the
+same RGBA8 texture-slice path as B17, so mip downsampling never samples
+the mip being written. Do not bypass the atlas by changing the game
+or baking the logo directly into a scene.
+
+The untouched Lights and Shadows PCK (998adadd…) reached Spot Light
+With Projector and rendered the projected logo, dark in B17. A fixed
+two-spotlight fixture (50a5f2a2…) rendered both atlas entries and
+rebuilt them after changing only the left projector. The left-region
+changed-pixel footprint matched .17 (2,311 pixels above threshold);
+the unchanged right region had zero changed pixels. The shapes and
+live update matched, not every light color or shadow edge. The
+panoramic/omni conversion is not established by these tests.

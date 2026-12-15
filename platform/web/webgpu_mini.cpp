@@ -64,7 +64,8 @@ class MiniDriver final : public RenderingDeviceDriver {
 		bool viewport_sky = false;
 		bool radiance_seed = false;
 		bool octmap_effect = false;
-		bool color_only_raster() const { return canvas || tonemap || octmap_effect; }
+		bool single_source_copy = false;
+		bool color_only_raster() const { return canvas || tonemap || octmap_effect || single_source_copy; }
 		PackedByteArray raster_vertex;
 		PackedByteArray raster_fragment;
 		PackedByteArray skeleton_compute;
@@ -811,7 +812,8 @@ public:
 				shader->name.begins_with("OctmapDownsamplerRasterShaderRD:") ||
 				shader->name.begins_with("OctmapRoughnessRasterShaderRD:") ||
 				shader->name.begins_with("OctmapFilterRasterShaderRD:"));
-		const bool mobile_scene = shader->name.begins_with("SceneForwardMobileShaderRD:");
+		shader->single_source_copy = spatial_slices_enabled && shader->name == "CopyToFbShaderRD:0";
+	const bool mobile_scene = shader->name.begins_with("SceneForwardMobileShaderRD:");
 		if (mobile_scene || shader->viewport_sky || (spatial_canvas_enabled && shader->color_only_raster())) {
 			for (const auto &stage : p_shader_container->shaders) {
 				if (stage.shader_stage == SHADER_STAGE_FRAGMENT) {
@@ -1812,6 +1814,20 @@ void MiniDriver::draw(uint32_t count, uint32_t first, int32_t base, bool indexed
 		}
 		if (EM_ASM_INT({ return Module["wgMini"].resolveDepth($0, $1, $2, $3, $4); },
 					sampled->serial, dst, t.width, t.height, samples)) {
+			state.drawn++;
+		}
+		return;
+	}
+	if (state.program->single_source_copy) {
+		// Keep the actual stock index buffer and push constants: the vertex
+		// stage places the quad in its requested atlas section. The same
+		// shader reads the previous disjoint mip when generating each level.
+		if (t.swap || !dst || depth || !indexed || count != 6 || base || first ||
+				instance_count != 1 || first_instance ||
+				state.pass->routes[state.subpass].color_format != DATA_FORMAT_R8G8B8A8_UNORM ||
+				state.program->raster_vertex.is_empty() || state.program->raster_fragment.is_empty()) {
+			unsupported("single-source RGBA8 raster copy state");
+		} else if (draw_spatial(*state.program, dst, depth, clear_color, clear_depth, count, first, base, indexed, instance_count, first_instance)) {
 			state.drawn++;
 		}
 		return;
