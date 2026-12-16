@@ -2233,6 +2233,36 @@ static WGPUTextureFormat _get_srgb_view_format(WGPUTextureFormat p_format) {
 		case WGPUTextureFormat_ETC2RGB8A1UnormSrgb: return WGPUTextureFormat_ETC2RGB8A1Unorm;
 		case WGPUTextureFormat_ETC2RGBA8Unorm: return WGPUTextureFormat_ETC2RGBA8UnormSrgb;
 		case WGPUTextureFormat_ETC2RGBA8UnormSrgb: return WGPUTextureFormat_ETC2RGBA8Unorm;
+		case WGPUTextureFormat_BC7RGBAUnorm: return WGPUTextureFormat_BC7RGBAUnormSrgb;
+		case WGPUTextureFormat_BC7RGBAUnormSrgb: return WGPUTextureFormat_BC7RGBAUnorm;
+		case WGPUTextureFormat_ASTC4x4Unorm: return WGPUTextureFormat_ASTC4x4UnormSrgb;
+		case WGPUTextureFormat_ASTC4x4UnormSrgb: return WGPUTextureFormat_ASTC4x4Unorm;
+		case WGPUTextureFormat_ASTC5x4Unorm: return WGPUTextureFormat_ASTC5x4UnormSrgb;
+		case WGPUTextureFormat_ASTC5x4UnormSrgb: return WGPUTextureFormat_ASTC5x4Unorm;
+		case WGPUTextureFormat_ASTC5x5Unorm: return WGPUTextureFormat_ASTC5x5UnormSrgb;
+		case WGPUTextureFormat_ASTC5x5UnormSrgb: return WGPUTextureFormat_ASTC5x5Unorm;
+		case WGPUTextureFormat_ASTC6x5Unorm: return WGPUTextureFormat_ASTC6x5UnormSrgb;
+		case WGPUTextureFormat_ASTC6x5UnormSrgb: return WGPUTextureFormat_ASTC6x5Unorm;
+		case WGPUTextureFormat_ASTC6x6Unorm: return WGPUTextureFormat_ASTC6x6UnormSrgb;
+		case WGPUTextureFormat_ASTC6x6UnormSrgb: return WGPUTextureFormat_ASTC6x6Unorm;
+		case WGPUTextureFormat_ASTC8x5Unorm: return WGPUTextureFormat_ASTC8x5UnormSrgb;
+		case WGPUTextureFormat_ASTC8x5UnormSrgb: return WGPUTextureFormat_ASTC8x5Unorm;
+		case WGPUTextureFormat_ASTC8x6Unorm: return WGPUTextureFormat_ASTC8x6UnormSrgb;
+		case WGPUTextureFormat_ASTC8x6UnormSrgb: return WGPUTextureFormat_ASTC8x6Unorm;
+		case WGPUTextureFormat_ASTC8x8Unorm: return WGPUTextureFormat_ASTC8x8UnormSrgb;
+		case WGPUTextureFormat_ASTC8x8UnormSrgb: return WGPUTextureFormat_ASTC8x8Unorm;
+		case WGPUTextureFormat_ASTC10x5Unorm: return WGPUTextureFormat_ASTC10x5UnormSrgb;
+		case WGPUTextureFormat_ASTC10x5UnormSrgb: return WGPUTextureFormat_ASTC10x5Unorm;
+		case WGPUTextureFormat_ASTC10x6Unorm: return WGPUTextureFormat_ASTC10x6UnormSrgb;
+		case WGPUTextureFormat_ASTC10x6UnormSrgb: return WGPUTextureFormat_ASTC10x6Unorm;
+		case WGPUTextureFormat_ASTC10x8Unorm: return WGPUTextureFormat_ASTC10x8UnormSrgb;
+		case WGPUTextureFormat_ASTC10x8UnormSrgb: return WGPUTextureFormat_ASTC10x8Unorm;
+		case WGPUTextureFormat_ASTC10x10Unorm: return WGPUTextureFormat_ASTC10x10UnormSrgb;
+		case WGPUTextureFormat_ASTC10x10UnormSrgb: return WGPUTextureFormat_ASTC10x10Unorm;
+		case WGPUTextureFormat_ASTC12x10Unorm: return WGPUTextureFormat_ASTC12x10UnormSrgb;
+		case WGPUTextureFormat_ASTC12x10UnormSrgb: return WGPUTextureFormat_ASTC12x10Unorm;
+		case WGPUTextureFormat_ASTC12x12Unorm: return WGPUTextureFormat_ASTC12x12UnormSrgb;
+		case WGPUTextureFormat_ASTC12x12UnormSrgb: return WGPUTextureFormat_ASTC12x12Unorm;
 		default: return WGPUTextureFormat_Undefined;
 	}
 }
@@ -5214,6 +5244,8 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 						else if (info.fmt == "rg8sint") tf = WGPUTextureFormat_RG8Sint;
 						else if (info.fmt == "bgra8unorm") tf = WGPUTextureFormat_BGRA8Unorm;
 						else if (info.fmt == "rg11b10ufloat") tf = WGPUTextureFormat_RG11B10Ufloat;
+						else if (info.fmt == "rgb10a2unorm") tf = WGPUTextureFormat_RGB10A2Unorm;
+						else if (info.fmt == "rgb10a2uint") tf = WGPUTextureFormat_RGB10A2Uint;
 						wgsl_storage_tex_format[key] = tf;
 					}
 				}
@@ -5534,6 +5566,8 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 									else if (strncmp(fmt, "rgba16unorm,", 12) == 0) tf = WGPUTextureFormat_RGBA16Float; // Fallback
 									else if (strncmp(fmt, "bgra8unorm,", 11) == 0) tf = WGPUTextureFormat_BGRA8Unorm;
 									else if (strncmp(fmt, "rg11b10ufloat,", 14) == 0) tf = WGPUTextureFormat_RG11B10Ufloat;
+									else if (strncmp(fmt, "rgb10a2unorm,", 13) == 0) tf = WGPUTextureFormat_RGB10A2Unorm;
+									else if (strncmp(fmt, "rgb10a2uint,", 12) == 0) tf = WGPUTextureFormat_RGB10A2Uint;
 									wgsl_storage_tex_format[key] = tf;
 									// Parse access mode (after comma, skip space)
 									const char *acc = comma + 1;
