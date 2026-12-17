@@ -245,11 +245,13 @@ function findLeak(samples) {
   return null;
 }
 
-// Pipelines still compiling per the last "[PERF] create.pipelines" line; 0 when the
-// template does not report it.
-function pipelinesPending(createLines) {
+// The last value of a "[PERF] create.pipelines" stat ("pipelines_pending":
+// still compiling; "draws_skipped": draws skipped in the last second because
+// their pipeline was compiling). 0 when the template does not report it.
+function pipelineStat(createLines, key) {
+  const re = new RegExp(` ${key}=(\\d+)`);
   for (let i = createLines.length - 1; i >= 0; i--) {
-    const m = / pipelines_pending=(\d+)/.exec(createLines[i]);
+    const m = re.exec(createLines[i]);
     if (m) return Number(m[1]);
   }
   return 0;
@@ -456,14 +458,14 @@ async function main() {
         liveSamples.push({ t: Date.now(), live: { ...(sweep.live || {}) } });
       }
       // Surfaces whose pipelines still compile are left out of the frame. A
-      // software driver can take longer than --seconds to compile them all, so
-      // capture once none is pending (or at --max-seconds).
+      // software driver can take longer than --seconds to compile those, so
+      // capture once a second passes with no draw skipped (or at --max-seconds).
       const done =
         firstFrameAt !== null
           ? Date.now() >= deadline ||
             (Date.now() >= firstFrameAt + args.seconds * 1000 &&
               Date.now() - start >= args.seconds * 1000 &&
-              !pipelinesPending(createLines))
+              !pipelineStat(createLines, 'draws_skipped'))
           : Date.now() >= deadline;
       if (done) break;
       await sleep(1000);
@@ -587,7 +589,8 @@ async function main() {
     shot_source: shotWritten ? (canvasSource || 'compositor') : null,
     perf: perfLine,
     create: createLines,
-    pipelines_pending: pipelinesPending(createLines),
+    pipelines_pending: pipelineStat(createLines, 'pipelines_pending'),
+    draws_skipped: pipelineStat(createLines, 'draws_skipped'),
     gpu_live: sweep.live || null,
   };
   process.stdout.write(`${JSON.stringify(output)}\n`);
