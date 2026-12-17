@@ -245,12 +245,14 @@ function findLeak(samples) {
   return null;
 }
 
-// Pipelines still compiling per the last "[PERF] create" line; 0 when the
+// Pipelines still compiling per the last "[PERF] create.pipelines" line; 0 when the
 // template does not report it.
 function pipelinesPending(createLines) {
-  const last = createLines[createLines.length - 1] || '';
-  const m = / pipelines_pending=(\d+)/.exec(last);
-  return m ? Number(m[1]) : 0;
+  for (let i = createLines.length - 1; i >= 0; i--) {
+    const m = / pipelines_pending=(\d+)/.exec(createLines[i]);
+    if (m) return Number(m[1]);
+  }
+  return 0;
 }
 
 function sleep(ms) {
