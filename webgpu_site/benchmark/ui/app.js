@@ -7,8 +7,11 @@ const rows = [];
 const now = () => performance.timeOrigin + performance.now();
 const seconds = ms => Number.isFinite(ms) ? (ms/1000).toFixed(3) + ' s' : '—';
 let selected = Object.keys(LAB.samples)[0];
-let ready = false, busy = false, active = null, reverse = false;
+let ready = false, busy = false, active = null, round = 0;
 let cached = {};
+const runCount = builds.length * 2;
+const sweep = runCount === 6 ? 'Run all six' : 'Run all ' + runCount;
+const guidance = 'Choose Fresh to fill the lab cache, or use “' + sweep + '”.';
 function status(message, error = false) {
   $('status').textContent = message;
   $('status').classList.toggle('error', error);
@@ -63,14 +66,15 @@ function select(id) {
   $('source').href = 'https://github.com/godotengine/godot-demo-projects/tree/' + LAB.demoRef + '/' + sample.source;
   $('source').target = '_blank';
   $('source').rel = 'noopener';
-  $('credits').replaceChildren(link('./credits/godot.txt','Godot license'),link('./credits/engine-notices.txt','Engine notices'));
+  $('credits').replaceChildren(link('./credits/godot.txt','Godot license'),link('./credits/engine-notices.txt','Engine notices'),
+    link('./credits/r1-license.txt','.1 license'),link('./credits/r1-copyright.txt','.1 notices'));
   sample.credits.forEach((path,i) => $('credits').append(link(path, 'Sample notice ' + (i + 1))));
   for (const arm of builds) {
     const size = Object.values(Bench.assets(arm,id)).reduce((n,file) => n + file.bytes,0);
     $('size-' + arm).textContent = (size / (1024*1024)).toFixed(1) + ' MiB';
   }
   $('time').textContent = '';
-  if (ready) status('Choose Fresh to fill the lab cache, or run all four.');
+  if (ready) status(guidance);
   renderControls();
   refreshCache();
 }
@@ -113,7 +117,7 @@ function stop(reason = '') {
   }
   if (!a.recorded) rows.push(a.row);
   historyTable();
-  a.resolve(!reason);
+  a.resolve(!reason ? 'ok' : ['Stopped', 'Tab hidden'].includes(reason) ? 'abort' : 'failed');
 }
 function accept(a) {
   if (a !== active || a.recorded || !a.draw || a.files.size !== a.expected.size) return;
@@ -141,7 +145,7 @@ window.addEventListener('message', event => {
   }
   if (type === 'started' && !a.recorded) status(a.prefix + 'Engine started. Waiting for the scene…');
   if (type === 'draw' && !a.draw) {
-    if (value.width !== 1280 || value.height !== 720) return stop('Canvas resolution mismatch');
+    if (value.width !== 1280 || value.height !== 720) return stop('Canvas resolution mismatch: ' + value.width + ' × ' + value.height);
     if (!Number.isFinite(at) || at <= a.start || at > now() + 10) return stop('Clock mismatch');
     a.draw = at - a.start;
   }
@@ -155,10 +159,10 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 function once(build,mode,batch,index) {
-  if (document.hidden) { status('Keep this tab visible.', true); return false; }
+  if (document.hidden) { status('Keep this tab visible.', true); return 'abort'; }
   return new Promise(resolve => {
     const token = crypto.randomUUID();
-    const prefix = (batch ? (index+1) + '/4 · ' : '') + LAB.builds[build].name + ' · ' + (mode === 'warm' ? 'Cached' : 'Fresh') + ': ';
+    const prefix = (batch ? (index+1) + '/' + runCount + ' · ' : '') + LAB.builds[build].name + ' · ' + (mode === 'warm' ? 'Cached' : 'Fresh') + ': ';
     const expected = new Set(Object.keys(Bench.assets(build,selected)));
     const row = {number:rows.length+1, sample:selected, build, mode, files:'0/' + expected.size,
       draw:null, manual:null, result:'', when:new Date().toISOString()};
@@ -196,13 +200,26 @@ async function exclusive(action) {
 }
 function batch() {
   return exclusive(async () => {
-    const [a,b] = reverse ? [...builds].reverse() : builds;
-    const sequence = [[a,'cold'],[b,'cold'],[b,'warm'],[a,'warm']];
-    for (const [i,[arm,mode]] of sequence.entries()) {
-      if (!await once(arm, mode, true, i)) return;
+    const completedFresh = new Set();
+    let failures = 0;
+    for (const [i,[arm,mode]] of Bench.sequence(builds,round).entries()) {
+      if (mode === 'warm' && !completedFresh.has(arm)) {
+        const expected = Object.keys(Bench.assets(arm,selected)).length;
+        rows.push({number:rows.length+1, sample:selected, build:arm, mode,
+          files:'0/' + expected, draw:null, manual:null, result:'Skipped: fresh run did not pass',
+          when:new Date().toISOString()});
+        failures++;
+        historyTable();
+        continue;
+      }
+      const result = await once(arm, mode, true, i);
+      if (result === 'abort') return;
+      if (result === 'ok' && mode === 'cold') completedFresh.add(arm);
+      if (result === 'failed') failures++;
     }
-    reverse = !reverse;
-    status('Four runs complete. The next set reverses the build order.');
+    round++;
+    status(failures ? (runCount-failures) + '/' + runCount + ' runs passed. See history for failures.'
+      : runCount + ' runs complete. The build order rotates next time.', !!failures);
   });
 }
 function csv() {
@@ -231,7 +248,14 @@ async function setup() {
     const arm = LAB.builds[build];
     const line = document.createElement('div');
     line.className = 'row';
-    line.innerHTML = '<b>' + arm.name + '<small id="size-' + build + '"></small></b>';
+    const label = document.createElement('b');
+    const size = document.createElement('small');
+    const variant = document.createElement('small');
+    label.textContent = arm.name;
+    size.id = 'size-' + build;
+    variant.textContent = arm.variant;
+    label.append(variant,size);
+    line.append(label);
     for (const mode of ['cold','warm']) {
       const btn = document.createElement('button');
       btn.dataset.build = build;
@@ -245,6 +269,7 @@ async function setup() {
     const b = LAB.builds[id];
     return b.name + ' ' + b.kind + ': ' + b.ref.slice(0,12);
   }).join(' · ') + ' · Demo projects: ' + LAB.demoRef.slice(0,12);
+  $('pair').textContent = sweep;
   $('pair').onclick = batch;
   $('manual').onclick = () => {
     if (!active?.recorded || active.failed || active.row.manual || active.batch) return;
@@ -278,7 +303,7 @@ async function setup() {
   });
   ready = true;
   $('availability').textContent = 'WebGPU API detected';
-  status('Choose Fresh to fill the lab cache, or run all four.');
+  status(guidance);
   renderControls();
 }
 setup().catch(error => {

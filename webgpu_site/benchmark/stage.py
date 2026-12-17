@@ -15,13 +15,18 @@ def verify(site, private=False):
     lab = json.loads(js[len(prefix):-2])
     rev = lab['revision']
     check(re.fullmatch('[0-9a-f]{16}',rev), 'Bad revision')
-    check(list(lab['builds']) == ['r17','b54r2'], 'Unexpected build set or order')
+    assets_by_engine = {
+        'r1': {'index.js', 'index.wasm', 'index.side.wasm'},
+        'r17': {'index.js', 'index.wasm'},
+        'b54r2': {'index.js', 'index.wasm', 'translator.js'},
+    }
+    check(list(lab['builds']) == list(assets_by_engine), 'Unexpected build set or order')
     names = set(lab['samples'])
     check(len(names) >= 2 and all(re.fullmatch('[a-z0-9]+',i) for i in names), 'Unexpected sample set')
     check(not names.intersection({'particles2d','shaders'}), 'Known broken case in timing table')
     check(private or 'platformer2d' not in names, 'Check music rights before publishing 2D Platformer')
     allow = {'index.html', 'style.css', 'app.js','catalog.js','common.js','.nojekyll',
-             'credits/godot.txt','credits/engine-notices.txt'}
+             'credits/godot.txt','credits/engine-notices.txt','credits/r1-license.txt','credits/r1-copyright.txt'}
     base = 'play/' + rev + '/'
     allow.update(base+i for i in ('runner.js','worker.js','catalog.js','common.js'))
     for name in ('catalog.js','common.js'):
@@ -40,6 +45,7 @@ def verify(site, private=False):
             check(re.fullmatch('credits/'+demo+r'-[0-9]+\.txt',credit), 'Invalid license path')
             allow.add(credit)
     for build, details in lab['builds'].items():
+        check(set(details['assets']) == assets_by_engine[build], f'Unexpected runtime inventory: {build}')
         for asset in details['assets'].values():
             file(asset)
         for demo in names:

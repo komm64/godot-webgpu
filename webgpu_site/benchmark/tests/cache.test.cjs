@@ -12,7 +12,7 @@ function fixture() {
   const sha256 = createHash('sha256').update(body).digest('hex');
   const asset = {file:'data/' + sha256 + '.pck', bytes:body.length, sha256};
   const LAB = {
-    builds:{b54r2:{assets:{'index.js':asset,'translator.js':asset}},r17:{assets:{'index.js':asset}}},
+    builds:{r1:{assets:{'index.js':asset,'index.side.wasm':asset}},b54r2:{assets:{'index.js':asset,'translator.js':asset}},r17:{assets:{'index.js':asset}}},
     samples:{dodge:{pck:asset}},
   };
   const reqs = [], slots = new Map();
@@ -73,4 +73,34 @@ test('shader and wasm MIME types do not depend on Pages defaults',async () => {
     assert.equal(response.headers.get('Content-Type'),mime);
     assert.equal(response.headers.get('Cache-Control'),'no-store');
   }
+});
+
+test('the early official dlink side module is covered by the same explicit cache modes', () => {
+  const {bench,asset} = fixture();
+  for (const mode of ['cold','warm']) {
+    const task = bench.parse(scope, scope+'r1/dodge/'+mode+'/index.side.wasm');
+    assert.equal(task.asset,asset);
+    assert.equal(task.mode,mode);
+  }
+  assert.equal(bench.parse(scope, scope+'r17/dodge/warm/index.side.wasm'),null);
+});
+
+test('three consecutive sweeps balance all engine positions and have a real warm-up', () => {
+  const {bench} = fixture();
+  const ids = ['r1','r17','b54r2'];
+  for (let i=0; i<3; i++) {
+    const sequence = bench.sequence(ids,i);
+    assert.equal(sequence.length,6);
+    const cold = Array.from(sequence.slice(0,3), ([id,mode]) => {
+      assert.equal(mode,'cold');
+      return id;
+    });
+    const warm = Array.from(sequence.slice(3), ([id,mode]) => {
+      assert.equal(mode,'warm');
+      return id;
+    });
+    assert.deepEqual(cold,[...ids.slice(i),...ids.slice(0,i)]);
+    assert.deepEqual(warm,[...cold].reverse());
+  }
+  assert.deepEqual(ids,['r1','r17','b54r2']);
 });

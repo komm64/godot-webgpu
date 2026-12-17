@@ -19,7 +19,7 @@
 <main>
   <div class="intro"><div><p class="kicker">MOBILE RENDERER &nbsp; / &nbsp; 1280 × 720</p>
     <h1>Compare startup times</h1>
-    <p>One sample, two engines. Compare a fresh download with a verified cache hit.</p></div>
+    <p>One sample, three engines. Compare a fresh download with a verified cache hit.</p></div>
     <div><span class="tag" id="availability">Checking browser…</span></div>
   </div>
   <div class="workspace">
@@ -48,7 +48,7 @@
         <div id="arms"></div>
       </div>
       <div class="actions">
-        <button id="pair" class="primary">Run all four</button>
+        <button id="pair" class="primary">Run all six</button>
         <button id="manual" disabled title="Press when the scene looks complete and responds to input">Playable now</button>
         <button id="stop" disabled>Stop</button>
         <button id="clear">Clear lab cache</button>
@@ -67,9 +67,9 @@
   </section>
   <details>
     <summary>How the comparison works</summary>
-    <p>Run all four loads .17 fresh, B fresh, B cached, then .17 cached. On the next full run, the build order reverses. Keep this tab visible. Switches, failures and timeouts are not accepted as measurements.</p>
+    <p>Run all six tests every build fresh, then cached in reverse order. The build order rotates on the next full run. If a fresh run fails, its cached run is skipped and the other builds still run. Keep this tab visible. Switches, failures and timeouts are not accepted as measurements.</p>
     <p>Time starts when the launcher creates the sample iframe and includes loading, SHA-256 checks, cache writes on fresh runs and engine initialization. It ends at the sample's scene marker, not at GPU completion or first visible gameplay. Single runs stay open so you can test controls and mark playable time. Use Stop to close a running sample.</p>
-    <p>The same exported pack is used for both engines. The lab cache covers the engine JS, Wasm, sample pack and B translator. Tiny shell and audio worklet files, network edge caches and browser-controlled code and GPU caches are outside the reset. No account, telemetry or result uploads.</p>
+    <p>The same exported pack is used for both engines. The lab cache covers the engine JS, Wasm, sample pack, the .1 dynamic-link module and the B translator. The .1 baseline is the early komm64 release, not a separate dwalter build. Tiny shell and audio worklet files, network edge caches and browser-controlled code and GPU caches are outside the reset. No account, telemetry or result uploads.</p>
     <p id="pins"></p>
   </details>
   <footer><span>Godot WebGPU · experimental comparison</span><span id="credits"></span></footer>

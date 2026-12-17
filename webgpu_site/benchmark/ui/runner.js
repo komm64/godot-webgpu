@@ -60,16 +60,18 @@
       await loadScript('translator.js');
     }
     await loadScript('index.js');
-    // B's legacy web shell probes WebGL2 unconditionally. This is a GPU-only run.
+    // The early and candidate JS shells can probe WebGL2 even for a WebGPU-only run.
     const missing = Engine.getMissingFeatures({threads:false, webgpu:true})
-      .filter(text => build !== 'b54r2' || !text.startsWith('WebGL2 - '));
+      .filter(text => build === 'r17' || !text.startsWith('WebGL2 - '));
     if (missing.length) throw Error(missing.join(', '));
-    // Fixed backing resolution on both arms; CSS scales only the displayed iframe.
+    // Pin the engine window as well as the HTML canvas. Older WebGPU display
+    // servers can otherwise resize the surface to the project's own dimensions.
+    const fileSizes = Object.fromEntries(Object.entries(assets).map(([key, asset]) => [key, asset.bytes]));
     const engine = new Engine({
       executable:'index', mainPack:'index.pck', canvas, canvasResizePolicy:0, focusCanvas:false,
       renderingDriver:'webgpu', persistentPaths:[], gdextensionLibs:[],
-      args:['--rendering-method', 'mobile', '--rendering-driver', 'webgpu'],
-      fileSizes:{'index.wasm':assets['index.wasm'].bytes,'index.pck':assets['index.pck'].bytes},
+      args:['--rendering-method', 'mobile', '--rendering-driver', 'webgpu', '--resolution', canvas.width+'x'+canvas.height],
+      fileSizes,
       onPrintError(...args) {
         const text = args.join(' ');
         console.error(text);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the packed release against the reviewed launcher sources and all 16 entry points."""
+"""Verify the packed release against the reviewed launcher sources and all launch entry points."""
 import json
 import sys
 from pathlib import Path
@@ -24,4 +24,5 @@ for arm in catalog['builds']:
             page = play/arm/demo/mode/'index.html'
             check(page.read_bytes() == (ui/'player.html').read_bytes(), 'Inconsistent player shell')
             check((page.parent/'../../../runner.js').resolve() == (play/'runner.js').resolve(), 'Bad player path')
-print(f'{len(verified)} allowed files, 4 shared demos, 2 engines, 16 valid entry points')
+n = len(catalog['builds'])
+print(f'{len(verified)} allowed files, {len(expected)} shared demos, {n} engines, {len(expected) * n * 2} valid entry points')

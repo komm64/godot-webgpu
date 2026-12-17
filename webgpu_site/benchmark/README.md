@@ -1,17 +1,20 @@
 # Godot WebGPU Startup Lab
 
-Compare the .17 release (commit 254ee83f) and B54r2 (tree f64ea3c0) on one
-machine. This is a separate static dashboard: no changes to engine code,
+Compare the early komm64 .1 release (commit f36831cf), .17 (commit
+254ee83f) and B54r2 (tree f64ea3c0) on one machine. .1 is not a separate
+dwalter build. The original .1 single-threaded dlink template is used; .1
+did not ship a non-dlink variant. Its dynamic side module is included in
+the measured download and cache. This is a separate static dashboard: no changes to engine code,
 regular exports, existing CI sweeps, saves or other sites' storage.
 
 ## What is timed?
 
 - Pick 3D Platformer, Dodge the Creeps, Control Gallery or Squash the Creeps.
-  The two engines share **one** content-addressed pack per demo. Both use
-  WebGPU Mobile at a fixed 1280 × 720 backing resolution and no persistent
-  Godot filesystem. Single-threaded builds avoid COOP/COEP on GitHub Pages.
-- **Fresh** fetches the JS, Wasm, shared PCK and (for B) translator with
-  browser HTTP caching bypassed, verifies SHA-256 and writes this lab's
+  The three engines share **one** content-addressed pack per demo. All use
+  WebGPU Mobile at a fixed 1280 × 720 canvas and engine window via
+  Godot's normal --resolution option, and no persistent Godot filesystem. Single-threaded builds avoid COOP/COEP on GitHub Pages.
+- **Fresh** fetches the JS, Wasm, shared PCK and B translator
+  plus the .1 dynamic module, with browser HTTP caching bypassed, verifies SHA-256 and writes this lab's
   Cache Storage. This includes the price of downloading and filling the cache.
   **Cached** requires all expected assets; a miss, hash failure or network
   response in place of a hit is not accepted as a warm trial.
@@ -25,8 +28,10 @@ regular exports, existing CI sweeps, saves or other sites' storage.
   native equivalence. The separate **Playable now** control is an optional
   human observation and includes reaction time. Engine exits, observed errors,
   wrong canvas sizes and runs hidden before the marker fail closed.
-- **Run all four** interleaves builds sequentially: .17 fresh, B fresh,
-  B cached, .17 cached. Repeating reverses the builds. This is a convenience
+- **Run all six** starts with .1 fresh, .17 fresh, B fresh, B cached,
+  .17 cached and .1 cached. Repeating rotates the three build positions
+  to distribute order effects. If a fresh run fails, its matching cached
+  run is skipped but the other builds still run. This is a convenience
   sweep, not a statistical speed claim. Test on a foreground tab, repeat under
   comparable load, and inspect the output visually. Use **Stop** for solo runs.
   Results stay in memory; **Export CSV** includes times, exact pack and engine
@@ -40,7 +45,9 @@ artifact can be published after authorization.
 
 ```sh
 lab=webgpu_site/benchmark
-python3 "$lab/build.py" --release /path/to/godot.web.template_release.wasm32.nothreads.zip \
+python3 "$lab/build.py" --early /path/to/godot.web.template_release.wasm32.nothreads.dlink.zip \
+  --early-notices /path/to/early-notices \
+  --release /path/to/godot.web.template_release.wasm32.nothreads.zip \
   --candidate /path/to/godot-webgpu-b54r2-cloud-linked-private-pair.zip \
   --demos /path/to/demo-assets --output ./site
 node --test "$lab/tests/cache.test.cjs"
@@ -55,8 +62,12 @@ http://127.0.0.1:48717/ in a WebGPU-capable browser. A file:// URL is not
 sufficient. The browser must support service workers, Web Locks, Cache Storage
 and the required WebAssembly features.
 
-The release template is the no-threads/no-dlink build from
+The release templates are the single-threaded dlink build from
+[.1](https://github.com/komm64/godot-webgpu/releases/tag/v4.7.2-webgpu.1) and
+the single-threaded non-dlink build from
 [.17](https://github.com/komm64/godot-webgpu/releases/tag/v4.7.2-webgpu.17).
+The early-notices directory contains the .1 LICENSE.txt and COPYRIGHT.txt
+from f36831cff77e531dbdcb2fa36038e416443a017f; the builder pins their checksums.
 Godot 4.7.2 official exports the pinned demo-projects revision from Demo Check
 (b761b4cd5718a7118f2c95eb55f181d0a5f004f1) once, with mobile/webgpu and
 the scene marker described in bench_post_draw.gd included as an autoload.
@@ -85,13 +96,13 @@ workflow has no push, scheduled or pull-request triggers.
    catalog, checksum and landing paths. Only after review, rerun with deploy
    checked to publish. The workflow verifies the exact ZIP before extraction;
    update pages.sha256 explicitly for a new pack.
-4. On the actual site, select Dodge and run all four. Expect three verified
-   downloads for .17, four for B, zero downloads on the two cached arms. Use a
-   solo cached run, mark Playable now, stop, check five CSV rows, clear and
+4. On the actual site, select Dodge and run all six. Expect four verified
+   downloads for .1, three for .17, four for B and zero downloads on cached
+   runs. After a solo cached run, mark Playable now, stop, check seven CSV rows, clear and
    confirm cached buttons are unavailable while results remain. Confirm other
    applications' data is untouched. Validate other samples in the same way.
 
 The source workflow does not publish on its own. Public hosting exposes the
-two executable JS/Wasm builds, B translator, demo packs, launcher and notices;
+three executable JS/Wasm builds, the .1 side Wasm and the B translator, demo packs, launcher and notices;
 it includes no private source zip, trace data, credentials, user settings or
 machine-specific logs.

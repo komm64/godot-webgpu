@@ -18,6 +18,12 @@ globalThis.Bench = {
     if (!assets || !Object.hasOwn(assets, name)) return null;
     return {asset: assets[name], name, mode};
   },
+  // Rotate each build through every position; warm order mirrors fresh order.
+  sequence(ids, round) {
+    const position = round % ids.length;
+    const order = [...ids.slice(position), ...ids.slice(0, position)];
+    return [...order.map(id => [id, 'cold']), ...order.reverse().map(id => [id, 'warm'])];
+  },
   async load(asset, mode, root) {
     const url = new URL(asset.file, root);
     const cache = await caches.open(this.cache(root));

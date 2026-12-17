@@ -8,12 +8,20 @@ from shutil import copyfile
 from zipfile import ZipFile
 
 HERE = Path(__file__).resolve().parent
+EARLY_SHA = '08389da5f8bdd74d9fa99ed1836bb38c425537ae82e079e1caaa9291141bc02e'
+EARLY_NOTICE_SHAS = {
+    'LICENSE.txt': 'b0435e3b3e4e55238f05f4b306f30524a1b2e20147810d436eaa554fa6855c80',
+    'COPYRIGHT.txt': 'c2e1bf7250602d3f60d38daebbc0277817875a1c4e20453534573fcf66944ef2',
+}
 RELEASE_SHA = 'a671fbf483bac8d7eb6c7d8907ceff0aa58f9ef0bb72dc2f8a04d3be951d99c4'
 CANDIDATE_SHA = '24317a1b0cdf71dd51962453d3204da7609b05cdd26efe0442cf761c10cd6ccd'
 DEMO_REF = 'b761b4cd5718a7118f2c95eb55f181d0a5f004f1'
 BUILDS = {
-    'r17': {'name': '.17', 'ref': '254ee83f69dcc26d5614478a10261a34c16d09bb', 'kind': 'release commit'},
-    'b54r2': {'name': 'B54r2', 'ref': 'f64ea3c09d6406d603aabd4e64b034fc85ad8391', 'kind': 'candidate tree'},
+    'r1': {'name': '.1', 'ref': 'f36831cff77e531dbdcb2fa36038e416443a017f',
+           'kind': 'early komm64 release', 'variant': 'single-threaded · dlink',
+           'tag': 'v4.7.2-webgpu.1'},
+    'r17': {'name': '.17', 'ref': '254ee83f69dcc26d5614478a10261a34c16d09bb', 'kind': 'release commit', 'variant': 'single-threaded', 'tag': 'v4.7.2-webgpu.17'},
+    'b54r2': {'name': 'B54r2', 'ref': 'f64ea3c09d6406d603aabd4e64b034fc85ad8391', 'kind': 'candidate tree', 'variant': 'single-threaded'},
 }
 # Only projects intentionally selected by the pack author are included.
 DEMOS = {
@@ -40,7 +48,8 @@ def check(path, expected):
         raise ValueError(f'{path.name}: wrong input archive, expected SHA-256 {expected}')
 
 
-def assemble(release, candidate, demos, output):
+def assemble(early, early_notices, release, candidate, demos, output):
+    check(early, EARLY_SHA)
     check(release, RELEASE_SHA)
     check(candidate, CANDIDATE_SHA)
     if output.exists() and any(output.iterdir()):
@@ -56,11 +65,15 @@ def assemble(release, candidate, demos, output):
                repo/'thirdparty/spirv-cross-wgsl/LICENSE',
                *sorted((repo/'thirdparty/spirv-cross-wgsl/LICENSES').glob('*.txt'))]
     (credits/'engine-notices.txt').write_bytes(
-        b'Godot WebGPU engines: .17 and experimental B54r2.\n'
+        b'Godot WebGPU engines: .1, .17 and experimental B54r2.\n'
         b'SPIRV-Cross WGSL, Copyright 2026 Ludicon LLC. Apache-2.0 OR MIT.\n'
         b'SPIRV-Cross, Copyright 2015-2021 Arm Limited. Apache-2.0 OR MIT.\n'
         b'Godot engine notices and license terms follow.\n\n' + b'\n\n'.join(
         str(path.relative_to(repo)).encode() + b'\n' + path.read_bytes() for path in notices))
+    for name, expected in EARLY_NOTICE_SHAS.items():
+        notice = early_notices / name
+        check(notice, expected)
+        copyfile(notice, credits / f'r1-{name.lower()}')
     catalog = {'builds': {}, 'samples': {}, 'demoRef': DEMO_REF}
 
     def asset(blob, suffix):
@@ -71,14 +84,17 @@ def assemble(release, candidate, demos, output):
 
     # Never copy an archive wholesale: private notes, old translators and build logs stay out.
     worklets = {}
-    for key, archive in [('r17', release), ('b54r2', candidate)]:
+    archives = {'r1': early, 'r17': release, 'b54r2': candidate}
+    for key, metadata in BUILDS.items():
+        archive = archives[key]
         with ZipFile(archive) as z:
             def get(name):
-                return z.read('godot' + name[5:] if key == 'r17' else 'runtime/b54r2/' + name)
+                return z.read('runtime/b54r2/' + name if key == 'b54r2' else 'godot' + name[5:])
+            extra = {'r1': ['index.side.wasm'], 'r17': [], 'b54r2': ['translator.js']}
             runtime = {name: asset(get(name), Path(name).suffix)
-                       for name in ['index.js', 'index.wasm'] + (['translator.js'] if key == 'b54r2' else [])}
+                       for name in ['index.js', 'index.wasm', *extra[key]]}
             worklets[key] = {name: get(name) for name in ['index.audio.worklet.js', 'index.audio.position.worklet.js']}
-            catalog['builds'][key] = {**BUILDS[key], 'assets': runtime}
+            catalog['builds'][key] = {**metadata, 'assets': runtime}
 
     for id_, (name, source, description) in DEMOS.items():
         # B54r2 emits a scene marker despite GPU particle and BC1 sampling failures.
@@ -145,12 +161,13 @@ def assemble(release, candidate, demos, output):
     used = sum(p.stat().st_size for p in output.rglob('*') if p.is_file())
     if used > 950_000_000:
         raise ValueError('Site bundle exceeds 950 MB lab budget.')
-    print(f'{rev}: {len(catalog["samples"])} shared PCKs, 2 engines, {used:,} bytes')
+    print(f'{rev}: {len(catalog["samples"])} shared PCKs, {len(BUILDS)} engines, {used:,} bytes')
     return catalog
 
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
-    for key in ('release', 'candidate', 'demos', 'output'):
+    for key in ('early', 'release', 'candidate', 'demos', 'output'):
         p.add_argument('--' + key, type=Path, required=True)
+    p.add_argument('--early-notices', type=Path, required=True)
     assemble(**vars(p.parse_args()))
