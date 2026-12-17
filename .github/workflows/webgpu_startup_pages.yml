@@ -1,0 +1,67 @@
+name: WebGPU Startup Lab Pages
+
+# No automatic pushes or deployments. Only the reviewed, exact site ZIP is accepted.
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tag in this repository holding godot-webgpu-lab-pages.zip'
+        required: true
+        type: string
+      deploy:
+        description: 'Publish the reviewed artifact to this repository’s GitHub Pages root'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webgpu-startup-pages
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: webgpu_site/benchmark
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify launcher and prepare the pinned static artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,90}$ ]]
+          lab=webgpu_site/benchmark
+          node --test "$lab/tests/cache.test.cjs"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'godot-webgpu-lab-pages.zip'
+          sha256sum --check "$lab/pages.sha256"
+          python3 "$lab/stage.py" unpack site godot-webgpu-lab-pages.zip --expected "$(cut -d' ' -f1 "$lab/pages.sha256")"
+          python3 "$lab/tests/verify_site.py" site
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+  deploy:
+    if: inputs.deploy
+    runs-on: ubuntu-24.04
+    needs: package
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
