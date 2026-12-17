@@ -245,6 +245,14 @@ function findLeak(samples) {
   return null;
 }
 
+// Pipelines still compiling per the last "[PERF] create" line; 0 when the
+// template does not report it.
+function pipelinesPending(createLines) {
+  const last = createLines[createLines.length - 1] || '';
+  const m = / pipelines_pending=(\d+)/.exec(last);
+  return m ? Number(m[1]) : 0;
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -445,10 +453,15 @@ async function main() {
       if (firstFrameAt !== null && Date.now() - firstFrameAt >= (args.seconds * 1000) / 2) {
         liveSamples.push({ t: Date.now(), live: { ...(sweep.live || {}) } });
       }
+      // Surfaces whose pipelines still compile are left out of the frame. A
+      // software driver can take longer than --seconds to compile them all, so
+      // capture once none is pending (or at --max-seconds).
       const done =
         firstFrameAt !== null
-          ? Date.now() >= Math.min(deadline, firstFrameAt + args.seconds * 1000) &&
-            Date.now() - start >= args.seconds * 1000
+          ? Date.now() >= deadline ||
+            (Date.now() >= firstFrameAt + args.seconds * 1000 &&
+              Date.now() - start >= args.seconds * 1000 &&
+              !pipelinesPending(createLines))
           : Date.now() >= deadline;
       if (done) break;
       await sleep(1000);
@@ -572,6 +585,7 @@ async function main() {
     shot_source: shotWritten ? (canvasSource || 'compositor') : null,
     perf: perfLine,
     create: createLines,
+    pipelines_pending: pipelinesPending(createLines),
     gpu_live: sweep.live || null,
   };
   process.stdout.write(`${JSON.stringify(output)}\n`);

@@ -11308,9 +11308,11 @@ void RenderingDeviceDriverWebGPU::begin_segment(uint32_t p_frame_index, uint32_t
 		EM_ASM({
 			console.log('[PERF] create: shaders=' + $0 + '/' + $12 + '/' + $1.toFixed(0) + 'ms tint=' + $2 + '/' + $3.toFixed(0) + 'ms baked=' + $13 + ' precompiled=' + $4 + ' disk=' + $11 +
 				' spec_modules=' + $5 + '/' + $6.toFixed(0) + 'ms render_pipelines=' + $7 + '/' + $8.toFixed(0) + 'ms compute_pipelines=' + $9 + '/' + $10.toFixed(0) + 'ms at=' + performance.now().toFixed(0) +
-				' memory=' + $14 + ' tint_failed=' + $15);
+				' memory=' + $14 + ' tint_failed=' + $15 + ' pipelines_pending=' + $16);
 		}, cs.shaders, cs.shader_ms, cache_misses, tint_ms, precompiled_hits,
-				cs.spec_modules, cs.spec_ms, cs.render_pipelines, cs.render_pipeline_ms, cs.compute_pipelines, cs.compute_pipeline_ms, disk_hits, cs.shaders_requested, _wgsl_container_stages.get(), memory_hits, wgsl.failed_translations);
+				cs.spec_modules, cs.spec_ms, cs.render_pipelines, cs.render_pipeline_ms, cs.compute_pipelines, cs.compute_pipeline_ms, disk_hits, cs.shaders_requested, _wgsl_container_stages.get(), memory_hits, wgsl.failed_translations,
+				// Pipelines still compiling in the background; their surfaces are not drawn yet.
+				_async_pipelines.in_flight + _async_pipelines.queue.size());
 		if (_wgsl_profile_enabled.is_set()) {
 			const CharString renderer = OS::get_singleton()->get_current_rendering_method().utf8();
 			EM_ASM({
