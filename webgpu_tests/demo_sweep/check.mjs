@@ -14,7 +14,45 @@ const INIT_SCRIPT = `(() => {
   const backup = {};
   Object.defineProperty(sweep, 'backup', { value: backup });
   let warmSampled = false;
+
+  // A software GPU can take longer than a frame interval to render one frame.
+  // The browser keeps calling requestAnimationFrame regardless, so frames pile
+  // up in the GPU queue and a readback sits behind all of them. Hold the next
+  // frame back while more than two presented frames are still unfinished.
+  const MAX_UNFINISHED_FRAMES = 2;
+  sweep.unfinished = 0;
+  const trackPresent = (queue) => {
+    if (!queue || typeof queue.onSubmittedWorkDone !== 'function') return;
+    sweep.unfinished++;
+    const done = () => { sweep.unfinished--; };
+    queue.onSubmittedWorkDone().then(done, done);
+  };
+  if (window.requestAnimationFrame && window.cancelAnimationFrame) {
+    const raf = window.requestAnimationFrame.bind(window);
+    const caf = window.cancelAnimationFrame.bind(window);
+    const pending = new Map();
+    let nextId = 1;
+    window.requestAnimationFrame = (callback) => {
+      const id = nextId++;
+      const run = (time) => {
+        if (sweep.unfinished > MAX_UNFINISHED_FRAMES) {
+          pending.set(id, raf(run));
+          return;
+        }
+        pending.delete(id);
+        callback(time);
+      };
+      pending.set(id, raf(run));
+      return id;
+    };
+    window.cancelAnimationFrame = (id) => {
+      if (pending.has(id)) caf(pending.get(id));
+      pending.delete(id);
+    };
+  }
+
   window.__godotSweepPresent = () => {
+    trackPresent(sweep.device?.queue);
     const now = performance.now();
     if (sweep.firstFrame === null) sweep.firstFrame = now;
     sweep.frames++;

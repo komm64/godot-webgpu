@@ -130,6 +130,44 @@ const requestAnimationFrame = () => {};
 """
         subprocess.run(["node", "-e", code], check=True)
 
+    def test_chrome_holds_frames_while_gpu_is_behind(self):
+        runner = Path(__file__).with_name("check.mjs").read_text()
+        probe = runner.split("const INIT_SCRIPT = `", 1)[1].split("`;", 1)[0]
+        code = """
+const assert = require('node:assert/strict');
+const window = globalThis, navigator = {}, performance = { now: () => 0 };
+let native = new Map(), nextNative = 1;
+window.requestAnimationFrame = (cb) => { native.set(nextNative, cb); return nextNative++; };
+window.cancelAnimationFrame = (id) => native.delete(id);
+const vsync = () => { const due = native; native = new Map(); for (const cb of due.values()) cb(0); };
+""" + probe + """
+(async () => {
+    const finish = [];
+    const s = window.__sweep;
+    s.device = { queue: { onSubmittedWorkDone: () => new Promise((resolve) => finish.push(resolve)) } };
+    let frames = 0;
+    const frame = () => { frames++; window.__godotSweepPresent(); window.requestAnimationFrame(frame); };
+    window.requestAnimationFrame(frame);
+    for (let i = 0; i < 10; i++) vsync();
+    assert.equal(frames, 3);
+    finish.shift()();
+    await new Promise(setImmediate);
+    for (let i = 0; i < 10; i++) vsync();
+    assert.equal(frames, 4);
+    // Cancelling still works after the callback has been held back.
+    let called = false;
+    const id = window.requestAnimationFrame(() => { called = true; });
+    vsync();
+    window.cancelAnimationFrame(id);
+    while (finish.length) finish.shift()();
+    await new Promise(setImmediate);
+    vsync();
+    assert.equal(called, false);
+    assert.equal(frames, 5);
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        subprocess.run(["node", "-e", code], check=True)
+
     def test_shot_source_in_summary(self):
         shot = self.root / "shot.png"
         shot.touch()

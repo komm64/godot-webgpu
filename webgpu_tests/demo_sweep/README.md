@@ -67,6 +67,10 @@ Written under `--out`:
 - `warm`: one early present at least 200 ms after the first, not a warm-cache visit.
 - `compositor`: a browser screenshot when the GPU image was unavailable. This can be black on headless Linux.
 
+Chrome holds the next animation frame back while more than two presented frames
+are unfinished on the GPU. Without this a software GPU queues frames faster than
+it draws them, and the final readback waits behind all of them.
+
 Chrome records the first-present time before the two bounded backup captures.
 They can still affect throughput; this is a correctness sweep, not a benchmark.
 If the final readback times out, the sweep can save a nonuniform backup and
