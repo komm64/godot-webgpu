@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Startup Lab · Godot WebGPU</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="catalog.js"></script>
+  <script defer src="common.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+<header>
+  <div><span class="mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M16 2 29 9 16 16 3 9ZM3 15l13 7 13-7M3 21l13 7 13-7" fill="none" stroke="currentColor" stroke-width="3"/></svg></span>
+    Godot WebGPU <span class="divider">/</span><span class="subtle">Startup Lab</span></div>
+  <a href="https://github.com/komm64/godot-webgpu">Repository ↗</a>
+</header>
+<main>
+  <div class="intro"><div><p class="kicker">MOBILE RENDERER &nbsp; / &nbsp; 1280 × 720</p>
+    <h1>Compare startup times</h1>
+    <p>One sample, three engines. Compare a fresh download with a verified cache hit.</p></div>
+    <div><span class="tag" id="availability">Checking browser…</span></div>
+  </div>
+  <div class="workspace">
+    <section class="samples">
+      <div class="heading"><h2>Samples</h2><span id="count"></span></div>
+      <div id="samples" role="group" aria-label="Sample selection"></div>
+    </section>
+    <section class="stage">
+      <div class="heading"><h2 id="title">Loading catalog…</h2><a id="source">Source ↗</a></div>
+      <div id="screen">
+        <div id="placeholder">
+          <svg viewBox="0 0 124 94" aria-hidden="true">
+           <path d="M20 47 62 24 104 47 62 70Z" fill="#55b9ff33" stroke="#6abbff"/>
+           <path d="M20 58 62 81 104 58M20 69 62 92 104 69" fill="none" stroke="#5c86af"/>
+           <path d="M55 1 79 15 55 29Z" fill="#bce0ff"/>
+          </svg>
+          <strong>Pick a build below</strong><span>Runs one sample at a time</span>
+        </div>
+      </div>
+      <div class="status">
+        <span id="status" role="status" aria-live="polite">Preparing the launcher…</span>
+        <output id="time"></output>
+      </div>
+      <div id="controls">
+        <div class="row labels"><span>Build</span><span>Fresh</span><span>Cached</span></div>
+        <div id="arms"></div>
+      </div>
+      <div class="actions">
+        <button id="pair" class="primary">Run all six</button>
+        <button id="manual" disabled title="Press when the scene looks complete and responds to input">Playable now</button>
+        <button id="stop" disabled>Stop</button>
+        <button id="clear">Clear lab cache</button>
+      </div>
+      <p class="note">Fresh bypasses the lab cache and refills it. Cached requires all core files to be present. Clear removes only this lab’s files, not browser, GPU or shader caches.</p>
+    </section>
+  </div>
+  <section class="history">
+    <div class="heading"><h2>Run history <span id="nrows"></span></h2>
+      <div><button id="csv" disabled>Export CSV</button><button id="reset" disabled>Reset results</button></div>
+    </div>
+    <p>Scene draw = first Godot post-draw signal after the main scene is present. It can precede a complete picture. “Playable” is your own mark.</p>
+    <div class="overflow"><table><thead><tr><th>#</th><th>Sample</th><th>Build</th><th>Lab cache</th><th>Files</th><th>Scene draw</th><th>Playable</th><th>Result</th></tr></thead>
+      <tbody id="results"></tbody></table></div>
+    <p id="empty">No runs yet. Results stay in this tab until reset or reload.</p>
+  </section>
+  <details>
+    <summary>How the comparison works</summary>
+    <p>Run all six tests every build fresh, then cached in reverse order. The build order rotates on the next full run. If a fresh run fails, its cached run is skipped and the other builds still run. Keep this tab visible. Switches, failures and timeouts are not accepted as measurements.</p>
+    <p>Time starts when the launcher creates the sample iframe and includes loading, SHA-256 checks, cache writes on fresh runs and engine initialization. It ends at the sample's scene marker, not at GPU completion or first visible gameplay. Single runs stay open so you can test controls and mark playable time. Use Stop to close a running sample.</p>
+    <p>The same exported pack is used for both engines. The lab cache covers the engine JS, Wasm, sample pack, the .1 dynamic-link module and the B translator. The .1 baseline is the early komm64 release, not a separate dwalter build. Tiny shell and audio worklet files, network edge caches and browser-controlled code and GPU caches are outside the reset. No account, telemetry or result uploads.</p>
+    <p id="pins"></p>
+  </details>
+  <footer><span>Godot WebGPU · experimental comparison</span><span id="credits"></span></footer>
+</main>
+</body>
+</html>

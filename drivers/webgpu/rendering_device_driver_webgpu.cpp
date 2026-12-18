@@ -775,8 +775,7 @@ static WGPUTextureSampleType _texture_sample_type_for_format(WGPUTextureFormat p
 
 // The browser compiles asynchronous pipelines on worker threads above normal
 // priority, so too many at once take every core from the page's main thread.
-// Like native background pipeline compilation (low priority WorkerThreadPool
-// tasks), only a share of the cores compile at once; the rest wait in order.
+// Leave one core free; the rest wait in order.
 struct WGQueuedPipeline {
 	RenderingDeviceDriverWebGPU *owner;
 	WGPipelineWrapper *pipeline;
@@ -793,9 +792,10 @@ static uint32_t _unready_draws = 0;
 
 RenderingDeviceDriverWebGPU::RenderingDeviceDriverWebGPU(RenderingContextDriverWebGPU *p_context_driver) {
 	context_driver = p_context_driver;
-	const int cores = OS::get_singleton()->get_processor_count();
-	const float ratio = GLOBAL_GET("threading/worker_pool/low_priority_thread_ratio");
-	_async_pipelines.max = CLAMP(int(cores * ratio), 1, MAX(cores - 1, 1));
+	// OS::get_processor_count() is capped at 2 on the Web to limit engine threads,
+	// but the browser compiles on its own threads, sized by the real core count.
+	const int cores = EM_ASM_INT({ return navigator.hardwareConcurrency || 1; });
+	_async_pipelines.max = MAX(cores - 1, 1);
 }
 
 RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
@@ -2236,6 +2236,36 @@ static WGPUTextureFormat _get_srgb_view_format(WGPUTextureFormat p_format) {
 		case WGPUTextureFormat_ETC2RGB8A1UnormSrgb: return WGPUTextureFormat_ETC2RGB8A1Unorm;
 		case WGPUTextureFormat_ETC2RGBA8Unorm: return WGPUTextureFormat_ETC2RGBA8UnormSrgb;
 		case WGPUTextureFormat_ETC2RGBA8UnormSrgb: return WGPUTextureFormat_ETC2RGBA8Unorm;
+		case WGPUTextureFormat_BC7RGBAUnorm: return WGPUTextureFormat_BC7RGBAUnormSrgb;
+		case WGPUTextureFormat_BC7RGBAUnormSrgb: return WGPUTextureFormat_BC7RGBAUnorm;
+		case WGPUTextureFormat_ASTC4x4Unorm: return WGPUTextureFormat_ASTC4x4UnormSrgb;
+		case WGPUTextureFormat_ASTC4x4UnormSrgb: return WGPUTextureFormat_ASTC4x4Unorm;
+		case WGPUTextureFormat_ASTC5x4Unorm: return WGPUTextureFormat_ASTC5x4UnormSrgb;
+		case WGPUTextureFormat_ASTC5x4UnormSrgb: return WGPUTextureFormat_ASTC5x4Unorm;
+		case WGPUTextureFormat_ASTC5x5Unorm: return WGPUTextureFormat_ASTC5x5UnormSrgb;
+		case WGPUTextureFormat_ASTC5x5UnormSrgb: return WGPUTextureFormat_ASTC5x5Unorm;
+		case WGPUTextureFormat_ASTC6x5Unorm: return WGPUTextureFormat_ASTC6x5UnormSrgb;
+		case WGPUTextureFormat_ASTC6x5UnormSrgb: return WGPUTextureFormat_ASTC6x5Unorm;
+		case WGPUTextureFormat_ASTC6x6Unorm: return WGPUTextureFormat_ASTC6x6UnormSrgb;
+		case WGPUTextureFormat_ASTC6x6UnormSrgb: return WGPUTextureFormat_ASTC6x6Unorm;
+		case WGPUTextureFormat_ASTC8x5Unorm: return WGPUTextureFormat_ASTC8x5UnormSrgb;
+		case WGPUTextureFormat_ASTC8x5UnormSrgb: return WGPUTextureFormat_ASTC8x5Unorm;
+		case WGPUTextureFormat_ASTC8x6Unorm: return WGPUTextureFormat_ASTC8x6UnormSrgb;
+		case WGPUTextureFormat_ASTC8x6UnormSrgb: return WGPUTextureFormat_ASTC8x6Unorm;
+		case WGPUTextureFormat_ASTC8x8Unorm: return WGPUTextureFormat_ASTC8x8UnormSrgb;
+		case WGPUTextureFormat_ASTC8x8UnormSrgb: return WGPUTextureFormat_ASTC8x8Unorm;
+		case WGPUTextureFormat_ASTC10x5Unorm: return WGPUTextureFormat_ASTC10x5UnormSrgb;
+		case WGPUTextureFormat_ASTC10x5UnormSrgb: return WGPUTextureFormat_ASTC10x5Unorm;
+		case WGPUTextureFormat_ASTC10x6Unorm: return WGPUTextureFormat_ASTC10x6UnormSrgb;
+		case WGPUTextureFormat_ASTC10x6UnormSrgb: return WGPUTextureFormat_ASTC10x6Unorm;
+		case WGPUTextureFormat_ASTC10x8Unorm: return WGPUTextureFormat_ASTC10x8UnormSrgb;
+		case WGPUTextureFormat_ASTC10x8UnormSrgb: return WGPUTextureFormat_ASTC10x8Unorm;
+		case WGPUTextureFormat_ASTC10x10Unorm: return WGPUTextureFormat_ASTC10x10UnormSrgb;
+		case WGPUTextureFormat_ASTC10x10UnormSrgb: return WGPUTextureFormat_ASTC10x10Unorm;
+		case WGPUTextureFormat_ASTC12x10Unorm: return WGPUTextureFormat_ASTC12x10UnormSrgb;
+		case WGPUTextureFormat_ASTC12x10UnormSrgb: return WGPUTextureFormat_ASTC12x10Unorm;
+		case WGPUTextureFormat_ASTC12x12Unorm: return WGPUTextureFormat_ASTC12x12UnormSrgb;
+		case WGPUTextureFormat_ASTC12x12UnormSrgb: return WGPUTextureFormat_ASTC12x12Unorm;
 		default: return WGPUTextureFormat_Undefined;
 	}
 }
@@ -5217,6 +5247,8 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 						else if (info.fmt == "rg8sint") tf = WGPUTextureFormat_RG8Sint;
 						else if (info.fmt == "bgra8unorm") tf = WGPUTextureFormat_BGRA8Unorm;
 						else if (info.fmt == "rg11b10ufloat") tf = WGPUTextureFormat_RG11B10Ufloat;
+						else if (info.fmt == "rgb10a2unorm") tf = WGPUTextureFormat_RGB10A2Unorm;
+						else if (info.fmt == "rgb10a2uint") tf = WGPUTextureFormat_RGB10A2Uint;
 						wgsl_storage_tex_format[key] = tf;
 					}
 				}
@@ -5537,6 +5569,8 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 									else if (strncmp(fmt, "rgba16unorm,", 12) == 0) tf = WGPUTextureFormat_RGBA16Float; // Fallback
 									else if (strncmp(fmt, "bgra8unorm,", 11) == 0) tf = WGPUTextureFormat_BGRA8Unorm;
 									else if (strncmp(fmt, "rg11b10ufloat,", 14) == 0) tf = WGPUTextureFormat_RG11B10Ufloat;
+									else if (strncmp(fmt, "rgb10a2unorm,", 13) == 0) tf = WGPUTextureFormat_RGB10A2Unorm;
+									else if (strncmp(fmt, "rgb10a2uint,", 12) == 0) tf = WGPUTextureFormat_RGB10A2Uint;
 									wgsl_storage_tex_format[key] = tf;
 									// Parse access mode (after comma, skip space)
 									const char *acc = comma + 1;
@@ -8407,16 +8441,13 @@ void RenderingDeviceDriverWebGPU::command_copy_texture_to_buffer(CommandBufferID
 
 		const WGPUTexelCopyTextureInfo src_copy = _texture_copy_from_view(src, region.texture_subresource.mipmap, region.texture_subresource.layer, region.texture_offset);
 
-		// WGPUTexelCopyBufferInfo combines the buffer handle + layout (Dawn API)
-		// Use the actual GPU texture's pixel size for bytesPerRow — promoted
-		// formats (R8→R32Float etc.) have a different bpp than the engine expects.
-		uint32_t gpu_bpp = wgpu_format_pixel_size(src->format);
-		uint32_t actual_row_bytes = copy_w * gpu_bpp;
+		// RD already aligned the staging pitch for blocks or promoted pixels.
+		// Use the same stride when writing the rows that RD will unpack.
 		WGPUTexelCopyBufferInfo dst_info = {};
 		dst_info.buffer = dst->handle;
 		dst_info.layout.offset = region.buffer_offset;
-		dst_info.layout.bytesPerRow = ((actual_row_bytes + 255) / 256) * 256;
-		dst_info.layout.rowsPerImage = (block_h > 1) ? (copy_h / block_h) : copy_h;
+		dst_info.layout.bytesPerRow = (uint32_t)region.row_pitch;
+		dst_info.layout.rowsPerImage = copy_h / block_h;
 
 		WGPUExtent3D extent = { copy_w, copy_h, (uint32_t)region.texture_region_size.z };
 
