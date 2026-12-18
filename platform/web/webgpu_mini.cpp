@@ -1,6 +1,7 @@
 // Experimental WebGPU backend. A single in-order queue; narrow Mobile mesh and custom RD paths.
 // Shader metadata uses stock Godot glslang + its SPIR-V container, not a Vulkan device.
 #include "drivers/vulkan/rendering_shader_container_vulkan.h"
+#include "servers/rendering/renderer_scene_cull.h"
 #include "servers/rendering/rendering_context_driver.h"
 #include "servers/rendering/rendering_device_driver.h"
 
@@ -1439,8 +1440,26 @@ public:
 	void command_begin_label(CommandBufferID p_cmd_buffer, const char *p_label_name, const Color &p_color) override {}
 	void command_end_label(CommandBufferID p_cmd_buffer) override {}
 	void command_insert_breadcrumb(CommandBufferID p_cmd_buffer, uint32_t p_data) override {}
-	void begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) override {}
+	void begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) override {
+		if (EM_ASM_INT({ return !!Module["wgMini"]["spatial"]?.["takeCachedRedraw"]?.(); })) {
+			redraw_cached_passes();
+		}
+	}
 	void end_segment() override {}
+	// Godot draws a shadow map or a probe face only when its content changes. One
+	// drawn while a pipeline was compiling lacks that draw, so update its owner.
+	static void redraw_cached_passes() {
+		RendererSceneCull *scene = RendererSceneCull::singleton;
+		if (!scene) {
+			return;
+		}
+		for (const RID &rid : scene->instance_owner.get_owned_list()) {
+			RendererSceneCull::Instance *instance = scene->instance_owner.get_or_null(rid);
+			if (instance && (instance->base_type == RSE::INSTANCE_LIGHT || instance->base_type == RSE::INSTANCE_REFLECTION_PROBE)) {
+				scene->_instance_queue_update(instance, false, false);
+			}
+		}
+	}
 	void set_object_name(ObjectType p_type, ID p_driver_id, const String &p_name) override {}
 	uint64_t get_resource_native_handle(DriverResource p_type, ID p_driver_id) override { return 0; }
 	uint64_t get_total_memory_used() override { return 0; }
