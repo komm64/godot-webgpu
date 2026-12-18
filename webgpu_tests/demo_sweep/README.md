@@ -59,6 +59,25 @@ Written under `--out`:
 - `results.json`: Per-demo JSON records (`name`, `export_ok`, `export_rc`, `first_frame_ms`, `frames`, `stable_frames`, `gpu_errors`, `js_errors`, `env_errors`, `warnings`, `first_errors`, `shot`, `perf`, `create`, plus `export_log` on export failure). `create` holds every `[PERF] create` console line emitted by the driver.
 - `summary.md`: Markdown summary table sorted with failures (and regressions) first, including `First Create (ms)` (`at=<ms>` from the first `create` line, or `-` when absent).
 
+### Chrome screenshot sources
+
+`shot_source` in `results.json` and the screenshot link in `summary.md` distinguish:
+- `requested`: a GPU copy at an engine present after the measurement window.
+- `first`: the first present, which may be the only one for an idle scene.
+- `warm`: one early present at least 200 ms after the first, not a warm-cache visit.
+- `compositor`: a browser screenshot when the GPU image was unavailable. This can be black on headless Linux.
+
+Chrome holds the next animation frame back while more than two presented frames
+are unfinished on the GPU. Without this a software GPU queues frames faster than
+it draws them, and the final readback waits behind all of them.
+
+Chrome records the first-present time before the two bounded backup captures.
+They can still affect throughput; this is a correctness sweep, not a benchmark.
+If the final readback times out, the sweep can save a nonuniform backup and
+records the missing readback as an environment error. It never substitutes a
+backup for a completed blank image. Compare like sources when inspecting
+screenshots manually; `--compare` checks counts and exports, not pixels.
+
 ## Error counts
 
 - `gpu_errors`: WebGPU uncaptured errors (validation, out of memory).

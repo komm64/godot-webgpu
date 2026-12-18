@@ -10,11 +10,68 @@ const INIT_SCRIPT = `(() => {
   // Count surface releases by the engine, not page animation callbacks.
   // performance.now() in this document is relative to navigation.
   sweep.stableFrames = 0;
+  // Keep fallback PNGs out of the once-per-second CDP stats snapshots.
+  const backup = {};
+  Object.defineProperty(sweep, 'backup', { value: backup });
+  let warmSampled = false;
+
+  // A software GPU can take longer than a frame interval to render one frame.
+  // The browser keeps calling requestAnimationFrame regardless, so frames pile
+  // up in the GPU queue and a readback sits behind all of them. Hold the next
+  // frame back while more than two presented frames are still unfinished.
+  const MAX_UNFINISHED_FRAMES = 2;
+  sweep.unfinished = 0;
+  const trackPresent = (queue) => {
+    if (!queue || typeof queue.onSubmittedWorkDone !== 'function') return;
+    sweep.unfinished++;
+    const done = () => { sweep.unfinished--; };
+    queue.onSubmittedWorkDone().then(done, done);
+  };
+  if (window.requestAnimationFrame && window.cancelAnimationFrame) {
+    const raf = window.requestAnimationFrame.bind(window);
+    const caf = window.cancelAnimationFrame.bind(window);
+    const pending = new Map();
+    let nextId = 1;
+    window.requestAnimationFrame = (callback) => {
+      const id = nextId++;
+      const run = (time) => {
+        if (sweep.unfinished > MAX_UNFINISHED_FRAMES) {
+          pending.set(id, raf(run));
+          return;
+        }
+        pending.delete(id);
+        callback(time);
+      };
+      pending.set(id, raf(run));
+      return id;
+    };
+    window.cancelAnimationFrame = (id) => {
+      if (pending.has(id)) caf(pending.get(id));
+      pending.delete(id);
+    };
+  }
+
   window.__godotSweepPresent = () => {
+    trackPresent(sweep.device?.queue);
     const now = performance.now();
     if (sweep.firstFrame === null) sweep.firstFrame = now;
     sweep.frames++;
     if (now - sweep.firstFrame >= 1000) sweep.stableFrames++;
+    // An idle scene may never draw twice. A busy software GPU may still be
+    // draining its startup queue when we request the end-of-run screenshot.
+    // Keep the first present and one later sample, not a copy of every frame.
+    if (!sweep.texture || !sweep.device) return;
+    const source = sweep.grabWanted ? 'requested' : sweep.frames === 1 ? 'first' :
+      !warmSampled && now - sweep.firstFrame >= 200 ? 'warm' : null;
+    if (!source) return;
+    if (source !== 'first') warmSampled = true;
+    sweep.grabWanted = false;
+    sweep.grabId = (sweep.grabId || 0) + 1;
+    grabCanvas(sweep.texture, sweep.device).catch((err) => ({ error: String(err) })).then((image) => {
+      image.source = source;
+      if (source === 'requested') sweep.canvas = image;
+      else backup[source] = image;
+    });
   };
 
   // Live GPU objects per type (created minus destroyed). Releasing a WebGPU
@@ -68,17 +125,10 @@ const INIT_SCRIPT = `(() => {
     };
   }
 
-  // A WebGPU canvas only holds its image until the frame is presented, and
-  // headless Chrome on a software Vulkan driver composites (and drawImage()s)
-  // it as black. So the canvas texture is copied on the GPU right after each
-  // queue submission of the frame that asked for it, and read back; the last
-  // submission of the frame, which draws to the canvas, wins.
-  //
-  // A submission between frames (the engine flushing mid-frame, or presenting
-  // and reacquiring) can arrive after the texture the last getCurrentTexture()
-  // returned was released; copying it would be a validation error. The copy is
-  // submitted inside a validation error scope, and on error the grab is just
-  // retried on a later submission.
+  // Headless Chrome can composite a WebGPU canvas as black. Remember the
+  // acquired texture and copy it at the engine present, after the final
+  // submission but before the browser expires the texture. A frame may have
+  // many intermediate submissions; none should replace a pending readback.
   if (typeof GPUCanvasContext !== 'undefined') {
     const C = GPUCanvasContext.prototype;
     const origConfigure = C.configure;
@@ -93,67 +143,53 @@ const INIT_SCRIPT = `(() => {
       sweep.device = this.__sweepDevice;
       return t;
     };
-    const origSubmit = GPUQueue.prototype.submit;
-    GPUQueue.prototype.submit = function (...a) {
-      const r = origSubmit.apply(this, a);
-      const t = sweep.texture, dev = sweep.device;
-      if (sweep.grabWanted && t && dev && dev.queue === this) {
-        try {
-          const w = t.width, h = t.height, bpr = Math.ceil((w * 4) / 256) * 256;
-          const buf = dev.createBuffer({ size: bpr * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-          const enc = dev.createCommandEncoder();
-          enc.copyTextureToBuffer({ texture: t }, { buffer: buf, bytesPerRow: bpr }, [w, h]);
-          dev.pushErrorScope('validation');
-          origSubmit.call(this, [enc.finish()]);
-          dev.popErrorScope().then((err) => {
-            if (err) {
-              buf.destroy();
-              return; // The texture was released meanwhile; a later submission grabs it.
-            }
-            const bgra = String(t.format).startsWith('bgra');
-            const id = (sweep.grabId = (sweep.grabId || 0) + 1);
-            buf.mapAsync(GPUMapMode.READ).then(() => {
-              const src = new Uint8Array(buf.getMappedRange());
-              const img = new ImageData(w, h);
-              let s = 0, s2 = 0, n = 0;
-              for (let y = 0; y < h; y++) {
-                for (let x = 0; x < w; x++) {
-                  const i = y * bpr + x * 4, o = (y * w + x) * 4;
-                  img.data[o] = src[i + (bgra ? 2 : 0)];
-                  img.data[o + 1] = src[i + 1];
-                  img.data[o + 2] = src[i + (bgra ? 0 : 2)];
-                  img.data[o + 3] = 255;
-                  if ((x + y) % 7 === 0) {
-                    const l = (src[i] + src[i + 1] + src[i + 2]) / 3;
-                    s += l; s2 += l * l; n++;
-                  }
-                }
-              }
-              buf.unmap();
-              buf.destroy();
-              if (id !== sweep.grabId) return; // a later submission of the frame replaced it
-              const o = document.createElement('canvas');
-              o.width = w;
-              o.height = h;
-              o.getContext('2d').putImageData(img, 0, 0);
-              const m = s / n;
-              sweep.canvas = { sd: Math.sqrt(Math.max(0, s2 / n - m * m)), png: o.toDataURL('image/png') };
-            }, (e) => { sweep.canvas = { error: String(e) }; });
-          }, (e) => { sweep.canvas = { error: String(e) }; });
-        } catch (e) {
-          sweep.canvas = { error: String(e) };
-        }
-      }
-      return r;
-    };
   }
 
-  // Use rAF only to finish a screenshot request after same-frame submits.
-  function tick() {
-    if (sweep.grabWanted && sweep.grabId) sweep.grabWanted = false;
-    requestAnimationFrame(tick);
+  async function grabCanvas(t, dev) {
+    const w = t.width, h = t.height, bpr = Math.ceil((w * 4) / 256) * 256;
+    let buf;
+    try {
+      // Scope only the probe's own work, not any subsequent engine commands.
+      dev.pushErrorScope('validation');
+      let mapped;
+      try {
+        buf = dev.createBuffer({ size: bpr * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        const enc = dev.createCommandEncoder();
+        enc.copyTextureToBuffer({ texture: t }, { buffer: buf, bytesPerRow: bpr }, [w, h]);
+        dev.queue.submit([enc.finish()]);
+        // Enqueue the map now, before more frames land behind the copy.
+        mapped = buf.mapAsync(GPUMapMode.READ);
+      } finally {
+        const [error] = await Promise.all([dev.popErrorScope(), mapped]);
+        if (error) throw new Error(error.message);
+      }
+      const bgra = String(t.format).startsWith('bgra');
+      const src = new Uint8Array(buf.getMappedRange());
+      const img = new ImageData(w, h);
+      let s = 0, s2 = 0, n = 0;
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = y * bpr + x * 4, o = (y * w + x) * 4;
+          img.data[o] = src[i + (bgra ? 2 : 0)];
+          img.data[o + 1] = src[i + 1];
+          img.data[o + 2] = src[i + (bgra ? 0 : 2)];
+          img.data[o + 3] = 255;
+          if ((x + y) % 7 === 0) {
+            const l = (src[i] + src[i + 1] + src[i + 2]) / 3;
+            s += l; s2 += l * l; n++;
+          }
+        }
+      }
+      const o = document.createElement('canvas');
+      o.width = w;
+      o.height = h;
+      o.getContext('2d').putImageData(img, 0, 0);
+      const m = s / n;
+      return { sd: Math.sqrt(Math.max(0, s2 / n - m * m)), png: o.toDataURL('image/png') };
+    } finally {
+      buf?.destroy();
+    }
   }
-  requestAnimationFrame(tick);
 })();`;
 
 function parseArgs(argv) {
@@ -245,6 +281,18 @@ function findLeak(samples) {
     }
   }
   return null;
+}
+
+// The last value of a "[PERF] create.pipelines" stat ("pipelines_pending":
+// still compiling; "draws_skipped": draws skipped in the last second because
+// their pipeline was compiling). 0 when the template does not report it.
+function pipelineStat(createLines, key) {
+  const re = new RegExp(` ${key}=(\\d+)`);
+  for (let i = createLines.length - 1; i >= 0; i--) {
+    const m = re.exec(createLines[i]);
+    if (m) return Number(m[1]);
+  }
+  return 0;
 }
 
 function sleep(ms) {
@@ -374,6 +422,7 @@ async function main() {
   const jsErrors = [];
   let cdp = null;
   let shotWritten = null;
+  let canvasSource = null;
   let sweep = { gpu: [], frames: 0, firstFrame: null };
   // Last once-a-second driver counter line ("[PERF] fps=..."), if any.
   let perfLine = null;
@@ -446,10 +495,15 @@ async function main() {
       if (firstFrameAt !== null && Date.now() - firstFrameAt >= (args.seconds * 1000) / 2) {
         liveSamples.push({ t: Date.now(), live: { ...(sweep.live || {}) } });
       }
+      // Surfaces whose pipelines still compile are left out of the frame. A
+      // software driver can take longer than --seconds to compile those, so
+      // capture once a second passes with no draw skipped (or at --max-seconds).
       const done =
         firstFrameAt !== null
-          ? Date.now() >= Math.min(deadline, firstFrameAt + args.seconds * 1000) &&
-            Date.now() - start >= args.seconds * 1000
+          ? Date.now() >= deadline ||
+            (Date.now() >= firstFrameAt + args.seconds * 1000 &&
+              Date.now() - start >= args.seconds * 1000 &&
+              !pipelineStat(createLines, 'draws_skipped'))
           : Date.now() >= deadline;
       if (done) break;
       await sleep(1000);
@@ -461,13 +515,13 @@ async function main() {
     // The canvas image read in the page (see INIT_SCRIPT) is the screenshot.
     // A canvas of one color counts as an error: nothing was drawn.
     //
-    // The grab copies whatever the canvas holds at the next submission, and a
-    // frame can be submitted in parts (a shadow or clear pass first, the scene
-    // later), so ask for several grabs and keep the most varied one. A demo
-    // that really draws nothing stays uniform on every grab and still fails.
+    // Keep the old total polling budget (6 x 10 x 400 ms), but let a
+    // slow readback use it without issuing a second request over the first.
+    // Retry a completed blank/error sample on another present.
     let canvas = null;
     try {
-      for (let attempt = 0; attempt < 6; attempt++) {
+      let polls = 60;
+      for (let attempt = 0; attempt < 6 && polls > 0; attempt++) {
         await cdp.send(
           'Runtime.evaluate',
           { expression: 'window.__sweep.canvas = null; window.__sweep.grabWanted = true' },
@@ -475,16 +529,18 @@ async function main() {
         );
         let got = null;
         // Reading the texture back can take seconds on a software driver.
-        for (let i = 0; i < 10 && !got; i++) {
+        while (polls > 0 && !got) {
+          polls--;
           await sleep(400);
           const res = await cdp.send(
             'Runtime.evaluate',
-            { expression: 'window.__sweep.canvas || null', returnByValue: true },
+            { expression: 'window.__sweep.canvas || (window.__sweep.frames === 1 ? window.__sweep.backup.first : null)',
+              returnByValue: true },
             15000
           );
           got = res.result ? res.result.value : null;
         }
-        if (!got) continue;
+        if (!got) break;
         if (got.error) {
           if (!canvas) canvas = got;
           continue;
@@ -493,7 +549,7 @@ async function main() {
         if (got.sd >= 0.5) break;
       }
     } catch (err) {
-      canvas = null;
+      // Preserve a completed blank frame: an earlier image must not mask it.
     }
     if (!canvas || !canvas.png) {
       // Not an engine error: say why the canvas could not be read.
@@ -501,10 +557,20 @@ async function main() {
       try {
         const st = await cdp.send(
           'Runtime.evaluate',
-          { expression: 'JSON.stringify({texture: !!window.__sweep.texture, device: !!window.__sweep.device, grabs: window.__sweep.grabId || 0, wanted: !!window.__sweep.grabWanted})', returnByValue: true },
+          { expression: `(() => {
+            const s = window.__sweep;
+            const image = s.canvas?.png ? s.canvas :
+              [s.backup.warm, s.backup.first].find(i => i?.png && i.sd >= 0.5);
+            return { grabs: s.grabId || 0, wanted: !!s.grabWanted, image };
+          })()`, returnByValue: true },
           15000
         );
-        why += ' ' + (st.result ? st.result.value : '');
+        const { image, grabs, wanted } = st.result?.value || {};
+        if (image) {
+          canvas = image;
+          why += '; using ' + image.source + ' present';
+        }
+        why += ' ' + JSON.stringify({ grabs, wanted });
       } catch (err) {
         why += ` (${err.message})`;
       }
@@ -514,6 +580,7 @@ async function main() {
       fs.mkdirSync(path.dirname(args.shot), { recursive: true });
       fs.writeFileSync(args.shot, Buffer.from(canvas.png.split(',')[1], 'base64'));
       shotWritten = args.shot;
+      canvasSource = canvas.source;
       if (canvas.sd < 0.5) jsErrors.push(`Canvas is blank (one color) after the run (sd=${canvas.sd.toFixed(2)})`);
     }
 
@@ -557,8 +624,11 @@ async function main() {
     warnings: js.warnings.length,
     first_errors: firstErrors,
     shot: shotWritten,
+    shot_source: shotWritten ? (canvasSource || 'compositor') : null,
     perf: perfLine,
     create: createLines,
+    pipelines_pending: pipelineStat(createLines, 'pipelines_pending'),
+    draws_skipped: pipelineStat(createLines, 'draws_skipped'),
     gpu_live: sweep.live || null,
   };
   process.stdout.write(`${JSON.stringify(output)}\n`);

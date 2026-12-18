@@ -787,6 +787,9 @@ static struct {
 	LocalVector<WGQueuedPipeline> queue;
 } _async_pipelines;
 
+// Draws skipped since the last [PERF] log because their pipeline was still compiling.
+static uint32_t _unready_draws = 0;
+
 RenderingDeviceDriverWebGPU::RenderingDeviceDriverWebGPU(RenderingContextDriverWebGPU *p_context_driver) {
 	context_driver = p_context_driver;
 	// OS::get_processor_count() is capped at 2 on the Web to limit engine threads,
@@ -10188,7 +10191,11 @@ bool RenderingDeviceDriverWebGPU::render_pipeline_is_ready(PipelineID p_pipeline
 	_pipeline_bump_async_priority(pw);
 	// Readiness reports whether compilation is still pending. A terminal
 	// failure is settled; bind will skip it without requesting another frame.
-	return pw->build_failed || !pw->deferred || pw->async_pending == 0;
+	const bool ready = pw->build_failed || !pw->deferred || pw->async_pending == 0;
+	if (!ready) {
+		_unready_draws++;
+	}
+	return ready;
 }
 
 void RenderingDeviceDriverWebGPU::_render_pipeline_create_async(WGPipelineWrapper *p_pipeline, const WGPURenderPipelineDescriptor &p_desc, WGPURenderPipeline *r_handle) {
@@ -11342,6 +11349,13 @@ void RenderingDeviceDriverWebGPU::begin_segment(uint32_t p_frame_index, uint32_t
 				' memory=' + $14 + ' tint_failed=' + $15);
 		}, cs.shaders, cs.shader_ms, cache_misses, tint_ms, precompiled_hits,
 				cs.spec_modules, cs.spec_ms, cs.render_pipelines, cs.render_pipeline_ms, cs.compute_pipelines, cs.compute_pipeline_ms, disk_hits, cs.shaders_requested, _wgsl_container_stages.get(), memory_hits, wgsl.failed_translations);
+		// Pipelines still compiling in the background, and draws skipped since the
+		// last log because theirs was among them. A separate line: EM_ASM takes at
+		// most 16 arguments.
+		EM_ASM({
+			console.log('[PERF] create.pipelines: pipelines_pending=' + $0 + ' draws_skipped=' + $1);
+		}, _async_pipelines.in_flight + _async_pipelines.queue.size(), _unready_draws);
+		_unready_draws = 0;
 		if (_wgsl_profile_enabled.is_set()) {
 			const CharString renderer = OS::get_singleton()->get_current_rendering_method().utf8();
 			EM_ASM({

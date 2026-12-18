@@ -532,6 +532,7 @@ def map_check_json(data: dict, out_dir: Path) -> dict:
         "warnings": int(data.get("warnings") or 0),
         "first_errors": list(data.get("first_errors") or [])[:5],
         "shot": shot_rel,
+        "shot_source": data.get("shot_source"),
         "perf": data.get("perf"),
         "create": list(data.get("create") or []),
         "gpu_live": data.get("gpu_live"),
@@ -803,7 +804,8 @@ def write_summary_md(out_dir: Path, results: list[dict], diffs: dict[str, dict] 
             exp = "ok" if item.get("export_ok") else f"fail ({item.get('export_rc', '?')})"
         ff = "-" if item.get("first_frame_ms") is None else str(item["first_frame_ms"])
         fc = first_create_at_ms(item)
-        shot = f"[png]({item['shot']})" if item.get("shot") else "-"
+        label = item.get("shot_source") or "png"
+        shot = f"[{label}]({item['shot']})" if item.get("shot") else "-"
         errs = "; ".join(md_escape(e) for e in (item.get("first_errors") or [])[:5]) or "-"
         if item.get("skipped"):
             errs = item["skipped"]
@@ -1009,6 +1011,7 @@ def main(argv: list[str] | None = None) -> int:
                         "warnings": check.get("warnings", 0),
                         "first_errors": check["first_errors"],
                         "shot": check["shot"],
+                        "shot_source": check.get("shot_source"),
                         "perf": check.get("perf"),
                         "create": check.get("create", []),
                         "gpu_live": check.get("gpu_live"),
