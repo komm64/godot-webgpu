@@ -1,6 +1,47 @@
 // SPDX-License-Identifier: MIT
 // Narrow Canvas, Mobile color, and depth passes. Use stock stage binaries
 // and RenderingDevice bindings rather than mirroring shaders or layouts.
+globalThis.miniTranslateStage = (compiler, bytes, flags) => {
+	const ptr = compiler._malloc(bytes.byteLength);
+	if (!ptr) throw new Error('could not allocate the shader');
+	try {
+		compiler.HEAPU8.set(bytes, ptr);
+		const q = compiler._translate_mobile(ptr, bytes.byteLength / 4, flags);
+		if (!q) throw new Error(compiler.UTF8ToString(compiler._translation_error()));
+		const code = compiler.UTF8ToString(q);
+		const metadata = JSON.parse(compiler.UTF8ToString(compiler._translation_manifest()));
+		// SPIRV-Cross can declare both halves of a combined sampler even
+		// when WGSL uses only textureLoad. WebGPU's auto layout omits the
+		// unreferenced sampler. Retain the original RD pair, but don't
+		// send a resource that is absent from the WebGPU layout.
+		const samplerUses = new Map();
+		for (const match of code.matchAll(/@group\((\d+)\) @binding\((\d+)\) var (\w+) : sampler;/g)) {
+			samplerUses.set(match[3], {key: match[1] + ':' + match[2], uses: 0});
+		}
+		if (samplerUses.size) {
+			for (const token of code.matchAll(/[A-Za-z_]\w*/g)) {
+				const info = samplerUses.get(token[0]);
+				if (info) info.uses++;
+			}
+		}
+		const unusedSamplers = new Set([...samplerUses.values()].filter(x => x.uses === 1).map(x => x.key));
+		return {code, metadata, unusedSamplers};
+	} finally { compiler._free(ptr); }
+};
+// The page also loads this file as a Worker, so that translating a shader does
+// not stop a frame.
+if (typeof importScripts === 'function') {
+	const compiler = createMiniCross();
+	globalThis.onmessage = async ({data: {key, bytes, flags}}) => {
+		try {
+			globalThis.postMessage({key, result: globalThis.miniTranslateStage(await compiler, bytes, flags)});
+		} catch (error) {
+			globalThis.postMessage({key, error: error.message});
+		}
+	};
+} else {
+	globalThis.miniTranslatorURL = globalThis.document?.currentScript?.src;
+}
 globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly, sampleView = (texture, options) => texture.createView(options), batch, geometry) => {
 	const compiler = await createMiniCross();
 	const particleLowerer = typeof globalThis.createMiniParticleLowerer === 'function' ?
@@ -11,62 +52,185 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 	const geometryInputs = [[0, 2], [1, 0], [1, 1], [1, 2], [2, 0]];
 	let next = 1;
 	const baseAttachmentRange = {baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1};
-	// Draws with depth (the scene, reflection probe faces and shadow casters)
-	// are skipped until the browser has compiled their pipeline. More jobs than
-	// this starve the main thread and finish no sooner. The count is logical cores.
-	const maxCompiling = Math.max((globalThis.navigator?.hardwareConcurrency >> 1) - 1, 1);
-	const compileQueue = [];
-	let compiling = 0;
-	let cachedDrawSkipped = false;
+	// Pipelines made for a depth pass are translated and compiled ahead of their
+	// first draw. Godot draws nothing else in place of a general one (an
+	// ubershader or the sky), so these go first. A draw compiles one that is not
+	// done, but such compiles run one by one. The first frame therefore waits for
+	// the general ones made while loading, which start at once. Those made later
+	// are drawn in the same frame or, mostly, never, so no other frame waits.
+	// Otherwise, at most this many compile at a time, since more starve the main
+	// thread. The count is logical cores.
+	const maxBackground = Math.max((globalThis.navigator?.hardwareConcurrency >> 1) - 1, 1);
+	const backgroundQueue = [];
+	let backgroundCompiling = 0;
+	let loading = true;
+	// Translated stages, shared by all pipelines of one RD shader.
+	const translations = new Map();
+	const translationQueue = [];
+	let translating = 0;
+	let worker = null;
 	const compares = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
 
-	function compileNext() {
-		while (compiling < maxCompiling && compileQueue.length) {
-			const {id, program, key, descriptor} = compileQueue.shift();
-			if (programs.get(id) !== program) continue;
-			compiling++;
-			device.createRenderPipelineAsync(descriptor).then(pipeline => {
-				program.pipeline.set(key, pipeline);
-			}, error => {
-				program.failed = true;
-				console.warn('WebGPU mini: could not compile a Mobile pipeline: ' + error.message);
-			}).finally(() => {
-				compiling--;
-				compileNext();
+	function settleTranslation(entry, result, error) {
+		if (entry.result || entry.error) return;
+		Object.assign(entry, {result, error, bytes: null});
+		for (const program of entry.waiting.splice(0)) prepare(program);
+	}
+	function translateNow(entry) {
+		if (!entry.result && !entry.error) {
+			try {
+				settleTranslation(entry, globalThis.miniTranslateStage(compiler, entry.bytes, entry.flags));
+			} catch (error) {
+				settleTranslation(entry, null, error.message);
+			}
+		}
+		if (entry.error) throw new Error(entry.error);
+		return entry.result;
+	}
+	function translateNext() {
+		// A draw can need a stage before its turn. Keep the rest here, so that
+		// the Worker does not translate that stage again.
+		while (translating < 2 && translationQueue.length) {
+			const urgent = translationQueue.findIndex(x => x.waiting.some(p => p.state === 'general'));
+			const [entry] = translationQueue.splice(Math.max(urgent, 0), 1);
+			if (entry.result || entry.error || !entry.uses) continue;
+			translating++;
+			if (worker) {
+				worker.postMessage({key: entry.key, bytes: entry.bytes, flags: entry.flags});
+			} else {
+				setTimeout(() => {
+					translating--;
+					if (entry.uses) {
+						try { translateNow(entry); } catch { /* prepare() reports it. */ }
+					}
+					translateNext();
+				});
+			}
+		}
+	}
+	function startWorker() {
+		if (!globalThis.miniTranslatorURL || typeof Worker !== 'function') return;
+		const fallBack = () => {
+			if (!worker) return;
+			worker.terminate();
+			worker = null;
+			translating = 0;
+			translationQueue.unshift(...[...translations.values()].filter(x => x.waiting.length && !translationQueue.includes(x)));
+			translateNext();
+		};
+		try {
+			worker = new Worker(globalThis.miniTranslatorURL);
+		} catch {
+			return;
+		}
+		worker.onerror = fallBack;
+		worker.onmessage = ({data: {key, result, error}}) => {
+			translating--;
+			const entry = translations.get(key);
+			if (entry && error) {
+				// The main thread decides, so that a broken Worker loses no shader.
+				try { translateNow(entry); } catch { /* prepare() reports it. */ }
+			} else if (entry) {
+				settleTranslation(entry, result);
+			}
+			translateNext();
+		};
+	}
+	startWorker();
+	function acquireStage(shader, bytes, vertex, canvas, subpass) {
+		const flags = (canvas ? 1 : 0) | (subpass ? 2 : 0);
+		const key = [shader, vertex, flags].join(':');
+		let entry = translations.get(key);
+		if (!entry) {
+			entry = {key, flags, bytes: bytes.slice(), uses: 0, waiting: []};
+			translations.set(key, entry);
+		}
+		entry.uses++;
+		return entry;
+	}
+	function fail(program, message) {
+		program.state = null;
+		program.failed = true;
+		console.warn('WebGPU mini: ' + message);
+	}
+	function link(program) {
+		if (program.bindings || program.failed) return !program.failed;
+		try {
+			Object.assign(program, linkStages(program));
+		} catch (error) {
+			fail(program, 'unsupported translated ' + (program.canvas ? 'Canvas' : 'Mobile') + ' shader: ' + error.message);
+		}
+		return !program.failed;
+	}
+	// Continue a pipeline made ahead of its first draw, unless a draw got there first.
+	function prepare(program) {
+		if (!program.state || programs.get(program.id) !== program) return;
+		const missing = program.stages.find(x => !x.result && !x.error);
+		if (missing) {
+			missing.waiting.push(program);
+			if (!missing.queued) translationQueue.push(missing);
+			missing.queued = true;
+			translateNext();
+			return;
+		}
+		if (!link(program)) return;
+		let layouts;
+		try {
+			const {inputs, target} = program;
+			// More attributes than slots: their layout depends on the buffers.
+			if (inputs.length > device.limits.maxVertexBuffers) throw new Error('too many vertex attributes');
+			layouts = vertexBuffers(inputs, target.attributes.filter(x => inputs.includes(x.location))).map(x => x.layout);
+		} catch {
+			program.state = null; // The draw reports it.
+			return;
+		}
+		program.key = pipelineKey(program.target, layouts);
+		program.descriptor = pipelineDescriptor(program, program.target, layouts);
+		if (loading && program.state === 'general') {
+			compilePipeline(program);
+		} else {
+			backgroundQueue.push(program);
+			compileBackground();
+		}
+	}
+	function compilePipeline(program) {
+		const {key, descriptor} = program;
+		program.descriptor = null;
+		return device.createRenderPipelineAsync(descriptor).then(pipeline => {
+			if (!program.pipeline.has(key)) program.pipeline.set(key, pipeline);
+			program.state = null;
+		}, error => fail(program, 'could not compile a Mobile pipeline: ' + error.message));
+	}
+	function compileBackground() {
+		while (backgroundCompiling < maxBackground && backgroundQueue.length) {
+			const general = backgroundQueue.findIndex(x => x.state === 'general');
+			const [program] = backgroundQueue.splice(Math.max(general, 0), 1);
+			if (!program.state || programs.get(program.id) !== program) continue;
+			backgroundCompiling++;
+			compilePipeline(program).finally(() => {
+				backgroundCompiling--;
+				compileBackground();
 			});
 		}
 	}
-
-	function translate(bytes, canvas, subpass = false, particleCopy = false) {
-		const ptr = compiler._malloc(bytes.byteLength);
-		if (!ptr) throw new Error('could not allocate the shader');
-		try {
-			compiler.HEAPU8.set(bytes, ptr);
-			const q = compiler._translate_mobile(ptr, bytes.byteLength / 4, (canvas ? 1 : 0) | (subpass ? 2 : 0) | (particleCopy ? 4 : 0));
-			if (!q) throw new Error(compiler.UTF8ToString(compiler._translation_error()));
-			const code = compiler.UTF8ToString(q);
-			const metadata = JSON.parse(compiler.UTF8ToString(compiler._translation_manifest()));
-			// SPIRV-Cross can declare both halves of a combined sampler even
-			// when WGSL uses only textureLoad. WebGPU's auto layout omits the
-			// unreferenced sampler. Retain the original RD pair, but don't
-			// send a resource that is absent from the WebGPU layout.
-			const samplerUses = new Map();
-			for (const match of code.matchAll(/@group\((\d+)\) @binding\((\d+)\) var (\w+) : sampler;/g)) {
-				samplerUses.set(match[3], {key: match[1] + ':' + match[2], uses: 0});
-			}
-			if (samplerUses.size) {
-				for (const token of code.matchAll(/[A-Za-z_]\w*/g)) {
-					const info = samplerUses.get(token[0]);
-					if (info) info.uses++;
-				}
-			}
-			const unusedSamplers = new Set([...samplerUses.values()].filter(x => x.uses === 1).map(x => x.key));
-			return {code, metadata, unusedSamplers};
-		} finally { compiler._free(ptr); }
+	function pipelineKey({colorFormat, depthFormat, samples, compare, write, raster}, layouts) {
+		return JSON.stringify([colorFormat, depthFormat, samples, compare, write, raster, layouts]);
 	}
-	function stage(stageResult, constants) {
-		const used = new Set(stageResult.metadata.overrides);
-		return {module: device.createShaderModule({code: stageResult.code}),
+	function pipelineDescriptor(program, {colorFormat, depthFormat, samples, compare, write, raster}, layouts) {
+		return {
+			layout: 'auto',
+			multisample: {count: samples},
+			primitive: {topology: program.color?.topology ?? 'triangle-list', cullMode: ['none', 'front', 'back'][raster & 3], frontFace: raster & 4 ? 'ccw' : 'cw'},
+			vertex: {...program.vert, buffers: layouts},
+			// A depth-only fragment stage can still discard fragments.
+			fragment: program.frag && {...program.frag, targets: colorFormat ? [{format: colorFormat, blend: program.color?.blend, writeMask: program.color?.writeMask}] : []},
+			depthStencil: depthFormat ? {format: depthFormat, depthCompare: compares[compare], depthWriteEnabled: !!write} : undefined,
+		};
+	}
+	function stage(entry, constants) {
+		const used = new Set(entry.result.metadata.overrides);
+		entry.module ??= device.createShaderModule({code: entry.result.code});
+		return {module: entry.module,
 			constants: Object.fromEntries(Object.entries(constants).filter(([id]) => used.has(Number(id))))};
 	}
 	function entries(stages) {
@@ -127,14 +291,17 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 	}
 	function vertexBuffers(inputs, attributes) {
 		const groups = new Map(), bindings = new Map(), locations = new Set(inputs);
-		// A stock mesh often uses implicit bindings for multiple attributes in
-		// the same interleaved buffer. Coalesce aliases, not merely binding IDs.
+		// One slot per attribute, so that the layout follows from the RD vertex
+		// format alone. A stock mesh often uses implicit bindings for multiple
+		// attributes in the same interleaved buffer. With too few slots, coalesce
+		// these aliases, not merely binding IDs.
+		const split = locations.size <= device.limits.maxVertexBuffers;
 		for (const {location, binding, stride, instanced, offset, format, ptr, size, repacked, gpu = 0} of attributes) {
 			if (!locations.delete(location)) throw new Error('unexpected or repeated vertex attribute ' + location);
 			const stepMode = instanced ? 'instance' : 'vertex';
-			const key = [gpu, ptr, stride, stepMode].join(':');
+			const key = split ? location : [gpu, ptr, stride, stepMode].join(':');
 			// Repacked streams have already been split from their RD binding.
-			if (!repacked) {
+			if (!split && !repacked) {
 				if (bindings.has(binding) && bindings.get(binding) !== key) throw new Error('inconsistent vertex binding ' + binding);
 				bindings.set(binding, key);
 			}
@@ -169,8 +336,52 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			blend: blend ? {color: component(rgbOp, rgbSrc, rgbDst, false),
 				alpha: component(aOp, aSrc, aDst, true)} : undefined};
 	}
+	function linkStages(program) {
+		const stages = program.stages.map(translateNow);
+		const bindings = entries(stages);
+		const combined = combinedSamplerSlots(stages, bindings);
+		const inputs = stages[0].metadata.vertex_locations;
+		if (inputs.some(location => !Number.isInteger(location) || location < 0 ||
+				location >= Math.min(32, device.limits.maxVertexAttributes)) ||
+				new Set(inputs).size !== inputs.length) {
+			throw new Error('unsupported vertex locations ' + inputs.join(','));
+		}
+		const depthLinear = new Set();
+		for (const {metadata: meta} of stages) {
+			for (const [depthGroup, depthBinding, samplerGroup, samplerBinding] of meta.depth_linear_clamp ?? []) {
+				const key = depthGroup + ':' + depthBinding;
+				if (bindings.get(key)?.kind !== 'texture_depth_2d') throw new Error('missing lowered depth binding ' + key);
+				const sampler = samplerGroup + ':' + samplerBinding;
+				if (bindings.has(sampler) && bindings.get(sampler).kind !== 'sampler') throw new Error('inconsistent lowered sampler ' + sampler);
+				depthLinear.add(sampler);
+			}
+		}
+		const constants = {};
+		for (let i = 0; i < program.opts.length; i += 3) {
+			const d = new DataView(new ArrayBuffer(4));
+			d.setUint32(0, program.opts[i + 2], true);
+			constants[program.opts[i]] = program.opts[i + 1] ? d.getFloat32(0, true) : program.opts[i + 2];
+		}
+		const [vert, frag] = program.stages.map(x => stage(x, constants));
+		return {vert, frag, bindings, combined, depthLinear, inputs};
+	}
+	function create(shader, vert, frag, opts, canvas, sceneColor = null, subpass = false) {
+		let color;
+		try {
+			if (canvas && sceneColor) throw new Error('conflicting color attachment state');
+			color = colorPipeline(canvas ?? sceneColor);
+		} catch (error) {
+			console.warn('WebGPU mini: unsupported translated ' + (canvas ? 'Canvas' : 'Mobile') + ' shader: ' + error.message);
+			return 0;
+		}
+		const stages = [acquireStage(shader, vert, true, canvas, false)];
+		if (frag.byteLength) stages.push(acquireStage(shader, frag, false, canvas, subpass));
+		const id = next++;
+		programs.set(id, {id, stages, opts: opts.slice(), color, canvas: !!canvas, pipeline: new Map()});
+		return id;
+	}
 	return {
-		vertexLayoutABI: 2,
+		vertexLayoutABI: 3,
 		supportsDepthOnly: !!depthOnly,
 		supportsColorMSAA4: true,
 		supportsCanvas: true,
@@ -196,7 +407,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 						particleLowerer._free(ptr);
 					}
 				}
-				const translated = translate(bytes, false, false, copy);
+				const translated = globalThis.miniTranslateStage(compiler, bytes, copy ? 4 : 0);
 				const bindings = entries([translated]);
 				if (translated.metadata.overrides.length ||
 						!/@workgroup_size\s*\(\s*64\s*,\s*1\s*,\s*1\s*\)/.test(translated.code) ||
@@ -287,7 +498,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		},
 		compileGeometry(bytes) {
 			try {
-				const source = translate(bytes, false);
+				const source = globalThis.miniTranslateStage(compiler, bytes, 0);
 				const expected = new Map(geometryInputs.map(([g, b]) => [g + ':' + b, 'storage, read']));
 				expected.set('0:1', 'storage, read_write');
 				expected.set('3:120', 'push');
@@ -340,44 +551,43 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				for (const buffer of buffers) buffer.destroy();
 			}
 		},
-		compile(vert, frag, opts, canvas, sceneColor = null, subpass = false) {
-			try {
-				if (canvas && sceneColor) throw new Error('conflicting color attachment state');
-				const pipelineState = colorPipeline(canvas ?? sceneColor);
-				const v = translate(vert, canvas), f = frag.byteLength ? translate(frag, canvas, subpass) : null;
-				const stages = f ? [v, f] : [v];
-				const bindings = entries(stages);
-				const combined = combinedSamplerSlots(stages, bindings);
-				const inputs = v.metadata.vertex_locations;
-				if (inputs.some(location => !Number.isInteger(location) || location < 0 ||
-						location >= Math.min(32, device.limits.maxVertexAttributes)) ||
-						new Set(inputs).size !== inputs.length) {
-					throw new Error('unsupported vertex locations ' + inputs.join(','));
-				}
-				const depthLinear = new Set();
-				for (const {metadata: meta} of stages) {
-					for (const [depthGroup, depthBinding, samplerGroup, samplerBinding] of meta.depth_linear_clamp ?? []) {
-						const key = depthGroup + ':' + depthBinding;
-						if (bindings.get(key)?.kind !== 'texture_depth_2d') throw new Error('missing lowered depth binding ' + key);
-						const sampler = samplerGroup + ':' + samplerBinding;
-						if (bindings.has(sampler) && bindings.get(sampler).kind !== 'sampler') throw new Error('inconsistent lowered sampler ' + sampler);
-						depthLinear.add(sampler);
-					}
-				}
-				const constants = {};
-				for (let i = 0; i < opts.length; i += 3) {
-					const d = new DataView(new ArrayBuffer(4));
-					d.setUint32(0, opts[i + 2], true);
-					constants[opts[i]] = opts[i + 1] ? d.getFloat32(0, true) : opts[i + 2];
-				}
-				const id = next++;
-				programs.set(id, {vert: stage(v, constants), frag: f ? stage(f, constants) : undefined, bindings, combined, depthLinear, inputs, canvas: !!canvas, color: pipelineState, pipeline: new Map()});
-				return id;
-			} catch (error) {
-				console.warn('WebGPU mini: unsupported translated ' + (canvas ? 'Canvas' : 'Mobile') + ' shader: ' + error.message);
-				return 0;
-			}
+		compile(...args) {
+			const id = create(...args);
+			return id && link(programs.get(id)) ? id : 0;
 		},
+		// Like compile(), but do the work ahead of the first draw. The target holds
+		// all that a draw would add to the pipeline key.
+		prepare(shader, vert, frag, opts, sceneColor, subpass, target) {
+			const id = create(shader, vert, frag, opts, null, sceneColor, subpass);
+			if (!id) return 0;
+			const program = programs.get(id);
+			Object.assign(program, {target, state: 'general'});
+			if (loading) {
+				// The page gets no Worker message until the engine has loaded.
+				// Compile meanwhile: the empty submit sends the request now.
+				try { program.stages.forEach(translateNow); } catch { /* prepare() reports it. */ }
+				prepare(program);
+				device.queue.submit([]);
+			} else if (program.stages.some(x => !x.result && !x.error)) {
+				prepare(program);
+			} else {
+				// Godot can still ask for it in the background.
+				queueMicrotask(() => prepare(program));
+			}
+			return id;
+		},
+		// Godot asks only about a pipeline that it can replace with a general one.
+		ready(id) {
+			const program = programs.get(id);
+			if (program.state) program.state = 'specialized';
+			return !program.state && !program.failed;
+		},
+		// True until the pipelines that the first frame waits for are done.
+		get loading() {
+			loading &&= [...programs.values()].some(x => x.state === 'general');
+			return loading;
+		},
+		link(id) { return link(programs.get(id)); },
 		streams(id) {
 			return programs.get(id).inputs.reduce((mask, location) => mask | (1 << location), 0);
 		},
@@ -388,13 +598,13 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		combinedSampler(id, group, binding) {
 			return programs.get(id).combined.get(group + ':' + binding) ?? -1;
 		},
-		free(id) { programs.delete(id); },
-		// True once after the last pending pipeline, if a pass that Godot draws
-		// only when its content changes has missed a draw.
-		takeCachedRedraw() {
-			if (!cachedDrawSkipped || compiling || compileQueue.length) return false;
-			cachedDrawSkipped = false;
-			return true;
+		free(id) {
+			const program = programs.get(id);
+			program.state = null;
+			programs.delete(id);
+			for (const entry of program.stages) {
+				if (!--entry.uses) translations.delete(entry.key);
+			}
 		},
 		draw(id, dst, depthID, w, h, color, depthPtr, compare, write, packed, streams, push, raster, shortDepth, rects, sampleCount = 1, canvas = null, blendConstant = null, depth32 = false) {
 			const program = programs.get(id);
@@ -437,7 +647,15 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			const bound=new Map();
 			for(let i=0;i<packed.length;i+=5)bound.set(packed[i]+':'+packed[i+1],packed.subarray(i+2,i+5));
 			const layoutSets = [[], [], [], []];
-			const ranges = [...vertices.filter(v => !v.gpu), ...(streams.index ? [streams.index] : [])];
+			// Attributes of one interleaved buffer have their own slots. Upload it once.
+			const sources = new Map();
+			for (const view of vertices) {
+				if (view.gpu) continue;
+				const source = sources.get(view.ptr) ?? {ptr: view.ptr, size: 0};
+				source.size = Math.max(source.size, view.size);
+				sources.set(view.ptr, source);
+			}
+			const ranges = [...sources.values(), ...(streams.index ? [streams.index] : [])];
 			const deviceVertices = vertices.map(v => v.gpu ? geometry?.read(v.gpu) : null);
 			if (vertices.some((v, i) => v.gpu && (!deviceVertices[i] || v.ptr + v.size > deviceVertices[i].size))) {
 				console.warn('WebGPU mini: missing or out-of-range GPU-owned geometry');
@@ -451,31 +669,17 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			try {
 				const layouts = vertices.map(v => v.layout);
 				if (!!canvas !== !!program.canvas || (!target && !depth)) throw new Error('incompatible raster attachment route');
-				const key = JSON.stringify([target && colorFormat, depth?.format, sampleCount, compare, write, raster, layouts]);
-				if (!program.pipeline.has(key)) {
-					const descriptor = {
-						layout: 'auto',
-						multisample: {count: sampleCount},
-						primitive: {topology: program.color?.topology ?? 'triangle-list', cullMode: ['none', 'front', 'back'][raster & 3], frontFace: raster & 4 ? 'ccw' : 'cw'},
-						vertex: {...program.vert, buffers: layouts},
-						// A depth-only fragment stage can still discard fragments.
-						fragment: program.frag && {...program.frag, targets: target ? [{format: colorFormat, blend: program.color?.blend, writeMask: program.color?.writeMask}] : []},
-						depthStencil: depth ? {format: depth.format, depthCompare: compares[compare], depthWriteEnabled: !!write} : undefined,
-					};
-					if (depth) {
-						program.pipeline.set(key, null);
-						compileQueue.push({id, program, key, descriptor});
-						compileNext();
-					} else {
-						// Canvas, sky radiance and copy passes may be drawn only once.
-						program.pipeline.set(key, device.createRenderPipeline(descriptor));
-					}
-				}
-				const pipeline = program.pipeline.get(key);
+				const state = {colorFormat: target && colorFormat, depthFormat: depth?.format, samples: sampleCount, compare, write, raster};
+				const key = pipelineKey(state, layouts);
+				let pipeline = program.pipeline.get(key);
 				if (!pipeline) {
-					// Shadow maps and probe faces keep this result until they are dirty.
-					cachedDrawSkipped ||= !target || !!targetSlice;
-					return 0;
+					// Godot has nothing else to draw here. Shadow maps, probe faces
+					// and sky radiance may also be drawn only once.
+					device.pushErrorScope('validation');
+					pipeline = device.createRenderPipeline(pipelineDescriptor(program, state, layouts));
+					device.popErrorScope().then(error => error && fail(program, 'could not compile a raster pipeline: ' + error.message), () => {});
+					program.pipeline.set(key, pipeline);
+					program.state = null;
 				}
 				for (const key of program.depthLinear.keys()) {
 					const x = bound.get(key);
@@ -565,12 +769,13 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					}));
 					pass.setBindGroup(i, entries.length ? device.createBindGroup({layout: pipeline.getBindGroupLayout(i), entries}) : null);
 				}
+				for (const source of sources.values()) source.staged = batch.upload(source);
 				vertices.forEach((view, slot) => {
 					if (view.gpu) {
 						pass.setVertexBuffer(slot, deviceVertices[slot], view.ptr, view.size);
 					} else {
-						const {buffer, offset, size} = batch.upload(view);
-						pass.setVertexBuffer(slot, buffer, offset, size);
+						const {buffer, offset} = sources.get(view.ptr).staged;
+						pass.setVertexBuffer(slot, buffer, offset, view.size);
 					}
 				});
 				if (streams.index) {

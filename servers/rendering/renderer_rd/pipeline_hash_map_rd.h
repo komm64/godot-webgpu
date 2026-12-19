@@ -202,12 +202,23 @@ public:
 					hash_map[p_key_hash] = RID();
 					return RID();
 				}
-			} else {
+			}
+
+			// Without worker threads, the pipeline exists by now.
+			if (_add_new_pipelines_to_map()) {
+				e = hash_map.find(p_key_hash);
+			}
+			if (e == nullptr) {
 				return RID();
 			}
-		} else {
-			return e->value();
 		}
+
+		// Some drivers finish a pipeline after they create it. Report it as missing until then, so the caller can use an ubershader.
+		if (!p_wait_for_compilation && e->value().is_valid() && !RD::get_singleton()->render_pipeline_is_ready(e->value())) {
+			return RID();
+		}
+
+		return e->value();
 	}
 
 	// Delete all cached pipelines. Can stall if background compilation is in progress.

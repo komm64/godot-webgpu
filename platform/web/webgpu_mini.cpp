@@ -1,7 +1,6 @@
 // Experimental WebGPU backend. A single in-order queue; narrow Mobile mesh and custom RD paths.
 // Shader metadata uses stock Godot glslang + its SPIR-V container, not a Vulkan device.
 #include "drivers/vulkan/rendering_shader_container_vulkan.h"
-#include "servers/rendering/renderer_scene_cull.h"
 #include "servers/rendering/rendering_context_driver.h"
 #include "servers/rendering/rendering_device_driver.h"
 
@@ -69,6 +68,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 	};
 	struct Shader {
 		String name;
+		uint32_t serial = 0; // Keys the translated stages that its pipelines share.
 		uint32_t sampler_binding = UINT32_MAX;
 		bool samples_depth = false;
 		uint32_t translated = 0;
@@ -100,6 +100,8 @@ class MiniDriver final : public RenderingDeviceDriver {
 		float luminance = 2.0f;
 		uint32_t raster_id = 0;
 		uint32_t raster_locations = 0;
+		bool raster_linked = false;
+		bool raster_ready = true;
 		uint32_t raster_samples = 1;
 		bool mobile_color = false;
 		bool color_only_pipeline = false;
@@ -107,6 +109,41 @@ class MiniDriver final : public RenderingDeviceDriver {
 		uint32_t raster_flags = 0;
 		bool mini_depth_raster = false;
 		LocalVector<uint32_t> constants;
+		void color_words(uint32_t (&r_words)[9]) const {
+			const auto &b = color_blend;
+			const uint32_t words[] = {
+				uint32_t(primitive == RENDER_PRIMITIVE_LINES),
+				uint32_t(b.write_r) | (uint32_t(b.write_g) << 1) | (uint32_t(b.write_b) << 2) | (uint32_t(b.write_a) << 3),
+				uint32_t(b.enable_blend),
+				uint32_t(b.color_blend_op), uint32_t(b.src_color_blend_factor), uint32_t(b.dst_color_blend_factor),
+				uint32_t(b.alpha_blend_op), uint32_t(b.src_alpha_blend_factor), uint32_t(b.dst_alpha_blend_factor),
+			};
+			memcpy(r_words, words, sizeof(words));
+		}
+	};
+	// How WebGPU reads an RD vertex attribute. It follows from the vertex format
+	// alone, so a pipeline can be made before a draw binds its buffers.
+	struct VertexRecord {
+		const char *format = nullptr;
+		uint32_t width = 0;
+		uint32_t stride = 0;
+		uint32_t offset = 0;
+		bool copy = false; // Pack the attribute in a stream of its own.
+		bool rebase = false; // Add the attribute offset to the buffer offset.
+		explicit VertexRecord(const VertexAttribute &p_attr) {
+			format = webgpu_vertex_format(p_attr.format);
+			width = format ? get_format_vertex_size(p_attr.format) : 0;
+			if (!width) {
+				return;
+			}
+			copy = p_attr.stride % 4 || (p_attr.stride && width > p_attr.stride);
+			rebase = !copy && (p_attr.offset % MIN(width, 4u) ||
+					uint64_t(p_attr.offset) + width > (p_attr.stride ? p_attr.stride : 2048));
+			// Stock Mobile can request an 8-byte normal at stride 4. Keep
+			// all lanes from the padded source, not an inferred two-lane format.
+			stride = copy ? (width + 3) & ~3u : p_attr.stride;
+			offset = copy || rebase ? 0 : p_attr.offset;
+		}
 	};
 	struct Route {
 		uint32_t input = UINT32_MAX;
@@ -542,7 +579,7 @@ public:
 	Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override {
 		supports_bc3 = EM_ASM_INT({ return Module["wgMini"]["supportsBC"] === true; });
 		spatial_enabled = EM_ASM_INT({ return !!Module["wgMini"]["spatial"]; });
-		spatial_layouts_enabled = EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["vertexLayoutABI"] === 2; });
+		spatial_layouts_enabled = EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["vertexLayoutABI"] === 3; });
 		spatial_depth_enabled = spatial_layouts_enabled &&
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsDepthOnly"] === true; });
 		spatial_canvas_enabled = spatial_layouts_enabled &&
@@ -810,6 +847,7 @@ public:
 	void framebuffer_free(FramebufferID p_framebuffer) override { memdelete(reinterpret_cast<Target *>(p_framebuffer.id)); }
 	ShaderID shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) override {
 		Shader *shader = memnew(Shader);
+		shader->serial = serial++;
 		shader->name = String::utf8(p_shader_container->shader_name.get_data());
 		// GDScript's shader_create_from_spirv creates an anonymous shader. Named
 		// engine shader families stay on their own path, even with the sidecar.
@@ -1330,7 +1368,68 @@ public:
 				program->luminance = sc.float_value;
 			}
 		}
+		if (p_render_pass && !p_render_subpass) {
+			const auto &routes = reinterpret_cast<Pass *>(p_render_pass.id)->routes;
+			if (!routes.is_empty()) {
+				prepare_spatial(*program, routes[0]);
+			}
+		}
 		return PipelineID(program);
+	}
+	// Translate and compile a Mobile scene pipeline before its first draw.
+	void prepare_spatial(Program &program, const Route &route) {
+		const bool color = route.scene_color_depth;
+		const bool caster = route.color == UINT32_MAX && route.samples == 1 &&
+				(route.depth_format == DATA_FORMAT_D16_UNORM || route.depth_format == DATA_FORMAT_D32_SFLOAT);
+		if (program.raster_vertex.is_empty() || program.color_only_raster() || program.primitive != RENDER_PRIMITIVE_TRIANGLES ||
+				(color ? !spatial_scene_color_enabled || !program.mobile_color || program.raster_samples != route.samples || program.raster_fragment.is_empty() :
+						 !caster || !spatial_depth_enabled || !program.mini_depth_raster || program.viewport_sky)) {
+			return;
+		}
+		uint32_t color_pipeline[9];
+		program.color_words(color_pipeline);
+		LocalVector<uint32_t> attributes;
+		for (const VertexAttribute &attr : program.attributes) {
+			const VertexRecord record(attr);
+			if (record.format) {
+				attributes.push_back(attr.location);
+				attributes.push_back(attr.binding);
+				attributes.push_back(record.stride);
+				attributes.push_back(attr.frequency == VERTEX_FREQUENCY_INSTANCE);
+				attributes.push_back(record.offset);
+				attributes.push_back(uint32_t(uintptr_t(record.format)));
+			}
+		}
+		const auto &vert = program.raster_vertex;
+		const auto &frag = program.raster_fragment;
+		const char *depth_format = route.depth_format == DATA_FORMAT_D16_UNORM ? "depth16unorm" :
+				route.depth_format == DATA_FORMAT_D32_SFLOAT				   ? "depth32float" :
+																				 "depth24plus-stencil8";
+		program.raster_id = EM_ASM_INT({
+			const attributes = [];
+			for (let i = $7 / 4; i < $7 / 4 + $8; i += 6) {
+				attributes.push({
+					location: HEAPU32[i], binding: HEAPU32[i + 1], stride: HEAPU32[i + 2],
+					instanced: !!HEAPU32[i + 3], offset: HEAPU32[i + 4], format: UTF8ToString(HEAPU32[i + 5]),
+				});
+			}
+			return Module["wgMini"]["spatial"]["prepare"]($0, HEAPU8.subarray($1, $1 + $2),
+					HEAPU8.subarray($3, $3 + $4), HEAPU32.subarray($5 / 4, $5 / 4 + $6),
+					$9 ? HEAPU32.subarray($9 / 4, $9 / 4 + 9) : null, false, {
+						colorFormat: $9 ? "rgb10a2unorm" : null, depthFormat: UTF8ToString($10), samples: $11,
+						compare: $12, write: $13, raster: $14, attributes: attributes,
+					});
+		}, program.serial, vert.ptr(), uint32_t(vert.size()), frag.ptr(), uint32_t(frag.size()), program.constants.ptr(), program.constants.size(),
+				attributes.ptr(), attributes.size(), color ? color_pipeline : nullptr, depth_format, route.samples,
+				program.depth_compare, program.depth_write, program.raster_flags);
+		program.raster_ready = !program.raster_id;
+	}
+	bool render_pipeline_is_ready(PipelineID p_pipeline) override {
+		Program *program = reinterpret_cast<Program *>(p_pipeline.id);
+		if (!program->raster_ready && program->raster_id != UINT32_MAX) {
+			program->raster_ready = EM_ASM_INT({ return Module["wgMini"]["spatial"]["ready"]($0); }, program->raster_id);
+		}
+		return program->raster_ready;
 	}
 	void command_bind_compute_pipeline(CommandBufferID p_cmd_buffer, PipelineID p_pipeline) override {
 		compute.program = reinterpret_cast<Program *>(p_pipeline.id);
@@ -1452,26 +1551,8 @@ public:
 	void command_begin_label(CommandBufferID p_cmd_buffer, const char *p_label_name, const Color &p_color) override {}
 	void command_end_label(CommandBufferID p_cmd_buffer) override {}
 	void command_insert_breadcrumb(CommandBufferID p_cmd_buffer, uint32_t p_data) override {}
-	void begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) override {
-		if (EM_ASM_INT({ return !!Module["wgMini"]["spatial"]?.["takeCachedRedraw"]?.(); })) {
-			redraw_cached_passes();
-		}
-	}
+	void begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) override {}
 	void end_segment() override {}
-	// Godot draws a shadow map or a probe face only when its content changes. One
-	// drawn while a pipeline was compiling lacks that draw, so update its owner.
-	static void redraw_cached_passes() {
-		RendererSceneCull *scene = RendererSceneCull::singleton;
-		if (!scene) {
-			return;
-		}
-		for (const RID &rid : scene->instance_owner.get_owned_list()) {
-			RendererSceneCull::Instance *instance = scene->instance_owner.get_or_null(rid);
-			if (instance && (instance->base_type == RSE::INSTANCE_LIGHT || instance->base_type == RSE::INSTANCE_REFLECTION_PROBE)) {
-				scene->_instance_queue_update(instance, false, false);
-			}
-		}
-	}
 	void set_object_name(ObjectType p_type, ID p_driver_id, const String &p_name) override {}
 	uint64_t get_resource_native_handle(DriverResource p_type, ID p_driver_id) override { return 0; }
 	uint64_t get_total_memory_used() override { return 0; }
@@ -1766,26 +1847,29 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	if (!program.raster_id) {
 		const auto &vert = program.raster_vertex;
 		const auto &frag = program.raster_fragment;
-		const auto &b = program.color_blend;
-		const uint32_t color_pipeline[] = {
-			uint32_t(program.primitive == RENDER_PRIMITIVE_LINES),
-			uint32_t(b.write_r) | (uint32_t(b.write_g) << 1) | (uint32_t(b.write_b) << 2) | (uint32_t(b.write_a) << 3),
-			uint32_t(b.enable_blend),
-			uint32_t(b.color_blend_op), uint32_t(b.src_color_blend_factor), uint32_t(b.dst_color_blend_factor),
-			uint32_t(b.alpha_blend_op), uint32_t(b.src_alpha_blend_factor), uint32_t(b.dst_alpha_blend_factor),
-		};
+		uint32_t color_pipeline[9];
+		program.color_words(color_pipeline);
 		program.raster_id = EM_ASM_INT({
-			return Module["wgMini"]["spatial"]["compile"](HEAPU8.subarray($0, $0 + $1),
+			return Module["wgMini"]["spatial"]["compile"]($9, HEAPU8.subarray($0, $0 + $1),
 					HEAPU8.subarray($2, $2 + $3), HEAPU32.subarray($4 / 4, $4 / 4 + $5),
 					$6 ? HEAPU32.subarray($6 / 4, $6 / 4 + 9) : null,
 					$7 ? HEAPU32.subarray($7 / 4, $7 / 4 + 9) : null, !!$8);
 		}, vert.ptr(), uint32_t(vert.size()), frag.ptr(), uint32_t(frag.size()), program.constants.ptr(), program.constants.size(),
 				program.color_only_raster() ? color_pipeline : nullptr,
-				dst && program.mobile_color && spatial_scene_color_enabled ? color_pipeline : nullptr, subpass_color);
+				dst && program.mobile_color && spatial_scene_color_enabled ? color_pipeline : nullptr, subpass_color, program.serial);
 		if (!program.raster_id) {
 			program.raster_id = UINT32_MAX;
 			return false;
 		}
+	}
+	if (!program.raster_linked) {
+		// Finishes the translation if it still runs in the background.
+		if (!EM_ASM_INT({ return Module["wgMini"]["spatial"]["link"]($0); }, program.raster_id)) {
+			EM_ASM({ Module["wgMini"]["spatial"]["free"]($0); }, program.raster_id);
+			program.raster_id = UINT32_MAX;
+			return false;
+		}
+		program.raster_linked = true;
 		program.raster_locations = EM_ASM_INT({ return Module["wgMini"]["spatial"]["streams"]($0); }, program.raster_id);
 	}
 	// Prevent a seed from reading its own output and reject dependent sky
@@ -1937,13 +2021,13 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 		if (attr.location >= 32 || !(program.raster_locations & (1u << attr.location))) {
 			continue;
 		}
-		const char *format_name = webgpu_vertex_format(attr.format);
-		if (!format_name) {
+		const VertexRecord record(attr);
+		if (!record.format) {
 			unsupported(vformat("translated raster vertex format at location %s (%s)", attr.location,
 					attr.format < DATA_FORMAT_MAX ? FORMAT_NAMES[attr.format] : "unknown").utf8().get_data());
 			return false;
 		}
-		const uint32_t width = get_format_vertex_size(attr.format);
+		const uint32_t width = record.width;
 		ERR_FAIL_COND_V(!width || attr.binding >= state.vertex_bindings, false);
 		const auto &stream = state.vertex[attr.binding];
 		ERR_FAIL_NULL_V(stream.buffer, false);
@@ -1956,46 +2040,36 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 		const bool gpu = stream.buffer->gpu_geometry;
 		const uint8_t *data = gpu ? nullptr : stream.buffer->data.ptr() + stream.offset;
 		uint64_t gpu_offset = stream.offset;
-		uint32_t stride = attr.stride;
-		uint32_t offset = attr.offset;
-		const bool copy_records = stride % 4 || (stride && width > stride);
-		const bool rebase = !copy_records && (offset % MIN(width, 4u) ||
-				uint64_t(offset) + width > (stride ? stride : 2048));
-		if (gpu && (copy_records || (gpu_offset + (rebase ? offset : 0)) % 4)) {
+		if (gpu && (record.copy || (gpu_offset + (record.rebase ? attr.offset : 0)) % 4)) {
 			unsupported("GPU-owned geometry vertex layout needs repacking");
 			return false;
 		}
-		if (copy_records) {
-			// Stock Mobile can request an 8-byte normal at stride 4. Keep
-			// all lanes from the padded source, not an inferred two-lane format.
-			stride = (width + 3) & ~3u;
-			needed = (last + 1) * stride;
+		if (record.copy) {
+			needed = (last + 1) * record.stride;
 			packed_bytes += needed;
 			ERR_FAIL_COND_V_MSG(packed_bytes > (64u << 20), false, "Mini vertex packing exceeds 64 MiB per draw.");
 			PackedByteArray packed;
 			ERR_FAIL_COND_V(packed.resize(needed) != OK, false);
 			uint8_t *dst = packed.ptrw();
 			for (uint64_t i = 0; i <= last; ++i) {
-				memcpy(dst + i * stride, data + i * attr.stride + attr.offset, width);
+				memcpy(dst + i * record.stride, data + i * attr.stride + attr.offset, width);
 			}
 			repacked.push_back(packed);
 			data = dst;
-			offset = 0;
-		} else if (rebase) {
+		} else if (record.rebase) {
 			if (gpu) {
-				gpu_offset += offset;
+				gpu_offset += attr.offset;
 			} else {
-				data += offset;
+				data += attr.offset;
 			}
-			needed -= offset;
-			offset = 0;
+			needed -= attr.offset;
 		}
 		streams.push_back(attr.location);
 		streams.push_back(attr.binding);
-		streams.push_back(stride);
-		streams.push_back(uint32_t(instanced) | (uint32_t(copy_records || rebase) << 1));
-		streams.push_back(offset);
-		streams.push_back(uint32_t(uintptr_t(format_name)));
+		streams.push_back(record.stride);
+		streams.push_back(uint32_t(instanced) | (uint32_t(record.copy || record.rebase) << 1));
+		streams.push_back(record.offset);
+		streams.push_back(uint32_t(uintptr_t(record.format)));
 		streams.push_back(gpu ? uint32_t(gpu_offset) : uint32_t(uintptr_t(data)));
 		streams.push_back(uint32_t(needed));
 		streams.push_back(gpu ? stream.buffer->serial : 0);

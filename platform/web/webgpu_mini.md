@@ -61,8 +61,9 @@ are not a performance comparison to optimized, prebaked or hardware builds.
 * The regular Web display server installs a new rendering context and
   `RenderingDeviceDriver`, calls `RenderingDevice::initialize`, creates the
   screen, and selects `RendererCompositorRD`. The normal scene, GDScript,
-  Mobile render list and RD graph run. No private engine hooks are required
-  in `core`, `scene` or `servers/rendering`.
+  Mobile render list and RD graph run. The one engine
+  hook is `render_pipeline_is_ready`, by which a driver reports a pipeline that
+  still compiles. Other drivers always report ready.
 * Stock glslang builds SPIR-V on startup. Godot's
   `RenderingShaderContainerFormatVulkan` provides reflection and serialization;
   there is no Vulkan device. Forward Mobile still uses **hand-written WGSL
@@ -141,15 +142,19 @@ falling back to a different silhouette. Omni/dual-paraboloid passes,
 instanced drawing, multiview and general RD depth state remain outside
 the verified subset.
 
-Draws with a depth attachment compile their pipeline in the background and
-are skipped until it is ready, so the browser does not stall. At most half
-the logical CPU cores, less one, compile at a time: more starve the main
-thread and finish no sooner. Godot keeps shadow maps and
-reflection probe faces until their content changes. If one of them missed a
-draw, the driver marks all lights and probes as changed once no pipeline is
-pending, and they are drawn again. Canvas, sky radiance and copy passes
-still compile synchronously because they may be drawn only once. A
-SubViewport with `UPDATE_ONCE` can still keep an image with missing meshes.
+Mobile scene and caster pipelines are translated in a Worker and compiled
+when Godot creates them, not at their first draw. The driver tells Godot
+that a specialized pipeline is missing until the browser has compiled it, so
+Godot draws the ubershader in its place. Nothing replaces an ubershader.
+Those made while the engine loads are translated on the main thread, because
+no Worker message arrives until then; they compile at once, and the first
+frame waits for them. Later ones only go before the specialized pipelines,
+since they are drawn in the frame that made them or, mostly, never. At most
+half the logical CPU cores, less one, compile these pipelines at a time: more
+starve the main thread and finish no sooner. No draw is skipped. If a
+pipeline is still missing when it is drawn, and for Canvas, sky radiance and
+copy passes, the draw compiles it synchronously. All pipelines of one shader
+share its translated stages.
 
 Uniform and storage inputs of 16 KiB or more, such as the instance buffer,
 keep one GPU copy that is sent again only after the CPU writes to it.
