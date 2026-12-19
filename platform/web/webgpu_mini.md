@@ -141,6 +141,20 @@ falling back to a different silhouette. Omni/dual-paraboloid passes,
 instanced drawing, multiview and general RD depth state remain outside
 the verified subset.
 
+Draws with a depth attachment compile their pipeline in the background and
+are skipped until it is ready, so the browser does not stall. At most half
+the logical CPU cores, less one, compile at a time: more starve the main
+thread and finish no sooner. Godot keeps shadow maps and
+reflection probe faces until their content changes. If one of them missed a
+draw, the driver marks all lights and probes as changed once no pipeline is
+pending, and they are drawn again. Canvas, sky radiance and copy passes
+still compile synchronously because they may be drawn only once. A
+SubViewport with `UPDATE_ONCE` can still keep an image with missing meshes.
+
+Uniform and storage inputs of 16 KiB or more, such as the instance buffer,
+keep one GPU copy that is sent again only after the CPU writes to it.
+Smaller inputs are packed into the upload pages of each batch.
+
 Run the browser oracle for the exact Mini JS clear and caster helpers:
 
 ```sh

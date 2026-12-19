@@ -11,7 +11,31 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 	const geometryInputs = [[0, 2], [1, 0], [1, 1], [1, 2], [2, 0]];
 	let next = 1;
 	const baseAttachmentRange = {baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1};
+	// Draws with depth (the scene, reflection probe faces and shadow casters)
+	// are skipped until the browser has compiled their pipeline. More jobs than
+	// this starve the main thread and finish no sooner. The count is logical cores.
+	const maxCompiling = Math.max((globalThis.navigator?.hardwareConcurrency >> 1) - 1, 1);
+	const compileQueue = [];
+	let compiling = 0;
+	let cachedDrawSkipped = false;
 	const compares = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
+
+	function compileNext() {
+		while (compiling < maxCompiling && compileQueue.length) {
+			const {id, program, key, descriptor} = compileQueue.shift();
+			if (programs.get(id) !== program) continue;
+			compiling++;
+			device.createRenderPipelineAsync(descriptor).then(pipeline => {
+				program.pipeline.set(key, pipeline);
+			}, error => {
+				program.failed = true;
+				console.warn('WebGPU mini: could not compile a Mobile pipeline: ' + error.message);
+			}).finally(() => {
+				compiling--;
+				compileNext();
+			});
+		}
+	}
 
 	function translate(bytes, canvas, subpass = false, particleCopy = false) {
 		const ptr = compiler._malloc(bytes.byteLength);
@@ -365,6 +389,13 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			return programs.get(id).combined.get(group + ':' + binding) ?? -1;
 		},
 		free(id) { programs.delete(id); },
+		// True once after the last pending pipeline, if a pass that Godot draws
+		// only when its content changes has missed a draw.
+		takeCachedRedraw() {
+			if (!cachedDrawSkipped || compiling || compileQueue.length) return false;
+			cachedDrawSkipped = false;
+			return true;
+		},
 		draw(id, dst, depthID, w, h, color, depthPtr, compare, write, packed, streams, push, raster, shortDepth, rects, sampleCount = 1, canvas = null, blendConstant = null, depth32 = false) {
 			const program = programs.get(id);
 			if (program.failed) return 0;
@@ -422,7 +453,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				if (!!canvas !== !!program.canvas || (!target && !depth)) throw new Error('incompatible raster attachment route');
 				const key = JSON.stringify([target && colorFormat, depth?.format, sampleCount, compare, write, raster, layouts]);
 				if (!program.pipeline.has(key)) {
-					program.pipeline.set(key, device.createRenderPipeline({
+					const descriptor = {
 						layout: 'auto',
 						multisample: {count: sampleCount},
 						primitive: {topology: program.color?.topology ?? 'triangle-list', cullMode: ['none', 'front', 'back'][raster & 3], frontFace: raster & 4 ? 'ccw' : 'cw'},
@@ -430,9 +461,22 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 						// A depth-only fragment stage can still discard fragments.
 						fragment: program.frag && {...program.frag, targets: target ? [{format: colorFormat, blend: program.color?.blend, writeMask: program.color?.writeMask}] : []},
 						depthStencil: depth ? {format: depth.format, depthCompare: compares[compare], depthWriteEnabled: !!write} : undefined,
-					}));
+					};
+					if (depth) {
+						program.pipeline.set(key, null);
+						compileQueue.push({id, program, key, descriptor});
+						compileNext();
+					} else {
+						// Canvas, sky radiance and copy passes may be drawn only once.
+						program.pipeline.set(key, device.createRenderPipeline(descriptor));
+					}
 				}
 				const pipeline = program.pipeline.get(key);
+				if (!pipeline) {
+					// Shadow maps and probe faces keep this result until they are dirty.
+					cachedDrawSkipped ||= !target || !!targetSlice;
+					return 0;
+				}
 				for (const key of program.depthLinear.keys()) {
 					const x = bound.get(key);
 					if (!x || x[0] !== 4 || !depthLinearSamplers.has(x[1])) {
@@ -446,6 +490,11 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					else if (!x) throw new Error('Missing stock Mobile binding ' + key + ' ' + b.kind);
 					else if (x[0] === 1 && b.kind === 'uniform') staged = stage(x[1], x[2], device.limits.minUniformBufferOffsetAlignment);
 					else if (x[0] === 2 && b.kind === 'storage, read') staged = stage(x[1], x[2], device.limits.minStorageBufferOffsetAlignment);
+					else if (x[0] === 6 && (b.kind === 'uniform' || b.kind === 'storage, read')) {
+						const buffer = geometry?.shared(x[1]);
+						if (!buffer || buffer.size < x[2]) return 0;
+						resource = {buffer, size: x[2]};
+					}
 					else if (x[0] === 5 && b.kind === 'storage, read') {
 						const buffer = geometry?.read(x[1]);
 						if (!buffer || buffer.size < x[2]) return 0;

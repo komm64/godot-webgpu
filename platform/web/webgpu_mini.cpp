@@ -1,6 +1,7 @@
 // Experimental WebGPU backend. A single in-order queue; narrow Mobile mesh and custom RD paths.
 // Shader metadata uses stock Godot glslang + its SPIR-V container, not a Vulkan device.
 #include "drivers/vulkan/rendering_shader_container_vulkan.h"
+#include "servers/rendering/renderer_scene_cull.h"
 #include "servers/rendering/rendering_context_driver.h"
 #include "servers/rendering/rendering_device_driver.h"
 
@@ -11,6 +12,8 @@
 namespace {
 
 class MiniDriver final : public RenderingDeviceDriver {
+	// Smaller inputs are cheaper to pack into the per-batch upload pages.
+	static constexpr uint32_t SHARED_BUFFER_MIN_SIZE = 16384;
 	struct Bytes {
 		LocalVector<uint8_t> data;
 		uint32_t serial = 0;
@@ -19,6 +22,9 @@ class MiniDriver final : public RenderingDeviceDriver {
 		bool storage = false;
 		bool gpu_storage = false;
 		bool cpu_read_failed = false;
+		// Large read-only inputs keep one GPU copy, refreshed only after a CPU write.
+		bool shared_created = false;
+		bool shared_dirty = true;
 	};
 	struct Slice {
 		uint32_t id = 0;
@@ -576,15 +582,20 @@ public:
 		if (bytes(p_buffer)->gpu_storage || (spatial_geometry_enabled && bytes(p_buffer)->storage_vertex)) {
 			EM_ASM({ Module["wgMini"].freeGeometry($0); }, bytes(p_buffer)->serial);
 		}
+		if (bytes(p_buffer)->shared_created) {
+			EM_ASM({ Module["wgMini"].freeShared($0); }, bytes(p_buffer)->serial);
+		}
 		memdelete(bytes(p_buffer));
 	}
 	uint64_t buffer_get_allocation_size(BufferID p_buffer) override { return bytes(p_buffer)->data.size(); }
 	uint8_t *buffer_map(BufferID p_buffer) override {
 		ERR_FAIL_COND_V_MSG(bytes(p_buffer)->gpu_geometry || bytes(p_buffer)->gpu_storage || bytes(p_buffer)->cpu_read_failed, nullptr,
 				"Mini cannot map GPU-owned geometry or particle storage on the CPU.");
+		bytes(p_buffer)->shared_dirty = true;
 		return bytes(p_buffer)->data.ptr();
 	}
-	void buffer_unmap(BufferID p_buffer) override {}
+	void buffer_unmap(BufferID p_buffer) override { bytes(p_buffer)->shared_dirty = true; }
+	void buffer_flush(BufferID p_buffer) override { bytes(p_buffer)->shared_dirty = true; }
 	uint8_t *buffer_persistent_map_advance(BufferID p_buffer, uint64_t p_frames_drawn) override { return buffer_map(p_buffer); }
 	uint64_t buffer_get_dynamic_offsets(Span<BufferID> p_buffers) override { return 0; }
 	uint64_t buffer_get_device_address(BufferID p_buffer) override {
@@ -961,6 +972,7 @@ public:
 			EM_ASM({ Module["wgMini"].clearParticleStorage($0, $1, $2); }, bytes(p_buffer)->serial, uint32_t(p_offset), uint32_t(p_size));
 		} else {
 			memset(bytes(p_buffer)->data.ptr() + p_offset, 0, p_size);
+			bytes(p_buffer)->shared_dirty = true;
 		}
 	}
 	void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) override {
@@ -986,6 +998,7 @@ public:
 						dst->serial, uint32_t(r.dst_offset), src->gpu_storage ? src->serial : 0, from, uint32_t(r.size));
 			} else {
 				memmove(dst->data.ptr() + r.dst_offset, src->data.ptr() + r.src_offset, r.size);
+				dst->shared_dirty = true;
 			}
 		}
 	}
@@ -1439,8 +1452,26 @@ public:
 	void command_begin_label(CommandBufferID p_cmd_buffer, const char *p_label_name, const Color &p_color) override {}
 	void command_end_label(CommandBufferID p_cmd_buffer) override {}
 	void command_insert_breadcrumb(CommandBufferID p_cmd_buffer, uint32_t p_data) override {}
-	void begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) override {}
+	void begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) override {
+		if (EM_ASM_INT({ return !!Module["wgMini"]["spatial"]?.["takeCachedRedraw"]?.(); })) {
+			redraw_cached_passes();
+		}
+	}
 	void end_segment() override {}
+	// Godot draws a shadow map or a probe face only when its content changes. One
+	// drawn while a pipeline was compiling lacks that draw, so update its owner.
+	static void redraw_cached_passes() {
+		RendererSceneCull *scene = RendererSceneCull::singleton;
+		if (!scene) {
+			return;
+		}
+		for (const RID &rid : scene->instance_owner.get_owned_list()) {
+			RendererSceneCull::Instance *instance = scene->instance_owner.get_or_null(rid);
+			if (instance && (instance->base_type == RSE::INSTANCE_LIGHT || instance->base_type == RSE::INSTANCE_REFLECTION_PROBE)) {
+				scene->_instance_queue_update(instance, false, false);
+			}
+		}
+	}
 	void set_object_name(ObjectType p_type, ID p_driver_id, const String &p_name) override {}
 	uint64_t get_resource_native_handle(DriverResource p_type, ID p_driver_id) override { return 0; }
 	uint64_t get_total_memory_used() override { return 0; }
@@ -1806,7 +1837,7 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 				case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC:
 				case UNIFORM_TYPE_STORAGE_BUFFER:
 				case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC: {
-					const Bytes *buffer = reinterpret_cast<Bytes *>(id);
+					Bytes *buffer = reinterpret_cast<Bytes *>(id);
 					ERR_FAIL_NULL_V(buffer, false);
 					kind = (u.type == UNIFORM_TYPE_UNIFORM_BUFFER || u.type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC) ? 1 : 2;
 					ERR_FAIL_COND_V(buffer->cpu_read_failed || (buffer->gpu_storage && kind != 2), false);
@@ -1815,6 +1846,16 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 					}
 					resource = kind == 5 ? buffer->serial : uint32_t(uintptr_t(buffer->data.ptr()));
 					size = uint32_t(buffer->data.size());
+					if (kind != 5 && size >= SHARED_BUFFER_MIN_SIZE && !(size & 3u)) {
+						if (buffer->shared_dirty) {
+							// Submits draws recorded with the previous contents first.
+							EM_ASM({ Module["wgMini"].syncShared($0, $1, $2); }, buffer->serial, resource, size);
+							buffer->shared_created = true;
+							buffer->shared_dirty = false;
+						}
+						kind = 6;
+						resource = buffer->serial;
+					}
 				} break;
 				case UNIFORM_TYPE_INPUT_ATTACHMENT: {
 					const Surface *tex = reinterpret_cast<Surface *>(id);
