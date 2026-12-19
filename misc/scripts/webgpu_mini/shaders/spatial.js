@@ -12,8 +12,9 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 	let next = 1;
 	const baseAttachmentRange = {baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1};
 	// Draws with depth (the scene, reflection probe faces and shadow casters)
-	// are skipped until the browser has compiled their pipeline. Leave it one core.
-	const maxCompiling = Math.max((globalThis.navigator?.hardwareConcurrency || 1) - 1, 1);
+	// are skipped until the browser has compiled their pipeline. More jobs than
+	// this starve the main thread and finish no sooner. The count is logical cores.
+	const maxCompiling = Math.max((globalThis.navigator?.hardwareConcurrency >> 1) - 1, 1);
 	const compileQueue = [];
 	let compiling = 0;
 	let cachedDrawSkipped = false;
@@ -489,6 +490,11 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					else if (!x) throw new Error('Missing stock Mobile binding ' + key + ' ' + b.kind);
 					else if (x[0] === 1 && b.kind === 'uniform') staged = stage(x[1], x[2], device.limits.minUniformBufferOffsetAlignment);
 					else if (x[0] === 2 && b.kind === 'storage, read') staged = stage(x[1], x[2], device.limits.minStorageBufferOffsetAlignment);
+					else if (x[0] === 6 && (b.kind === 'uniform' || b.kind === 'storage, read')) {
+						const buffer = geometry?.shared(x[1]);
+						if (!buffer || buffer.size < x[2]) return 0;
+						resource = {buffer, size: x[2]};
+					}
 					else if (x[0] === 5 && b.kind === 'storage, read') {
 						const buffer = geometry?.read(x[1]);
 						if (!buffer || buffer.size < x[2]) return 0;

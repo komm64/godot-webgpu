@@ -102,7 +102,9 @@ Module['initWebGPUMini'] = async function () {
 	const compressedAliases = new Map();
 	const depthColorViews = new WeakMap();
 	const geometryBuffers = new Map();
+	const sharedBuffers = new Map();
 	const geometry = {
+		shared: id => sharedBuffers.get(id),
 		read: id => geometryBuffers.get(id),
 		written(id, size) {
 			let buffer = geometryBuffers.get(id);
@@ -571,6 +573,20 @@ Module['initWebGPUMini'] = async function () {
 			const command = device.createCommandEncoder();
 			command.clearBuffer(target, offset, size);
 			queue.submit([command.finish()]);
+		},
+		syncShared(id, ptr, size) {
+			let buffer = sharedBuffers.get(id);
+			if (!buffer) {
+				buffer = device.createBuffer({label: 'RD shared input', size,
+					usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
+				sharedBuffers.set(id, buffer);
+			}
+			queue.writeBuffer(buffer, 0, HEAPU8, ptr, size);
+		},
+		freeShared(id) {
+			rasterBatch.flush();
+			sharedBuffers.get(id)?.destroy();
+			sharedBuffers.delete(id);
 		},
 		freeGeometry(id) {
 			const buffer = geometryBuffers.get(id);
