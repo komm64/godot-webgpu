@@ -80,7 +80,8 @@ void cleanup_after_sync() {
 void main_loop_callback() {
 #ifdef WEBGPU_MINI
 	// RD drains staged downloads synchronously on slot recycling. Yield to mapAsync first.
-	if (EM_ASM_INT({ return Module["wgMini"].pending; })) {
+	// Before the first frame, yield also to the pipelines made while loading.
+	if (EM_ASM_INT({ return Module["wgMini"].pending || Module["wgMini"]["spatial"]?.["loading"]; })) {
 		return;
 	}
 #endif
