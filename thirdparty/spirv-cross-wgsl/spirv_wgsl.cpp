@@ -1141,7 +1141,7 @@ string CompilerWGSL::image_type_glsl(const SPIRType &type, uint32_t id, bool)
 		dim += "_array";
 	}
 
-	if (type.image.sampled == 2)
+	if (type.image.sampled == 2 && type.image.dim != DimSubpassData)
 	{
 		if (type.image.ms)
 			SPIRV_CROSS_THROW("Multisampled storage textures are not supported in WGSL.");

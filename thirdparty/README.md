@@ -1070,6 +1070,8 @@ Patches:
   expanded array elements are emitted in WGSL and counted per stage.
 - `0005-unreachable-return.patch` (Godot-specific): emit a zero-value `return` where a switch case leads to an
   `OpUnreachable` block in a value-returning function, which WGSL requires.
+- `0006-subpass-input-not-storage.patch` (Godot-specific): do not treat `subpassInput` (sampled == 2,
+  `DimSubpassData`) as a storage image; it is read with `textureLoad` on a sampled texture.
 
 
 ## spirv-headers

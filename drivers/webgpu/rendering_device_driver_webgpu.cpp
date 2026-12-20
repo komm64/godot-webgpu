@@ -1146,6 +1146,15 @@ bool RenderingDeviceDriverWebGPU::_are_formats_view_compatible(WGPUTextureFormat
 	return srgb_base(p_a) == srgb_base(p_b);
 }
 
+// WebGPU views may only differ from their texture in sRGB-ness, and sRGB formats
+// cannot be storage-bound, so a reinterpreting view inherits the texture's usage
+// minus StorageBinding (writes go through the linear view).
+static void _view_usage_for_format(WGPUTextureViewDescriptor &r_desc, WGPUTexture p_tex, WGPUTextureFormat p_tex_format) {
+	if (r_desc.format != WGPUTextureFormat_Undefined && r_desc.format != p_tex_format) {
+		r_desc.usage = wgpuTextureGetUsage(p_tex) & ~WGPUTextureUsage_StorageBinding;
+	}
+}
+
 WGPUTextureAspect RenderingDeviceDriverWebGPU::_default_aspect_for_format(DataFormat p_format) {
 	return WGPUTextureAspect_All;
 }
@@ -1296,6 +1305,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 	view_desc.arrayLayerCount = view_layer_count;
 	view_desc.aspect = _default_aspect_for_format(view_rd_format);
 
+	_view_usage_for_format(view_desc, wgpu_tex, wgpu_format);
 	WGPUTextureView wgpu_view = wgpuTextureCreateView(wgpu_tex, &view_desc);
 	if (!wgpu_view) {
 		wgpuTextureDestroy(wgpu_tex);
@@ -1349,6 +1359,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared(TextureID p_or
 	view_desc.arrayLayerCount = owner->layer_count;
 	view_desc.aspect = _default_aspect_for_format(view_rd_format);
 
+	_view_usage_for_format(view_desc, owner->tex, wgpuTextureGetFormat(owner->tex));
 	WGPUTextureView wgpu_view = wgpuTextureCreateView(owner->tex, &view_desc);
 	ERR_FAIL_NULL_V_MSG(wgpu_view, TextureID(), "WebGPU: failed to create shared texture view.");
 
@@ -1415,6 +1426,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared_from_slice(Tex
 	view_desc.arrayLayerCount = layer_count;
 	view_desc.aspect = _default_aspect_for_format(view_rd_format);
 
+	_view_usage_for_format(view_desc, owner->tex, wgpuTextureGetFormat(owner->tex));
 	WGPUTextureView wgpu_view = wgpuTextureCreateView(owner->tex, &view_desc);
 	ERR_FAIL_NULL_V_MSG(wgpu_view, TextureID(), "WebGPU: failed to create shared texture slice view.");
 
