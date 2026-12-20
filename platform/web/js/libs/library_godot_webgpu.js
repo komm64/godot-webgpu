@@ -35,6 +35,9 @@ const GodotWebGPU = {
 		rafId: 0,
 	},
 
+	// The loop replaces emscripten_set_main_loop, so it must hold the runtime
+	// alive itself: otherwise returning from main exits the runtime.
+	godot_js_webgpu_loop_start__deps: ['$runtimeKeepalivePush'],
 	godot_js_webgpu_loop_start__sig: 'vi',
 	godot_js_webgpu_loop_start: function (p_fn) {
 		if (GodotWebGPU.running) {
@@ -45,6 +48,7 @@ const GodotWebGPU = {
 			? WebAssembly.promising(raw)
 			: raw;
 		GodotWebGPU.running = true;
+		runtimeKeepalivePush();
 		function frame() {
 			if (!GodotWebGPU.running) {
 				return;
@@ -70,9 +74,14 @@ const GodotWebGPU = {
 		GodotWebGPU.rafId = requestAnimationFrame(frame);
 	},
 
+	godot_js_webgpu_loop_stop__deps: ['$runtimeKeepalivePop'],
 	godot_js_webgpu_loop_stop__sig: 'v',
 	godot_js_webgpu_loop_stop: function () {
+		if (!GodotWebGPU.running) {
+			return;
+		}
 		GodotWebGPU.running = false;
+		runtimeKeepalivePop();
 		if (GodotWebGPU.rafId) {
 			cancelAnimationFrame(GodotWebGPU.rafId);
 			GodotWebGPU.rafId = 0;
