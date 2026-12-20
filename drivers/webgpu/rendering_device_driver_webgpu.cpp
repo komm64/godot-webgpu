@@ -2087,35 +2087,35 @@ uint64_t RenderingDeviceDriverWebGPU::get_resource_native_handle(DriverResource 
 			return (uint64_t)(uintptr_t)(context_driver ? context_driver->wgpu_queue() : nullptr);
 		}
 		case DRIVER_RESOURCE_BUFFER: {
-			if (!p_driver_id) {
+			if (!p_driver_id.id) {
 				return 0;
 			}
 			const Buffer *buf = reinterpret_cast<const Buffer *>(uintptr_t(p_driver_id.id));
 			return (uint64_t)(uintptr_t)buf->gpu;
 		}
 		case DRIVER_RESOURCE_TEXTURE: {
-			if (!p_driver_id) {
+			if (!p_driver_id.id) {
 				return 0;
 			}
 			const Texture *tex = reinterpret_cast<const Texture *>(uintptr_t(p_driver_id.id));
 			return (uint64_t)(uintptr_t)tex->tex;
 		}
 		case DRIVER_RESOURCE_TEXTURE_VIEW: {
-			if (!p_driver_id) {
+			if (!p_driver_id.id) {
 				return 0;
 			}
 			const Texture *tex = reinterpret_cast<const Texture *>(uintptr_t(p_driver_id.id));
 			return (uint64_t)(uintptr_t)tex->view;
 		}
 		case DRIVER_RESOURCE_TEXTURE_DATA_FORMAT: {
-			if (!p_driver_id) {
+			if (!p_driver_id.id) {
 				return 0;
 			}
 			const Texture *tex = reinterpret_cast<const Texture *>(uintptr_t(p_driver_id.id));
 			return uint64_t(tex->wgpu_format);
 		}
 		case DRIVER_RESOURCE_SAMPLER: {
-			if (!p_driver_id) {
+			if (!p_driver_id.id) {
 				return 0;
 			}
 			const Sampler *samp = reinterpret_cast<const Sampler *>(uintptr_t(p_driver_id.id));
