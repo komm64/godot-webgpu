@@ -323,3 +323,30 @@ were accepted; sections 3–10 above are the result. The main changes:
 - Indirect arguments go through private buffers.
 - Pipelines start synchronous; the shared readiness hook waits for
   measurements.
+
+## 12. Open concerns
+
+From issue #142 and the binding audit of prototype 0. Each is settled by a
+measurement before the step that depends on it.
+
+- **Unbaked translation cost.** `_set_code_from_spirv()` translates at run
+  time when a project is not baked. Threads builds already compile variants
+  on worker threads; no-thread builds would block the main thread. Measure
+  start-up with and without baking on the same demos.
+- **Translator in the engine.** SPIRV-Cross needs exceptions. Building it into
+  the template brings the exception ABI and size into the whole engine. The
+  alternative is B's: a separate Wasm module, loaded only when a project is
+  not baked, run in a worker and waited for with the mechanism chosen in
+  section 5. Measure size, start-up and frame time of both before step 1.
+- **Speed acceptance.** "Speed at least equal" (section 10) is measured as in
+  B's `misc/scripts/webgpu_mini/performance-gates.md`: same PCK, adapter,
+  browser and size as the release; navigation to first canvas acquisition
+  and first completed GPU work; frame interval p50/p95 in a fixed scene.
+- **Binding audit** (8650 Windows caches of the demos, 66 ShaderRDs; Chrome
+  158 on a Turing GPU reports 48 sampled textures, 16 samplers and 16
+  storage buffers per stage). Mobile's scene shader declares 18 samplers and
+  up to 32 sampled textures, every binding visible to both stages. Bindings
+  are therefore given only the stages whose WGSL uses them, and unused ones
+  are dropped from the layout; the counts after that are checked in step 2.
+  Forward+ and SDFGI exceed 48 textures (up to 51) and are left to step 5.
+  Limits of Safari, iPad and Android adapters are still to be recorded.
