@@ -417,7 +417,11 @@ WGPURenderPipeline RenderingDeviceDriverWebGPU::_create_render_pipeline_variant(
 	}
 
 	// Rebind color target blend pointers into the local blend_states copy.
-	LocalVector<WGPUColorTargetState> targets = p_color_targets;
+	LocalVector<WGPUColorTargetState> targets;
+	targets.resize(p_color_targets.size());
+	for (uint32_t i = 0; i < p_color_targets.size(); i++) {
+		targets[i] = p_color_targets[i];
+	}
 	for (uint32_t i = 0; i < targets.size(); i++) {
 		if (i < p_color_target_has_blend.size() && p_color_target_has_blend[i] && i < p_blend_states.size()) {
 			targets[i].blend = &p_blend_states[i];

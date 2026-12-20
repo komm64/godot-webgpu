@@ -2521,18 +2521,21 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 			}
 			for (uint32_t b_idx = 0; b_idx < uset->bindings.size(); b_idx++) {
 				const UniformSet::Binding &b = uset->bindings[b_idx];
-				if (!b.texture) {
-					continue;
-				}
-				if (ds_tex && !r_state.subpass_depth_read_only && textures_overlap_subresources(b.texture, ds_tex)) {
-					depth_conflict = true;
-				}
-				for (uint32_t c = 0; c < sp.color_references.size(); c++) {
-					const AttachmentReference &ref = sp.color_references[c];
-					if (ref.attachment != AttachmentReference::UNUSED && ref.attachment < fb->attachments.size()) {
-						Texture *col_tex = fb->attachments[ref.attachment];
-						if (col_tex && textures_overlap_subresources(b.texture, col_tex)) {
-							color_conflict = true;
+				for (uint32_t t_idx = 0; t_idx < b.texture_count; t_idx++) {
+					Texture *tex = uset->textures[b.texture_offset + t_idx];
+					if (!tex) {
+						continue;
+					}
+					if (ds_tex && !r_state.subpass_depth_read_only && textures_overlap_subresources(tex, ds_tex)) {
+						depth_conflict = true;
+					}
+					for (uint32_t c = 0; c < sp.color_references.size(); c++) {
+						const AttachmentReference &ref = sp.color_references[c];
+						if (ref.attachment != AttachmentReference::UNUSED && ref.attachment < fb->attachments.size()) {
+							Texture *col_tex = fb->attachments[ref.attachment];
+							if (col_tex && textures_overlap_subresources(tex, col_tex)) {
+								color_conflict = true;
+							}
 						}
 					}
 				}
