@@ -3020,7 +3020,7 @@ void CompilerWGSL::emit_uniform(const SPIRVariable &var)
 	if (!type.array.empty())
 	{
 		uint32_t count = get_resource_array_size(type, var.self);
-		auto &elem_type = get<SPIRType>(type.parent_type);
+		auto &elem_type = get<SPIRType>(get_variable_data_type(var).parent_type);
 		for (uint32_t i = 0; i < count; i++)
 		{
 			string elem_name = join(name, "_", i);
