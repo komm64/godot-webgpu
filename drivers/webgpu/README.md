@@ -148,7 +148,8 @@ Prototype 0 compares three ways to do that and keeps the first that passes:
    *Prototype 0a result* (`misc/scripts/webgpu/jspi_probe`): three waits
    from a dynamically linked side module returned correct bytes in Chrome
    158 and Firefox 162 (headed; headless Firefox on Windows has no adapter).
-   Safari has no JSPI. Requirements found:
+   The adapter report found JSPI also in Safari 27 on iPad and Chrome 159
+   on Android. Requirements found:
    - Every frame runs through `WebAssembly.promising()` from a loop of our
      own that requests the next frame only after the previous one resolved.
      `emscripten_set_main_loop()` cannot suspend.
@@ -164,7 +165,8 @@ Prototype 0 compares three ways to do that and keeps the first that passes:
    drawn into a separate 2D canvas with `drawImage()`, and read with
    `getImageData()`. Synchronous only for readbacks, not for general waits,
    and a browser may alter the bytes for privacy, which is detected and
-   reported as an error.
+   reported as an error. The copy must be read in the task that drew it:
+   Safari 27 on iPad returned black after the next frame.
 
 If none gives correct synchronous waits in a given build, that build reports
 the affected RD functions as failing with an error. It never returns old
@@ -367,4 +369,10 @@ measurement before the step that depends on it.
   48/16/16/8/12, 4. Firefox 162 on Turing: 64 for each, 8. All three have
   JSPI, WebGPU in workers and OffscreenCanvas, a device with every limit,
   and exact bytes from the canvas copy, also after the next frame.
-  Limits of Safari, iPad and Android adapters are still to be recorded.
+  Chrome 159 on Android 10 (Adreno 6xx) has the same, with 48/16/16/8/12, 4,
+  but only 16 inter-stage variables (28 on desktop), no `float32-filterable`,
+  `shader-f16`, `subgroups` or BC, and `rgba8unorm` as the canvas format.
+  The varyings of the Mobile shaders are checked against 16 in step 2.
+  Safari 27 on iPad (Apple GPU) has 44/22/44/44/44, 11 and 31 inter-stage
+  variables, every feature above, JSPI, workers and OffscreenCanvas; its
+  canvas copy is exact only before the next frame.
