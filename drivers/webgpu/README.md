@@ -1,6 +1,7 @@
 # WebGPU rendering device driver: design
 
-Status: design for review. No driver code exists yet on this branch.
+Status: revised after review (section 11). No driver code exists yet on this
+branch.
 
 The goal is that every official demo looks and behaves in a browser as it
 does with the native Windows build of the same Godot version and renderer.
@@ -13,9 +14,9 @@ Base: `4.7.2-stable`.
 
 | Constraint | Consequence |
 |---|---|
-| The browser's main thread cannot block, and promises only resolve after returning to the event loop. | No RDD call may wait for the GPU. Waiting happens between frames (section 5). |
+| The browser's main thread cannot block, and promises only resolve after returning to the event loop. | Waiting needs JSPI, a worker that owns the engine, or a canvas copy; prototype 0 decides (section 5). |
 | A `GPUDevice` and its objects belong to one JS thread. Emscripten cannot share them between pthreads. | Only the device thread touches WebGPU. Other threads record data (section 3). |
-| At most 4 bind groups, no push constants in the bound header. | Push constants are a uniform buffer with a dynamic offset (section 6). |
+| At most 4 bind groups, no push constants in the bound header. | Push constants are a uniform buffer with a dynamic offset; bindings are allocated after reflection (section 6). |
 | Layouts state sample type, view dimension and storage format. RD's do not. | Bind groups are made per WebGPU layout, on first use (section 6). |
 | Invalid work is reported asynchronously and loses the whole submission. | Validate in the driver in dev builds; tests fail on any uncaptured error. |
 
@@ -42,31 +43,35 @@ JavaScript when the device is made, and used through one small JS library.
 
 Every RDD ID points to a C++ struct holding the RD description plus, once
 made, the WebGPU handle. Creating one off the device thread fills in the
-description and queues the handle's creation; the device thread drains the
-queue before each submission and whenever it creates something itself.
-Freeing is queued in the same way and calls `destroy()`, not only `release`,
-because JS garbage collection is too late for GPU memory.
+description and queues the handle's creation. Creation, writes, submissions
+and frees go through one ordered queue, so a main-thread call can never
+overtake work another thread queued earlier.
+
+Freeing calls `destroy()`, not only `release`, because JS garbage collection
+is too late for GPU memory. It happens only after the last submission that
+uses the object has completed and no CPU access (map, readback) is pending;
+WebGPU rejects a submission that names a destroyed resource.
 
 Command buffers, primary and secondary, are CPU-side command lists. They are
 replayed into a `GPUCommandEncoder` in `command_queue_execute_and_present()`.
-One path therefore serves the main thread, RD's transfer workers and
-secondary command buffers. Replay also:
+One path serves the main thread, RD's transfer workers and secondary command
+buffers. Recording, copying and encoding are timed separately; a second,
+direct encoding path is added only if replay shows up in profiles.
 
-- drops redundant state changes;
-- knows all push constants and staging ranges before encoding starts;
-- opens a compute or render pass only when a command needs it.
-
-A submission from another thread is moved to a queue in submission order,
-together with a copy of the staging bytes it refers to, because RD may reuse
-that memory as soon as its `fence_wait()` returns. Semaphores order entries in
-this queue. The device thread never waits for another thread's submission.
+When a submission is queued, everything it needs is detached from RD's
+memory: the commands, the contents of secondary command buffers, references
+to the resources, the bytes of staging ranges, and the generations of the
+semaphores and fence. RD may then reset the pool, reuse staging or free the
+objects as soon as `fence_wait()` returns.
 
 The device thread is the browser main thread. `RENDER_SEPARATE_THREAD` and
 `PROXY_TO_PTHREAD` are not supported at first; asking for them is an error
-with a message, not a silent fallback.
+with a message. No thread ever waits for work that only the main thread can
+do while the main thread is waiting for it.
 
 Barriers are no-ops: `API_TRAIT_HONORS_PIPELINE_BARRIERS` is false. WebGPU
-synchronises between passes and between dispatches.
+orders passes and dispatches itself. Usage conflicts inside one pass are
+handled at replay (section 7).
 
 ## 4. Buffers and textures
 
@@ -74,64 +79,94 @@ synchronises between passes and between dispatches.
 `buffer_map()` returns the memory, and it stays valid until unmapped.
 
 - *Staging (upload).* At submission, the ranges named by copy commands are
-  sent with `writeBuffer()` to the GPU twin, then copied by encoded commands.
-  Writing straight to the destination would reorder uploads within one
-  command buffer.
-- *Persistent (`BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT`).* One slice per frame in
-  flight. Slices used by a submission are sent before it, whether or not
-  `buffer_flush()` was called. Bytes equal to what that slice already holds
-  are not sent.
-- *Readback.* Section 5.
+  sent with `writeBuffer()` to the GPU twin, then copied by encoded commands,
+  so uploads keep their order within one command buffer. Ranges that are not
+  4-byte aligned are repacked into private padded storage first; a compute
+  copy writes the destination one word per invocation so neighbouring bytes
+  survive. `MAP_READ` buffers are never bound as storage.
+- *Persistent (`BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT`).* RD picks the slice;
+  each command records the slice and offset it used when recorded, never a
+  global frame index. Used slices are sent before the submission. Skipping
+  unchanged bytes is added later, measured, and only for slices the GPU never
+  writes.
+- *Readback.* Each outstanding download has its own `MAP_READ | COPY_DST`
+  buffer (section 5).
+- *Texel buffers.* `buffer_set_texel_format()` is used by RD. The translator
+  lowers typed texel fetch and store to a storage buffer with format
+  conversion in WGSL.
 
-`writeBuffer()` needs offsets and sizes in multiples of 4. Sizes are rounded
-up at allocation. Copy regions that are not aligned go through a compute copy.
-
-**Textures.** A view or slice is a `GPUTextureView` on the owner. Formats used
-by shared views go in `viewFormats`.
+**Textures.** A view or slice is a `GPUTextureView` on the owner. Only formats
+WebGPU calls view-compatible go in `viewFormats`; for other reinterpretations
+the driver reports the shared format as unsupported and RD's existing
+fallback (a separate texture and copies) is used. A base format the device
+lacks gets a named physical substitute and conversion, or is reported as
+unsupported.
 
 - Buffer/texture copies need 256-byte rows. The driver reports this through
-  the pitch traits, so RD already lays data out correctly.
+  the pitch traits. Block alignment, depth/stencil aspects and sample counts
+  are checked as well; tests cover odd widths, small compressed mips, layers
+  and 3D slices in both directions.
 - Swizzles that only restate the format's default are identity. Others use
-  `texture-component-swizzle`; without it, the swizzle is a WGSL override
-  constant (section 6).
+  `texture-component-swizzle`; without it, the swizzle is applied in WGSL by
+  an override constant.
 - `texture_get_usages_supported_by_format()` reports what the device can do.
-  RD's existing fallbacks choose another format or path from that.
-- Clears of textures that are not attachments, resolves of depth, and blits
-  that copies cannot express use a few internal pipelines.
+- `texture_create_from_extension()` accepts only textures from the same
+  device, through a handle registry that tracks owner and view lifetime.
+- Clears of textures that are not attachments, depth resolves, and blits that
+  copies cannot express use a few internal pipelines.
 
 ## 5. Waiting
 
-`fence_wait()` returns at once. This is safe because WebGPU keeps resources
-alive, `writeBuffer()` takes a snapshot, and uploads never reuse GPU memory
-in a way the queue does not order.
+This section depends on prototype 0 (section 10). Nothing below it is built
+until that prototype has decided how synchronous waits work.
 
-The wait moves to the start of the frame: `main_loop_callback()` in
-`platform/web` asks the driver whether a frame may start and returns to the
-event loop if not. It may not start while:
+**Fences.** Each submission gets a generation number, completed by
+`onSubmittedWorkDone()`. A fence knows the generation it was last signalled
+with. A download is complete only when its `mapAsync()` has resolved, the
+bytes are copied into CPU memory and the buffer is unmapped; these are
+tracked separately from the fence.
 
-1. as many submissions are unfinished as there are frames in flight
-   (tracked by `onSubmittedWorkDone()`);
-2. a readback that RD will map in the coming frame is still pending;
-3. a pipeline that the last frame needed and has no substitute is compiling.
+**Frame gate.** RD ends a frame, submits and begins the next one inside one
+`main_loop_callback()` iteration, and beginning a frame waits on the slot it
+reuses, resets its pools, reads its timestamps and maps its downloads. So the
+gate runs before the iteration: `main_loop_callback()` in `platform/web` asks
+the driver whether the slot the coming iteration will reuse is fully
+complete (fence generation, downloads and timestamps), and returns to the
+event loop if not. It never spins.
 
-**Asynchronous readback** (`buffer_get_data_async`, `texture_get_data_async`):
-`mapAsync()` starts at submission. By rule 2 the data is in CPU memory when
-RD calls `buffer_map()`.
+**Waits the gate cannot cover.** RD also waits in the middle of a frame:
+`_flush_and_stall_for_all_frames()`, synchronous `buffer_get_data()` and
+`texture_get_data()` (including the direct path for `TEXTURE_USAGE_CPU_READ_BIT`
+textures, which skips the graph flush), transfer worker waits, local
+devices, timestamps and shutdown. `fence_wait()` must therefore really wait.
+Prototype 0 compares three ways to do that and keeps the first that passes:
 
-**Synchronous readback** (`buffer_get_data`, `texture_get_data`): RD flushes
-and maps within one call, so the driver must return bytes without the event
-loop. It draws the buffer into a canvas as opaque 8-bit pixels (3 bytes each)
-and reads it with `getImageData()`, which does block. If a browser alters
-canvas reads for privacy, a known test pattern detects it and the call fails
-with an error instead of returning wrong data. JSPI was rejected: it made the
-main module hang with dynamic linking, and not every browser has it.
+1. **JSPI.** `fence_wait()` suspends the wasm stack and resumes when the
+   promise resolves. Needs a proof that the whole calling stack, including
+   dynamically linked GDExtensions and reentrant callbacks, can suspend, and
+   a list of the browsers that have it.
+2. **Device on another thread.** The engine runs in a worker and blocks on an
+   atomic; the main thread owns the device and services it. Threads builds
+   only.
+3. **Canvas copy.** The result is copied into the WebGPU canvas texture,
+   drawn into a separate 2D canvas with `drawImage()`, and read with
+   `getImageData()`. Synchronous only for readbacks, not for general waits,
+   and a browser may alter the bytes for privacy, which is detected and
+   reported as an error.
 
-**Pipelines.** `render_pipeline_create()` starts `createRenderPipelineAsync()`
-and returns an ID. A new virtual, `render_pipeline_is_ready()` (default true),
-lets `PipelineHashMapRD` keep drawing with the ubershader until the
-specialised pipeline is ready. If a pipeline is bound before it is ready, the
-driver creates it synchronously. Draws are never skipped. The number of
-concurrent compilations is capped by the core count.
+If none gives correct synchronous waits in a given build, that build reports
+the affected RD functions as failing with an error. It never returns old
+bytes.
+
+A lost device or a rejected promise ends every wait with an error.
+
+**Pipelines.** Creation is synchronous at first: `createRenderPipeline()` on
+the device thread, with the immutable inputs of each variant kept in the
+driver. Asynchronous creation, with the ubershader shown meanwhile, is a
+later step, added only with measurements, and must handle cache hits,
+mandatory waits, failures, late callbacks and cancellation with one
+publication per variant. It never skips a draw and never blocks a worker on
+a main-thread promise.
 
 ## 6. Shaders and binding
 
@@ -140,72 +175,101 @@ or at run time otherwise (a web template keeps glslang when the project is not
 baked or compiles shaders itself). Input is Vulkan 1.1 / SPIR-V 1.4. Translator
 warnings are errors. The container stores, per stage, WGSL and a manifest that
 gives each RD binding its WebGPU binding(s), texture type, dimension, access
-and the set of samplers it is used with. Baked output must not depend on the
-device that will run it; anything that does is an override constant.
+and the samplers it is used with. Baked output must not depend on the device
+that will run it; anything that does is an override constant, or the module
+is specialised structurally from its reflection, keeping offsets, strides and
+stage interfaces.
 
 Repairs in the translator, all general rather than by shader name:
 
-- combined image samplers become a texture and a sampler (binding + 256);
+- combined image samplers become a texture and a sampler;
 - undefined values become zero; unused vertex inputs are dropped;
 - subpass inputs become textures read with `textureLoad()`;
-- infinities and NaNs in constants are built from bits at run time;
-- clip-space Y is flipped in the vertex stage, and front faces to match;
-- specialization constants become `override`s. Where WGSL does not allow an
-  override (array sizes), the module is specialised from text.
+- infinities and NaNs are avoided where WGSL gives no portable meaning, and
+  tested where they remain;
+- clip-space Y and front faces are handled once, verified by tests for
+  winding, screen UV, offscreen orientation and an asymmetric culled
+  triangle before the rule is fixed;
+- specialization constants become `override`s;
+- arrays of separate textures (Mobile `lightmap_textures`, particles) are
+  expanded to individual bindings with dynamic indexing lowered to a switch,
+  keeping derivatives uniform.
 
-**Push constants** are at group 3, binding 120, in a per-submission ring
-buffer with a dynamic offset. Every group 3 layout has this entry, so sets
-stay compatible between shaders. `LIMIT_MAX_BOUND_UNIFORM_SETS` is 4.
+**Binding allocation.** After reflection, all bindings of a shader, its
+helpers and push constants are allocated densely, per group, across stages,
+with no fixed offsets. Push constants get a slot in the last group, which is
+synthesised (empty otherwise) when the shader has no such set. Every range is
+aligned and bounded. The total is checked against the device's limits for
+groups, bindings, dynamic buffers and per-stage counts; dynamic offsets fall
+back to static ranges with cached groups when dynamic slots run out. Tests: a
+shader with no ordinary sets and one using all four.
 
-**Uniform sets** keep their resources. The bind group is made when the set is
-first bound with a given WebGPU layout and cached in the set. Two shaders with
-equal RD set formats may need different layouts, and so may one shader with
-different formats. Dynamic buffers use dynamic offsets.
+**Uniform sets** keep their resources. Bind groups are cached in the set,
+keyed by the full WebGPU layout and the physical generation of every view,
+sampler and buffer range they reference. Offsets are not part of the key.
+Transient resources (the push ring, snapshots) use one stable buffer per
+frame slot, or groups local to one submission.
 
 **Unfilterable textures.** A depth, R32F, RG32F or RGBA32F texture may be bound
-where the shader samples `texture_2d<f32>` with a linear sampler. WebGPU
-rejects that without `float32-filterable`, and always for depth.
+where the shader samples it with a filtering sampler.
 
-- A texture only read with `textureLoad()` is declared `unfilterable-float`,
-  which accepts every float and depth format.
-- Otherwise the default layout is `float` with a filtering sampler.
-- If the bound texture does not fit, the pipeline's *unfilterable* variant is
-  used: the layout changes, the sampler is replaced by its nearest twin, and
-  an override switches the sampling helper to four nearest taps and a mix.
+- With `float32-filterable`, float formats are native. Depth never is.
+- A texture only read with `textureLoad()` is declared `unfilterable-float`.
+- Otherwise the translator builds the texture/sampler use graph across sets
+  and stages, splits shared samplers so each pair has its own, and generates
+  explicit layouts. Pairs that may meet an unfilterable texture get an
+  emulated path with the exact semantics of each operation (sample, bias,
+  explicit LOD, gradients, gather, compare; mip clamps, array layers, cube
+  edges, address modes). Native gather is used where legal.
+- Combinations that cannot be emulated exactly are listed as open blockers,
+  not approximated. Test: one shared sampler on a mipmapped checkerboard and
+  an R32F texture together.
 
-The WGSL is the same in both cases, so no translation is needed at run time.
-The variant is chosen at draw time, from the sets actually bound. It is
-compiled synchronously the first time, which is correct but may cause a hitch.
-
-**Storage images.** WebGPU core allows read-write access only for 32-bit
-single-channel formats. Others use the texture-format-tier features. Without
-them, a read-write image is split: reads come from a copy made before the
-dispatch, writes go to the image. This differs only if one dispatch reads
-what it wrote itself, which is reported in dev builds.
+**Storage images.** Native read-write is used where the format and features
+allow it. Otherwise the image is lowered to a storage buffer with format
+conversion and copied back to the texture. A pre-dispatch snapshot is not
+used: it changes results when an invocation reads what it wrote.
 
 ## 7. Render passes and drawing
 
 - One RD subpass is one WebGPU pass. Attachments that continue are stored and
   loaded. An attachment used as subpass input is bound as a texture.
-- `command_render_clear_attachments()` draws a rectangle at the clear depth,
-  or becomes a load operation if nothing was drawn yet.
+- Replay tracks usage per subresource inside a pass. A sampled use of a
+  resource the pass writes, even through a set bound earlier and later
+  replaced, ends the pass (store) and starts a new one (load), restoring
+  state. Bindings are made only when a draw needs them. Compute passes end
+  before copies.
+- `command_render_clear_attachments()` becomes a load clear only when it
+  covers the whole view and all selected aspects before any draw; otherwise
+  it draws a rectangle.
+- Empty passes still carry their load clears and resolves.
 - Colour resolves are native; depth resolves are a shader pass.
 - Pipelines are keyed by what WebGPU fixes at creation but RD sets later: the
-  index format for strips. All RD topologies that WebGPU has map directly.
-- Indirect draws with a count read the count on the GPU, by a compute pass that
-  zeroes the remaining draws, unless multi-draw-indirect is available.
-- Timestamps are written at pass boundaries, using an empty pass if needed.
-- Ray tracing, VRS and multiview report as unsupported, as RD allows.
+  index format for strips.
+- Indirect draws: arguments are copied into a private packed buffer after the
+  last producer, respecting offset, stride and maximum count, splitting the
+  pass if needed. Without `indirect-first-instance`, base instance moves into
+  shader data. Count buffers never modify the user's buffer.
+- Line width other than 1 is reported as unsupported, as D3D12 does.
+- Timestamps are written at pass boundaries; without timestamp queries they
+  read zero, as Metal does.
+- Pipeline cache: creation is declined, size zero, serialisation empty, as
+  Metal does.
+- Ray tracing functions are implemented as guarded errors; ray tracing, VRS
+  and multiview report as unsupported.
 
-The surface is configured at the canvas size, not the project resolution.
-Presentation is implicit when the frame callback returns.
+The surface is configured at the canvas size, not the project resolution. The
+current canvas texture is acquired each frame and never kept.
 
 ## 8. Limits and features
 
 The device is requested in the JS loader, before `main()`, with every limit
-raised to the adapter's and every useful feature that it has. `limit_get()` and
-`has_feature()` report the real values. With 16 sampled textures per stage,
-the Mobile renderer leaves area lights out (by RD limit, not by driver name).
+raised to the adapter's and every useful feature that it has. `limit_get()`
+and `has_feature()` report the real values minus the driver's own
+reservations. The renderer actually selected (RD forces Mobile below 48
+textures per stage) is recorded in every test. Texture limits also choose
+lightmap capacity; the compiled resource counts of the real shaders are
+audited, and an area-lit scene is compared, before any limit is claimed.
 
 If the device is lost, the driver reports an error through the engine's
 normal path and stops submitting. Recovery is not planned.
@@ -214,18 +278,23 @@ normal path and stops submitting. Recovery is not planned.
 
 | File | Change |
 |---|---|
-| `rendering_device_driver.h`, `rendering_device.*` | `render_pipeline_is_ready()`, default true |
-| `pipeline_hash_map_rd.h` | keep the ubershader until that is true; collect finished pipelines when there are no worker threads |
 | `main/main.cpp` | `webgpu` in the driver list; `.web` defaults for the rendering method and driver, as other platforms have |
 | `modules/glslang/config.py` | build with `webgpu=yes` |
 | `editor/shader/shader_baker/`, `editor_node.cpp` | a baker platform beside Vulkan, D3D12 and Metal |
 | `platform/web/` | build option, context creation, device request, frame gate |
+
+Asynchronous pipelines would add `render_pipeline_is_ready()` (default true)
+to the RDD and `PipelineHashMapRD`; that waits until it is measured
+(section 5). Whatever prototype 0 chooses may add to `platform/web/`.
 
 No `#ifdef WEBGPU_ENABLED` goes into shared rendering code. No project setting
 is added that upstream has no equivalent of.
 
 ## 10. Order of work and acceptance
 
+0. Prototypes, before the renderer: synchronous waits (section 5) and
+   binding allocation on the real shaders, including the expanded texture
+   arrays.
 1. 2D: clear, canvas, text, lights and shadows, glow.
 2. 3D with the Mobile renderer.
 3. Particles, compute, user `RenderingDevice` code, readback.
@@ -233,17 +302,24 @@ is added that upstream has no equivalent of.
 5. Forward+.
 
 After each step, all official demos run in a browser and are compared with
-frames from the Windows build (Mobile, D3D12). A demo passes when the picture
-matches and the browser reports no GPU error. The driver replaces the released
+frames from the Windows build using the same renderer. A demo passes when the
+picture matches within a stated tolerance and the browser reports no GPU
+error. Frames alone miss stale data, so numeric readback and callback tests
+run as well, and a timing baseline is kept. The driver replaces the released
 one when every demo passes and speed is at least equal.
 
-## 11. Questions for review
+## 11. Review
 
-1. Is replaying CPU command lists worth its cost, compared with encoding
-   directly on the device thread and keeping lists for other threads only?
-2. Can any RD path deadlock or read stale data because `fence_wait()` does
-   not wait, especially transfer workers and buffer reuse after a frame?
-3. Is the unfilterable variant correct for every sampling function, including
-   shared samplers, gather, gradients and mipmaps?
-4. Does the uniform-set cache hold up when RD frees textures or buffers?
-5. Which RDD function has no plan here?
+The first version of this design was reviewed (`REVIEW.md`). All findings
+were accepted; sections 3–10 above are the result. The main changes:
+
+- `fence_wait()` must really wait; a frame gate alone cannot cover RD's
+  mid-frame waits. Prototype 0 decides how (section 5).
+- Submissions detach everything they use; frees wait for completion.
+- Bindings are allocated densely after reflection, not at fixed numbers.
+- Unfilterable sampling is emulated exactly or listed as a blocker, not
+  approximated with four taps.
+- Read-write storage images are not emulated by snapshots.
+- Indirect arguments go through private buffers.
+- Pipelines start synchronous; the shared readiness hook waits for
+  measurements.
