@@ -652,18 +652,13 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 			}
 		};
 
-		if (p_color_attachments.size() > 0) {
-			for (uint32_t i = 0; i < p_color_attachments.size() && i < uint32_t(p_blend_state.attachments.size()); i++) {
-				const int32_t target_idx = p_color_attachments[i];
-				if (target_idx == ATTACHMENT_UNUSED || target_idx < 0) {
-					continue;
-				}
-				apply_blend_attachment(uint32_t(target_idx), p_blend_state.attachments[i]);
+		// Slot i is color target i; p_color_attachments[i] is the framebuffer
+		// attachment index behind it (UNUSED leaves the slot masked off).
+		for (uint32_t i = 0; i < target_count && i < uint32_t(p_blend_state.attachments.size()); i++) {
+			if (i < p_color_attachments.size() && p_color_attachments[i] == ATTACHMENT_UNUSED) {
+				continue;
 			}
-		} else {
-			for (uint32_t i = 0; i < target_count && i < uint32_t(p_blend_state.attachments.size()); i++) {
-				apply_blend_attachment(i, p_blend_state.attachments[i]);
-			}
+			apply_blend_attachment(i, p_blend_state.attachments[i]);
 		}
 	}
 
