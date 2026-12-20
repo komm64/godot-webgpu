@@ -61,6 +61,7 @@ TEST = """async () => {
             const pass=encoder.beginComputePass();
             pass.setPipeline(p); pass.setBindGroup(0,group); pass.dispatchWorkgroups(1); pass.end();
             encoder.copyBufferToBuffer(buf,0,dst,0,192);
+            driver.flushRaster();
             d.queue.submit([encoder.finish()]);
             await dst.mapAsync(GPUMapMode.READ);
             const actual = [...new Float32Array(dst.getMappedRange())];

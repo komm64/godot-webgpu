@@ -39,6 +39,7 @@ ORACLE = """async () => {
         if (tex.sampleCount !== 1) throw Error('resolve target was multisampled');
         const enc = d.createCommandEncoder();
         enc.copyTextureToBuffer({texture: tex}, {buffer: output, bytesPerRow: 256}, [width, height]);
+        drv.flushRaster();
         d.queue.submit([enc.finish()]);
         await output.mapAsync(GPUMapMode.READ);
         const pixels = new Uint32Array(output.getMappedRange());
@@ -68,6 +69,7 @@ ORACLE = """async () => {
     });
     pass.setScissorRect(0, 0, width/2, height);
     pass.setPipeline(pipe); pass.draw(3); pass.end();
+    drv.flushRaster();
     d.queue.submit([enc.finish()]);
     await read('average three red samples', 767, 0);
     await read('resolve preserves the multisample source', 767, 0);
