@@ -9,14 +9,20 @@ upstream **stable** releases.
 
 This is a continuation of [dwalter/godotwebgpu](https://github.com/dwalter/godotwebgpu),
 which built the WebGPU driver on Godot 4.6.2 and has not been updated since
-May 2026. The goal here is narrow: keep that driver working on current
-stable Godot releases, with as small a diff from upstream as possible.
-No unrelated engine changes are included.
+May 2026. The goal is a complete WebGPU driver for current stable Godot
+releases, with as small a diff from upstream as possible. No unrelated
+engine changes are included.
 
-## Implementation rules
+The releases still use that driver. Its planned replacement is being
+written from scratch on
+[`experiments/webgpu-minimal-b`](https://github.com/komm64/godot-webgpu/tree/experiments/webgpu-minimal-b).
+
+## Ground rules
+
+These apply to both drivers unless a rule says otherwise.
 
 1. **WebGPU differences live in the driver.** Workarounds go into
-   `drivers/webgpu/`: the `RenderingDeviceDriver` implementation, the SPIR-V
+   the driver (`drivers/webgpu/` in the releases): the `RenderingDeviceDriver` implementation, the SPIR-V
    preprocess (`spirv_preprocess.cpp`) or the WGSL translation. Shared code
    (`servers/`, `scene/`, `core/`, the `renderer_rd` shaders) stays as in
    upstream. The exception is choosing renderer features by an RD limit,
@@ -35,10 +41,24 @@ No unrelated engine changes are included.
 4. **Implement the RD contract, not a subset.** An RD feature the driver
    cannot do natively is emulated in the driver (for example
    `command_resolve_texture` through a render pass, async readback through
-   `buffer_map_ready()`), rather than avoided by the renderer.
-5. **Priorities.** First what breaks in existing projects and demos, then
+   `buffer_map_ready()`), rather than avoided by the renderer. What RD
+   reuses (buffers, uniform sets, compute lists) the driver reuses too, as
+   the native drivers do. A small diff from upstream is the goal, not a
+   small driver.
+5. **A correct picture comes before a fast start.** Never skip draws or show
+   a broken frame while something loads or compiles. Draw an equivalent
+   ubershader or wait, then make the wait shorter.
+6. **The new driver is built from scratch.** It is not based on the existing
+   driver. Useful changes from v4.7.2-webgpu.1 to .17 are brought over one at
+   a time, after checking that each fits the new design and these rules,
+   with credit where code is reused. It replaces the existing driver once it
+   matches or beats .17 in correctness, speed and coverage.
+7. **Priorities.** First what breaks in existing projects and demos, then
    shared-code changes that affect other platforms.
-6. **Check representative demos on pull requests.** For matching paths,
+8. **Stock Godot is the reference.** The right picture is what the same
+   Godot version and renderer draws with a native driver. An earlier WebGPU
+   release is a reference for speed and coverage only.
+9. **Check representative demos on pull requests.** For matching paths,
    [WebGPU Demo Check](.github/workflows/webgpu_demo_check.yml) exports a
    filtered set of [godot-demo-projects](https://github.com/godotengine/godot-demo-projects)
    plus local checks with a stock editor, a single-threaded non-dynamic
