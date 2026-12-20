@@ -284,6 +284,7 @@ Error webgpu_spirv_to_wgsl(
 			uint32_t wgpu_group = 0;
 			uint32_t wgpu_binding = 0;
 			uint32_t wgpu_sampler_binding = UINT32_MAX;
+			uint32_t array_length = 1;
 			bool has_texture = false;
 			bool has_sampler = false;
 			bool is_storage_image = false;
@@ -312,6 +313,7 @@ Error webgpu_spirv_to_wgsl(
 						tr.wgpu_group = rm.wgpu_group;
 						tr.wgpu_binding = rm.wgpu_binding;
 						tr.wgpu_sampler_binding = p_is_combined ? rm.wgpu_sampler_binding : (p_has_sampler ? rm.wgpu_binding : UINT32_MAX);
+						tr.array_length = rm.array_length > 0 ? rm.array_length : 1U;
 						tr.has_texture = p_has_texture;
 						tr.has_sampler = p_has_sampler;
 						tr.is_storage_image = p_is_storage_image;
@@ -346,27 +348,35 @@ Error webgpu_spirv_to_wgsl(
 			usage.rd_binding = tr.rd_binding;
 
 			if (tr.has_texture) {
-				std::string var_name;
-				std::string var_type;
-				size_t decl_end = 0;
-				if (_find_wgsl_var_decl(wgsl, tr.wgpu_group, tr.wgpu_binding, var_name, var_type, decl_end)) {
-					_parse_wgsl_texture_type(var_type, usage);
-					if (!tr.is_storage_image && !usage.is_depth && !usage.multisampled && usage.sample_kind == WEBGPU_SAMPLE_KIND_FLOAT) {
-						_scan_wgsl_texture_usage(wgsl, decl_end, var_name, usage.sampled, usage.loaded);
+				bool parsed_type = false;
+				for (uint32_t elem = 0; elem < tr.array_length; elem++) {
+					std::string var_name;
+					std::string var_type;
+					size_t decl_end = 0;
+					if (_find_wgsl_var_decl(wgsl, tr.wgpu_group, tr.wgpu_binding + elem, var_name, var_type, decl_end)) {
+						if (!parsed_type) {
+							_parse_wgsl_texture_type(var_type, usage);
+							parsed_type = true;
+						}
+						if (!tr.is_storage_image && !usage.is_depth && !usage.multisampled && usage.sample_kind == WEBGPU_SAMPLE_KIND_FLOAT) {
+							_scan_wgsl_texture_usage(wgsl, decl_end, var_name, usage.sampled, usage.loaded);
+						}
 					}
 				}
 			}
 
 			if (tr.has_sampler && tr.wgpu_sampler_binding != UINT32_MAX) {
-				std::string samp_name;
-				std::string samp_type;
-				size_t decl_end = 0;
-				if (_find_wgsl_var_decl(wgsl, tr.wgpu_group, tr.wgpu_sampler_binding, samp_name, samp_type, decl_end)) {
-					if (samp_type == "sampler_comparison") {
-						usage.is_comparison_sampler = true;
-						usage.sampler_kind = WEBGPU_SAMPLER_KIND_COMPARISON;
-					} else {
-						usage.sampler_kind = WEBGPU_SAMPLER_KIND_FILTERING;
+				for (uint32_t elem = 0; elem < tr.array_length; elem++) {
+					std::string samp_name;
+					std::string samp_type;
+					size_t decl_end = 0;
+					if (_find_wgsl_var_decl(wgsl, tr.wgpu_group, tr.wgpu_sampler_binding + elem, samp_name, samp_type, decl_end)) {
+						if (samp_type == "sampler_comparison") {
+							usage.is_comparison_sampler = true;
+							usage.sampler_kind = WEBGPU_SAMPLER_KIND_COMPARISON;
+						} else if (usage.sampler_kind == WEBGPU_SAMPLER_KIND_NONE) {
+							usage.sampler_kind = WEBGPU_SAMPLER_KIND_FILTERING;
+						}
 					}
 				}
 			}

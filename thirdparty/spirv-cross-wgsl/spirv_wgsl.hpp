@@ -25,6 +25,7 @@
 #define SPIRV_WGSL_HPP
 
 #include "spirv_glsl.hpp"
+#include <functional>
 #include <unordered_set>
 
 namespace SPIRV_CROSS_NAMESPACE
@@ -220,7 +221,13 @@ private:
 
 	void emit_resources();
 	void resolve_binding_conflicts();
-	std::string binding_attributes(uint32_t var_id, bool sampler_part = false);
+	std::string binding_attributes(uint32_t var_id, bool sampler_part = false, uint32_t binding_offset = 0);
+	uint32_t get_resource_array_size(const SPIRType &type, uint32_t var_id) const;
+	bool is_resource_array_variable(uint32_t var_id, uint32_t &array_size) const;
+	void collect_dynamic_resource_accesses(uint32_t id, SmallVector<uint32_t> &out) const;
+	void emit_with_dynamic_resource_switch(uint32_t result_type_id, uint32_t result_id,
+	                                       const SmallVector<uint32_t> &resource_ids,
+	                                       const std::function<void(const std::string &)> &emit_case);
 	void emit_struct_wgsl(SPIRType &type);
 	void prepare_buffer_layouts();
 	uint32_t build_padded_physical_type(uint32_t type_id, bool transpose);
@@ -311,6 +318,7 @@ private:
 	bool requires_clip_distances = false;
 	bool requires_dual_source_blending = false;
 	bool uses_implicit_derivatives = false;
+	bool uses_subpass_input = false;
 	bool requires_non_finite_helper = false;
 	// Set while emitting a type which may be an array sized by a specialization constant.
 	bool allow_override_sized_array = false;
@@ -323,6 +331,18 @@ private:
 
 	// Explicit bindings for the sampler part of combined image samplers, set by set_sampler_part_binding().
 	std::unordered_map<uint32_t, uint32_t> sampler_part_bindings;
+
+	struct ResourceArrayAccess
+	{
+		uint32_t var_id = 0;
+		uint32_t index_id = 0;
+		std::string index_expr;
+		uint32_t array_size = 0;
+	};
+	// Dynamically-indexed elements of texture/sampler/image arrays.
+	std::unordered_map<uint32_t, ResourceArrayAccess> resource_array_accesses;
+	// Active per-case global name overrides while emitting a dynamic resource array switch.
+	std::unordered_map<uint32_t, std::string> active_resource_override;
 
 	// WGSL has no 16-bit integers. If they are only used as truncated intermediates of int to float conversions,
 	// they are carried in 32-bit integers.

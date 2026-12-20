@@ -114,26 +114,27 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 					? String::utf8(spv_b.name)
 					: vformat("set %d binding %d", set_idx, u.binding);
 
+			uint32_t array_length = 1;
 			uint32_t binding_count = 0;
-			bool is_texture_or_sampler_or_image = false;
 
 			switch (u.type) {
 				case RDC::UNIFORM_TYPE_UNIFORM_BUFFER:
 				case RDC::UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC:
 				case RDC::UNIFORM_TYPE_STORAGE_BUFFER:
 				case RDC::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC:
+					array_length = 1;
 					binding_count = 1;
 					break;
 				case RDC::UNIFORM_TYPE_TEXTURE:
 				case RDC::UNIFORM_TYPE_IMAGE:
 				case RDC::UNIFORM_TYPE_SAMPLER:
 				case RDC::UNIFORM_TYPE_INPUT_ATTACHMENT:
-					binding_count = 1;
-					is_texture_or_sampler_or_image = true;
+					array_length = MAX(1U, u.length);
+					binding_count = array_length;
 					break;
 				case RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE:
-					binding_count = 2;
-					is_texture_or_sampler_or_image = true;
+					array_length = MAX(1U, u.length);
+					binding_count = array_length * 2U;
 					break;
 				case RDC::UNIFORM_TYPE_TEXTURE_BUFFER:
 				case RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE_BUFFER:
@@ -141,10 +142,6 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 					ERR_FAIL_V_MSG(false, vformat("WebGPU: Shader '%s' uniform '%s' (set %d, binding %d) uses texel/image buffer type %d, which is not supported yet.", name_str, uname, set_idx, u.binding, int(u.type)));
 				default:
 					ERR_FAIL_V_MSG(false, vformat("WebGPU: Shader '%s' uniform '%s' (set %d, binding %d) uses unsupported uniform type %d.", name_str, uname, set_idx, u.binding, int(u.type)));
-			}
-
-			if (is_texture_or_sampler_or_image && u.length > 1) {
-				ERR_FAIL_V_MSG(false, vformat("WebGPU: Shader '%s' uniform '%s' (set %d, binding %d) is a texture/sampler/image array of length %d, which is not supported in WGSL yet.", name_str, uname, set_idx, u.binding, u.length));
 			}
 
 			UniformData &ud = wgpu_uniforms_data.ptrw()[flat_idx];
@@ -185,7 +182,8 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 			rm.rd_binding = u.binding;
 			rm.wgpu_group = set_idx;
 			rm.wgpu_binding = next_wgpu_binding;
-			rm.wgpu_sampler_binding = (u.type == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE) ? (next_wgpu_binding + 1U) : UINT32_MAX;
+			rm.wgpu_sampler_binding = (u.type == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE) ? (next_wgpu_binding + array_length) : UINT32_MAX;
+			rm.array_length = array_length;
 			options.remaps.push_back(rm);
 
 			key_to_flat_index[_set_binding_key(set_idx, u.binding)] = flat_idx;

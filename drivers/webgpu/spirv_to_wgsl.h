@@ -76,6 +76,7 @@ struct WebGPUBindingRemap {
 	uint32_t wgpu_group = 0;
 	uint32_t wgpu_binding = 0;
 	uint32_t wgpu_sampler_binding = UINT32_MAX;
+	uint32_t array_length = 1;
 };
 
 struct WebGPUSpirvToWgslOptions {

@@ -179,8 +179,10 @@ private:
 			uint32_t binding_count = 0;
 			bool has_dynamic_offset = false;
 			Buffer *buffer = nullptr;
-			Texture *texture = nullptr;
-			Sampler *sampler = nullptr;
+			uint32_t texture_offset = 0;
+			uint32_t texture_count = 0;
+			uint32_t sampler_offset = 0;
+			uint32_t sampler_count = 0;
 		};
 
 		struct CachedBindGroup {
@@ -195,6 +197,8 @@ private:
 		uint32_t set_index = 0;
 		WGPUBindGroupLayout layout = nullptr;
 		LocalVector<Binding> bindings;
+		LocalVector<Texture *> textures;
+		LocalVector<Sampler *> samplers;
 		LocalVector<Buffer *> dynamic_buffers;
 		LocalVector<CachedBindGroup> cached_groups;
 		uint64_t last_use_generation = 0;

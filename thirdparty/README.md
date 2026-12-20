@@ -1061,6 +1061,9 @@ Patches:
 - `0002-sampler-part-binding.patch` (Godot-specific): add `CompilerWGSL::set_sampler_part_binding`
   so the WebGPU shader container can assign explicit dense bindings for the sampler part of
   combined image samplers.
+- `0003-resource-arrays-subpass.patch` (Godot-specific): expand texture/sampler/storage-image
+  arrays to individual consecutive WGSL bindings with dynamic indexing lowered to a `switch`,
+  and support `DimSubpassData` / `subpassLoad` via `textureLoad` with `@builtin(position)`.
 
 
 ## spirv-headers

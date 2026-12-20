@@ -51,7 +51,13 @@ public:
 		uint32_t rd_type = 0; // RDC::UniformType
 		uint32_t rd_binding = 0;
 		uint32_t wgpu_binding = 0; // First WebGPU binding in group (= set index).
-		uint32_t binding_count = 0; // 1 for ordinary, 2 for SAMPLER_WITH_TEXTURE.
+		// Total consecutive WebGPU bindings allocated for this uniform:
+		// - 1 for buffers;
+		// - N for texture / sampler / storage image / input attachment arrays of length N;
+		// - 2*N for SAMPLER_WITH_TEXTURE of length N, laid out as N consecutive texture
+		//   bindings [wgpu_binding, wgpu_binding + N) followed by N consecutive sampler
+		//   bindings [wgpu_binding + N, wgpu_binding + 2*N).
+		uint32_t binding_count = 0;
 		uint32_t stages = 0; // BitField<RDC::ShaderStage>
 		uint32_t writable = 0; // 0 or 1
 		uint32_t view_dimension = 0; // WebGPUTextureViewDim

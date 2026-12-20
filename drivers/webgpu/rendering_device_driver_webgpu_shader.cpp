@@ -406,38 +406,49 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 				} break;
 
 				case UNIFORM_TYPE_SAMPLER: {
-					WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-					entry.binding = ud.wgpu_binding;
-					entry.visibility = vis;
-					entry.sampler.type = _sampler_kind_to_wgpu(WebGPUSamplerKind(ud.sampler_kind));
-					entries.push_back(entry);
+					const uint32_t count = MAX(1U, ud.binding_count);
+					for (uint32_t j = 0; j < count; j++) {
+						WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+						entry.binding = ud.wgpu_binding + j;
+						entry.visibility = vis;
+						entry.sampler.type = _sampler_kind_to_wgpu(WebGPUSamplerKind(ud.sampler_kind));
+						entries.push_back(entry);
+					}
 				} break;
 
 				case UNIFORM_TYPE_TEXTURE:
 				case UNIFORM_TYPE_INPUT_ATTACHMENT: {
-					WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-					entry.binding = ud.wgpu_binding;
-					entry.visibility = vis;
-					entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind), features.float32_filterable);
-					entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
-					entry.texture.multisampled = (ud.multisampled != 0);
-					entries.push_back(entry);
+					const uint32_t count = MAX(1U, ud.binding_count);
+					for (uint32_t j = 0; j < count; j++) {
+						WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+						entry.binding = ud.wgpu_binding + j;
+						entry.visibility = vis;
+						entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind), features.float32_filterable);
+						entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
+						entry.texture.multisampled = (ud.multisampled != 0);
+						entries.push_back(entry);
+					}
 				} break;
 
 				case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
-					WGPUBindGroupLayoutEntry tex_entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-					tex_entry.binding = ud.wgpu_binding;
-					tex_entry.visibility = vis;
-					tex_entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind), features.float32_filterable);
-					tex_entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
-					tex_entry.texture.multisampled = (ud.multisampled != 0);
-					entries.push_back(tex_entry);
+					const uint32_t count = MAX(1U, ud.binding_count / 2U);
+					for (uint32_t j = 0; j < count; j++) {
+						WGPUBindGroupLayoutEntry tex_entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+						tex_entry.binding = ud.wgpu_binding + j;
+						tex_entry.visibility = vis;
+						tex_entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind), features.float32_filterable);
+						tex_entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
+						tex_entry.texture.multisampled = (ud.multisampled != 0);
+						entries.push_back(tex_entry);
+					}
 
-					WGPUBindGroupLayoutEntry samp_entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-					samp_entry.binding = ud.wgpu_binding + 1U;
-					samp_entry.visibility = vis;
-					samp_entry.sampler.type = _sampler_kind_to_wgpu(WebGPUSamplerKind(ud.sampler_kind));
-					entries.push_back(samp_entry);
+					for (uint32_t j = 0; j < count; j++) {
+						WGPUBindGroupLayoutEntry samp_entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+						samp_entry.binding = ud.wgpu_binding + count + j;
+						samp_entry.visibility = vis;
+						samp_entry.sampler.type = _sampler_kind_to_wgpu(WebGPUSamplerKind(ud.sampler_kind));
+						entries.push_back(samp_entry);
+					}
 				} break;
 
 				case UNIFORM_TYPE_IMAGE: {
@@ -446,13 +457,16 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 						cleanup_on_error();
 						ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' set %d binding %d uses unsupported storage image format %d.", shader_name, set_idx, ud.rd_binding, ud.storage_format));
 					}
-					WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-					entry.binding = ud.wgpu_binding;
-					entry.visibility = vis;
-					entry.storageTexture.access = _storage_access_to_wgpu(WebGPUStorageAccess(ud.storage_access));
-					entry.storageTexture.format = storage_fmt;
-					entry.storageTexture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
-					entries.push_back(entry);
+					const uint32_t count = MAX(1U, ud.binding_count);
+					for (uint32_t j = 0; j < count; j++) {
+						WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+						entry.binding = ud.wgpu_binding + j;
+						entry.visibility = vis;
+						entry.storageTexture.access = _storage_access_to_wgpu(WebGPUStorageAccess(ud.storage_access));
+						entry.storageTexture.format = storage_fmt;
+						entry.storageTexture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
+						entries.push_back(entry);
+					}
 				} break;
 
 				default: {
@@ -659,7 +673,17 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 					memdelete(uset);
 					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: null sampler for set %d binding %d in shader '%s'.", p_set_index, ud.rd_binding, shader->name));
 				}
-				b.sampler = reinterpret_cast<Sampler *>(uintptr_t(ids[0].id));
+				const uint32_t count = MAX(1U, ud.binding_count);
+				b.sampler_offset = uset->samplers.size();
+				b.sampler_count = count;
+				Sampler *first_sampler = reinterpret_cast<Sampler *>(uintptr_t(ids[0].id));
+				for (uint32_t j = 0; j < count; j++) {
+					Sampler *samp = first_sampler;
+					if (j < ids.size() && ids[j].id) {
+						samp = reinterpret_cast<Sampler *>(uintptr_t(ids[j].id));
+					}
+					uset->samplers.push_back(samp);
+				}
 			} break;
 
 			case UNIFORM_TYPE_TEXTURE:
@@ -669,7 +693,17 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 					memdelete(uset);
 					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: null texture for set %d binding %d in shader '%s'.", p_set_index, ud.rd_binding, shader->name));
 				}
-				b.texture = reinterpret_cast<Texture *>(uintptr_t(bound->ids[0].id));
+				const uint32_t count = MAX(1U, ud.binding_count);
+				b.texture_offset = uset->textures.size();
+				b.texture_count = count;
+				Texture *first_texture = reinterpret_cast<Texture *>(uintptr_t(bound->ids[0].id));
+				for (uint32_t j = 0; j < count; j++) {
+					Texture *tex = first_texture;
+					if (j < bound->ids.size() && bound->ids[j].id) {
+						tex = reinterpret_cast<Texture *>(uintptr_t(bound->ids[j].id));
+					}
+					uset->textures.push_back(tex);
+				}
 			} break;
 
 			case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
@@ -677,9 +711,29 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 					memdelete(uset);
 					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: invalid sampler+texture pair for set %d binding %d in shader '%s'.", p_set_index, ud.rd_binding, shader->name));
 				}
-				// RD packs SAMPLER_WITH_TEXTURE as [sampler_id, texture_id].
-				b.sampler = reinterpret_cast<Sampler *>(uintptr_t(bound->ids[0].id));
-				b.texture = reinterpret_cast<Texture *>(uintptr_t(bound->ids[1].id));
+				// RD packs SAMPLER_WITH_TEXTURE as alternating [sampler_0, texture_0, sampler_1, texture_1, ...].
+				const uint32_t count = MAX(1U, ud.binding_count / 2U);
+				const uint32_t provided_pairs = bound->ids.size() / 2U;
+				b.sampler_offset = uset->samplers.size();
+				b.sampler_count = count;
+				b.texture_offset = uset->textures.size();
+				b.texture_count = count;
+				Sampler *first_sampler = reinterpret_cast<Sampler *>(uintptr_t(bound->ids[0].id));
+				Texture *first_texture = reinterpret_cast<Texture *>(uintptr_t(bound->ids[1].id));
+				for (uint32_t j = 0; j < count; j++) {
+					Sampler *samp = first_sampler;
+					Texture *tex = first_texture;
+					if (j < provided_pairs) {
+						if (bound->ids[j * 2U + 0U].id) {
+							samp = reinterpret_cast<Sampler *>(uintptr_t(bound->ids[j * 2U + 0U].id));
+						}
+						if (bound->ids[j * 2U + 1U].id) {
+							tex = reinterpret_cast<Texture *>(uintptr_t(bound->ids[j * 2U + 1U].id));
+						}
+					}
+					uset->samplers.push_back(samp);
+					uset->textures.push_back(tex);
+				}
 			} break;
 
 			default: {
@@ -739,26 +793,38 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 			} break;
 
 			case UNIFORM_TYPE_SAMPLER: {
-				ERR_FAIL_NULL_V(b.sampler, nullptr);
-				ERR_FAIL_NULL_V(b.sampler->sampler, nullptr);
-				key.push_back(uint64_t(uintptr_t(b.sampler->sampler)));
+				for (uint32_t j = 0; j < b.sampler_count; j++) {
+					Sampler *samp = p_set->samplers[b.sampler_offset + j];
+					ERR_FAIL_NULL_V(samp, nullptr);
+					ERR_FAIL_NULL_V(samp->sampler, nullptr);
+					key.push_back(uint64_t(uintptr_t(samp->sampler)));
+				}
 			} break;
 
 			case UNIFORM_TYPE_TEXTURE:
 			case UNIFORM_TYPE_IMAGE:
 			case UNIFORM_TYPE_INPUT_ATTACHMENT: {
-				ERR_FAIL_NULL_V(b.texture, nullptr);
-				ERR_FAIL_NULL_V(b.texture->view, nullptr);
-				key.push_back(uint64_t(uintptr_t(b.texture->view)));
+				for (uint32_t j = 0; j < b.texture_count; j++) {
+					Texture *tex = p_set->textures[b.texture_offset + j];
+					ERR_FAIL_NULL_V(tex, nullptr);
+					ERR_FAIL_NULL_V(tex->view, nullptr);
+					key.push_back(uint64_t(uintptr_t(tex->view)));
+				}
 			} break;
 
 			case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
-				ERR_FAIL_NULL_V(b.texture, nullptr);
-				ERR_FAIL_NULL_V(b.texture->view, nullptr);
-				ERR_FAIL_NULL_V(b.sampler, nullptr);
-				ERR_FAIL_NULL_V(b.sampler->sampler, nullptr);
-				key.push_back(uint64_t(uintptr_t(b.texture->view)));
-				key.push_back(uint64_t(uintptr_t(b.sampler->sampler)));
+				for (uint32_t j = 0; j < b.texture_count; j++) {
+					Texture *tex = p_set->textures[b.texture_offset + j];
+					ERR_FAIL_NULL_V(tex, nullptr);
+					ERR_FAIL_NULL_V(tex->view, nullptr);
+					key.push_back(uint64_t(uintptr_t(tex->view)));
+				}
+				for (uint32_t j = 0; j < b.sampler_count; j++) {
+					Sampler *samp = p_set->samplers[b.sampler_offset + j];
+					ERR_FAIL_NULL_V(samp, nullptr);
+					ERR_FAIL_NULL_V(samp->sampler, nullptr);
+					key.push_back(uint64_t(uintptr_t(samp->sampler)));
+				}
 			} break;
 
 			default:
@@ -779,14 +845,19 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 			if (b.buffer) {
 				_mark_used(b.buffer);
 			}
-			if (b.texture) {
-				_mark_used(b.texture);
-				if (b.texture->owner) {
-					_mark_used(b.texture->owner);
+		}
+		for (uint32_t i = 0; i < p_set->textures.size(); i++) {
+			Texture *tex = p_set->textures[i];
+			if (tex) {
+				_mark_used(tex);
+				if (tex->owner) {
+					_mark_used(tex->owner);
 				}
 			}
-			if (b.sampler) {
-				_mark_used(b.sampler);
+		}
+		for (uint32_t i = 0; i < p_set->samplers.size(); i++) {
+			if (p_set->samplers[i]) {
+				_mark_used(p_set->samplers[i]);
 			}
 		}
 	};
@@ -834,31 +905,38 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 			} break;
 
 			case UNIFORM_TYPE_SAMPLER: {
-				WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
-				e.binding = b.wgpu_binding;
-				e.sampler = b.sampler->sampler;
-				bg_entries.push_back(e);
+				for (uint32_t j = 0; j < b.sampler_count; j++) {
+					WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
+					e.binding = b.wgpu_binding + j;
+					e.sampler = p_set->samplers[b.sampler_offset + j]->sampler;
+					bg_entries.push_back(e);
+				}
 			} break;
 
 			case UNIFORM_TYPE_TEXTURE:
 			case UNIFORM_TYPE_IMAGE:
 			case UNIFORM_TYPE_INPUT_ATTACHMENT: {
-				WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
-				e.binding = b.wgpu_binding;
-				e.textureView = b.texture->view;
-				bg_entries.push_back(e);
+				for (uint32_t j = 0; j < b.texture_count; j++) {
+					WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
+					e.binding = b.wgpu_binding + j;
+					e.textureView = p_set->textures[b.texture_offset + j]->view;
+					bg_entries.push_back(e);
+				}
 			} break;
 
 			case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
-				WGPUBindGroupEntry tex_e = WGPU_BIND_GROUP_ENTRY_INIT;
-				tex_e.binding = b.wgpu_binding;
-				tex_e.textureView = b.texture->view;
-				bg_entries.push_back(tex_e);
-
-				WGPUBindGroupEntry samp_e = WGPU_BIND_GROUP_ENTRY_INIT;
-				samp_e.binding = b.wgpu_binding + 1U;
-				samp_e.sampler = b.sampler->sampler;
-				bg_entries.push_back(samp_e);
+				for (uint32_t j = 0; j < b.texture_count; j++) {
+					WGPUBindGroupEntry tex_e = WGPU_BIND_GROUP_ENTRY_INIT;
+					tex_e.binding = b.wgpu_binding + j;
+					tex_e.textureView = p_set->textures[b.texture_offset + j]->view;
+					bg_entries.push_back(tex_e);
+				}
+				for (uint32_t j = 0; j < b.sampler_count; j++) {
+					WGPUBindGroupEntry samp_e = WGPU_BIND_GROUP_ENTRY_INIT;
+					samp_e.binding = b.wgpu_binding + b.texture_count + j;
+					samp_e.sampler = p_set->samplers[b.sampler_offset + j]->sampler;
+					bg_entries.push_back(samp_e);
+				}
 			} break;
 
 			default:

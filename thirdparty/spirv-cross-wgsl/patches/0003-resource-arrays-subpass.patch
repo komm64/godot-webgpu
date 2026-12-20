@@ -1,0 +1,870 @@
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+index 1445b26b0a9..d98ed580014 100644
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -150,6 +150,8 @@ string CompilerWGSL::compile()
+ 		buffer.reset();
+ 
+ 		pointer_parameters.clear();
++		resource_array_accesses.clear();
++		active_resource_override.clear();
+ 		warnings.clear();
+ 
+ 		emit_header();
+@@ -1125,6 +1127,9 @@ string CompilerWGSL::image_type_glsl(const SPIRType &type, uint32_t id, bool)
+ 	case DimCube:
+ 		dim = "cube";
+ 		break;
++	case DimSubpassData:
++		dim = "2d";
++		break;
+ 	default:
+ 		SPIRV_CROSS_THROW("Image dimension is not supported in WGSL.");
+ 	}
+@@ -1149,7 +1154,7 @@ string CompilerWGSL::image_type_glsl(const SPIRType &type, uint32_t id, bool)
+ 	bool depth = is_depth_image(id);
+ 	if (type.image.ms)
+ 	{
+-		if (type.image.dim != Dim2D || type.image.arrayed)
++		if ((type.image.dim != Dim2D && type.image.dim != DimSubpassData) || type.image.arrayed)
+ 			SPIRV_CROSS_THROW("Only non-arrayed 2D multisampled textures are supported in WGSL.");
+ 		return depth ? "texture_depth_multisampled_2d" :
+ 		               join("texture_multisampled_2d<", scalar_type_name(imagetype), ">");
+@@ -1542,6 +1547,15 @@ void CompilerWGSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
+ 		auto &type = expression_type(arg.id);
+ 		string name = CompilerGLSL::to_name(arg.id);
+ 
++		const SPIRType &param_type = type.pointer ? get_pointee_type(type) : type;
++		if (!param_type.array.empty() &&
++		    (param_type.basetype == SPIRType::Image || param_type.basetype == SPIRType::SampledImage ||
++		     param_type.basetype == SPIRType::Sampler))
++		{
++			SPIRV_CROSS_THROW(join("Passing a texture/sampler array ('", name, "') as a function parameter in '",
++			                       to_name(func.self), "' is not supported in WGSL."));
++		}
++
+ 		if (is_pointer_parameter(arg))
+ 		{
+ 			pointer_parameters.insert(arg.id);
+@@ -1581,6 +1595,10 @@ string CompilerWGSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32
+ 	if (type.basetype == SPIRType::SampledImage)
+ 		return join(to_image_expression(id), ", ", to_sampler_expression(id));
+ 
++	auto override_itr = active_resource_override.find(id);
++	if (override_itr != active_resource_override.end())
++		return override_itr->second;
++
+ 	// Make sure that we use the name of the original variable, and not the parameter alias.
+ 	uint32_t name_id = id;
+ 	auto *var = maybe_get<SPIRVariable>(id);
+@@ -1592,16 +1610,29 @@ string CompilerWGSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32
+ string CompilerWGSL::to_image_expression(uint32_t id)
+ {
+ 	auto *combined = maybe_get<SPIRCombinedImageSampler>(id);
+-	return to_expression(combined ? uint32_t(combined->image) : id);
++	uint32_t img_id = combined ? uint32_t(combined->image) : id;
++	auto itr = active_resource_override.find(img_id);
++	if (itr != active_resource_override.end())
++		return itr->second;
++	return to_expression(img_id);
+ }
+ 
+ string CompilerWGSL::to_sampler_expression(uint32_t id)
+ {
+ 	auto *combined = maybe_get<SPIRCombinedImageSampler>(id);
+ 	if (combined && combined->sampler)
++	{
++		auto itr = active_resource_override.find(uint32_t(combined->sampler));
++		if (itr != active_resource_override.end())
++			return itr->second;
+ 		return to_expression(combined->sampler);
++	}
+ 
+ 	uint32_t expr_id = combined ? uint32_t(combined->image) : id;
++	auto itr = active_resource_override.find(expr_id);
++	if (itr != active_resource_override.end())
++		return itr->second + "_sampler";
++
+ 	auto img_expr = to_expression(expr_id);
+ 	auto index = img_expr.find_first_of('[');
+ 	if (index == string::npos)
+@@ -2665,7 +2696,7 @@ void CompilerWGSL::set_sampler_part_binding(VariableID id, uint32_t binding)
+ 	sampler_part_bindings[id] = binding;
+ }
+ 
+-string CompilerWGSL::binding_attributes(uint32_t var_id, bool sampler_part)
++string CompilerWGSL::binding_attributes(uint32_t var_id, bool sampler_part, uint32_t binding_offset)
+ {
+ 	uint32_t group = get_decoration(var_id, DecorationDescriptorSet);
+ 	uint32_t binding = get_decoration(var_id, DecorationBinding);
+@@ -2686,9 +2717,154 @@ string CompilerWGSL::binding_attributes(uint32_t var_id, bool sampler_part)
+ 			binding += wgsl_options.combined_sampler_binding_offset;
+ 	}
+ 
++	binding += binding_offset;
++
+ 	return join("@group(", group, ") @binding(", binding, ") ");
+ }
+ 
++uint32_t CompilerWGSL::get_resource_array_size(const SPIRType &type, uint32_t var_id) const
++{
++	if (type.array.empty())
++		return 0;
++	if (type.array.size() > 1)
++		SPIRV_CROSS_THROW(join("Multidimensional arrays of textures or samplers ('", to_name(var_id),
++		                       "') are not supported in WGSL."));
++	uint32_t size = 0;
++	if (type.array_size_literal[0])
++	{
++		size = type.array[0];
++	}
++	else
++	{
++		auto *c = maybe_get<SPIRConstant>(type.array[0]);
++		if (!c || c->specialization)
++			SPIRV_CROSS_THROW(join("Specialization-constant-sized arrays of textures or samplers ('", to_name(var_id),
++			                       "') are not supported in WGSL."));
++		size = c->scalar();
++	}
++	if (size == 0)
++		SPIRV_CROSS_THROW(join("Runtime-sized arrays of textures or samplers ('", to_name(var_id),
++		                       "') are not supported in WGSL."));
++	return size;
++}
++
++bool CompilerWGSL::is_resource_array_variable(uint32_t var_id, uint32_t &array_size) const
++{
++	auto *var = maybe_get<SPIRVariable>(var_id);
++	if (!var || var->storage != StorageClassUniformConstant)
++		return false;
++	auto &type = get_variable_data_type(*var);
++	if (type.array.empty())
++		return false;
++	if (type.basetype != SPIRType::Image && type.basetype != SPIRType::SampledImage &&
++	    type.basetype != SPIRType::Sampler)
++		return false;
++	array_size = get_resource_array_size(type, var_id);
++	return true;
++}
++
++void CompilerWGSL::collect_dynamic_resource_accesses(uint32_t id, SmallVector<uint32_t> &out) const
++{
++	auto add_unique = [&](uint32_t rid)
++	{
++		if (resource_array_accesses.count(rid) == 0)
++			return;
++		if (find(out.begin(), out.end(), rid) == out.end())
++			out.push_back(rid);
++	};
++
++	if (auto *combined = maybe_get<SPIRCombinedImageSampler>(id))
++	{
++		add_unique(combined->image);
++		if (combined->sampler)
++			add_unique(combined->sampler);
++	}
++	else
++	{
++		add_unique(id);
++	}
++}
++
++void CompilerWGSL::emit_with_dynamic_resource_switch(uint32_t result_type_id, uint32_t result_id,
++                                                     const SmallVector<uint32_t> &resource_ids,
++                                                     const std::function<void(const std::string &)> &emit_case)
++{
++	SmallVector<uint32_t> dyn_ids;
++	for (auto rid : resource_ids)
++		collect_dynamic_resource_accesses(rid, dyn_ids);
++
++	if (dyn_ids.empty())
++	{
++		emit_case("");
++		return;
++	}
++
++	string lhs;
++	if (result_type_id != 0 && result_id != 0)
++	{
++		auto &result_type = get<SPIRType>(result_type_id);
++		if (result_type.basetype != SPIRType::Void)
++		{
++			if (!block_temporary_hoisting && current_continue_block && !hoisted_temporaries.count(result_id))
++			{
++				hoisted_temporaries.insert(result_id);
++				force_recompile();
++			}
++			add_local_variable_name(result_id);
++			lhs = to_name(result_id);
++			if (!hoisted_temporaries.count(result_id))
++				statement("var ", lhs, " : ", type_to_glsl(result_type), ";");
++		}
++	}
++
++	std::function<void(size_t)> emit_level = [&](size_t depth)
++	{
++		if (depth == dyn_ids.size())
++		{
++			emit_case(lhs);
++			return;
++		}
++
++		uint32_t dyn_id = dyn_ids[depth];
++		const ResourceArrayAccess access = resource_array_accesses.at(dyn_id);
++		string base_name = to_name(access.var_id);
++
++		if (access.array_size == 1)
++		{
++			active_resource_override[dyn_id] = join(base_name, "_0");
++			emit_level(depth + 1);
++			active_resource_override.erase(dyn_id);
++			return;
++		}
++
++		string idx_expr = access.index_expr;
++		auto &idx_type = expression_type(access.index_id);
++		if (idx_type.basetype != SPIRType::UInt)
++			idx_expr = join("u32(", idx_expr, ")");
++
++		statement("switch (", idx_expr, ")");
++		begin_scope();
++		for (uint32_t i = 0; i < access.array_size; i++)
++		{
++			if (i + 1 < access.array_size)
++				statement("case ", i, "u:");
++			else
++				statement("default:");
++			begin_scope();
++			active_resource_override[dyn_id] = join(base_name, "_", i);
++			emit_level(depth + 1);
++			end_scope();
++		}
++		active_resource_override.erase(dyn_id);
++		end_scope();
++	};
++
++	emit_level(0);
++
++	if (!lhs.empty())
++		set<SPIRExpression>(result_id, lhs, result_type_id, true);
++}
++
+ void CompilerWGSL::resolve_binding_conflicts()
+ {
+ 	// Mirrors tint's SPIR-V reader, which runs these steps:
+@@ -2838,12 +3014,43 @@ void CompilerWGSL::emit_push_constant_block(const SPIRVariable &var)
+ void CompilerWGSL::emit_uniform(const SPIRVariable &var)
+ {
+ 	auto &type = get<SPIRType>(var.basetype);
+-	if (!type.array.empty())
+-		SPIRV_CROSS_THROW("Arrays of textures and samplers are not supported in WGSL.");
+-
+ 	add_resource_name(var.self);
+ 	auto name = to_name(var.self);
+ 
++	if (!type.array.empty())
++	{
++		uint32_t count = get_resource_array_size(type, var.self);
++		auto &elem_type = get<SPIRType>(type.parent_type);
++		for (uint32_t i = 0; i < count; i++)
++		{
++			string elem_name = join(name, "_", i);
++			resource_names.insert(elem_name);
++			switch (type.basetype)
++			{
++			case SPIRType::SampledImage:
++			{
++				statement(binding_attributes(var.self, false, i), "var ", elem_name, " : ",
++				          type_to_glsl(elem_type, var.self), ";");
++				string samp_name = join(elem_name, "_sampler");
++				resource_names.insert(samp_name);
++				statement(binding_attributes(var.self, true, i), "var ", samp_name, " : ",
++				          is_comparison_sampler(var.self) ? "sampler_comparison" : "sampler", ";");
++				break;
++			}
++
++			case SPIRType::Image:
++			case SPIRType::Sampler:
++				statement(binding_attributes(var.self, false, i), "var ", elem_name, " : ",
++				          type_to_glsl(elem_type, var.self), ";");
++				break;
++
++			default:
++				SPIRV_CROSS_THROW("Uniform type is not supported in WGSL.");
++			}
++		}
++		return;
++	}
++
+ 	switch (type.basetype)
+ 	{
+ 	case SPIRType::SampledImage:
+@@ -2974,6 +3181,18 @@ void CompilerWGSL::emit_resources()
+ 		    }
+ 	    });
+ 
++	// Subpass inputs require @builtin(position) (gl_FragCoord) in fragment shaders.
++	if (uses_subpass_input && execution.model == ExecutionModelFragment)
++	{
++		uint32_t fragcoord_key = (uint32_t(StorageClassInput) << 16) | uint32_t(BuiltInFragCoord);
++		if (!emitted_builtins.count(fragcoord_key))
++		{
++			emitted_builtins.insert(fragcoord_key);
++			statement("var<private> ", builtin_to_glsl(BuiltInFragCoord, StorageClassInput), " : vec4f;");
++			emitted = true;
++		}
++	}
++
+ 	// Global variables.
+ 	for (auto global : global_variables)
+ 	{
+@@ -3228,6 +3447,25 @@ void CompilerWGSL::emit_entry_point_wrapper()
+ 		}
+ 	}
+ 
++	if (execution.model == ExecutionModelFragment && uses_subpass_input)
++	{
++		bool has_position = false;
++		for (auto &m : inputs)
++			if (m.attributes.find("@builtin(position)") != string::npos)
++				has_position = true;
++		if (!has_position)
++		{
++			StageIOMember member;
++			member.name = builtin_to_glsl(BuiltInFragCoord, StorageClassInput);
++			member.lhs = member.name;
++			member.type_id = 0;
++			member.wgsl_type = "vec4f";
++			member.attributes = "@builtin(position) ";
++			member.sort_key = 0x10000 + uint32_t(BuiltInFragCoord);
++			inputs.push_back(std::move(member));
++		}
++	}
++
+ 	if (!inputs.empty())
+ 	{
+ 		statement("struct SPIRV_Cross_Input");
+@@ -3287,10 +3525,13 @@ void CompilerWGSL::emit_entry_point_wrapper()
+ 
+ 	for (auto &m : inputs)
+ 	{
+-		auto &type = get<SPIRType>(m.type_id);
+ 		string value = join("stage_input.", m.name);
+-		if (type_to_glsl(type) != m.wgsl_type)
+-			value = join(type_to_glsl(type), "(", value, ")");
++		if (m.type_id != 0)
++		{
++			auto &type = get<SPIRType>(m.type_id);
++			if (type_to_glsl(type) != m.wgsl_type)
++				value = join(type_to_glsl(type), "(", value, ")");
++		}
+ 		statement(m.lhs, " = ", value, ";");
+ 	}
+ 
+@@ -3552,62 +3793,79 @@ void CompilerWGSL::emit_image_query(const Instruction &instruction)
+ 	uint32_t img = ops[2];
+ 	auto &result_type = get<SPIRType>(result_type_id);
+ 	auto &type = expression_type(img);
+-	string img_expr = to_image_expression(img);
+ 
+ 	auto scalar_type = result_type;
+ 	scalar_type.vecsize = 1;
+ 	string scalar = type_to_glsl(scalar_type);
+ 
+-	string expr;
+-	switch (opcode)
+-	{
+-	case OpImageQuerySizeLod:
+-	case OpImageQuerySize:
++	string lod_expr;
++	if (opcode == OpImageQuerySizeLod)
++		lod_expr = to_unpacked_expression(ops[3]);
++
++	auto build_query_expr = [&]() -> string
+ 	{
+-		uint32_t dims = 2;
+-		switch (type.image.dim)
++		string img_expr = to_image_expression(img);
++		switch (opcode)
+ 		{
+-		case Dim1D:
+-			dims = 1;
+-			break;
+-		case Dim3D:
+-			dims = 3;
+-			break;
+-		default:
+-			dims = 2;
+-			break;
+-		}
++		case OpImageQuerySizeLod:
++		case OpImageQuerySize:
++		{
++			uint32_t dims = 2;
++			switch (type.image.dim)
++			{
++			case Dim1D:
++				dims = 1;
++				break;
++			case Dim3D:
++				dims = 3;
++				break;
++			default:
++				dims = 2;
++				break;
++			}
+ 
+-		string dim_expr;
+-		if (opcode == OpImageQuerySizeLod)
+-			dim_expr = join("textureDimensions(", img_expr, ", ", to_unpacked_expression(ops[3]), ")");
+-		else
+-			dim_expr = join("textureDimensions(", img_expr, ")");
++			string dim_expr;
++			if (opcode == OpImageQuerySizeLod)
++				dim_expr = join("textureDimensions(", img_expr, ", ", lod_expr, ")");
++			else
++				dim_expr = join("textureDimensions(", img_expr, ")");
+ 
+-		auto dim_type = result_type;
+-		dim_type.vecsize = dims;
+-		dim_expr = join(type_to_glsl(dim_type), "(", dim_expr, ")");
++			auto dim_type = result_type;
++			dim_type.vecsize = dims;
++			dim_expr = join(type_to_glsl(dim_type), "(", dim_expr, ")");
+ 
+-		if (type.image.arrayed)
+-			expr = join(type_to_glsl(result_type), "(", dim_expr, ", ", scalar, "(textureNumLayers(", img_expr, ")))");
+-		else
+-			expr = dim_expr;
+-		break;
+-	}
++			if (type.image.arrayed)
++				return join(type_to_glsl(result_type), "(", dim_expr, ", ", scalar, "(textureNumLayers(", img_expr,
++				            ")))");
++			return dim_expr;
++		}
+ 
+-	case OpImageQueryLevels:
+-		expr = join(scalar, "(textureNumLevels(", img_expr, "))");
+-		break;
++		case OpImageQueryLevels:
++			return join(scalar, "(textureNumLevels(", img_expr, "))");
+ 
+-	case OpImageQuerySamples:
+-		expr = join(scalar, "(textureNumSamples(", img_expr, "))");
+-		break;
++		case OpImageQuerySamples:
++			return join(scalar, "(textureNumSamples(", img_expr, "))");
+ 
+-	default:
+-		SPIRV_CROSS_THROW("Unsupported image query.");
+-	}
++		default:
++			SPIRV_CROSS_THROW("Unsupported image query.");
++		}
++	};
+ 
+-	emit_op(result_type_id, id, expr, true);
++	SmallVector<uint32_t> dyn_ids;
++	collect_dynamic_resource_accesses(img, dyn_ids);
++	if (!dyn_ids.empty())
++	{
++		emit_with_dynamic_resource_switch(result_type_id, id, { img }, [&](const string &lhs)
++		{
++			statement(lhs, " = ", build_query_expr(), ";");
++		});
++		if (opcode == OpImageQuerySizeLod)
++			inherit_expression_dependencies(id, ops[3]);
++	}
++	else
++	{
++		emit_op(result_type_id, id, build_query_expr(), true);
++	}
+ }
+ 
+ void CompilerWGSL::emit_atomic_op(const Instruction &instruction)
+@@ -4170,8 +4428,73 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 		break;
+ 	}
+ 
++	case OpAccessChain:
++	case OpInBoundsAccessChain:
++	{
++		uint32_t array_size = 0;
++		if (instruction.length >= 4 && is_resource_array_variable(ops[2], array_size))
++		{
++			uint32_t result_type = ops[0];
++			uint32_t result_id = ops[1];
++			uint32_t var_id = ops[2];
++			uint32_t idx_id = ops[3];
++
++			auto *c = maybe_get<SPIRConstant>(idx_id);
++			if (c && !c->specialization)
++			{
++				uint32_t ci = c->scalar();
++				if (ci >= array_size)
++					ci = array_size - 1;
++				auto &e = set<SPIRExpression>(result_id, join(to_name(var_id), "_", ci), result_type, true);
++				e.loaded_from = var_id;
++				e.access_chain = true;
++			}
++			else
++			{
++				ResourceArrayAccess access;
++				access.var_id = var_id;
++				access.index_id = idx_id;
++				access.index_expr = to_unpacked_expression(idx_id);
++				access.array_size = array_size;
++				resource_array_accesses[result_id] = std::move(access);
++
++				auto &e = set<SPIRExpression>(result_id, join(to_name(var_id), "_0"), result_type, true);
++				e.loaded_from = var_id;
++				e.access_chain = true;
++				inherit_expression_dependencies(result_id, idx_id);
++			}
++			break;
++		}
++		CompilerGLSL::emit_instruction(instruction);
++		break;
++	}
++
++	case OpCopyObject:
++	{
++		auto itr = resource_array_accesses.find(ops[2]);
++		if (itr != resource_array_accesses.end())
++		{
++			ResourceArrayAccess access = itr->second;
++			resource_array_accesses[ops[1]] = access;
++			auto &e = set<SPIRExpression>(ops[1], to_expression(ops[2]), ops[0], true);
++			e.loaded_from = access.var_id;
++			break;
++		}
++		CompilerGLSL::emit_instruction(instruction);
++		break;
++	}
++
+ 	case OpLoad:
+ 	{
++		auto res_itr = resource_array_accesses.find(ops[2]);
++		if (res_itr != resource_array_accesses.end())
++		{
++			ResourceArrayAccess access = res_itr->second;
++			resource_array_accesses[ops[1]] = access;
++			auto &e = set<SPIRExpression>(ops[1], to_expression(ops[2]), ops[0], true);
++			e.loaded_from = access.var_id;
++			break;
++		}
+ 		// The value would be declared without a type, so type_to_glsl() does not see it.
+ 		if (is_override_sized_array(get<SPIRType>(ops[0])))
+ 			SPIRV_CROSS_THROW(override_sized_array_error);
+@@ -4563,10 +4886,138 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 		emit_atomic_op(instruction);
+ 		break;
+ 
++	case OpFunctionCall:
++	{
++		uint32_t result_type = ops[0];
++		uint32_t id = ops[1];
++		uint32_t func = ops[2];
++		const uint32_t *arg = &ops[3];
++		uint32_t arg_count = instruction.length - 3;
++
++		SmallVector<uint32_t> call_res_ids;
++		for (uint32_t i = 0; i < arg_count; i++)
++			collect_dynamic_resource_accesses(arg[i], call_res_ids);
++
++		if (call_res_ids.empty())
++		{
++			CompilerGLSL::emit_instruction(instruction);
++			break;
++		}
++
++		auto &callee = get<SPIRFunction>(func);
++		auto &return_type = get<SPIRType>(callee.return_type);
++		bool pure = function_is_pure(callee);
++		bool control_dependent = function_is_control_dependent(callee);
++
++		for (uint32_t i = 0; i < arg_count; i++)
++		{
++			if (callee.arguments[i].write_count)
++				register_call_out_argument(arg[i]);
++			flush_variable_declaration(arg[i]);
++		}
++		if (!pure)
++			register_impure_function_call();
++
++		SmallVector<uint32_t> arg_ids;
++		for (uint32_t i = 0; i < arg_count; i++)
++			arg_ids.push_back(arg[i]);
++
++		emit_with_dynamic_resource_switch(
++		    return_type.basetype != SPIRType::Void ? result_type : 0,
++		    return_type.basetype != SPIRType::Void ? id : 0, arg_ids, [&](const string &lhs)
++		    {
++			    SmallVector<string> arglist;
++			    for (uint32_t i = 0; i < arg_count; i++)
++			    {
++				    if (skip_argument(arg[i]))
++					    continue;
++				    arglist.push_back(to_func_call_arg(callee.arguments[i], arg[i]));
++			    }
++			    string funexpr = join(to_name(func), "(", merge(arglist), ")");
++			    if (!lhs.empty())
++				    statement(lhs, " = ", funexpr, ";");
++			    else
++				    statement(funexpr, ";");
++		    });
++
++		if (return_type.basetype != SPIRType::Void)
++		{
++			for (uint32_t i = 0; i < arg_count; i++)
++				inherit_expression_dependencies(id, arg[i]);
++			if (control_dependent)
++				register_control_dependent_expression(id);
++		}
++		break;
++	}
++
++	case OpImageSampleExplicitLod:
++	case OpImageSampleProjExplicitLod:
++	case OpImageSampleDrefExplicitLod:
++	case OpImageSampleProjDrefExplicitLod:
++	case OpImageSampleImplicitLod:
++	case OpImageSampleProjImplicitLod:
++	case OpImageSampleDrefImplicitLod:
++	case OpImageSampleProjDrefImplicitLod:
++	case OpImageFetch:
++	case OpImageGather:
++	case OpImageDrefGather:
++	{
++		uint32_t result_type = ops[0];
++		uint32_t id = ops[1];
++		uint32_t img = ops[2];
++
++		SmallVector<uint32_t> dyn_ids;
++		collect_dynamic_resource_accesses(img, dyn_ids);
++		if (dyn_ids.empty())
++		{
++			CompilerGLSL::emit_instruction(instruction);
++			break;
++		}
++
++		SmallVector<uint32_t> inherited_expressions;
++		emit_with_dynamic_resource_switch(result_type, id, { img }, [&](const string &lhs)
++		{
++			bool forward = false;
++			SmallVector<uint32_t> case_inherited;
++			string expr = to_texture_op(instruction, false, &forward, case_inherited);
++			if (inherited_expressions.empty())
++				inherited_expressions = std::move(case_inherited);
++			statement(lhs, " = ", expr, ";");
++		});
++
++		for (auto &inherit : inherited_expressions)
++			inherit_expression_dependencies(id, inherit);
++
++		switch (opcode)
++		{
++		case OpImageSampleDrefImplicitLod:
++		case OpImageSampleImplicitLod:
++		case OpImageSampleProjImplicitLod:
++		case OpImageSampleProjDrefImplicitLod:
++			register_control_dependent_expression(id);
++			break;
++		default:
++			break;
++		}
++		break;
++	}
++
+ 	case OpImage:
+ 	{
+ 		uint32_t result_type = ops[0];
+ 		uint32_t id = ops[1];
++		uint32_t src_id = ops[2];
++		if (auto *combined = maybe_get<SPIRCombinedImageSampler>(src_id))
++			src_id = combined->image;
++		auto res_itr = resource_array_accesses.find(src_id);
++		if (res_itr != resource_array_accesses.end())
++		{
++			ResourceArrayAccess access = res_itr->second;
++			resource_array_accesses[id] = access;
++			auto &e = set<SPIRExpression>(id, to_image_expression(ops[2]), result_type, true);
++			e.loaded_from = access.var_id;
++			break;
++		}
+ 		auto &e = emit_op(result_type, id, to_image_expression(ops[2]), true, true);
+ 		auto *var = maybe_get_backing_variable(ops[2]);
+ 		e.loaded_from = var ? var->self : ID(0);
+@@ -4580,21 +5031,76 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 		uint32_t img = ops[2];
+ 		uint32_t coord = ops[3];
+ 		auto &type = expression_type(img);
+-		auto &coord_type = expression_type(coord);
+-		uint32_t dims = type.image.dim == Dim1D ? 1 : (type.image.dim == Dim3D ? 3 : 2);
+-		string coord_expr = to_enclosed_unpacked_expression(coord);
+-		string expr = join("textureLoad(", to_image_expression(img), ", ",
+-		                   component_expression(coord_expr, coord_type.vecsize, 0, dims));
+-		if (type.image.arrayed)
+-			expr += join(", ", component_expression(coord_expr, coord_type.vecsize, dims, 1));
+-		if (type.image.sampled != 2)
+-			expr += ", 0";
+-		expr += ")";
+ 		auto &out_type = get<SPIRType>(result_type);
+-		if (out_type.vecsize < 4)
+-			expr = join(expr, ".", string(swizzle_components, out_type.vecsize));
+-		emit_op(result_type, id, expr, false);
++		uint32_t sample_id = 0;
++		if (instruction.length >= 6)
++		{
++			uint32_t flags = ops[4];
++			uint32_t opt_idx = 5;
++			auto skip_opt = [&](uint32_t mask, uint32_t words)
++			{
++				if ((flags & mask) && opt_idx + words <= instruction.length)
++					opt_idx += words;
++			};
++			skip_opt(ImageOperandsBiasMask, 1);
++			skip_opt(ImageOperandsLodMask, 1);
++			skip_opt(ImageOperandsGradMask, 2);
++			skip_opt(ImageOperandsConstOffsetMask, 1);
++			skip_opt(ImageOperandsOffsetMask, 1);
++			skip_opt(ImageOperandsConstOffsetsMask, 1);
++			if ((flags & ImageOperandsSampleMask) && opt_idx < instruction.length)
++				sample_id = ops[opt_idx++];
++		}
++
++		if (type.image.dim == DimSubpassData)
++			require_enable(uses_subpass_input);
++
++		auto build_read_expr = [&]() -> string
++		{
++			string expr;
++			if (type.image.dim == DimSubpassData)
++			{
++				string pos_expr =
++				    join("vec2<i32>(floor(", builtin_to_glsl(BuiltInFragCoord, StorageClassInput), ".xy))");
++				if (!expression_is_constant_null(coord))
++					pos_expr = join(pos_expr, " + vec2<i32>(", to_unpacked_expression(coord), ")");
++				string last_arg = type.image.ms ? (sample_id ? to_unpacked_expression(sample_id) : "0") : "0";
++				expr = join("textureLoad(", to_image_expression(img), ", ", pos_expr, ", ", last_arg, ")");
++			}
++			else
++			{
++				auto &coord_type = expression_type(coord);
++				uint32_t dims = type.image.dim == Dim1D ? 1 : (type.image.dim == Dim3D ? 3 : 2);
++				string coord_expr = to_enclosed_unpacked_expression(coord);
++				expr = join("textureLoad(", to_image_expression(img), ", ",
++				            component_expression(coord_expr, coord_type.vecsize, 0, dims));
++				if (type.image.arrayed)
++					expr += join(", ", component_expression(coord_expr, coord_type.vecsize, dims, 1));
++				if (type.image.sampled != 2)
++					expr += ", 0";
++				expr += ")";
++			}
++			if (out_type.vecsize < 4)
++				expr = join(expr, ".", string(swizzle_components, out_type.vecsize));
++			return expr;
++		};
++
++		SmallVector<uint32_t> dyn_ids;
++		collect_dynamic_resource_accesses(img, dyn_ids);
++		if (!dyn_ids.empty())
++		{
++			emit_with_dynamic_resource_switch(result_type, id, { img }, [&](const string &lhs)
++			{
++				statement(lhs, " = ", build_read_expr(), ";");
++			});
++		}
++		else
++		{
++			emit_op(result_type, id, build_read_expr(), false);
++		}
+ 		inherit_expression_dependencies(id, coord);
++		if (sample_id)
++			inherit_expression_dependencies(id, sample_id);
+ 		break;
+ 	}
+ 
+@@ -4608,10 +5114,9 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 		auto &value_type = expression_type(value);
+ 		uint32_t dims = type.image.dim == Dim1D ? 1 : (type.image.dim == Dim3D ? 3 : 2);
+ 		string coord_expr = to_enclosed_unpacked_expression(coord);
+-		string expr = join("textureStore(", to_image_expression(img), ", ",
+-		                   component_expression(coord_expr, coord_type.vecsize, 0, dims));
+-		if (type.image.arrayed)
+-			expr += join(", ", component_expression(coord_expr, coord_type.vecsize, dims, 1));
++		string coords = component_expression(coord_expr, coord_type.vecsize, 0, dims);
++		string layer =
++		    type.image.arrayed ? join(", ", component_expression(coord_expr, coord_type.vecsize, dims, 1)) : "";
+ 
+ 		string value_expr = to_unpacked_expression(value);
+ 		if (value_type.vecsize < 4)
+@@ -4625,8 +5130,11 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 				value_expr += join(", ", zero);
+ 			value_expr += join(", ", one, ")");
+ 		}
+-		expr += join(", ", value_expr, ");");
+-		statement(expr);
++
++		emit_with_dynamic_resource_switch(0, 0, { img }, [&](const string &)
++		{
++			statement("textureStore(", to_image_expression(img), ", ", coords, layer, ", ", value_expr, ");");
++		});
+ 		register_write(img);
+ 		break;
+ 	}
+diff --git a/spirv_wgsl.hpp b/spirv_wgsl.hpp
+index a4e4f2d0966..6b3f22c82ef 100644
+--- a/spirv_wgsl.hpp
++++ b/spirv_wgsl.hpp
+@@ -25,6 +25,7 @@
+ #define SPIRV_WGSL_HPP
+ 
+ #include "spirv_glsl.hpp"
++#include <functional>
+ #include <unordered_set>
+ 
+ namespace SPIRV_CROSS_NAMESPACE
+@@ -220,7 +221,13 @@ private:
+ 
+ 	void emit_resources();
+ 	void resolve_binding_conflicts();
+-	std::string binding_attributes(uint32_t var_id, bool sampler_part = false);
++	std::string binding_attributes(uint32_t var_id, bool sampler_part = false, uint32_t binding_offset = 0);
++	uint32_t get_resource_array_size(const SPIRType &type, uint32_t var_id) const;
++	bool is_resource_array_variable(uint32_t var_id, uint32_t &array_size) const;
++	void collect_dynamic_resource_accesses(uint32_t id, SmallVector<uint32_t> &out) const;
++	void emit_with_dynamic_resource_switch(uint32_t result_type_id, uint32_t result_id,
++	                                       const SmallVector<uint32_t> &resource_ids,
++	                                       const std::function<void(const std::string &)> &emit_case);
+ 	void emit_struct_wgsl(SPIRType &type);
+ 	void prepare_buffer_layouts();
+ 	uint32_t build_padded_physical_type(uint32_t type_id, bool transpose);
+@@ -311,6 +318,7 @@ private:
+ 	bool requires_clip_distances = false;
+ 	bool requires_dual_source_blending = false;
+ 	bool uses_implicit_derivatives = false;
++	bool uses_subpass_input = false;
+ 	bool requires_non_finite_helper = false;
+ 	// Set while emitting a type which may be an array sized by a specialization constant.
+ 	bool allow_override_sized_array = false;
+@@ -324,6 +332,18 @@ private:
+ 	// Explicit bindings for the sampler part of combined image samplers, set by set_sampler_part_binding().
+ 	std::unordered_map<uint32_t, uint32_t> sampler_part_bindings;
+ 
++	struct ResourceArrayAccess
++	{
++		uint32_t var_id = 0;
++		uint32_t index_id = 0;
++		std::string index_expr;
++		uint32_t array_size = 0;
++	};
++	// Dynamically-indexed elements of texture/sampler/image arrays.
++	std::unordered_map<uint32_t, ResourceArrayAccess> resource_array_accesses;
++	// Active per-case global name overrides while emitting a dynamic resource array switch.
++	std::unordered_map<uint32_t, std::string> active_resource_override;
++
+ 	// WGSL has no 16-bit integers. If they are only used as truncated intermediates of int to float conversions,
+ 	// they are carried in 32-bit integers.
+ 	bool lower_transient_16bit_integers = false;
