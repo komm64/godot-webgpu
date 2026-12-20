@@ -372,7 +372,15 @@ measurement before the step that depends on it.
   Chrome 159 on Android 10 (Adreno 6xx) has the same, with 48/16/16/8/12, 4,
   but only 16 inter-stage variables (28 on desktop), no `float32-filterable`,
   `shader-f16`, `subgroups` or BC, and `rgba8unorm` as the canvas format.
-  The varyings of the Mobile shaders are checked against 16 in step 2.
+  WebGPU requires every inter-stage location to be below that limit, and
+  Godot's locations are sparse: the scene shaders put built-ins at 0-14 and
+  user varyings from 15 (sky and particles 10, canvas 9), so at 16 a scene
+  shader fits one user vec4. The translator therefore renumbers the
+  locations of each vertex/fragment pair densely, in their original order.
+  `LIMIT_MAX_SHADER_VARYINGS` still reports the adapter limit, so Godot's
+  own check stays conservative; pipeline creation fails with an error if a
+  pair still exceeds it after renumbering. Whether to report more is decided
+  in step 2 from the variants of the official demos.
   Safari 27 on iPad (Apple GPU) has 44/22/44/44/44, 11 and 31 inter-stage
   variables, every feature above, JSPI, workers and OffscreenCanvas; its
   canvas copy is exact only before the next frame.
