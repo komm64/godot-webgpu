@@ -58,16 +58,105 @@ private:
 		WorkDoneContext *context = nullptr;
 	};
 
+	struct DeviceFeatures {
+		bool shader_f16 = false;
+		bool float32_filterable = false;
+		bool float32_blendable = false;
+		bool rg11b10ufloat_renderable = false;
+		bool bgra8unorm_storage = false;
+		bool depth32float_stencil8 = false;
+		bool texture_compression_bc = false;
+		bool texture_compression_etc2 = false;
+		bool texture_compression_astc = false;
+		bool timestamp_query = false;
+		bool indirect_first_instance = false;
+		bool depth_clip_control = false;
+		bool subgroups = false;
+	};
+
+	struct RetiredResource {
+		enum Kind {
+			KIND_BUFFER,
+			KIND_TEXTURE,
+			KIND_TEXTURE_VIEW,
+			KIND_SAMPLER,
+		};
+
+		uint64_t generation = 0;
+		Kind kind = KIND_BUFFER;
+		void *handle = nullptr;
+	};
+
+	struct Buffer {
+		WGPUBuffer gpu = nullptr;
+		uint64_t size = 0;
+		uint64_t alloc_size = 0;
+		BitField<BufferUsageBits> usage = {};
+		uint8_t *cpu = nullptr;
+		uint32_t slice_count = 1;
+		uint32_t slice = 0;
+		uint64_t slice_stride = 0;
+		DataFormat texel_format = DATA_FORMAT_MAX;
+		uint64_t last_use_generation = 0;
+#ifdef DEBUG_ENABLED
+		uint64_t last_frame_mapped = UINT64_MAX;
+#endif
+
+		_FORCE_INLINE_ bool is_dynamic() const {
+			return usage.has_flag(BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT);
+		}
+	};
+
+	struct Texture {
+		WGPUTexture tex = nullptr;
+		WGPUTextureView view = nullptr;
+		Texture *owner = nullptr;
+		TextureFormat format;
+		WGPUTextureFormat wgpu_format = WGPUTextureFormat_Undefined;
+		DataFormat view_format = DATA_FORMAT_MAX;
+		WGPUTextureViewDimension view_dim = WGPUTextureViewDimension_Undefined;
+		uint32_t base_mip = 0;
+		uint32_t mip_count = 1;
+		uint32_t base_layer = 0;
+		uint32_t layer_count = 1;
+		TextureSwizzle swizzle[4] = { TEXTURE_SWIZZLE_R, TEXTURE_SWIZZLE_G, TEXTURE_SWIZZLE_B, TEXTURE_SWIZZLE_A };
+		bool needs_shader_swizzle = false;
+		LocalVector<WGPUTextureFormat> view_formats;
+		uint64_t alloc_size = 0;
+		uint64_t last_use_generation = 0;
+	};
+
+	struct Sampler {
+		WGPUSampler sampler = nullptr;
+		uint64_t last_use_generation = 0;
+	};
+
+	struct VertexFormat {
+		struct Binding {
+			uint32_t binding = 0;
+			uint64_t stride = 0;
+			WGPUVertexStepMode step_mode = WGPUVertexStepMode_Vertex;
+			LocalVector<WGPUVertexAttribute> attributes;
+		};
+		LocalVector<Binding> bindings;
+	};
+
 	RenderingContextDriverWebGPU *context_driver = nullptr;
 	WGPUInstance instance = nullptr;
 	WGPUAdapter adapter = nullptr;
 	WGPUDevice device = nullptr;
 	WGPUSurface surface = nullptr;
 
+	WGPULimits limits = WGPU_LIMITS_INIT;
+	DeviceFeatures features;
+	uint32_t frame_count = 2;
+	uint64_t total_memory_used = 0;
+
 	uint64_t submitted_generation = 0;
 	uint64_t completed_generation = 0;
 	bool device_lost = false;
 	LocalVector<PendingSubmission> pending_submissions;
+	LocalVector<RetiredResource> retire_list;
 
 	uint32_t frame_queue_size = 2;
 	LocalVector<uint64_t> present_generations;
@@ -75,6 +164,24 @@ private:
 
 	Error _submit_and_signal(Fence *p_fence, uint64_t *r_generation = nullptr);
 	void _prune_completed_submissions(WorkDoneContext *p_fired_ctx);
+
+	template <typename T>
+	_FORCE_INLINE_ void _mark_used(T *p_obj) {
+		if (p_obj) {
+			p_obj->last_use_generation = submitted_generation + 1;
+		}
+	}
+
+	static void _destroy_and_release(RetiredResource::Kind p_kind, void *p_handle);
+	void _retire_resource(RetiredResource::Kind p_kind, void *p_handle, uint64_t p_last_use_generation);
+	void _drain_retire_list(bool p_force = false);
+
+	WGPUTextureFormat _format_to_wgpu(DataFormat p_format) const;
+	bool _is_format_supported(DataFormat p_format) const;
+	static bool _are_formats_view_compatible(WGPUTextureFormat p_a, WGPUTextureFormat p_b);
+	static WGPUTextureAspect _default_aspect_for_format(DataFormat p_format);
+	static bool _resolve_swizzle(const TextureView &p_view, TextureSwizzle r_swizzle[4]);
+	uint64_t _compute_texture_size(const TextureFormat &p_format) const;
 
 	RenderingShaderContainerFormatWebGPU shader_container_format;
 
