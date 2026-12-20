@@ -150,6 +150,9 @@ private:
 		WGPUPipelineLayout pipeline_layout = nullptr;
 		RenderingShaderContainerWebGPU::WebGPUShaderManifest manifest;
 		LocalVector<LocalVector<bool>> binding_has_dynamic_offset;
+		// Per group, a bitset of texture and sampler bindings that no stage uses. They are
+		// left out of the layout, so bind groups for it must leave them out too.
+		LocalVector<LocalVector<uint64_t>> omitted_bindings;
 		bool push_constant_dynamic_offset = false;
 		bool push_constant_shared_with_set = false;
 		uint32_t push_constant_size = 0;
@@ -218,7 +221,7 @@ private:
 		bool dynamic_offset = true;
 	};
 
-	WGPUBindGroup _uniform_set_get_bind_group(UniformSet *p_set, WGPUBindGroupLayout p_layout, uint32_t p_frame, const PushBindingInfo *p_push = nullptr, bool *r_retire_after_submit = nullptr);
+	WGPUBindGroup _uniform_set_get_bind_group(UniformSet *p_set, const Shader *p_shader, uint32_t p_group, uint32_t p_frame, const PushBindingInfo *p_push = nullptr, bool *r_retire_after_submit = nullptr);
 	WGPUBindGroup _get_empty_bind_group();
 
 	struct VertexFormat {

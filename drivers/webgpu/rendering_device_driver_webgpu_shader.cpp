@@ -385,6 +385,21 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 
 	LocalVector<LocalVector<WGPUBindGroupLayoutEntry>> group_entries;
 	group_entries.resize(total_groups);
+	shader->omitted_bindings.resize(total_groups);
+
+	// Textures and samplers that no stage uses stay out of the layout: their declared type
+	// can't match every resource the engine binds there (depth textures, comparison samplers).
+	auto push_or_omit = [&](uint32_t p_group, const WGPUBindGroupLayoutEntry &p_entry) {
+		if (p_entry.visibility != WGPUShaderStage_None) {
+			group_entries[p_group].push_back(p_entry);
+			return;
+		}
+		LocalVector<uint64_t> &mask = shader->omitted_bindings[p_group];
+		while (mask.size() <= (p_entry.binding >> 6)) {
+			mask.push_back(0);
+		}
+		mask[p_entry.binding >> 6] |= 1ULL << (p_entry.binding & 63);
+	};
 
 	for (uint32_t set_idx = 0; set_idx < set_count; set_idx++) {
 		const Vector<RenderingShaderContainerWebGPU::UniformData> &set_uniforms = manifest.uniform_sets[set_idx];
@@ -440,7 +455,7 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 						entry.binding = ud.wgpu_binding + j;
 						entry.visibility = get_binding_vis(ud, j);
 						entry.sampler.type = _sampler_kind_to_wgpu(WebGPUSamplerKind(ud.sampler_kind));
-						entries.push_back(entry);
+						push_or_omit(set_idx, entry);
 					}
 				} break;
 
@@ -454,7 +469,7 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 						entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind), features.float32_filterable);
 						entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
 						entry.texture.multisampled = (ud.multisampled != 0);
-						entries.push_back(entry);
+						push_or_omit(set_idx, entry);
 					}
 				} break;
 
@@ -467,7 +482,7 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 						tex_entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind), features.float32_filterable);
 						tex_entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
 						tex_entry.texture.multisampled = (ud.multisampled != 0);
-						entries.push_back(tex_entry);
+						push_or_omit(set_idx, tex_entry);
 					}
 
 					for (uint32_t j = 0; j < count; j++) {
@@ -475,7 +490,7 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 						samp_entry.binding = ud.wgpu_binding + count + j;
 						samp_entry.visibility = get_binding_vis(ud, count + j);
 						samp_entry.sampler.type = _sampler_kind_to_wgpu(WebGPUSamplerKind(ud.sampler_kind));
-						entries.push_back(samp_entry);
+						push_or_omit(set_idx, samp_entry);
 					}
 				} break;
 
@@ -493,7 +508,7 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 						entry.storageTexture.access = _storage_access_to_wgpu(WebGPUStorageAccess(ud.storage_access));
 						entry.storageTexture.format = storage_fmt;
 						entry.storageTexture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
-						entries.push_back(entry);
+						push_or_omit(set_idx, entry);
 					}
 				} break;
 
@@ -843,15 +858,21 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_get_empty_bind_group() {
 	return empty_bind_group;
 }
 
-WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSet *p_set, WGPUBindGroupLayout p_layout, uint32_t p_frame, const PushBindingInfo *p_push, bool *r_retire_after_submit) {
+WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSet *p_set, const Shader *p_shader, uint32_t p_group, uint32_t p_frame, const PushBindingInfo *p_push, bool *r_retire_after_submit) {
 	if (r_retire_after_submit) {
 		*r_retire_after_submit = false;
 	}
 	ERR_FAIL_NULL_V(p_set, nullptr);
+	ERR_FAIL_NULL_V(p_shader, nullptr);
 	ERR_FAIL_NULL_V(device, nullptr);
+	ERR_FAIL_COND_V(p_group >= p_shader->bind_group_layouts.size(), nullptr);
 
-	WGPUBindGroupLayout layout = p_layout ? p_layout : p_set->layout;
+	WGPUBindGroupLayout layout = p_shader->bind_group_layouts[p_group];
 	ERR_FAIL_NULL_V(layout, nullptr);
+	const LocalVector<uint64_t> &omitted = p_shader->omitted_bindings[p_group];
+	auto in_layout = [&](uint32_t p_binding) {
+		return (p_binding >> 6) >= omitted.size() || ((omitted[p_binding >> 6] >> (p_binding & 63)) & 1) == 0;
+	};
 
 	const bool with_push = (p_push != nullptr && p_push->enabled);
 	if (with_push) {
@@ -1025,7 +1046,9 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 					WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
 					e.binding = b.wgpu_binding + j;
 					e.sampler = p_set->samplers[b.sampler_offset + j]->sampler;
-					bg_entries.push_back(e);
+					if (in_layout(e.binding)) {
+						bg_entries.push_back(e);
+					}
 				}
 			} break;
 
@@ -1036,7 +1059,9 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 					WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
 					e.binding = b.wgpu_binding + j;
 					e.textureView = p_set->textures[b.texture_offset + j]->view;
-					bg_entries.push_back(e);
+					if (in_layout(e.binding)) {
+						bg_entries.push_back(e);
+					}
 				}
 			} break;
 
@@ -1045,13 +1070,17 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 					WGPUBindGroupEntry tex_e = WGPU_BIND_GROUP_ENTRY_INIT;
 					tex_e.binding = b.wgpu_binding + j;
 					tex_e.textureView = p_set->textures[b.texture_offset + j]->view;
-					bg_entries.push_back(tex_e);
+					if (in_layout(tex_e.binding)) {
+						bg_entries.push_back(tex_e);
+					}
 				}
 				for (uint32_t j = 0; j < b.sampler_count; j++) {
 					WGPUBindGroupEntry samp_e = WGPU_BIND_GROUP_ENTRY_INIT;
 					samp_e.binding = b.wgpu_binding + b.texture_count + j;
 					samp_e.sampler = p_set->samplers[b.sampler_offset + j]->sampler;
-					bg_entries.push_back(samp_e);
+					if (in_layout(samp_e.binding)) {
+						bg_entries.push_back(samp_e);
+					}
 				}
 			} break;
 

@@ -2722,7 +2722,7 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 		}
 
 		bool retire_bg = false;
-		WGPUBindGroup bg = _uniform_set_get_bind_group(uset, shader->bind_group_layouts[g], fallback_slice, push_ptr, &retire_bg);
+		WGPUBindGroup bg = _uniform_set_get_bind_group(uset, shader, g, fallback_slice, push_ptr, &retire_bg);
 		if (!bg) {
 			return false;
 		}
@@ -2896,7 +2896,7 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 		}
 
 		bool retire_bg = false;
-		WGPUBindGroup bg = _uniform_set_get_bind_group(uset, shader->bind_group_layouts[g], fallback_slice, push_ptr, &retire_bg);
+		WGPUBindGroup bg = _uniform_set_get_bind_group(uset, shader, g, fallback_slice, push_ptr, &retire_bg);
 		if (!bg) {
 			return false;
 		}
