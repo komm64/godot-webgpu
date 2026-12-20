@@ -360,20 +360,20 @@ RDD::CommandQueueID RenderingDeviceDriverWebGPU::command_queue_create(CommandQue
 Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) {
 	ERR_FAIL_COND_V(!p_cmd_queue, ERR_INVALID_PARAMETER);
 
-	if (!p_cmd_buffers.is_empty()) {
+	if (p_cmd_buffers.size() != 0) {
 		// C2: replay recorded command buffers into WGPUCommandBuffer handles.
 	}
 
 	Fence *fence = p_cmd_fence ? reinterpret_cast<Fence *>(uintptr_t(p_cmd_fence.id)) : nullptr;
 	uint64_t gen = 0;
-	if (fence || !p_swap_chains.is_empty()) {
+	if (fence || p_swap_chains.size() != 0) {
 		Error err = _submit_and_signal(fence, &gen);
 		if (err != OK) {
 			return err;
 		}
 	}
 
-	if (!p_swap_chains.is_empty()) {
+	if (p_swap_chains.size() != 0) {
 		// C2: present swap chains (release surface textures so the browser composites them).
 		present_generations[present_count % frame_queue_size] = gen;
 		present_count++;

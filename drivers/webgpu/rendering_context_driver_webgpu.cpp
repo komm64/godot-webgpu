@@ -64,12 +64,9 @@ static uint32_t _match_vendor(const String &p_vendor) {
 }
 
 Error RenderingContextDriverWebGPU::initialize() {
-	static const WGPUInstanceFeatureName required_features[] = {
-		WGPUInstanceFeatureName_TimedWaitAny,
-	};
-	WGPUInstanceDescriptor inst_desc = {};
-	inst_desc.requiredFeatureCount = 1;
-	inst_desc.requiredFeatures = required_features;
+	WGPUInstanceDescriptor inst_desc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+	inst_desc.capabilities.timedWaitAnyEnable = true;
+	inst_desc.capabilities.timedWaitAnyMaxCount = 1;
 	instance = wgpuCreateInstance(&inst_desc);
 	ERR_FAIL_NULL_V_MSG(instance, ERR_CANT_CREATE, "WebGPU: failed to create instance with TimedWaitAny.");
 
