@@ -27,6 +27,14 @@ release, which is the deployment and performance comparator.
   claim of beating .17 while startup or steady present-day measurements
   still favor .17.
 
+## Per-frame cost
+
+The driver now keeps GPU buffers and bind groups between frames; see
+`platform/web/webgpu_mini.md`. Check the per-frame counts of
+`createBindGroup`, `writeBuffer` bytes, passes and submits as well as time:
+in a steady scene they should not grow with the number of draws. The section
+below is the earlier history.
+
 ## First bottlenecks
 
 The original Mini raster path allocated mapped upload slabs on many

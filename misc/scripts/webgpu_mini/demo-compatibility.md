@@ -147,6 +147,13 @@ texture (breaks draw/alpha/depth order), reusing uploads by WASM pointer
 ring requiring queue completion fences. No shared RD or scene code is
 changed. Legacy nontranslated drawing retains its immediate submission.
 
+Superseded: snapshotting every draw made the CPU cost of a frame grow with
+its draws. The driver now keeps one GPU buffer per RD buffer and sends only
+changed ranges. This does not rely on pointer identity: writes are tracked
+per RD buffer, and mapped buffers are compared with the bytes last sent.
+A write that would change data read by an already recorded draw is ordered
+after that draw.
+
 ## B11: distinguish color resolve, depth resolve and fullscreen input
 
 A WebGPU render-pass color resolve cannot write the R32F texture expected by

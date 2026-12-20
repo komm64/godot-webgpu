@@ -11,8 +11,35 @@
 namespace {
 
 class MiniDriver final : public RenderingDeviceDriver {
-	// Smaller inputs are cheaper to pack into the per-batch upload pages.
-	static constexpr uint32_t SHARED_BUFFER_MIN_SIZE = 16384;
+	// A vertex stream that WebGPU cannot read in place, packed in a GPU buffer.
+	struct PackedStream {
+		uint64_t offset = 0;
+		uint32_t source_stride = 0;
+		uint32_t stride = 0;
+		uint32_t target_offset = 0;
+		uint32_t width = 0;
+		uint32_t version = 0;
+		uint32_t serial = 0;
+	};
+	// The libc memcmp() compares four bytes at a time, which shows on megabytes.
+	static bool same_bytes(const uint8_t *p_a, const uint8_t *p_b, uint64_t p_size) {
+		constexpr uint64_t WORDS = 8;
+		while (p_size >= WORDS * 8) {
+			uint64_t a[WORDS], b[WORDS], difference = 0;
+			memcpy(a, p_a, sizeof(a));
+			memcpy(b, p_b, sizeof(b));
+			for (uint64_t i = 0; i < WORDS; i++) {
+				difference |= a[i] ^ b[i];
+			}
+			if (difference) {
+				return false;
+			}
+			p_a += sizeof(a);
+			p_b += sizeof(b);
+			p_size -= sizeof(a);
+		}
+		return !memcmp(p_a, p_b, p_size);
+	}
 	struct Bytes {
 		LocalVector<uint8_t> data;
 		uint32_t serial = 0;
@@ -21,9 +48,49 @@ class MiniDriver final : public RenderingDeviceDriver {
 		bool storage = false;
 		bool gpu_storage = false;
 		bool cpu_read_failed = false;
-		// Large read-only inputs keep one GPU copy, refreshed only after a CPU write.
+		// Inputs keep one GPU copy. Only the bytes that changed are sent to it.
 		bool shared_created = false;
-		bool shared_dirty = true;
+		bool mapped = false; // May have changed anywhere since "seen".
+		uint64_t dirty_begin = 0;
+		uint64_t dirty_end = 0;
+		uint32_t version = 0;
+		LocalVector<uint8_t> seen; // For buffers that RD writes through a mapping.
+		LocalVector<PackedStream> packed;
+
+		void changed(uint64_t p_begin, uint64_t p_end) {
+			if (p_begin >= p_end) {
+				return;
+			}
+			if (seen.size()) {
+				memcpy(seen.ptr() + p_begin, data.ptr() + p_begin, p_end - p_begin);
+			}
+			dirty_begin = dirty_begin < dirty_end ? MIN(dirty_begin, p_begin) : p_begin;
+			dirty_end = MAX(dirty_end, p_end);
+			version++;
+		}
+		// Find the range that was written through a mapping.
+		void settle() {
+			if (!mapped) {
+				return;
+			}
+			mapped = false;
+			const uint64_t size = data.size();
+			if (!seen.size()) {
+				seen.resize(size);
+				changed(0, size);
+				return;
+			}
+			constexpr uint64_t BLOCK = 256;
+			uint64_t begin = 0;
+			uint64_t end = size;
+			while (begin < end && same_bytes(seen.ptr() + begin, data.ptr() + begin, MIN(BLOCK, end - begin))) {
+				begin += MIN(BLOCK, end - begin);
+			}
+			while (end > begin && same_bytes(seen.ptr() + end - MIN(BLOCK, end - begin), data.ptr() + end - MIN(BLOCK, end - begin), MIN(BLOCK, end - begin))) {
+				end -= MIN(BLOCK, end - begin);
+			}
+			changed(begin, end);
+		}
 	};
 	struct Slice {
 		uint32_t id = 0;
@@ -56,6 +123,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 	static constexpr uint32_t sampler_first = 13;
 	static constexpr uint32_t sampler_count = 12;
 	struct Resources {
+		uint32_t serial = 0; // Keys the WebGPU bind groups of this set.
 		LocalVector<BoundUniform> reflected;
 		Bytes *uniform = nullptr;
 		Bytes *instance = nullptr;
@@ -109,6 +177,32 @@ class MiniDriver final : public RenderingDeviceDriver {
 		uint32_t raster_flags = 0;
 		bool mini_depth_raster = false;
 		LocalVector<uint32_t> constants;
+		// What the translated shader reads, asked once per binding.
+		struct Slot {
+			int8_t needed = -1;
+			int32_t sampler = -2;
+		};
+		LocalVector<Slot> slots[4];
+		Slot &slot(uint32_t p_set, uint32_t p_binding) {
+			if (slots[p_set].size() <= p_binding) {
+				slots[p_set].resize_initialized(p_binding + 1);
+			}
+			return slots[p_set][p_binding];
+		}
+		bool needs(uint32_t p_set, uint32_t p_binding) {
+			Slot &s = slot(p_set, p_binding);
+			if (s.needed < 0) {
+				s.needed = EM_ASM_INT({ return !!Module["wgMini"]["spatial"]["needs"]($0, $1, $2); }, raster_id, p_set, p_binding);
+			}
+			return s.needed;
+		}
+		int32_t combined_sampler(uint32_t p_set, uint32_t p_binding) {
+			Slot &s = slot(p_set, p_binding);
+			if (s.sampler == -2) {
+				s.sampler = EM_ASM_INT({ return Module["wgMini"]["spatial"]["combinedSampler"]($0, $1, $2); }, raster_id, p_set, p_binding);
+			}
+			return s.sampler;
+		}
 		void color_words(uint32_t (&r_words)[9]) const {
 			const auto &b = color_blend;
 			const uint32_t words[] = {
@@ -230,6 +324,51 @@ class MiniDriver final : public RenderingDeviceDriver {
 	FragmentDensityMapCapabilities density;
 
 	static Bytes *bytes(BufferID id) { return reinterpret_cast<Bytes *>(id.id); }
+	// Bring the GPU copy up to date. Submits commands that read the old contents.
+	static void sync(Bytes *p_buffer) {
+		p_buffer->settle();
+		if (!p_buffer->data.size() || (p_buffer->shared_created && p_buffer->dirty_begin >= p_buffer->dirty_end)) {
+			return;
+		}
+		EM_ASM({ Module["wgMini"].syncShared($0, $1, $2, $3, $4); }, p_buffer->serial, p_buffer->data.ptr(), uint32_t(p_buffer->data.size()),
+				uint32_t(p_buffer->dirty_begin), uint32_t(p_buffer->dirty_end));
+		p_buffer->shared_created = true;
+		p_buffer->dirty_begin = 0;
+		p_buffer->dirty_end = 0;
+	}
+	// Return the serial of a packed copy of one vertex attribute, or 0.
+	uint32_t pack_stream(Bytes *p_buffer, uint64_t p_offset, uint32_t p_source_stride, uint32_t p_stride, uint32_t p_target_offset, uint32_t p_width) {
+		p_buffer->settle();
+		PackedStream *stream = nullptr;
+		for (PackedStream &s : p_buffer->packed) {
+			if (s.offset == p_offset && s.source_stride == p_source_stride && s.stride == p_stride && s.target_offset == p_target_offset && s.width == p_width) {
+				if (s.version == p_buffer->version) {
+					return s.serial;
+				}
+				stream = &s;
+				break;
+			}
+		}
+		const uint64_t available = p_buffer->data.size();
+		ERR_FAIL_COND_V(p_offset > available || p_width > available - p_offset, 0);
+		const uint64_t last = p_source_stride ? (available - p_offset - p_width) / p_source_stride : 0;
+		const uint64_t size = last * p_stride + p_target_offset + p_width;
+		ERR_FAIL_COND_V_MSG(size > (64u << 20), 0, "Mini vertex packing exceeds 64 MiB per stream.");
+		LocalVector<uint8_t> target;
+		target.resize(size);
+		memset(target.ptr(), 0, size);
+		const uint8_t *source = p_buffer->data.ptr() + p_offset;
+		for (uint64_t i = 0; i <= last; i++) {
+			memcpy(target.ptr() + i * p_stride + p_target_offset, source + i * p_source_stride, p_width);
+		}
+		if (!stream) {
+			p_buffer->packed.push_back({ p_offset, p_source_stride, p_stride, p_target_offset, p_width, 0, serial++ });
+			stream = &p_buffer->packed[p_buffer->packed.size() - 1];
+		}
+		stream->version = p_buffer->version;
+		EM_ASM({ Module["wgMini"].syncShared($0, $1, $2, 0, $2); }, stream->serial, target.ptr(), uint32_t(size));
+		return stream->serial;
+	}
 	static Surface *surface(TextureID id) { return reinterpret_cast<Surface *>(id.id); }
 	static void unsupported(const char *name) {
 		EM_ASM({ Module["wgMini"].unsupported(UTF8ToString($0)); }, name);
@@ -579,7 +718,7 @@ public:
 	Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override {
 		supports_bc3 = EM_ASM_INT({ return Module["wgMini"]["supportsBC"] === true; });
 		spatial_enabled = EM_ASM_INT({ return !!Module["wgMini"]["spatial"]; });
-		spatial_layouts_enabled = EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["vertexLayoutABI"] === 3; });
+		spatial_layouts_enabled = EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["vertexLayoutABI"] === 4; });
 		spatial_depth_enabled = spatial_layouts_enabled &&
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsDepthOnly"] === true; });
 		spatial_canvas_enabled = spatial_layouts_enabled &&
@@ -599,7 +738,7 @@ public:
 		spatial_msaa_enabled = spatial_layouts_enabled &&
 				EM_ASM_INT({ return Module["wgMini"]["spatial"]?.["supportsColorMSAA4"] === true; });
 		if (spatial_enabled && !spatial_layouts_enabled) {
-			unsupported("update the translated Mobile sidecar to vertex layout ABI 2");
+			unsupported("update the translated Mobile sidecar to vertex layout ABI 4");
 		}
 		return OK;
 	}
@@ -622,17 +761,20 @@ public:
 		if (bytes(p_buffer)->shared_created) {
 			EM_ASM({ Module["wgMini"].freeShared($0); }, bytes(p_buffer)->serial);
 		}
+		for (const PackedStream &stream : bytes(p_buffer)->packed) {
+			EM_ASM({ Module["wgMini"].freeShared($0); }, stream.serial);
+		}
 		memdelete(bytes(p_buffer));
 	}
 	uint64_t buffer_get_allocation_size(BufferID p_buffer) override { return bytes(p_buffer)->data.size(); }
 	uint8_t *buffer_map(BufferID p_buffer) override {
 		ERR_FAIL_COND_V_MSG(bytes(p_buffer)->gpu_geometry || bytes(p_buffer)->gpu_storage || bytes(p_buffer)->cpu_read_failed, nullptr,
 				"Mini cannot map GPU-owned geometry or particle storage on the CPU.");
-		bytes(p_buffer)->shared_dirty = true;
+		bytes(p_buffer)->mapped = true;
 		return bytes(p_buffer)->data.ptr();
 	}
-	void buffer_unmap(BufferID p_buffer) override { bytes(p_buffer)->shared_dirty = true; }
-	void buffer_flush(BufferID p_buffer) override { bytes(p_buffer)->shared_dirty = true; }
+	void buffer_unmap(BufferID p_buffer) override { bytes(p_buffer)->mapped = true; }
+	void buffer_flush(BufferID p_buffer) override { bytes(p_buffer)->mapped = true; }
 	uint8_t *buffer_persistent_map_advance(BufferID p_buffer, uint64_t p_frames_drawn) override { return buffer_map(p_buffer); }
 	uint64_t buffer_get_dynamic_offsets(Span<BufferID> p_buffers) override { return 0; }
 	uint64_t buffer_get_device_address(BufferID p_buffer) override {
@@ -801,7 +943,10 @@ public:
 	void semaphore_free(SemaphoreID p_semaphore) override {}
 	CommandQueueFamilyID command_queue_family_get(BitField<CommandQueueFamilyBits> p_cmd_queue_family_bits, RenderingContextDriver::SurfaceID p_surface) override { return CommandQueueFamilyID(uint64_t(1)); }
 	CommandQueueID command_queue_create(CommandQueueFamilyID p_cmd_queue_family, bool p_identify_as_main_queue) override { return CommandQueueID(serial++); }
-	Error command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) override { return OK; }
+	Error command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) override {
+		EM_ASM({ Module["wgMini"].flushRaster(); });
+		return OK;
+	}
 	void command_queue_free(CommandQueueID p_cmd_queue) override {}
 	CommandPoolID command_pool_create(CommandQueueFamilyID p_cmd_queue_family, CommandBufferType p_cmd_buffer_type) override { return CommandPoolID(serial++); }
 	bool command_pool_reset(CommandPoolID p_cmd_pool) override { return true; }
@@ -942,6 +1087,7 @@ public:
 	void shader_destroy_modules(ShaderID p_shader) override {}
 	UniformSetID uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) override {
 		Resources *set = memnew(Resources);
+		set->serial = serial++;
 		for (uint32_t i = 0; i < p_uniforms.size(); i++) {
 			auto &u = p_uniforms[i];
 			if (!u.ids.size()) {
@@ -994,7 +1140,13 @@ public:
 		}
 		return UniformSetID(set);
 	}
-	void uniform_set_free(UniformSetID p_uniform_set) override { memdelete(reinterpret_cast<Resources *>(p_uniform_set.id)); }
+	void uniform_set_free(UniformSetID p_uniform_set) override {
+		Resources *set = reinterpret_cast<Resources *>(p_uniform_set.id);
+		if (spatial_enabled) {
+			EM_ASM({ Module["wgMini"]["spatial"]["freeSet"]($0); }, set->serial);
+		}
+		memdelete(set);
+	}
 	uint32_t uniform_sets_get_dynamic_offsets(VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count) const override { return 0; }
 	void command_uniform_set_prepare_for_use(CommandBufferID p_cmd_buffer, UniformSetID p_uniform_set, ShaderID p_shader, uint32_t p_set_index) override {}
 	void command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) override {
@@ -1010,7 +1162,7 @@ public:
 			EM_ASM({ Module["wgMini"].clearParticleStorage($0, $1, $2); }, bytes(p_buffer)->serial, uint32_t(p_offset), uint32_t(p_size));
 		} else {
 			memset(bytes(p_buffer)->data.ptr() + p_offset, 0, p_size);
-			bytes(p_buffer)->shared_dirty = true;
+			bytes(p_buffer)->changed(p_offset, p_offset + p_size);
 		}
 	}
 	void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) override {
@@ -1036,7 +1188,7 @@ public:
 						dst->serial, uint32_t(r.dst_offset), src->gpu_storage ? src->serial : 0, from, uint32_t(r.size));
 			} else {
 				memmove(dst->data.ptr() + r.dst_offset, src->data.ptr() + r.src_offset, r.size);
-				dst->shared_dirty = true;
+				dst->changed(r.dst_offset, r.dst_offset + r.size);
 			}
 		}
 	}
@@ -1227,12 +1379,12 @@ public:
 		}
 	}
 	void command_end_render_pass(CommandBufferID p_cmd_buffer) override {
-		EM_ASM({ Module["wgMini"].flushRaster(); });
+		EM_ASM({ Module["wgMini"].endRasterPass(); });
 		finish_scene_subpass();
 		state = State();
 	}
 	void command_next_render_subpass(CommandBufferID p_cmd_buffer, CommandBufferType p_cmd_buffer_type) override {
-		EM_ASM({ Module["wgMini"].flushRaster(); });
+		EM_ASM({ Module["wgMini"].endRasterPass(); });
 		finish_scene_subpass();
 		state.subpass++;
 		state.drawn = 0;
@@ -1498,7 +1650,8 @@ public:
 		for (uint32_t i = 1; i < 6; ++i) {
 			ERR_FAIL_COND(buffers[i] == dst || buffers[i]->gpu_geometry || buffers[i]->gpu_storage || buffers[i]->cpu_read_failed ||
 					!buffers[i]->data.size() || buffers[i]->data.size() % 4);
-			input[(i - 1) * 2] = uint32_t(uintptr_t(buffers[i]->data.ptr()));
+			sync(buffers[i]);
+			input[(i - 1) * 2] = buffers[i]->serial;
 			input[(i - 1) * 2 + 1] = buffers[i]->data.size();
 		}
 		if (EM_ASM_INT({
@@ -1762,7 +1915,8 @@ bool MiniDriver::dispatch_particles(Program &program, uint32_t groups) {
 							written.push_back(buffer);
 						}
 					} else {
-						record(set, u.binding, u.type == UNIFORM_TYPE_UNIFORM_BUFFER ? 1 : 2, ptr, size);
+						sync(buffer);
+						record(set, u.binding, 6, buffer->serial, size);
 					}
 				} break;
 				default:
@@ -1875,40 +2029,40 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	// Prevent a seed from reading its own output and reject dependent sky
 	// variants until Mini implements their half/quarter-resolution inputs.
 	// A sampled user sky material texture is a separate resource.
-	if ((program.viewport_sky || program.radiance_seed) && EM_ASM_INT({
-			const auto_api = Module["wgMini"]["spatial"];
-			return auto_api.needs($0, 2, 0) || auto_api.needs($0, 2, 1) || auto_api.needs($0, 2, 2);
-		}, program.raster_id)) {
+	if ((program.viewport_sky || program.radiance_seed) && (program.needs(2, 0) || program.needs(2, 1) || program.needs(2, 2))) {
 		unsupported("viewport sky requires an auxiliary sky pass");
 		return false;
 	}
+	// Serial, first word and end of each set, then records of binding, kind,
+	// resource and size (or view flags).
 	LocalVector<uint32_t> bind;
-	auto resource_record = [&](uint32_t set, uint32_t binding, uint32_t kind, uint32_t resource, uint32_t size) {
-		bind.push_back(set);
+	bind.resize_initialized(12);
+	auto resource_record = [&](uint32_t binding, uint32_t kind, uint32_t resource, uint32_t size) {
 		bind.push_back(binding);
 		bind.push_back(kind);
 		bind.push_back(resource);
 		bind.push_back(size);
 	};
 	for (uint32_t set = 0; set < 4; set++) {
+		bind[set * 3 + 1] = bind.size();
+		bind[set * 3 + 2] = bind.size();
 		if (!state.sets[set]) {
 			continue;
 		}
+		bind[set * 3] = state.sets[set]->serial;
 		for (const BoundUniform &u : state.sets[set]->reflected) {
-			if (!EM_ASM_INT({ return Module["wgMini"]["spatial"]["needs"]($0, $1, $2); }, program.raster_id, set, u.binding)) {
+			if (!program.needs(set, u.binding)) {
 				continue;
 			}
 			if (u.type == UNIFORM_TYPE_SAMPLER_WITH_TEXTURE) {
 				ERR_FAIL_COND_V_MSG(u.ids.size() != 2, false, "Mini supports single sampler/texture pairs, not arrays.");
-				const int32_t sampler_binding = EM_ASM_INT({
-					return Module["wgMini"]["spatial"]["combinedSampler"]($0, $1, $2);
-				}, program.raster_id, set, u.binding);
+				const int32_t sampler_binding = program.combined_sampler(set, u.binding);
 				ERR_FAIL_COND_V_MSG(sampler_binding < 0, false, "Missing sidecar manifest entry for a combined sampler.");
 				Surface *tex = reinterpret_cast<Surface *>(u.ids[1].id);
 				ERR_FAIL_NULL_V(tex, false);
 				ERR_FAIL_COND_V(!realize(tex), false);
-				resource_record(set, u.binding, 3, tex->texture_binding(), view_flags(*tex));
-				resource_record(set, uint32_t(sampler_binding), 4, uint32_t(u.ids[0].id), 0);
+				resource_record(u.binding, 3, tex->texture_binding(), view_flags(*tex));
+				resource_record(uint32_t(sampler_binding), 4, uint32_t(u.ids[0].id), 0);
 				continue;
 			}
 			if (u.ids.size() != 1) {
@@ -1923,22 +2077,13 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 				case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC: {
 					Bytes *buffer = reinterpret_cast<Bytes *>(id);
 					ERR_FAIL_NULL_V(buffer, false);
-					kind = (u.type == UNIFORM_TYPE_UNIFORM_BUFFER || u.type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC) ? 1 : 2;
-					ERR_FAIL_COND_V(buffer->cpu_read_failed || (buffer->gpu_storage && kind != 2), false);
-					if (buffer->gpu_storage) {
-						kind = 5;
-					}
-					resource = kind == 5 ? buffer->serial : uint32_t(uintptr_t(buffer->data.ptr()));
-					size = uint32_t(buffer->data.size());
-					if (kind != 5 && size >= SHARED_BUFFER_MIN_SIZE && !(size & 3u)) {
-						if (buffer->shared_dirty) {
-							// Submits draws recorded with the previous contents first.
-							EM_ASM({ Module["wgMini"].syncShared($0, $1, $2); }, buffer->serial, resource, size);
-							buffer->shared_created = true;
-							buffer->shared_dirty = false;
-						}
-						kind = 6;
-						resource = buffer->serial;
+					const bool uniform = u.type == UNIFORM_TYPE_UNIFORM_BUFFER || u.type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC;
+					ERR_FAIL_COND_V(buffer->cpu_read_failed || (buffer->gpu_storage && uniform), false);
+					kind = buffer->gpu_storage ? 5 : 6;
+					resource = buffer->serial;
+					size = (uint32_t(buffer->data.size()) + 3) & ~3u;
+					if (kind == 6) {
+						sync(buffer);
 					}
 				} break;
 				case UNIFORM_TYPE_INPUT_ATTACHMENT: {
@@ -1966,14 +2111,12 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 					unsupported(vformat("translated raster binding type %s at set %s binding %s", int(u.type), set, u.binding).utf8().get_data());
 					return false;
 			}
-			resource_record(set, u.binding, kind, resource, size);
+			resource_record(u.binding, kind, resource, size);
 		}
+		bind[set * 3 + 2] = bind.size();
 	}
-	// Index the real selected range, not the size of the entire index buffer.
-	// Signed base vertex may legitimately be negative, but the final index may not.
-	uint64_t max_vertex = uint64_t(first) + count - 1;
-	uint32_t index_ptr = 0;
-	uint32_t index_bytes = 0;
+	// WebGPU checks the indices against the bound vertex buffers itself.
+	const uint64_t max_vertex = uint64_t(first) + count - 1;
 	if (indexed) {
 		ERR_FAIL_NULL_V(state.ib, false);
 		ERR_FAIL_COND_V(state.ib->gpu_geometry || state.ib->gpu_storage || state.ib->cpu_read_failed, false);
@@ -1982,28 +2125,16 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 		const uint64_t needed = (uint64_t(first) + count) * index_size;
 		ERR_FAIL_COND_V(state.index_offset > size || needed > size - state.index_offset ||
 				state.index_offset % index_size, false);
-		const uint8_t *indices = state.ib->data.ptr() + state.index_offset;
-		uint32_t min_index = UINT32_MAX;
-		uint32_t max_index = 0;
-		for (uint32_t i = 0; i < count; ++i) {
-			uint32_t index = 0;
-			memcpy(&index, indices + (uint64_t(first) + i) * index_size, index_size);
-			min_index = MIN(min_index, index);
-			max_index = MAX(max_index, index);
-		}
-		ERR_FAIL_COND_V(int64_t(min_index) + base < 0, false);
-		max_vertex = int64_t(max_index) + base;
-		index_ptr = uint32_t(uintptr_t(indices));
-		index_bytes = uint32_t(needed);
+		sync(state.ib);
 	}
 	const uint64_t max_instance = uint64_t(first_instance) + instance_count - 1;
 	ERR_FAIL_COND_V(max_vertex > UINT32_MAX || max_instance > UINT32_MAX, false);
-	// WASM layout ABI v3. Header, then records of location, binding, stride,
-	// frequency, offset, WebGPU format, buffer base and validated byte count.
+	// WASM layout ABI v4. Header, then records of location, binding, stride,
+	// frequency, offset, WebGPU format, buffer offset and buffer serial.
 	LocalVector<uint32_t> streams;
 	streams.push_back(0); // Filled with total word count below.
-	streams.push_back(index_ptr);
-	streams.push_back(index_bytes);
+	streams.push_back(indexed ? state.ib->serial : 0);
+	streams.push_back(uint32_t(state.index_offset));
 	streams.push_back(state.wide);
 	streams.push_back(count);
 	streams.push_back(first);
@@ -2015,8 +2146,6 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	streams.push_back(uint32_t(uintptr_t(&state.blend_constant)));
 	streams.push_back(uint32_t(depth32));
 	uint32_t matched = 0;
-	uint64_t packed_bytes = 0;
-	LocalVector<PackedByteArray> repacked;
 	for (const VertexAttribute &attr : program.attributes) {
 		if (attr.location >= 32 || !(program.raster_locations & (1u << attr.location))) {
 			continue;
@@ -2034,35 +2163,21 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 		ERR_FAIL_COND_V(stream.buffer->gpu_storage || stream.buffer->cpu_read_failed, false);
 		const uint64_t available = stream.buffer->data.size();
 		const bool instanced = attr.frequency == VERTEX_FREQUENCY_INSTANCE;
-		const uint64_t last = instanced ? max_instance : max_vertex;
-		uint64_t needed = last * attr.stride + attr.offset + width;
+		const uint64_t last = instanced ? max_instance : indexed ? 0 : max_vertex;
+		const uint64_t needed = last * attr.stride + attr.offset + width;
 		ERR_FAIL_COND_V(stream.offset > available || needed > available - stream.offset, false);
-		const bool gpu = stream.buffer->gpu_geometry;
-		const uint8_t *data = gpu ? nullptr : stream.buffer->data.ptr() + stream.offset;
-		uint64_t gpu_offset = stream.offset;
-		if (gpu && (record.copy || (gpu_offset + (record.rebase ? attr.offset : 0)) % 4)) {
-			unsupported("GPU-owned geometry vertex layout needs repacking");
-			return false;
-		}
-		if (record.copy) {
-			needed = (last + 1) * record.stride;
-			packed_bytes += needed;
-			ERR_FAIL_COND_V_MSG(packed_bytes > (64u << 20), false, "Mini vertex packing exceeds 64 MiB per draw.");
-			PackedByteArray packed;
-			ERR_FAIL_COND_V(packed.resize(needed) != OK, false);
-			uint8_t *dst = packed.ptrw();
-			for (uint64_t i = 0; i <= last; ++i) {
-				memcpy(dst + i * record.stride, data + i * attr.stride + attr.offset, width);
+		uint64_t offset = stream.offset + (record.rebase ? attr.offset : 0);
+		uint32_t buffer = stream.buffer->serial;
+		if (record.copy || offset % 4) {
+			if (stream.buffer->gpu_geometry) {
+				unsupported("GPU-owned geometry vertex layout needs repacking");
+				return false;
 			}
-			repacked.push_back(packed);
-			data = dst;
-		} else if (record.rebase) {
-			if (gpu) {
-				gpu_offset += attr.offset;
-			} else {
-				data += attr.offset;
-			}
-			needed -= attr.offset;
+			offset = 0;
+			buffer = pack_stream(stream.buffer, stream.offset + attr.offset, attr.stride, record.stride, record.offset, width);
+			ERR_FAIL_COND_V(!buffer, false);
+		} else if (!stream.buffer->gpu_geometry) {
+			sync(stream.buffer);
 		}
 		streams.push_back(attr.location);
 		streams.push_back(attr.binding);
@@ -2070,9 +2185,8 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 		streams.push_back(uint32_t(instanced) | (uint32_t(record.copy || record.rebase) << 1));
 		streams.push_back(record.offset);
 		streams.push_back(uint32_t(uintptr_t(record.format)));
-		streams.push_back(gpu ? uint32_t(gpu_offset) : uint32_t(uintptr_t(data)));
-		streams.push_back(uint32_t(needed));
-		streams.push_back(gpu ? stream.buffer->serial : 0);
+		streams.push_back(uint32_t(offset));
+		streams.push_back(buffer);
 		matched |= 1u << attr.location;
 	}
 	if (matched != program.raster_locations) {
@@ -2083,20 +2197,10 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	return EM_ASM_INT({
 		const a = $11 >>> 2;
 		const words = HEAPU32.subarray(a, a + HEAPU32[a]);
-		const attributes = [];
-		for (let i = 13; i < words.length; i += 9) {
-			attributes.push({
-				location: words[i], binding: words[i + 1], stride: words[i + 2],
-				instanced: !!(words[i + 3] & 1), repacked: !!(words[i + 3] & 2), offset: words[i + 4], format: UTF8ToString(words[i + 5]), ptr: words[i + 6], size: words[i + 7], gpu: words[i + 8],
-			});
-		}
-		const index = words[1] ? ({ptr: words[1], size: words[2], wide: !!words[3]}) : null;
-		const streams = ({attributes, index, count: words[4], first: words[5], base: words[6] | 0, instanceCount: words[7], firstInstance: words[8]});
 		return Module["wgMini"]["spatial"]["draw"]($0, $1, $2, $3, $4, $5 ? HEAPF32.subarray($5 / 4, $5 / 4 + 4) : null, $6, $7, $8,
-				HEAPU32.subarray($9 / 4, $9 / 4 + $10), streams, $12, $13,
-				$14, $15 ? HEAP32.subarray($15 / 4, $15 / 4 + 8) : null, words[9],
-				words[10] ? { format: UTF8ToString(words[10]), blendConstant: HEAPF32.subarray(words[11] / 4, words[11] / 4 + 4) } : null,
-				HEAPF32.subarray(words[11] / 4, words[11] / 4 + 4), !!words[12]);
+				HEAPU32.subarray($9 / 4, $9 / 4 + $10), words, $12, $13,
+				$14, $15 ? HEAP32.subarray($15 / 4, $15 / 4 + 8) : null,
+				HEAPF32.subarray(words[11] / 4, words[11] / 4 + 4), UTF8ToString);
 	}, program.raster_id, dst, depth, target.width, target.height, clear_color ? &state.clear : nullptr,
 			clear_depth ? &state.clear_depth : nullptr, program.depth_compare, program.depth_write,
 			bind.ptr(), bind.size(), streams.ptr(), state.raster_push, program.raster_flags,

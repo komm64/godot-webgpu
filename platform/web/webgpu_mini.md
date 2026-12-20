@@ -1,10 +1,17 @@
-# WebGPU Mini — a boundary experiment, not a replacement renderer
+# WebGPU Mini — WebGPU support confined to the driver
 
-The question is whether **stock Godot 4.7.2** can run a small Forward Mobile
-scene and an asynchronous RD texture round trip on the web without changing
-the shared renderer. This opt-in experiment starts from
-`ed1daf0bf001b61586d9930840f2f1394092c079`. It is **not** the production
-WebGPU backend. Do not distribute this template with real games.
+The goal is to keep changes to Godot's shared code to a minimum and confine
+WebGPU support to its `RenderingDeviceDriver`. "Mini" means a small change to
+shared code, not a small or slow driver: the driver should honor the reuse
+that the stock renderer asks for (buffers, uniform sets, compute lists), as
+the native drivers do. It is intended to replace the current production
+WebGPU backend (v4.7.2-webgpu.17), so correctness, speed and coverage are
+judged against that release. It starts from
+`ed1daf0bf001b61586d9930840f2f1394092c079` and is not ready yet: see "Hard
+limits". Until then, do not distribute this template with real games.
+
+The [ground rules](https://github.com/komm64/godot-webgpu/blob/4.7/README.md#ground-rules)
+of this repository apply.
 
 ## Reproduce
 
@@ -156,9 +163,13 @@ pipeline is still missing when it is drawn, and for Canvas, sky radiance and
 copy passes, the draw compiles it synchronously. All pipelines of one shader
 share its translated stages.
 
-Uniform and storage inputs of 16 KiB or more, such as the instance buffer,
-keep one GPU copy that is sent again only after the CPU writes to it.
-Smaller inputs are packed into the upload pages of each batch.
+Every buffer that the CPU writes keeps one GPU copy, and only the ranges that
+changed are sent again. Godot can write to a mapped buffer without telling
+the driver, so those are compared with the bytes last sent. Bind groups are
+kept per RD uniform set and pipeline layout, as the native drivers do, and
+made again only when the set or one of its GPU buffers is replaced. Draws
+between two submissions share one encoder, and consecutive skeleton
+dispatches share one compute pass.
 
 Run the browser oracle for the exact Mini JS clear and caster helpers:
 
@@ -169,8 +180,7 @@ python3 misc/scripts/webgpu_mini/shadows/verify_depth_pass.py \
 
 The 16-bit and 32-bit depth probes read back neighboring regions after
 updates and verify separate viewport and scissor and reverse-Z ordering.
-These tests use software rendering; the prototype still submits each draw
-separately and is not a performance measurement.
+These tests use software rendering and are not a performance measurement.
 
 ## Hard limits
 

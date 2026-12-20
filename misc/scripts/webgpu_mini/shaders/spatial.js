@@ -42,12 +42,22 @@ if (typeof importScripts === 'function') {
 } else {
 	globalThis.miniTranslatorURL = globalThis.document?.currentScript?.src;
 }
-globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly, sampleView = (texture, options) => texture.createView(options), batch, geometry) => {
+globalThis.createMiniSpatial = async (device, image, _upload, _render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly, sampleView = (texture, options) => texture.createView(options), batch, geometry) => {
 	const compiler = await createMiniCross();
 	const particleLowerer = typeof globalThis.createMiniParticleLowerer === 'function' ?
 		await globalThis.createMiniParticleLowerer() : null;
 	const programs = new Map();
 	const layoutWarnings = new Set();
+	const warnOnce = message => {
+		if (layoutWarnings.has(message)) return;
+		layoutWarnings.add(message);
+		console.warn('WebGPU mini: ' + message);
+	};
+	// Skips a draw without giving up on its pipeline.
+	const skip = message => Object.assign(new Error(message), {skip: true});
+	// The format names are C++ literals. Decode each address once.
+	const formatNames = new Map();
+	const formatName = (ptr, decode) => formatNames.get(ptr) ?? formatNames.set(ptr, decode(ptr)).get(ptr);
 	// Binding and access contract of the stock SkeletonShaderRD stages.
 	const geometryInputs = [[0, 2], [1, 0], [1, 1], [1, 2], [2, 0]];
 	let next = 1;
@@ -216,9 +226,60 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 	function pipelineKey({colorFormat, depthFormat, samples, compare, write, raster}, layouts) {
 		return JSON.stringify([colorFormat, depthFormat, samples, compare, write, raster, layouts]);
 	}
+	// Explicit layouts let pipelines share bind groups. They need filterable
+	// float32 textures: only the shader's own use of a texture tells otherwise
+	// whether its layout may claim filtering, and that is what 'auto' looks at.
+	const explicitLayouts = device.features.has('float32-filterable');
+	const groupLayouts = new Map();
+	const pipelineLayouts = new Map();
+	const autoLayouts = new WeakMap();
+	function layoutEntry({binding, kind, visibility}) {
+		const entry = {binding, visibility};
+		const texture = /^texture_(multisampled_)?(\dd|\dd_array|cube|cube_array)<([fiu])32>$/.exec(kind);
+		if (kind === 'push') entry.buffer = {type: 'uniform', hasDynamicOffset: true, minBindingSize: 128};
+		else if (kind === 'uniform') entry.buffer = {type: 'uniform'};
+		else if (kind === 'storage, read') entry.buffer = {type: 'read-only-storage'};
+		else if (kind === 'sampler') entry.sampler = {type: 'filtering'};
+		else if (kind === 'sampler_comparison') entry.sampler = {type: 'comparison'};
+		else if (kind === 'texture_depth_2d') entry.texture = {sampleType: 'depth'};
+		else if (texture) {
+			entry.texture = {viewDimension: texture[2].replace('_', '-'), multisampled: !!texture[1],
+				sampleType: texture[3] === 'i' ? 'sint' : texture[3] === 'u' ? 'uint' : texture[1] ? 'unfilterable-float' : 'float'};
+		} else throw new Error('unsupported shader binding ' + kind);
+		return entry;
+	}
+	function explicitLayout(bindings, depthLinear) {
+		const groups = [[], [], [], []];
+		for (const b of bindings.values()) groups[b.group].push(b);
+		while (groups.length && !groups.at(-1).length) groups.pop();
+		const keys = groups.map((group, i) => {
+			const linear = [...depthLinear].filter(key => key.startsWith(i + ':')).sort();
+			group.sort((a, b) => a.binding - b.binding);
+			const key = JSON.stringify([group.map(b => [b.binding, b.kind, b.visibility]), linear]);
+			if (!groupLayouts.has(key)) {
+				const layout = device.createBindGroupLayout({entries: group.map(layoutEntry)});
+				groupLayouts.set(key, {id: groupLayouts.size, layout, dynamicPush: group.some(b => b.kind === 'push')});
+			}
+			return groupLayouts.get(key);
+		});
+		const key = keys.map(x => x.id).join();
+		if (!pipelineLayouts.has(key)) {
+			pipelineLayouts.set(key, {groups: keys, layout: device.createPipelineLayout({bindGroupLayouts: keys.map(x => x.layout)})});
+		}
+		return pipelineLayouts.get(key);
+	}
+	function groupsOf(program, pipeline) {
+		if (program.layout) return program.layout.groups;
+		if (!autoLayouts.has(pipeline)) {
+			const count = Math.max(-1, ...[...program.bindings.values()].map(x => x.group)) + 1;
+			autoLayouts.set(pipeline, Array.from({length: count}, (_, i) => ({
+				layout: program.groups[i].length ? pipeline.getBindGroupLayout(i) : null})));
+		}
+		return autoLayouts.get(pipeline);
+	}
 	function pipelineDescriptor(program, {colorFormat, depthFormat, samples, compare, write, raster}, layouts) {
 		return {
-			layout: 'auto',
+			layout: program.layout?.layout ?? 'auto',
 			multisample: {count: samples},
 			primitive: {topology: program.color?.topology ?? 'triangle-list', cullMode: ['none', 'front', 'back'][raster & 3], frontFace: raster & 4 ? 'ccw' : 'cw'},
 			vertex: {...program.vert, buffers: layouts},
@@ -235,7 +296,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 	}
 	function entries(stages) {
 		const out = new Map();
-		for (const stageResult of stages) {
+		for (const [i, stageResult] of stages.entries()) {
 			for (const [group, binding, kind] of stageResult.metadata.bindings) {
 				const key = group + ':' + binding;
 				if (kind === 'sampler' && stageResult.unusedSamplers.has(key)) continue;
@@ -244,7 +305,8 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				if (kind.startsWith('texture_depth') && kind !== 'texture_depth_2d') {
 					throw new Error('only single-layer depth textures are supported');
 				}
-				out.set(key, {group, binding, kind});
+				const visibility = (prior?.visibility ?? 0) | (i ? GPUShaderStage.FRAGMENT : GPUShaderStage.VERTEX);
+				out.set(key, {group, binding, kind, visibility});
 			}
 		}
 		return out;
@@ -296,18 +358,17 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		// attributes in the same interleaved buffer. With too few slots, coalesce
 		// these aliases, not merely binding IDs.
 		const split = locations.size <= device.limits.maxVertexBuffers;
-		for (const {location, binding, stride, instanced, offset, format, ptr, size, repacked, gpu = 0} of attributes) {
+		for (const {location, binding, stride, instanced, offset, format, ptr, repacked, buffer} of attributes) {
 			if (!locations.delete(location)) throw new Error('unexpected or repeated vertex attribute ' + location);
 			const stepMode = instanced ? 'instance' : 'vertex';
-			const key = split ? location : [gpu, ptr, stride, stepMode].join(':');
+			const key = split ? location : [buffer, ptr, stride, stepMode].join(':');
 			// Repacked streams have already been split from their RD binding.
 			if (!split && !repacked) {
 				if (bindings.has(binding) && bindings.get(binding) !== key) throw new Error('inconsistent vertex binding ' + binding);
 				bindings.set(binding, key);
 			}
-			if (!groups.has(key)) groups.set(key, {ptr, size, gpu, layout: {arrayStride: stride, stepMode, attributes: []}});
+			if (!groups.has(key)) groups.set(key, {location, layout: {arrayStride: stride, stepMode, attributes: []}});
 			const group = groups.get(key);
-			group.size = Math.max(size, group.size);
 			group.layout.attributes.push({shaderLocation: location, offset, format});
 		}
 		if (locations.size) throw new Error('missing vertex attributes ' + [...locations].join(','));
@@ -363,7 +424,187 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			constants[program.opts[i]] = program.opts[i + 1] ? d.getFloat32(0, true) : program.opts[i + 2];
 		}
 		const [vert, frag] = program.stages.map(x => stage(x, constants));
-		return {vert, frag, bindings, combined, depthLinear, inputs};
+		const groups = [[], [], [], []];
+		for (const b of bindings.values()) groups[b.group].push(b);
+		const layout = explicitLayouts ? explicitLayout(bindings, depthLinear) : null;
+		return {vert, frag, bindings, combined, depthLinear, inputs, groups, layout, variants: []};
+	}
+	// Every other resource must be ready: it may flush the batch or end its pass.
+	function beginCompute(pipeline, inputs, push, pushSize) {
+		const pass = batch.compute();
+		for (const shared of inputs) shared.used = batch.epoch;
+		pass.setPipeline(pipeline);
+		return {pass, constants: batch.upload({ptr: push, size: pushSize, alignment: device.limits.minUniformBufferOffsetAlignment})};
+	}
+	function same(a, b) {
+		if (!a || a.length !== b.length) return false;
+		for (let i = 0; i < a.length; i++) {
+			if (a[i] !== b[i]) return false;
+		}
+		return true;
+	}
+	// A draw's vertex attributes start at this word, in records of this many words:
+	// location, binding, stride, flags, offset, format, buffer offset, buffer serial.
+	const streamHeader = 13, streamWords = 8;
+	// The pipeline for the state of one draw. "slots" has, for each vertex buffer,
+	// the stream record that names the buffer.
+	function variant(program, words, decode, state) {
+		// With a slot per attribute, the layout does not depend on the buffers.
+		const compared = program.inputs.length <= device.limits.maxVertexBuffers ? 6 : streamWords;
+		const found = program.variants.find(v => {
+			if (v.words.length !== words.length || Object.keys(state).some(key => v.state[key] !== state[key])) return false;
+			for (let i = streamHeader; i < words.length; i += streamWords) {
+				for (let j = i; j < i + compared; j++) {
+					if (v.words[j] !== words[j]) return false;
+				}
+			}
+			return true;
+		});
+		if (found) return found;
+		const attributes = [];
+		for (let i = streamHeader; i < words.length; i += streamWords) {
+			attributes.push({location: words[i], binding: words[i + 1], stride: words[i + 2],
+				instanced: !!(words[i + 3] & 1), repacked: !!(words[i + 3] & 2), offset: words[i + 4],
+				format: formatName(words[i + 5], decode), ptr: words[i + 6], buffer: words[i + 7]});
+		}
+		let vertices;
+		try {
+			vertices = vertexBuffers(program.inputs, attributes);
+		} catch (error) {
+			throw skip('unsupported translated vertex layout: ' + error.message);
+		}
+		const layouts = vertices.map(x => x.layout);
+		const key = pipelineKey(state, layouts);
+		let pipeline = program.pipeline.get(key);
+		if (!pipeline) {
+			// Godot has nothing else to draw here. Shadow maps, probe faces
+			// and sky radiance may also be drawn only once.
+			device.pushErrorScope('validation');
+			pipeline = device.createRenderPipeline(pipelineDescriptor(program, state, layouts));
+			device.popErrorScope().then(error => error && fail(program, 'could not compile a raster pipeline: ' + error.message), () => {});
+			program.pipeline.set(key, pipeline);
+			program.state = null;
+		}
+		const created = {state, words: words.slice(), pipeline, groups: groupsOf(program, pipeline),
+			slots: vertices.map(x => streamHeader + streamWords * attributes.findIndex(a => a.location === x.location))};
+		if (program.variants.length >= 16) program.variants.shift();
+		program.variants.push(created);
+		return created;
+	}
+	// Bind groups of each RD uniform set, by layout. They last as long as the set,
+	// unless a resource of the set moves.
+	const uniformSets = new Map();
+	// "bind" starts with the serial, first word and end of each of the four sets.
+	// Their records are binding, kind, resource, size (or the flags of a view).
+	function bindGroup(program, layout, group, bind, target, targetRange, depth) {
+		const serial = bind[3 * group];
+		const records = bind.subarray(bind[3 * group + 1], bind[3 * group + 2]);
+		let cache = uniformSets.get(serial);
+		if (!cache) uniformSets.set(serial, cache = new WeakMap());
+		let set = cache.get(layout);
+		if (!set || !same(set.records, records) ||
+				set.textures.some(([id, source]) => (images.slice?.(id) ?? images.get(id)) !== source) ||
+				set.storage.some(([id, buffer]) => geometry.read(id) !== buffer) ||
+				set.shared.some(([id, shared]) => geometry.shared(id) !== shared)) {
+			set = createSet(program, layout, group, records);
+			cache.set(layout, set);
+		} else {
+			for (const refresh of set.refresh) refresh();
+		}
+		if (set.target !== target || set.depth !== depth) {
+			for (const [, source] of set.textures) {
+				const texture = source.texture ?? source;
+				if ((texture === (target?.texture ?? target) && overlaps(source.range, targetRange)) || texture === depth) {
+					throw skip('Cannot sample an overlapping raster attachment in set ' + group);
+				}
+			}
+			set.target = target;
+			set.depth = depth;
+		}
+		return set;
+	}
+	function createSet(program, layout, group, records) {
+		const bound = new Map();
+		for (let i = 0; i < records.length; i += 4) bound.set(records[i], records.subarray(i + 1, i + 4));
+		for (const key of program.depthLinear) {
+			if (!key.startsWith(group + ':')) continue;
+			const x = bound.get(Number(key.split(':')[1]));
+			if (!x || x[0] !== 4 || !depthLinearSamplers.has(x[1])) {
+				throw new Error('unsupported sampler for four-tap depth filtering at ' + key);
+			}
+		}
+		const set = {records: records.slice(), entries: [], textures: [], storage: [], shared: [], refresh: []};
+		let push = false;
+		for (const {binding, kind} of program.groups[group]) {
+			const key = group + ':' + binding;
+			if (kind === 'push') {
+				if (key !== '3:120') throw new Error('unexpected push constant binding ' + key);
+				push = true;
+				continue;
+			}
+			const x = bound.get(binding);
+			if (!x) throw new Error('Missing stock Mobile binding ' + key + ' ' + kind);
+			const [type, id, size] = x;
+			let resource;
+			if (type === 6 && (kind === 'uniform' || kind === 'storage, read')) {
+				const shared = geometry.shared(id);
+				if (!shared || shared.buffer.size < size) throw skip('missing buffer at ' + key);
+				set.shared.push([id, shared]);
+				resource = {buffer: shared.buffer, size};
+			} else if (type === 5 && kind === 'storage, read') {
+				const buffer = geometry.read(id);
+				if (!buffer || buffer.size < size) throw skip('missing GPU-owned buffer at ' + key);
+				set.storage.push([id, buffer]);
+				resource = {buffer, size};
+			} else if (type === 3 && kind.startsWith('texture_') && !kind.startsWith('texture_storage_')) {
+				const slice = images.slice?.(id);
+				const tex = slice?.texture ?? images.get(id);
+				if (!tex) throw new Error('Texture was not realized at ' + key);
+				set.textures.push([id, slice ?? tex]);
+				resource = textureResource(program, key, kind, tex, slice, size, set.refresh);
+			} else if (type === 4 && kind.startsWith('sampler')) {
+				resource = samplers.get(id);
+				if (!resource) throw new Error('Missing GPU sampler ' + key);
+			} else throw new Error('Unsupported translated Mobile resource ' + key);
+			set.entries.push({binding, resource});
+		}
+		if (!push) {
+			set.group = layout.layout && device.createBindGroup({layout: layout.layout, entries: set.entries});
+		} else if (layout.dynamicPush) {
+			set.groups = new WeakMap(); // By upload page.
+		} else {
+			set.staged = true;
+		}
+		return set;
+	}
+	function textureResource(program, key, kind, tex, slice, flags, refresh) {
+		const sampler = program.combined.get(key);
+		if (program.bindings.has(key.split(':')[0] + ':' + sampler) && ['r32float', 'rg32float', 'rgba32float'].includes(tex.format) &&
+				!device.features.has('float32-filterable')) {
+			throw new Error('filterable float32 required for combined sampler at ' + key);
+		}
+		if (kind === 'texture_depth_2d') {
+			if (tex.dimension !== '2d' || tex.depthOrArrayLayers !== 1 || tex.mipLevelCount !== 1 ||
+					!['depth16unorm', 'depth32float'].includes(tex.format)) {
+				throw new Error('unsupported sampleable depth view at ' + key);
+			}
+			return tex.createView({...slice?.range, dimension: '2d', aspect: 'depth-only'});
+		}
+		if (tex.format.startsWith('depth')) {
+			// Mobile's screen-depth descriptor is a float texture:
+			// normally a back-depth R32F resolve, or stock D16 when
+			// no back-depth exists. Vulkan permits both views, but
+			// a WebGPU color binding cannot accept a depth texture.
+			const view = key === '1:9' && kind === 'texture_2d<f32>' && !slice && !flags && images.screenDepthView?.(tex);
+			if (!view) throw skip('Unsupported depth resource for a float raster binding at ' + key);
+			refresh.push(() => images.screenDepthView(tex));
+			return view;
+		}
+		const dimension = kind.includes('_2d_array') ? '2d-array' : kind.includes('_cube_array') ? 'cube-array' :
+			kind.includes('_cube') ? 'cube' : kind.includes('_3d') ? '3d' : '2d';
+		// An sRGB view of BC3 is a copy that follows its texture.
+		if (flags & 1 && tex.format.startsWith('bc3-')) refresh.push(() => sampledView(tex, dimension, flags, slice?.range));
+		return sampledView(tex, dimension, flags, slice?.range);
 	}
 	function create(shader, vert, frag, opts, canvas, sceneColor = null, subpass = false) {
 		let color;
@@ -381,7 +622,7 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		return id;
 	}
 	return {
-		vertexLayoutABI: 3,
+		vertexLayoutABI: 4,
 		supportsDepthOnly: !!depthOnly,
 		supportsColorMSAA4: true,
 		supportsCanvas: true,
@@ -435,29 +676,24 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			return !kind ? 0 : kind === 'storage, read_write' ? 2 : 1;
 		},
 		dispatchParticle(id, groups, push, pushSize, packed) {
-			const scratch = [];
 			try {
 				const program = programs.get(id);
 				const pipeline = program.particle;
 				const records = new Map();
 				for (let i = 0; i < packed.length; i += 6) records.set(packed[i] + ':' + packed[i+1], packed.subarray(i+2, i+6));
 				const sets = [[], [], [], []];
-				function stageBuffer(ptr, size, usage) {
-					const buffer = upload(ptr, size, usage);
-					scratch.push(buffer);
-					return {buffer};
-				}
+				const inputs = [];
 				for (const [key, b] of program.bindings) {
 					const x = records.get(key);
 					let resource;
 					if (b.kind === 'push' && key === '3:120') {
-						resource = stageBuffer(push, pushSize, GPUBufferUsage.UNIFORM);
+						continue;
 					} else if (!x) {
 						throw new Error('missing particle resource ' + key);
-					} else if (x[0] === 1 && b.kind === 'uniform') {
-						resource = stageBuffer(x[1], x[2], GPUBufferUsage.UNIFORM);
-					} else if (x[0] === 2 && b.kind === 'storage, read') {
-						resource = stageBuffer(x[1], x[2], GPUBufferUsage.STORAGE);
+					} else if (x[0] === 6 && (b.kind === 'uniform' || b.kind === 'storage, read')) {
+						const shared = geometry.shared(x[1]);
+						inputs.push(shared);
+						resource = {buffer: shared.buffer, size: x[2]};
 					} else if (x[0] === 5 && b.kind.startsWith('storage, read')) {
 						resource = {buffer: geometry.storage(x[1], x[2], x[3])};
 					} else if (x[0] === 3 && ['texture_2d<f32>', 'texture_3d<f32>'].includes(b.kind)) {
@@ -475,15 +711,12 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					if (!resource) throw new Error('unsupported particle resource ' + key + ' (' + b.kind + ')');
 					sets[b.group].push({binding: b.binding, resource});
 				}
-				const command = device.createCommandEncoder();
-				const pass = command.beginComputePass();
-				pass.setPipeline(pipeline);
+				const {pass, constants} = beginCompute(pipeline, inputs, push, pushSize);
+				sets[3].push({binding: 120, resource: constants});
 				sets.forEach((entries, group) => {
 					if (entries.length) pass.setBindGroup(group, device.createBindGroup({layout: pipeline.getBindGroupLayout(group), entries}));
 				});
 				pass.dispatchWorkgroups(groups, 1, 1);
-				pass.end();
-				geometry.submit([command.finish()]);
 				return 1;
 			} catch (error) {
 				const message = 'unsupported particle dispatch: ' + error.message;
@@ -492,8 +725,6 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 					console.warn('WebGPU mini: ' + message);
 				}
 				return 0;
-			} finally {
-				for (const buffer of scratch) buffer.destroy();
 			}
 		},
 		compileGeometry(bytes) {
@@ -509,11 +740,15 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				}) || expected.size || source.metadata.overrides.length) {
 					throw new Error('unexpected stock skeleton resource layout');
 				}
+				const layouts = [0, 1, 2, 3].map(group => device.createBindGroupLayout({entries: source.metadata.bindings
+					.filter(([g]) => g === group).map(([, binding, kind]) => ({binding, visibility: GPUShaderStage.COMPUTE, buffer:
+						kind === 'push' ? {type: 'uniform', hasDynamicOffset: true, minBindingSize: 96} :
+							{type: kind === 'storage, read' ? 'read-only-storage' : 'storage'}}))}));
 				const pipeline = device.createComputePipeline({
-					label: 'RD skeleton geometry', layout: 'auto', compute: {module: device.createShaderModule({code: source.code})},
+					label: 'RD skeleton geometry', layout: device.createPipelineLayout({bindGroupLayouts: layouts}), compute: {module: device.createShaderModule({code: source.code})},
 				});
 				const id = next++;
-				programs.set(id, {geometryPipeline: pipeline});
+				programs.set(id, {geometryPipeline: pipeline, layouts, outputs: new WeakMap(), pushes: new WeakMap()});
 				return id;
 			} catch (error) {
 				console.warn('WebGPU mini: unsupported skeleton shader: ' + error.message);
@@ -521,34 +756,33 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 			}
 		},
 		dispatchGeometry(id, groups, dst, size, push, sources) {
-			const buffers = [];
-			const stageBuffer = (ptr, count, usage) => {
-				const buffer = upload(ptr, count, usage);
-				buffers.push(buffer);
-				return {buffer};
-			};
 			try {
-				const pipeline = programs.get(id).geometryPipeline;
-				const entries = [[], [], [], []];
+				const {geometryPipeline, layouts, outputs, pushes} = programs.get(id);
 				const out = geometry.written(dst, size);
-				entries[0].push({binding: 1, resource: {buffer: out}});
-				geometryInputs.forEach(([group, binding], i) => {
-					entries[group].push({binding, resource: stageBuffer(sources[2 * i], sources[2 * i + 1], GPUBufferUsage.STORAGE)});
-				});
-				entries[3].push({binding: 120, resource: stageBuffer(push, 96, GPUBufferUsage.UNIFORM)});
-				const encoder = device.createCommandEncoder();
-				const pass = encoder.beginComputePass();
-				pass.setPipeline(pipeline);
-				entries.forEach((bindings, i) => pass.setBindGroup(i, device.createBindGroup({layout: pipeline.getBindGroupLayout(i), entries: bindings})));
+				const inputs = geometryInputs.map((_, i) => geometry.shared(sources[2 * i]));
+				let cached = outputs.get(out);
+				if (!cached || inputs.some((shared, i) => shared.buffer !== cached.buffers[i] || sources[2 * i + 1] !== cached.sizes[i])) {
+					const entries = [[{binding: 1, resource: {buffer: out}}], [], []];
+					cached = {buffers: inputs.map(shared => shared.buffer), sizes: inputs.map((_, i) => sources[2 * i + 1])};
+					geometryInputs.forEach(([group, binding], i) => {
+						entries[group].push({binding, resource: {buffer: cached.buffers[i], size: cached.sizes[i]}});
+					});
+					cached.groups = entries.map((bindings, i) => device.createBindGroup({layout: layouts[i], entries: bindings}));
+					outputs.set(out, cached);
+				}
+				const {pass, constants} = beginCompute(geometryPipeline, inputs, push, 96);
+				let pushGroup = pushes.get(constants.buffer);
+				if (!pushGroup) {
+					pushGroup = device.createBindGroup({layout: layouts[3], entries: [{binding: 120, resource: {buffer: constants.buffer, size: 96}}]});
+					pushes.set(constants.buffer, pushGroup);
+				}
+				cached.groups.forEach((group, i) => pass.setBindGroup(i, group));
+				pass.setBindGroup(3, pushGroup, [constants.offset]);
 				pass.dispatchWorkgroups(groups, 1, 1);
-				pass.end();
-				geometry.submit([encoder.finish()]);
 				return 1;
 			} catch (error) {
 				console.warn('WebGPU mini: unsupported skeleton dispatch: ' + error.message);
 				return 0;
-			} finally {
-				for (const buffer of buffers) buffer.destroy();
 			}
 		},
 		compile(...args) {
@@ -598,6 +832,8 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 		combinedSampler(id, group, binding) {
 			return programs.get(id).combined.get(group + ':' + binding) ?? -1;
 		},
+		// Releases the bind groups of a freed RD uniform set.
+		freeSet(serial) { uniformSets.delete(serial); },
 		free(id) {
 			const program = programs.get(id);
 			program.state = null;
@@ -606,187 +842,105 @@ globalThis.createMiniSpatial = async (device, image, upload, _render, sceneDepth
 				if (!--entry.uses) translations.delete(entry.key);
 			}
 		},
-		draw(id, dst, depthID, w, h, color, depthPtr, compare, write, packed, streams, push, raster, shortDepth, rects, sampleCount = 1, canvas = null, blendConstant = null, depth32 = false) {
+		draw(id, dst, depthID, w, h, color, depthPtr, compare, write, bind, words, push, raster, shortDepth, rects, blendConstant, decode) {
 			const program = programs.get(id);
 			if (program.failed) return 0;
-			let vertices;
-			try {
-				vertices = vertexBuffers(program.inputs, streams.attributes);
-			} catch (error) {
-				if (!layoutWarnings.has(error.message)) {
-					layoutWarnings.add(error.message);
-					console.warn('WebGPU mini: unsupported translated vertex layout: ' + error.message);
-				}
-				return 0;
-			}
-			const colorFormat = canvas?.format ?? 'rgb10a2unorm';
+			const canvas = !!words[10];
+			const sampleCount = words[9];
+			const colorFormat = canvas ? formatName(words[10], decode) : 'rgb10a2unorm';
 			const targetSlice = images.slice?.(dst);
 			const target = targetSlice?.texture ?? (dst ? image(dst, w, h, 1, colorFormat, 1, false, sampleCount) : null);
 			const targetRange = targetSlice?.range ?? baseAttachmentRange;
 			if (targetSlice && (target.format !== colorFormat || target.sampleCount !== sampleCount ||
 					Math.max(1, target.width >> targetRange.baseMipLevel) !== w ||
 					Math.max(1, target.height >> targetRange.baseMipLevel) !== h)) {
-				const message = 'Color raster view does not match its backing subresource';
-				if (!layoutWarnings.has(message)) {
-					layoutWarnings.add(message);
-					console.warn('WebGPU mini: ' + message);
-				}
+				warnOnce('Color raster view does not match its backing subresource');
 				return 0;
 			}
-			const sceneDepthFormat = depth32 ? 'depth32float' : 'depth24plus-stencil8';
+			const sceneDepthFormat = words[12] ? 'depth32float' : 'depth24plus-stencil8';
 			const depth = !depthID ? null : target ? image(depthID, w, h, 1, sceneDepthFormat, 1, false, sampleCount) : depthOnly.image(depthID, w, h, shortDepth);
 			if (depth && target && (depth.format !== sceneDepthFormat || depth.width !== w ||
 					depth.height !== h || depth.sampleCount !== sampleCount)) {
-				const message = 'Scene depth does not match its render pass';
-				if (!layoutWarnings.has(message)) {
-					layoutWarnings.add(message);
-					console.warn('WebGPU mini: ' + message);
-				}
+				warnOnce('Scene depth does not match its render pass');
 				return 0;
-			}
-			const bound=new Map();
-			for(let i=0;i<packed.length;i+=5)bound.set(packed[i]+':'+packed[i+1],packed.subarray(i+2,i+5));
-			const layoutSets = [[], [], [], []];
-			// Attributes of one interleaved buffer have their own slots. Upload it once.
-			const sources = new Map();
-			for (const view of vertices) {
-				if (view.gpu) continue;
-				const source = sources.get(view.ptr) ?? {ptr: view.ptr, size: 0};
-				source.size = Math.max(source.size, view.size);
-				sources.set(view.ptr, source);
-			}
-			const ranges = [...sources.values(), ...(streams.index ? [streams.index] : [])];
-			const deviceVertices = vertices.map(v => v.gpu ? geometry?.read(v.gpu) : null);
-			if (vertices.some((v, i) => v.gpu && (!deviceVertices[i] || v.ptr + v.size > deviceVertices[i].size))) {
-				console.warn('WebGPU mini: missing or out-of-range GPU-owned geometry');
-				return 0;
-			}
-			function stage(ptr, size, alignment) {
-				const range = {ptr, size, alignment};
-				ranges.push(range);
-				return range;
 			}
 			try {
-				const layouts = vertices.map(v => v.layout);
-				if (!!canvas !== !!program.canvas || (!target && !depth)) throw new Error('incompatible raster attachment route');
-				const state = {colorFormat: target && colorFormat, depthFormat: depth?.format, samples: sampleCount, compare, write, raster};
-				const key = pipelineKey(state, layouts);
-				let pipeline = program.pipeline.get(key);
-				if (!pipeline) {
-					// Godot has nothing else to draw here. Shadow maps, probe faces
-					// and sky radiance may also be drawn only once.
-					device.pushErrorScope('validation');
-					pipeline = device.createRenderPipeline(pipelineDescriptor(program, state, layouts));
-					device.popErrorScope().then(error => error && fail(program, 'could not compile a raster pipeline: ' + error.message), () => {});
-					program.pipeline.set(key, pipeline);
-					program.state = null;
-				}
-				for (const key of program.depthLinear.keys()) {
-					const x = bound.get(key);
-					if (!x || x[0] !== 4 || !depthLinearSamplers.has(x[1])) {
-						throw new Error('unsupported sampler for four-tap depth filtering at ' + key);
-					}
-				}
-				for(const [key,b] of program.bindings){
-					const x=bound.get(key);
-					let resource, staged;
-					if (b.kind === 'push' && key === '3:120') staged = stage(push, 128, device.limits.minUniformBufferOffsetAlignment);
-					else if (!x) throw new Error('Missing stock Mobile binding ' + key + ' ' + b.kind);
-					else if (x[0] === 1 && b.kind === 'uniform') staged = stage(x[1], x[2], device.limits.minUniformBufferOffsetAlignment);
-					else if (x[0] === 2 && b.kind === 'storage, read') staged = stage(x[1], x[2], device.limits.minStorageBufferOffsetAlignment);
-					else if (x[0] === 6 && (b.kind === 'uniform' || b.kind === 'storage, read')) {
-						const buffer = geometry?.shared(x[1]);
-						if (!buffer || buffer.size < x[2]) return 0;
-						resource = {buffer, size: x[2]};
-					}
-					else if (x[0] === 5 && b.kind === 'storage, read') {
-						const buffer = geometry?.read(x[1]);
-						if (!buffer || buffer.size < x[2]) return 0;
-						resource = {buffer, size: x[2]};
-					}
-					else if (x[0]===3 && b.kind.startsWith('texture_') && !b.kind.startsWith('texture_storage_')) {
-						const sourceSlice = images.slice?.(x[1]);
-						const tex = sourceSlice?.texture ?? images.get(x[1]);
-						if(!tex)throw new Error('Texture was not realized at '+key);
-						if ((tex === target && overlaps(sourceSlice?.range, targetRange)) || tex === depth) {
-							const message = 'Cannot sample an overlapping raster attachment at ' + key;
-							if (!layoutWarnings.has(message)) {
-								layoutWarnings.add(message);
-								console.warn('WebGPU mini: ' + message);
-							}
-							return 0;
-						}
-						const sampler = program.combined.get(key);
-						if (program.bindings.has(b.group + ':' + sampler) && ['r32float', 'rg32float', 'rgba32float'].includes(tex.format) &&
-								!device.features.has('float32-filterable')) {
-							throw new Error('filterable float32 required for combined sampler at ' + key);
-						}
-						const dimension=b.kind.includes('_2d_array')?'2d-array':b.kind.includes('_cube_array')?'cube-array':b.kind.includes('_cube')?'cube':b.kind.includes('_3d')?'3d':'2d';
-						if (b.kind === 'texture_depth_2d') {
-							if (tex.dimension !== '2d' || tex.depthOrArrayLayers !== 1 || tex.mipLevelCount !== 1 ||
-									!['depth16unorm', 'depth32float'].includes(tex.format)) {
-								throw new Error('unsupported sampleable depth view at ' + key);
-							}
-							resource = tex.createView({...sourceSlice?.range, dimension: '2d', aspect: 'depth-only'});
-						} else if (tex.format.startsWith('depth')) {
-							// Mobile's screen-depth descriptor is a float texture:
-							// normally a back-depth R32F resolve, or stock D16 when
-							// no back-depth exists. Vulkan permits both views, but
-							// a WebGPU color binding cannot accept a depth texture.
-							if (key === '1:9' && b.kind === 'texture_2d<f32>' && !sourceSlice && !x[2]) {
-								resource = images.screenDepthView?.(tex);
-							}
-							if (!resource) {
-								const message = 'Unsupported depth resource for a float raster binding at ' + key;
-								if (!layoutWarnings.has(message)) {
-									layoutWarnings.add(message);
-									console.warn('WebGPU mini: ' + message);
-								}
-								return 0;
-							}
-						} else {
-							resource = sampledView(tex, dimension, x[2], sourceSlice?.range);
-						}
-					} else if(x[0]===4 && b.kind.startsWith('sampler')) {
-						resource=samplers.get(x[1]);
-						if(!resource)throw new Error('Missing GPU sampler '+key);
-					} else throw new Error('Unsupported translated Mobile resource '+key);
-					layoutSets[b.group].push({binding: b.binding, resource, staged});
-				}
-				// A sampled view may submit a lazy texture copy. Resolve all views
-				// before taking an upload span or touching the open pass.
-				const pass = batch.begin(targetSlice ?? target, depth, colorFormat, !!(color || depthPtr), ranges, () => ({
+				if (canvas !== program.canvas || (!target && !depth)) throw new Error('incompatible raster attachment route');
+				const {pipeline, groups, slots} = variant(program, words, decode,
+					{colorFormat: target ? colorFormat : undefined, depthFormat: depth?.format, samples: sampleCount, compare, write, raster});
+				// A sampled view may record a lazy texture copy. Resolve all
+				// resources before opening a pass or taking an upload span.
+				const sets = groups.map((layout, i) => bindGroup(program, layout, i, bind, targetSlice ?? target, targetRange, depth));
+				const vertices = slots.map(first => geometry.vertex(words[first + 7]));
+				const index = words[1] ? geometry.vertex(words[1]) : null;
+				if (vertices.includes(undefined) || index === undefined) throw skip('missing geometry buffer');
+				const usesPush = groups.some(x => x.dynamicPush) || sets.some(x => x.staged);
+				const pushRange = {ptr: push, size: 128, alignment: device.limits.minUniformBufferOffsetAlignment};
+				const {pass, state} = batch.begin(targetSlice ?? target, depth, colorFormat, !!(color || depthPtr), usesPush ? [pushRange] : [], () => ({
 					colorAttachments:target ? [{view:target.createView({...targetRange, format: colorFormat, dimension: '2d'}),
 						loadOp:color?'clear':'load',storeOp:'store',clearValue:color ?? undefined}] : [],
 					depthStencilAttachment:depth ? (target ? sceneDepth(depth,depthPtr) : depthOnly.attachment(depth)) : undefined,
 				}));
-				pass.setPipeline(pipeline);
-				if (!target || canvas) depthOnly.setRects(pass, rects);
-				if (program.color?.blend) pass.setBlendConstant(canvas?.blendConstant ?? blendConstant ?? [0, 0, 0, 0]);
-				for (let i = 0; i < 4; i++) {
-					const entries = layoutSets[i].map(({binding, resource, staged}) => ({
-						binding, resource: staged ? batch.upload(staged) : resource,
-					}));
-					pass.setBindGroup(i, entries.length ? device.createBindGroup({layout: pipeline.getBindGroupLayout(i), entries}) : null);
+				state.sets ??= [];
+				state.vertices ??= [];
+				state.offsets ??= [];
+				if (state.pipeline !== pipeline) pass.setPipeline(state.pipeline = pipeline);
+				if ((!target || canvas) && !same(state.rects, rects)) {
+					depthOnly.setRects(pass, rects);
+					state.rects = rects.slice();
 				}
-				for (const source of sources.values()) source.staged = batch.upload(source);
-				vertices.forEach((view, slot) => {
-					if (view.gpu) {
-						pass.setVertexBuffer(slot, deviceVertices[slot], view.ptr, view.size);
+				if (program.color?.blend && !same(state.blend, blendConstant)) {
+					pass.setBlendConstant(blendConstant);
+					state.blend = blendConstant.slice();
+				}
+				const pushed = usesPush ? batch.upload(pushRange) : null;
+				sets.forEach((set, i) => {
+					if (!pushed || !(groups[i].dynamicPush || set.staged)) {
+						if (state.sets[i] === set) return;
+						pass.setBindGroup(i, set.group);
+					} else if (set.staged) {
+						// An 'auto' layout has no dynamic offset.
+						pass.setBindGroup(i, device.createBindGroup({layout: groups[i].layout,
+							entries: [...set.entries, {binding: 120, resource: pushed}]}));
 					} else {
-						const {buffer, offset} = sources.get(view.ptr).staged;
-						pass.setVertexBuffer(slot, buffer, offset, view.size);
+						let group = set.groups.get(pushed.buffer);
+						if (!group) {
+							group = device.createBindGroup({layout: groups[i].layout,
+								entries: [...set.entries, {binding: 120, resource: {buffer: pushed.buffer, size: 128}}]});
+							set.groups.set(pushed.buffer, group);
+						}
+						pass.setBindGroup(i, group, [pushed.offset]);
 					}
+					if (state.sets[i] === set) return;
+					state.sets[i] = set;
+					for (const [, shared] of set.shared) shared.used = batch.epoch;
 				});
-				if (streams.index) {
-					const {buffer, offset, size} = batch.upload(streams.index);
-					pass.setIndexBuffer(buffer, streams.index.wide ? 'uint32' : 'uint16', offset, size);
-					pass.drawIndexed(streams.count, streams.instanceCount ?? 1, streams.first, streams.base, streams.firstInstance ?? 0);
+				slots.forEach((first, slot) => {
+					const source = vertices[slot], offset = words[first + 6];
+					if (state.vertices[slot] === source && state.offsets[slot] === offset) return;
+					pass.setVertexBuffer(slot, source.buffer, offset);
+					source.used = batch.epoch;
+					state.vertices[slot] = source;
+					state.offsets[slot] = offset;
+				});
+				if (index) {
+					if (state.index !== index || state.indexOffset !== words[2] || state.wide !== words[3]) {
+						pass.setIndexBuffer(index.buffer, words[3] ? 'uint32' : 'uint16', words[2]);
+						index.used = batch.epoch;
+						state.index = index;
+						state.indexOffset = words[2];
+						state.wide = words[3];
+					}
+					pass.drawIndexed(words[4], words[7], words[5], words[6] | 0, words[8]);
 				} else {
-					pass.draw(streams.count, streams.instanceCount ?? 1, streams.first, streams.firstInstance ?? 0);
+					pass.draw(words[4], words[7], words[5], words[8]);
 				}
 				return 1;
 			} catch (error) {
+				if (error.skip) {
+					warnOnce(error.message);
+					return 0;
+				}
 				program.failed = true;
 				console.warn('WebGPU mini: unsupported translated ' + (canvas ? 'Canvas' : 'Mobile') + ' draw: ' + error.message);
 				return 0;

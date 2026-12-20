@@ -1,11 +1,10 @@
 // WebGPU operations for the single-queue, single-threaded RD experiment.
 //
-// RD uploads live in mutable WASM memory. Snapshot each referenced byte
-// range as the draw is recorded, then keep the mapped upload pages and pass
-// together until the next in-order submission boundary. Only read usages
-// (uniform, read-only storage, vertex and index) share these pages.
-// Snapshot host bytes while recording. Reuse GPU pages only across separate
-// queue submissions, with an ordered write before each consuming submission.
+// All passes and copies are recorded on one encoder until the next in-order
+// submission boundary. Small per-draw bytes (push constants, streams WebGPU
+// cannot bind in place) are snapshotted into upload pages as the draw is
+// recorded. Pages are reused only across separate queue submissions, with an
+// ordered write before each consuming submission.
 function createMiniRasterBatch(device) {
 	const pageSize = 2 * 1024 * 1024, batchBytes = 32 * 1024 * 1024;
 	const maxPooledPages = 8;
@@ -13,19 +12,29 @@ function createMiniRasterBatch(device) {
 	const align = (n, a) => Math.ceil(n / a) * a;
 	const reusable = [];
 	let active = null;
+	// Identifies the commands recorded since the last submission.
+	let epoch = 1;
+
+	function endPass() {
+		if (!active?.pass) return;
+		active.pass.end();
+		active.pass = null;
+	}
 
 	function flush() {
 		if (!active) return;
-		const {encoder, pass, pages} = active;
-		active = null;
+		const {encoder, pages} = active;
 		try {
-			pass.end();
+			endPass();
+			active = null;
+			epoch++;
 			const commands = encoder.finish();
 			for (const page of pages) {
 				device.queue.writeBuffer(page.buffer, 0, page.data, 0, page.used);
 			}
 			device.queue.submit([commands]);
 		} finally {
+			active = null;
 			for (const page of pages) {
 				if (!page.pooled) page.buffer.destroy();
 			}
@@ -44,8 +53,28 @@ function createMiniRasterBatch(device) {
 		return {...storage, used: 0, pooled: canPool};
 	}
 
+	// Ends the open pass and returns the shared encoder for other commands.
+	function encoder() {
+		endPass();
+		active ??= {encoder: device.createCommandEncoder(), pass: null, pages: [], bytes: 0, pooledPages: 0};
+		return active.encoder;
+	}
+
 	return {
 		flush,
+		endPass,
+		encoder,
+		// Consecutive dispatches share a pass.
+		compute() {
+			if (!active?.pass || !active.compute) {
+				const pass = encoder().beginComputePass();
+				Object.assign(active, {pass, compute: true});
+			}
+			return active.pass;
+		},
+		get epoch() { return epoch; },
+		// The result's "state" lives as long as the pass, so that a caller can skip
+		// what the pass already has set.
 		begin(target, depth, format, clear, ranges, descriptor) {
 			let bytes = 0;
 			for (const r of ranges) {
@@ -55,14 +84,14 @@ function createMiniRasterBatch(device) {
 				}
 				bytes += size + (r.alignment ?? 4) - 1;
 			}
-			if (active && (active.target !== target || active.depth !== depth || active.format !== format ||
-					clear || active.bytes + bytes > batchBytes)) flush();
-			if (!active) {
-				const encoder = device.createCommandEncoder();
-				active = {target, depth, format, encoder, pass: encoder.beginRenderPass(descriptor()), pages: [], bytes: 0, pooledPages: 0};
+			if (active && active.bytes + bytes > batchBytes) flush();
+			if (!active?.pass || active.compute || active.target !== target || active.depth !== depth || active.format !== format || clear) {
+				const attachments = descriptor();
+				const pass = encoder().beginRenderPass(attachments);
+				Object.assign(active, {target, depth, format, pass, state: {}, compute: false});
 			}
 			active.bytes += bytes;
-			return active.pass;
+			return active;
 		},
 		upload({ptr, size, alignment = 4}) {
 			const padded = align(size, 4);
@@ -102,10 +131,17 @@ Module['initWebGPUMini'] = async function () {
 	const compressedAliases = new Map();
 	const depthColorViews = new WeakMap();
 	const geometryBuffers = new Map();
+	// GPU copies of CPU-owned RD buffers: {buffer, used}, with "used" the batch
+	// epoch of the last command that reads it.
 	const sharedBuffers = new Map();
 	const geometry = {
 		shared: id => sharedBuffers.get(id),
 		read: id => geometryBuffers.get(id),
+		// The record of a vertex or index buffer, wherever it is owned.
+		vertex(id) {
+			const buffer = geometryBuffers.get(id);
+			return buffer ? (buffer.record ??= {used: 0, buffer}) : sharedBuffers.get(id);
+		},
 		written(id, size) {
 			let buffer = geometryBuffers.get(id);
 			if (!buffer) {
@@ -127,7 +163,6 @@ Module['initWebGPUMini'] = async function () {
 			}
 			return buffer;
 		},
-		submit: queue.submit,
 	};
 	const samplers = new Map();
 	const depthLinearSamplers = new Set();
@@ -167,13 +202,12 @@ Module['initWebGPUMini'] = async function () {
 			compressedAliases.set(texture, alias);
 		}
 		if (alias.dirty) {
-			const enc = device.createCommandEncoder();
+			const enc = rasterBatch.encoder();
 			for (let mip = 0; mip < texture.mipLevelCount; mip++) {
 				const blockExtent = length => Math.ceil(Math.max(1, length >> mip) / 4) * 4;
 				enc.copyTextureToTexture({texture, mipLevel: mip}, {texture: alias.texture, mipLevel: mip},
 					[blockExtent(texture.width), blockExtent(texture.height), texture.depthOrArrayLayers]);
 			}
-			queue.submit([enc.finish()]);
 			alias.dirty = false;
 		}
 		return alias.texture.createView(options);
@@ -294,8 +328,7 @@ Module['initWebGPUMini'] = async function () {
 		return pipelines.get(key);
 	}
 	function render(target, color, p, resources, draw, depthStencilAttachment) {
-		const encoder = device.createCommandEncoder();
-		const pass = encoder.beginRenderPass({colorAttachments: !target ? [] : [{
+		const pass = rasterBatch.encoder().beginRenderPass({colorAttachments: !target ? [] : [{
 			view: target.createView({mipLevelCount: 1}), loadOp: color ? 'clear' : 'load', storeOp: 'store', clearValue: color ?? undefined,
 		}], depthStencilAttachment});
 		if (p) {
@@ -306,7 +339,6 @@ Module['initWebGPUMini'] = async function () {
 			draw(pass);
 		}
 		pass.end();
-		queue.submit([encoder.finish()]);
 	}
 	let depthResolvePipeline;
 	function getDepthResolvePipeline() {
@@ -364,8 +396,8 @@ Module['initWebGPUMini'] = async function () {
 				});
 			}
 			// Native depth sampling provides precisely the stored depth; no
-			// assumed default value or transfer function. The immediate submit
-			// follows any draws which had already sampled the previous contents.
+			// assumed default value or transfer function. The pass follows any
+			// draws which had already sampled the previous contents.
 			render(alias.texture, null, depthColorPipeline, [source.createView({aspect: 'depth-only'})], pass => pass.draw(3));
 			alias.dirty = false;
 		}
@@ -376,7 +408,7 @@ Module['initWebGPUMini'] = async function () {
 		if (alias) alias.dirty = true;
 	}
 	const depthClearPipelines = new Map();
-	let depthClearValue;
+	let depthClearValue, depthClearContents;
 	function depthClearPipeline(format) {
 		if (!depthClearPipelines.has(format)) {
 			const module = device.createShaderModule({code: `
@@ -417,6 +449,7 @@ Module['initWebGPUMini'] = async function () {
 		'supportsBC': device.features.has('texture-compression-bc'),
 		'sampleView': sampleView,
 		flushRaster: rasterBatch.flush,
+		endRasterPass: rasterBatch.endPass,
 		'translated': await globalThis['createMiniTranslator']?.(device, image, upload, queue.submit),
 		'spatial': globalThis['webgpuMiniSpatialShaders'] === true ? await globalThis['createMiniSpatial']?.(device, image, upload, render, sceneDepth, {
 			get: id => images.get(id), slice: id => slices.get(id), screenDepthView,
@@ -458,11 +491,9 @@ Module['initWebGPUMini'] = async function () {
 				return;
 			}
 			const color = HEAPF32.subarray(clearPtr / 4, clearPtr / 4 + 4);
-			const encoder = device.createCommandEncoder();
-			encoder.beginRenderPass({colorAttachments: [{
+			rasterBatch.encoder().beginRenderPass({colorAttachments: [{
 				view: target.createView({...range, dimension:'2d', format, mipLevelCount:1}), loadOp: 'clear', storeOp: 'store', clearValue: color,
 			}]}).end();
-			queue.submit([encoder.finish()]);
 		},
 		clearScene(dst, w, h, depthID, clearPtr, depthPtr, samples, depth32) {
 			const slice = slices.get(dst);
@@ -479,12 +510,10 @@ Module['initWebGPUMini'] = async function () {
 				this.unsupported('scene clear attachment shape');
 				return;
 			}
-			const encoder = device.createCommandEncoder();
-			encoder.beginRenderPass({colorAttachments: [{
+			rasterBatch.encoder().beginRenderPass({colorAttachments: [{
 				view: target.createView({...range, dimension: '2d', format, mipLevelCount: 1}),
 				loadOp: color ? 'clear' : 'load', storeOp: 'store', clearValue: color,
 			}], depthStencilAttachment: sceneDepth(depth, depthPtr)}).end();
-			queue.submit([encoder.finish()]);
 		},
 		resolveDepth(src, dst, w, h, samples) {
 			const source = images.get(src);
@@ -504,22 +533,19 @@ Module['initWebGPUMini'] = async function () {
 		resolveScene(src, dst, w, h) {
 			const source = image(src, w, h, 1, 'rgb10a2unorm', 1, false, 4);
 			const target = image(dst, w, h, 1, source.format);
-			const encoder = device.createCommandEncoder();
-			encoder.beginRenderPass({colorAttachments: [{
+			rasterBatch.encoder().beginRenderPass({colorAttachments: [{
 				view: source.createView(), resolveTarget: target.createView(),
 				loadOp: 'load', storeOp: 'store',
 			}]}).end();
-			queue.submit([encoder.finish()]);
 		},
 		clear(id, colorPtr, first, levels) {
 			const texture = images.get(id);
 			const clearValue = HEAPF32.subarray(colorPtr / 4, colorPtr / 4 + 4);
-			const enc = device.createCommandEncoder();
+			const enc = rasterBatch.encoder();
 			for (let mip = first; mip < first + levels; mip++) {
 				const view = texture.createView({baseMipLevel: mip, mipLevelCount: 1});
 				enc.beginRenderPass({colorAttachments: [{view, loadOp: 'clear', storeOp: 'store', clearValue}]}).end();
 			}
-			queue.submit([enc.finish()]);
 		},
 		transfer(id, mipLevel, origin, extent, ptr, pitch, rowBytes, rowsPerImage, download, bufferID) {
 			const view = {texture: images.get(id), mipLevel, origin};
@@ -560,9 +586,7 @@ Module['initWebGPUMini'] = async function () {
 			const from = src && geometryBuffers.get(src);
 			if (!target || (src && !from)) throw new Error('missing persistent particle buffer');
 			if (from) {
-				const command = device.createCommandEncoder();
-				command.copyBufferToBuffer(from, srcOffset, target, dstOffset, size);
-				queue.submit([command.finish()]);
+				rasterBatch.encoder().copyBufferToBuffer(from, srcOffset, target, dstOffset, size);
 			} else {
 				queue.writeBuffer(target, dstOffset, HEAPU8.subarray(srcOffset, srcOffset + size));
 			}
@@ -570,22 +594,35 @@ Module['initWebGPUMini'] = async function () {
 		clearParticleStorage(dst, offset, size) {
 			const target = geometryBuffers.get(dst);
 			if (!target) throw new Error('missing persistent particle buffer');
-			const command = device.createCommandEncoder();
-			command.clearBuffer(target, offset, size);
-			queue.submit([command.finish()]);
+			rasterBatch.encoder().clearBuffer(target, offset, size);
 		},
-		syncShared(id, ptr, size) {
-			let buffer = sharedBuffers.get(id);
-			if (!buffer) {
-				buffer = device.createBuffer({label: 'RD shared input', size,
-					usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
-				sharedBuffers.set(id, buffer);
+		// Send the bytes [begin, end) of a CPU-owned buffer that changed.
+		syncShared(id, ptr, size, begin, end) {
+			const padded = Math.ceil(size / 4) * 4;
+			let shared = sharedBuffers.get(id);
+			if (!shared) {
+				shared = {used: 0, buffer: device.createBuffer({label: 'RD shared input', size: padded,
+					usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST})};
+				sharedBuffers.set(id, shared);
+				begin = 0;
+				end = size;
 			}
-			queue.writeBuffer(buffer, 0, HEAPU8, ptr, size);
+			// Commands already recorded read the previous contents.
+			if (shared.used === rasterBatch.epoch) rasterBatch.flush();
+			begin = Math.floor(begin / 4) * 4;
+			const whole = Math.min(Math.ceil(end / 4) * 4, Math.floor(size / 4) * 4);
+			if (whole > begin) device.queue.writeBuffer(shared.buffer, begin, HEAPU8, ptr + begin, whole - begin);
+			if (end > whole) {
+				const tail = new Uint8Array(4);
+				tail.set(HEAPU8.subarray(ptr + whole, ptr + size));
+				device.queue.writeBuffer(shared.buffer, whole, tail);
+			}
 		},
 		freeShared(id) {
-			rasterBatch.flush();
-			sharedBuffers.get(id)?.destroy();
+			const shared = sharedBuffers.get(id);
+			if (!shared) return;
+			if (shared.used === rasterBatch.epoch) rasterBatch.flush();
+			shared.buffer.destroy();
 			sharedBuffers.delete(id);
 		},
 		freeGeometry(id) {
@@ -631,8 +668,13 @@ Module['initWebGPUMini'] = async function () {
 			}
 			// A WebGPU load clear would also erase neighboring atlas tiles.
 			// Draw the requested value only inside the RD rectangle instead.
-			depthClearValue ??= device.createBuffer({size: 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
-			queue.writeBuffer(depthClearValue, 0, new Float32Array([value]));
+			if (!depthClearValue) {
+				depthClearValue = device.createBuffer({size: 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+			}
+			if (value !== depthClearContents) {
+				queue.writeBuffer(depthClearValue, 0, new Float32Array([value]));
+				depthClearContents = value;
+			}
 			render(null, null, depthClearPipeline(atlas.format), [{buffer: depthClearValue}], (pass) => {
 				pass.setScissorRect(x, y, width, height);
 				pass.draw(3);
@@ -655,6 +697,7 @@ Module['initWebGPUMini'] = async function () {
 					pass.draw(count, 1, first);
 				}
 			}, depthOnly.attachment(atlas));
+			rasterBatch.flush();
 			vb.destroy();
 			ib?.destroy();
 			ubo.destroy();
@@ -701,6 +744,7 @@ Module['initWebGPUMini'] = async function () {
 					pass.draw(count, 1, first);
 				}
 			}, sceneDepth(depth, depthPtr));
+			rasterBatch.flush();
 			vb.destroy();
 			uv.destroy();
 			normals?.destroy();
