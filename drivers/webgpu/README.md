@@ -145,6 +145,18 @@ Prototype 0 compares three ways to do that and keeps the first that passes:
    promise resolves. Needs a proof that the whole calling stack, including
    dynamically linked GDExtensions and reentrant callbacks, can suspend, and
    a list of the browsers that have it.
+   *Prototype 0a result* (`misc/scripts/webgpu/jspi_probe`): three waits
+   from a dynamically linked side module returned correct bytes in Chrome
+   158 and Firefox 162 (headed; headless Firefox on Windows has no adapter).
+   Safari has no JSPI. Requirements found:
+   - Every frame runs through `WebAssembly.promising()` from a loop of our
+     own that requests the next frame only after the previous one resolved.
+     `emscripten_set_main_loop()` cannot suspend.
+   - While a frame is suspended, other JS callbacks (input, timers) still
+     enter the module. Every entry point reachable from JS must be safe
+     mid-wait: it only queues work and never touches the renderer.
+   - No wait while the swapchain texture of the frame is held; the texture
+     is taken at submit.
 2. **Device on another thread.** The engine runs in a worker and blocks on an
    atomic; the main thread owns the device and services it. Threads builds
    only.
