@@ -93,6 +93,12 @@ are not a performance comparison to optimized, prebaked or hardware builds.
   loop yields while a mapping is pending so stock RD can drain its frame
   slot synchronously. This blocks subsequent frames until the map completes;
   it is not a general asynchronous scheduling solution.
+* A texture download that RD needs at once (`texture_get_data()`, so
+  `Texture2D.get_image()`) is read in `buffer_map()` through a canvas: the
+  bytes are drawn as opaque pixels and fetched with `getImageData()`. This
+  stalls like a native readback and needs no change to the main loop. If the
+  browser alters canvas reads for privacy, the call fails with an error
+  instead of returning wrong data.
 
 ## Directional lighting and shadows
 
@@ -201,7 +207,7 @@ single-precision ABI.
 Most declared resources are metadata until used, and ordinary RD buffers
 have a CPU backing. Only selected formats/transfers are covered. Texture
 views and slices alias the base resource; swizzles, arbitrary formats,
-compressed data, synchronous downloads and slice semantics are not supported.
+compressed data and slice semantics are not supported.
 Compute/indirect/raytracing operations and secondary command buffers are not
 implemented. This driver issues work in encounter order on one queue.
 Synchronization IDs and query/limit responses are compatibility scaffolding,

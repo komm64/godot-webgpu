@@ -111,6 +111,60 @@ function createMiniRasterBatch(device) {
 	};
 }
 
+// Reads a storage buffer back before returning. WebGPU only maps buffers
+// asynchronously, but a 2D canvas can read a WebGPU canvas at once: draw the
+// bytes as opaque RGB pixels, which the canvases pass through unchanged.
+function createMiniReadNow(device, queue) {
+	const maxWidth = 4096;
+	const source = new OffscreenCanvas(1, 1), copy = new OffscreenCanvas(1, 1);
+	const context = source.getContext('webgpu');
+	const reader = copy.getContext('2d', {alpha: false, willReadFrequently: true});
+	if (!context || !reader) return () => null;
+	const format = 'rgba8unorm';
+	context.configure({device, format, alphaMode: 'opaque'});
+	const module = device.createShaderModule({code: `
+@group(0) @binding(0) var<storage, read> words: array<u32>;
+struct Varyings { @builtin(position) position: vec4f, @location(0) @interpolate(flat) width: u32 }
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) width: u32) -> Varyings {
+	return Varyings(vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0), width);
+}
+fn byte(i: u32) -> f32 { return f32((words[i / 4u] >> (i % 4u * 8u)) & 255u) / 255.0; }
+@fragment fn fs(v: Varyings) -> @location(0) vec4f {
+	let i = (u32(v.position.y) * v.width + u32(v.position.x)) * 3u;
+	return vec4f(byte(i), byte(i + 1u), byte(i + 2u), 1.0);
+}`});
+	const pipeline = device.createRenderPipeline({layout: 'auto', vertex: {module}, fragment: {module, targets: [{format}]}});
+	function read(buffer, size) {
+		const pixels = Math.ceil(size / 3), width = Math.min(pixels, maxWidth), height = Math.ceil(pixels / width);
+		if (height > device.limits.maxTextureDimension2D) return null;
+		for (const canvas of [source, copy]) {
+			canvas.width = width;
+			canvas.height = height;
+		}
+		const enc = device.createCommandEncoder();
+		const pass = enc.beginRenderPass({colorAttachments: [{view: context.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store'}]});
+		pass.setPipeline(pipeline);
+		pass.setBindGroup(0, device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [{binding: 0, resource: {buffer}}]}));
+		pass.draw(3, 1, 0, width);
+		pass.end();
+		queue.submit([enc.finish()]);
+		reader.drawImage(source, 0, 0);
+		const rgba = reader.getImageData(0, 0, width, height).data;
+		const data = new Uint8Array(size);
+		for (let from = 0, to = 0; to < size; from++) {
+			if ((from & 3) !== 3) data[to++] = rgba[from];
+		}
+		return data;
+	}
+	// Privacy modes may add noise to canvas reads. Never return altered data.
+	const sample = Uint8Array.from({length: 12288}, (_, i) => (i * 167 + (i >> 8) * 59) & 255);
+	const buffer = device.createBuffer({size: sample.length, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.STORAGE});
+	queue.writeBuffer(buffer, 0, sample);
+	const exact = read(buffer, sample.length).every((value, i) => value === sample[i]);
+	buffer.destroy();
+	return exact ? read : () => null;
+}
+
 Module['initWebGPUMini'] = async function () {
 	const adapter = await navigator.gpu?.requestAdapter();
 	if (!adapter) {
@@ -166,7 +220,9 @@ Module['initWebGPUMini'] = async function () {
 	};
 	const samplers = new Map();
 	const depthLinearSamplers = new Set();
-	const maps = new Map();
+	// Texture downloads that the CPU has not received yet.
+	const downloads = new Set();
+	let readNow = null;
 	const reported = new Set();
 	const pipelines = new Map();
 	let context;
@@ -444,6 +500,28 @@ Module['initWebGPUMini'] = async function () {
 			stencilReadOnly: depth.format.includes('stencil') ? true : undefined,
 		};
 	}
+	function endDownload(download) {
+		if (!downloads.delete(download)) return;
+		download.stage.destroy();
+		Module['wgMini'].pending--;
+	}
+	async function mapDownload(download) {
+		if (!downloads.has(download)) return;
+		const {stage, size, ptr} = download;
+		const target = device.createBuffer({size: stage.size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+		try {
+			const enc = device.createCommandEncoder();
+			enc.copyBufferToBuffer(stage, 0, target, 0, stage.size);
+			queue.submit([enc.finish()]);
+			await target.mapAsync(GPUMapMode.READ);
+			if (downloads.has(download)) HEAPU8.set(new Uint8Array(target.getMappedRange(), 0, size), ptr);
+		} catch (e) {
+			console.error('WebGPU mini download failed', e);
+		} finally {
+			target.destroy();
+			endDownload(download);
+		}
+	}
 	Module['wgMini'] = {
 		pending: 0,
 		'supportsBC': device.features.has('texture-compression-bc'),
@@ -558,27 +636,30 @@ Module['initWebGPUMini'] = async function () {
 				depthChanged(view.texture);
 				return;
 			}
-			const dst = device.createBuffer({size: Math.ceil(size / 4) * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
-			const enc = device.createCommandEncoder();
-			enc.copyTextureToBuffer(view, {buffer: dst, ...layout}, extent);
-			queue.submit([enc.finish()]);
-			const token = {bufferID};
-			maps.set(dst, token);
+			const stage = device.createBuffer({size: Math.ceil(size / 4) * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | GPUBufferUsage.STORAGE});
+			rasterBatch.encoder().copyTextureToBuffer(view, {buffer: stage, ...layout}, extent);
+			const entry = {bufferID, stage, size, ptr};
+			downloads.add(entry);
 			this.pending++;
-			dst.mapAsync(GPUMapMode.READ).then(() => {
-				if (maps.get(dst) === token) {
-					HEAPU8.set(new Uint8Array(dst.getMappedRange(), 0, size), ptr);
-					dst.unmap();
-				}
-			}).catch((e) => console.error('WebGPU mini download failed', e)).finally(() => {
-				maps.delete(dst);
-				dst.destroy();
-				this.pending--;
-			});
+			// Unless buffer_map() asks for the data in this same call, map it
+			// without stalling. The main loop yields until it has arrived.
+			queueMicrotask(() => mapDownload(entry));
 		},
-		unmap(bufferID) {
-			for (const [dst, token] of maps) {
-				if (token.bufferID === bufferID) maps.delete(dst);
+		// The caller needs the data of this CPU buffer now. False if it cannot be had.
+		finishDownloads(bufferID) {
+			for (const download of downloads) {
+				if (download.bufferID !== bufferID) continue;
+				readNow ??= createMiniReadNow(device, queue);
+				const data = readNow(download.stage, download.size);
+				if (!data) return false;
+				HEAPU8.set(data, download.ptr);
+				endDownload(download);
+			}
+			return true;
+		},
+		dropDownloads(bufferID) {
+			for (const download of downloads) {
+				if (download.bufferID === bufferID) endDownload(download);
 			}
 		},
 		copyParticleStorage(dst, dstOffset, src, srcOffset, size) {
@@ -764,7 +845,7 @@ Module['initWebGPUMini'] = async function () {
 			depthClearValue?.destroy();
 			for (const buffer of geometryBuffers.values()) buffer.destroy();
 			geometryBuffers.clear();
-			maps.clear();
+			downloads.clear();
 			context?.unconfigure();
 			device.destroy();
 		},

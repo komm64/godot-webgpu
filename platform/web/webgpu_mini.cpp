@@ -48,6 +48,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 		bool storage = false;
 		bool gpu_storage = false;
 		bool cpu_read_failed = false;
+		bool downloading = false; // The GPU may still owe it texture data.
 		// Inputs keep one GPU copy. Only the bytes that changed are sent to it.
 		bool shared_created = false;
 		bool mapped = false; // May have changed anywhere since "seen".
@@ -492,6 +493,7 @@ class MiniDriver final : public RenderingDeviceDriver {
 		get_compressed_image_format_block_dimensions(format, block_w, block_h);
 		const uint32_t block_bytes = block_w == 1 && block_h == 1 ? get_image_format_pixel_size(format) : get_compressed_image_format_block_byte_size(format);
 		const uint64_t capacity = bytes(buffer)->data.size();
+		bytes(buffer)->downloading |= download;
 		for (uint32_t i = 0; i < regions.size(); ++i) {
 			const auto &r = regions[i];
 			const auto &size = r.texture_region_size;
@@ -754,7 +756,7 @@ public:
 	}
 	bool buffer_set_texel_format(BufferID p_buffer, DataFormat p_format) override { return true; }
 	void buffer_free(BufferID p_buffer) override {
-		EM_ASM({ Module["wgMini"].unmap($0); }, uint32_t(p_buffer.id));
+		EM_ASM({ Module["wgMini"].dropDownloads($0); }, uint32_t(p_buffer.id));
 		if (bytes(p_buffer)->gpu_storage || (spatial_geometry_enabled && bytes(p_buffer)->storage_vertex)) {
 			EM_ASM({ Module["wgMini"].freeGeometry($0); }, bytes(p_buffer)->serial);
 		}
@@ -770,6 +772,11 @@ public:
 	uint8_t *buffer_map(BufferID p_buffer) override {
 		ERR_FAIL_COND_V_MSG(bytes(p_buffer)->gpu_geometry || bytes(p_buffer)->gpu_storage || bytes(p_buffer)->cpu_read_failed, nullptr,
 				"Mini cannot map GPU-owned geometry or particle storage on the CPU.");
+		if (bytes(p_buffer)->downloading) {
+			ERR_FAIL_COND_V_MSG(!EM_ASM_INT({ return Module["wgMini"].finishDownloads($0); }, uint32_t(p_buffer.id)), nullptr,
+					"This browser cannot read GPU data back immediately. Use an asynchronous request instead.");
+			bytes(p_buffer)->downloading = false;
+		}
 		bytes(p_buffer)->mapped = true;
 		return bytes(p_buffer)->data.ptr();
 	}
@@ -935,7 +942,8 @@ public:
 	void command_pipeline_barrier(CommandBufferID p_cmd_buffer, BitField<PipelineStageBits> p_src_stages, BitField<PipelineStageBits> p_dst_stages, VectorView<MemoryAccessBarrier> p_memory_barriers, VectorView<BufferBarrier> p_buffer_barriers, VectorView<TextureBarrier> p_texture_barriers, VectorView<AccelerationStructureBarrier> p_acceleration_structure_barriers) override {}
 	// Single stream: upload, draw and download operations submit to the same queue
 	// as they are encountered. No secondary buffers or cross-queue dependencies.
-	// The frame pump yields for pending maps; this is not a blocking GPU fence.
+	// The frame pump yields for pending maps, and buffer_map() completes downloads
+	// that are needed sooner; this is not a blocking GPU fence.
 	FenceID fence_create() override { return FenceID(serial++); }
 	Error fence_wait(FenceID p_fence) override { return OK; }
 	void fence_free(FenceID p_fence) override {}
