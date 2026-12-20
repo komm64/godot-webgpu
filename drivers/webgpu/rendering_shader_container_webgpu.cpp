@@ -113,6 +113,8 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 	uint32_t flat_idx = 0;
 	uint32_t set3_dense_binding_count = 0;
 	uint32_t total_binding_stages = 0;
+	LocalVector<uint32_t> group_binding_end;
+	group_binding_end.resize(p_shader.uniform_sets.size());
 	for (uint32_t set_idx = 0; set_idx < p_shader.uniform_sets.size(); set_idx++) {
 		const ReflectDescriptorSet &set_uniforms = p_shader.uniform_sets[set_idx];
 		uint32_t next_wgpu_binding = 0;
@@ -201,6 +203,7 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 			next_wgpu_binding += binding_count;
 			total_binding_stages += binding_count;
 		}
+		group_binding_end[set_idx] = next_wgpu_binding;
 		if (set_idx == PUSH_CONSTANT_GROUP) {
 			set3_dense_binding_count = next_wgpu_binding;
 		}
@@ -227,6 +230,22 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 		wgpu_header.push_constant_binding = 0;
 		wgpu_header.push_constant_size = 0;
 		wgpu_header.push_constant_stages = 0;
+	}
+
+	// Step 2b: Reserve a float alias binding after the group's other bindings for every single separate
+	// texture. The translator uses it only for a depth texture that is also sampled without a comparison.
+	for (uint32_t i = 0; i < options.remaps.size(); i++) {
+		WebGPUBindingRemap &rm = options.remaps[i];
+		if (RDC::UniformType(wgpu_uniforms_data[i].rd_type) != RDC::UNIFORM_TYPE_TEXTURE || rm.array_length != 1) {
+			continue;
+		}
+		uint32_t &end = group_binding_end[rm.wgpu_group];
+		if (rm.wgpu_group == wgpu_header.push_constant_group && end == wgpu_header.push_constant_binding) {
+			end++;
+		}
+		rm.wgpu_depth_alias_binding = end++;
+		// Recorded for every shader, so sets stay compatible; unused aliases have no stages and are omitted.
+		wgpu_uniforms_data.ptrw()[i].depth_alias_binding = rm.wgpu_depth_alias_binding;
 	}
 
 	// Step 3: Translate each stage to WGSL and merge translator-observed resource usage.
@@ -276,6 +295,10 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 				} else if (elem < ud.binding_count) {
 					stages_w[ud.binding_stages_offset + elem] |= stage_bit;
 				}
+			}
+
+			if (usage.depth_alias_used) {
+				wgpu_uniforms_data.ptrw()[u_flat_idx].depth_alias_stages |= stage_bit;
 			}
 
 			UniformAccum &acc = accums[u_flat_idx];

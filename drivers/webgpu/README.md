@@ -231,6 +231,9 @@ where the shader samples it with a filtering sampler.
 - A depth texture bound to a float slot is read through a float copy (R32F,
   or R16F without `float32-filterable`). A blit refreshes the copy before the
   next pass that follows a depth write, copy or clear.
+- A depth image sampled both with and without comparison gets a float alias
+  binding after its group's last binding. Non-comparison samples read the alias,
+  which is bound to the float copy; comparison samples keep the depth binding.
 - A texture only read with `textureLoad()` is declared `unfilterable-float`.
 - Otherwise the translator builds the texture/sampler use graph across sets
   and stages, splits shared samplers so each pair has its own, and generates

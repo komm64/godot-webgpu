@@ -38,7 +38,7 @@ class RenderingShaderContainerWebGPU : public RenderingShaderContainer {
 
 public:
 	static constexpr uint32_t FORMAT_MAGIC = 0x57475055; // 'WGPU'
-	static constexpr uint32_t FORMAT_VERSION = 3;
+	static constexpr uint32_t FORMAT_VERSION = 4;
 
 	struct HeaderData {
 		uint32_t push_constant_group = UINT32_MAX;
@@ -70,6 +70,10 @@ public:
 		// Offset into WebGPUShaderManifest::binding_stages; length is binding_count.
 		// Each entry is a BitField<RDC::ShaderStage> of stages whose WGSL references that dense binding.
 		uint32_t binding_stages_offset = 0;
+		// Float alias binding of a depth texture that is also sampled without a comparison
+		// (UINT32_MAX if none), and the stages that read it. The driver binds a float copy there.
+		uint32_t depth_alias_binding = UINT32_MAX;
+		uint32_t depth_alias_stages = 0;
 	};
 
 	struct WebGPUShaderManifest {

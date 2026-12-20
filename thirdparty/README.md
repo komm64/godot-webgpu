@@ -1072,6 +1072,9 @@ Patches:
   `OpUnreachable` block in a value-returning function, which WGSL requires.
 - `0006-subpass-input-not-storage.patch` (Godot-specific): do not treat `subpassInput` (sampled == 2,
   `DimSubpassData`) as a storage image; it is read with `textureLoad` on a sampled texture.
+- `0007-depth-alias.patch` (Godot-specific): `set_depth_alias_binding` gives a depth image a float
+  alias binding (`<name>_float`); non-comparison samples of the image read the alias, so a
+  filtering sampler shared with them stays valid. `is_depth_alias_used` reports whether it was emitted.
 
 
 ## spirv-headers

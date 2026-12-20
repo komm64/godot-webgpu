@@ -483,6 +483,16 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 						entry.texture.multisampled = (ud.multisampled != 0);
 						push_or_omit(set_idx, entry);
 					}
+					// A depth texture also sampled without comparison gets a float alias slot,
+					// which reads the texture's float copy.
+					if (ud.depth_alias_binding != UINT32_MAX) {
+						WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+						entry.binding = ud.depth_alias_binding;
+						entry.visibility = _rd_stages_to_wgpu(ud.depth_alias_stages);
+						entry.texture.sampleType = WGPUTextureSampleType_Float;
+						entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
+						push_or_omit(set_idx, entry);
+					}
 				} break;
 
 				case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
@@ -741,6 +751,7 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 		b.rd_binding = ud.rd_binding;
 		b.wgpu_binding = ud.wgpu_binding;
 		b.binding_count = ud.binding_count;
+		b.depth_alias_binding = ud.depth_alias_binding;
 		b.has_dynamic_offset = dyn_flags[uint32_t(m_idx)];
 
 		switch (expected_type) {
@@ -1082,6 +1093,12 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 					if (in_layout(e.binding)) {
 						bg_entries.push_back(e);
 					}
+				}
+				if (b.depth_alias_binding != UINT32_MAX && b.texture_count == 1 && in_layout(b.depth_alias_binding)) {
+					WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
+					e.binding = b.depth_alias_binding;
+					e.textureView = texture_view_for(p_set->textures[b.texture_offset], e.binding);
+					bg_entries.push_back(e);
 				}
 			} break;
 

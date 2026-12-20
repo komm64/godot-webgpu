@@ -2696,6 +2696,26 @@ void CompilerWGSL::set_sampler_part_binding(VariableID id, uint32_t binding)
 	sampler_part_bindings[id] = binding;
 }
 
+void CompilerWGSL::set_depth_alias_binding(VariableID id, uint32_t binding)
+{
+	depth_alias_bindings[id] = binding;
+}
+
+bool CompilerWGSL::is_depth_alias_used(VariableID id) const
+{
+	return depth_aliases_used.count(id) != 0;
+}
+
+uint32_t CompilerWGSL::depth_alias_variable(uint32_t img)
+{
+	auto *combined = maybe_get<SPIRCombinedImageSampler>(img);
+	uint32_t id = combined ? uint32_t(combined->image) : img;
+	auto *var = maybe_get_backing_variable(id);
+	if (!var || depth_alias_bindings.count(var->self) == 0)
+		return 0;
+	return var->self;
+}
+
 bool CompilerWGSL::is_resource_active(VariableID id) const
 {
 	if (ir.is_library_module)
@@ -3155,6 +3175,16 @@ void CompilerWGSL::emit_uniform(const SPIRVariable &var)
 	case SPIRType::Image:
 	case SPIRType::Sampler:
 		statement(binding_attributes(var.self), "var ", name, " : ", type_to_glsl(type, var.self), ";");
+		if (depth_aliases_used.count(var.self))
+		{
+			string alias_name = join(name, "_float");
+			resource_names.insert(alias_name);
+			string dim = type.image.dim == DimCube ? "cube" : "2d";
+			if (type.image.arrayed)
+				dim += "_array";
+			statement("@group(", get_decoration(var.self, DecorationDescriptorSet), ") @binding(",
+			          depth_alias_bindings[var.self], ") var ", alias_name, " : texture_", dim, "<f32>;");
+		}
 		break;
 
 	default:
@@ -3745,6 +3775,19 @@ string CompilerWGSL::to_function_args(const TextureFunctionArguments &args, bool
 	bool implicit_lod = implicit_lod_allowed();
 	bool depth = is_depth_texture(img);
 
+	// A depth image sampled without a comparison reads its float alias, if the caller provided one.
+	uint32_t depth_alias_var = 0;
+	if (depth && !args.dref && !args.base.is_fetch)
+	{
+		depth_alias_var = depth_alias_variable(img);
+		if (depth_alias_var)
+		{
+			if (depth_aliases_used.insert(depth_alias_var).second)
+				force_recompile();
+			depth = false;
+		}
+	}
+
 	uint32_t dims = 2;
 	switch (imgtype.image.dim)
 	{
@@ -3805,7 +3848,7 @@ string CompilerWGSL::to_function_args(const TextureFunctionArguments &args, bool
 			arglist.push_back("0");
 	}
 
-	arglist.push_back(to_image_expression(img));
+	arglist.push_back(depth_alias_var ? join(to_name(depth_alias_var), "_float") : to_image_expression(img));
 	arglist.push_back(to_sampler_expression(img));
 
 	// Coordinates.

@@ -312,6 +312,9 @@ Error webgpu_spirv_to_wgsl(
 					if (p_is_combined && rm.wgpu_sampler_binding != UINT32_MAX) {
 						compiler.set_sampler_part_binding(res.id, rm.wgpu_sampler_binding);
 					}
+					if (rm.wgpu_depth_alias_binding != UINT32_MAX) {
+						compiler.set_depth_alias_binding(res.id, rm.wgpu_depth_alias_binding);
+					}
 					TrackedResource tr;
 					tr.var_id = res.id;
 					tr.rd_set = orig_set;
@@ -360,6 +363,7 @@ Error webgpu_spirv_to_wgsl(
 			WebGPUResourceUsage usage;
 			usage.rd_set = tr.rd_set;
 			usage.rd_binding = tr.rd_binding;
+			usage.depth_alias_used = compiler.is_depth_alias_used(tr.var_id);
 
 			if (tr.array_length <= 1U) {
 				if (compiler.is_resource_active(tr.var_id)) {

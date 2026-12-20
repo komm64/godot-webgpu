@@ -30,9 +30,29 @@
 
 const GodotWebGPU = {
 	$GodotWebGPU__deps: ['$GodotRuntime'],
+	$GodotWebGPU__postset: 'GodotWebGPU.patchViewUsage();',
 	$GodotWebGPU: {
 		running: false,
 		rafId: 0,
+
+		// emdawnwebgpu drops WGPUTextureViewDescriptor.usage. An sRGB view of a
+		// storage-capable texture needs it: sRGB formats can't be storage-bound,
+		// so such a view inherits the texture's usage minus STORAGE_BINDING.
+		patchViewUsage: function () {
+			if (typeof GPUTexture === 'undefined' || GPUTexture.prototype.godotViewUsage) {
+				return;
+			}
+			const createView = GPUTexture.prototype.createView;
+			const STORAGE = 0x08; // GPUTextureUsage.STORAGE_BINDING
+			GPUTexture.prototype.godotViewUsage = true;
+			GPUTexture.prototype.createView = function (p_desc) {
+				if (p_desc && p_desc.usage === undefined && (this.usage & STORAGE)
+						&& typeof p_desc.format === 'string' && p_desc.format.endsWith('-srgb') && p_desc.format !== this.format) {
+					p_desc.usage = this.usage & ~STORAGE;
+				}
+				return createView.call(this, p_desc);
+			};
+		},
 	},
 
 	// The loop replaces emscripten_set_main_loop, so it must hold the runtime

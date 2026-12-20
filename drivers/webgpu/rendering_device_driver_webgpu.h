@@ -185,6 +185,7 @@ private:
 			uint32_t rd_binding = 0;
 			uint32_t wgpu_binding = 0;
 			uint32_t binding_count = 0;
+			uint32_t depth_alias_binding = UINT32_MAX; // Float alias of a depth texture (see the README).
 			bool has_dynamic_offset = false;
 			Buffer *buffer = nullptr;
 			uint32_t texture_offset = 0;

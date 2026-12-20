@@ -76,6 +76,8 @@ struct WebGPUBindingRemap {
 	uint32_t wgpu_group = 0;
 	uint32_t wgpu_binding = 0;
 	uint32_t wgpu_sampler_binding = UINT32_MAX;
+	// Binding for the float alias of a separate depth image that is also sampled without a comparison.
+	uint32_t wgpu_depth_alias_binding = UINT32_MAX;
 	uint32_t array_length = 1;
 };
 
@@ -97,6 +99,7 @@ struct WebGPUResourceUsage {
 	bool loaded = false;
 	bool is_depth = false;
 	bool is_comparison_sampler = false;
+	bool depth_alias_used = false; // Non-comparison samples read the float alias binding.
 	// Array element indices [0 .. array_length - 1] referenced by this stage's entry point.
 	// For non-array resources, contains {0} if referenced and is empty if unused.
 	LocalVector<uint32_t> used_elements;

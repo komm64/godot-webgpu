@@ -142,6 +142,12 @@ public:
 
 	void set_sampler_part_binding(VariableID id, uint32_t binding);
 
+	// A depth image that is also sampled without a comparison cannot share a filtering sampler in WebGPU.
+	// When a binding is set here, non-comparison samples of the image read a texture_*<f32> alias declared
+	// at this binding instead; the caller binds a float copy of the depth texture there.
+	void set_depth_alias_binding(VariableID id, uint32_t binding);
+	bool is_depth_alias_used(VariableID id) const;
+
 	bool is_resource_active(VariableID id) const;
 	bool is_resource_array_element_active(VariableID id, uint32_t element) const;
 
@@ -339,6 +345,11 @@ private:
 
 	// Explicit bindings for the sampler part of combined image samplers, set by set_sampler_part_binding().
 	std::unordered_map<uint32_t, uint32_t> sampler_part_bindings;
+
+	// Float alias bindings of depth images (set_depth_alias_binding()) and the images whose alias is used.
+	std::unordered_map<uint32_t, uint32_t> depth_alias_bindings;
+	std::unordered_set<uint32_t> depth_aliases_used;
+	uint32_t depth_alias_variable(uint32_t img);
 
 	// Active resources and expanded resource-array elements reachable from the entry point.
 	std::unordered_set<VariableID> active_resource_vars;
