@@ -1,0 +1,55 @@
+#!/usr/bin/env python
+from misc.utility.scons_hints import *
+
+Import("env")
+
+env_webgpu = env.Clone()
+
+# Thirdparty source files: spirv-cross-wgsl (SPIR-V -> WGSL translator).
+
+thirdparty_dir = "#thirdparty/spirv-cross-wgsl/"
+thirdparty_sources = [
+    "spirv_cfg.cpp",
+    "spirv_cross.cpp",
+    "spirv_cross_parsed_ir.cpp",
+    "spirv_glsl.cpp",
+    "spirv_parser.cpp",
+    "spirv_wgsl.cpp",
+]
+thirdparty_sources = [thirdparty_dir + f for f in thirdparty_sources]
+
+# spirv-cross-wgsl throws exceptions (caught in spirv_to_wgsl.cpp), so build
+# it and spirv_to_wgsl.cpp in a cloned environment with exceptions enabled, and
+# in its own namespace so it does not clash with thirdparty/spirv-cross (Metal).
+env_spirv_cross = env_webgpu.Clone()
+env_spirv_cross.Prepend(CPPPATH=[thirdparty_dir])
+env_spirv_cross.Append(CPPDEFINES=[("SPIRV_CROSS_NAMESPACE_OVERRIDE", "spirv_cross_wgsl")])
+
+if env.msvc:
+    env_spirv_cross["CPPDEFINES"] = [
+        d for d in env_spirv_cross["CPPDEFINES"] if d != ("_HAS_EXCEPTIONS", 0) and d != "_HAS_EXCEPTIONS"
+    ]
+    env_spirv_cross.Append(CXXFLAGS=["/EHsc"])
+else:
+    env_spirv_cross["CXXFLAGS"] = [f for f in env_spirv_cross["CXXFLAGS"] if f != "-fno-exceptions"]
+    if env["platform"] == "web":
+        # Wasm exceptions for the translator files; the link needs the flag too
+        # so that a throw inside spirv-cross-wgsl reaches spirv_to_wgsl's catch.
+        env_spirv_cross.Append(CCFLAGS=["-fwasm-exceptions"])
+        env.AppendUnique(LINKFLAGS=["-fwasm-exceptions"])
+    else:
+        env_spirv_cross.Append(CXXFLAGS=["-fexceptions"])
+
+thirdparty_obj = []
+env_thirdparty = env_spirv_cross.Clone()
+env_thirdparty.disable_warnings()
+env_thirdparty.add_source_files(thirdparty_obj, thirdparty_sources)
+env.drivers_sources += thirdparty_obj
+
+# Translator entry point (the only file that includes spirv-cross-wgsl).
+translator_obj = []
+env_spirv_cross.add_source_files(translator_obj, ["spirv_to_wgsl.cpp"])
+env.drivers_sources += translator_obj
+
+# Needed to force rebuilding the translator when the thirdparty library is updated.
+env.Depends(translator_obj, thirdparty_obj)

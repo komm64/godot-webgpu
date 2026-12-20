@@ -581,6 +581,12 @@ Comment: SPIRV-Cross
 Copyright: 2015-2021, Arm Limited
 License: Apache-2.0 or Expat
 
+Files: thirdparty/spirv-cross-wgsl/*
+Comment: SPIRV-Cross WGSL
+Copyright: 2015-2021, Arm Limited
+ 2026, Ludicon LLC
+License: Apache-2.0 or Expat
+
 Files: thirdparty/spirv-headers/*
 Comment: SPIRV-Headers
 Copyright: 2015-2024, The Khronos Group Inc.
