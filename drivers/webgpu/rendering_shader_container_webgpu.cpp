@@ -83,6 +83,7 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 	wgpu_header = HeaderData();
 	wgpu_uniforms_data.clear();
 	wgpu_uniforms_data.resize(reflection_binding_set_uniforms_data.size());
+	wgpu_binding_stages.clear();
 
 	WebGPUSpirvToWgslOptions options;
 
@@ -101,8 +102,17 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 
 	HashMap<uint64_t, uint32_t> key_to_flat_index;
 
+	static constexpr uint32_t MAX_BIND_GROUPS = 4;
+	static constexpr uint32_t PUSH_CONSTANT_GROUP = MAX_BIND_GROUPS - 1;
+
+	if (p_shader.uniform_sets.size() > MAX_BIND_GROUPS) {
+		ERR_FAIL_V_MSG(false, vformat("WebGPU: Shader '%s' uses %d uniform sets, exceeding the maximum of %d bind groups.", name_str, p_shader.uniform_sets.size(), MAX_BIND_GROUPS));
+	}
+
 	// Step 1: Dense binding allocation across all sets (union across stages).
 	uint32_t flat_idx = 0;
+	uint32_t set3_dense_binding_count = 0;
+	uint32_t total_binding_stages = 0;
 	for (uint32_t set_idx = 0; set_idx < p_shader.uniform_sets.size(); set_idx++) {
 		const ReflectDescriptorSet &set_uniforms = p_shader.uniform_sets[set_idx];
 		uint32_t next_wgpu_binding = 0;
@@ -150,6 +160,7 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 			ud.rd_binding = u.binding;
 			ud.wgpu_binding = next_wgpu_binding;
 			ud.binding_count = binding_count;
+			ud.binding_stages_offset = total_binding_stages;
 			ud.stages = uint32_t(u.stages);
 			ud.writable = u.writable ? 1U : 0U;
 			ud.storage_format = uint32_t(u.image.format);
@@ -188,13 +199,25 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 
 			key_to_flat_index[_set_binding_key(set_idx, u.binding)] = flat_idx;
 			next_wgpu_binding += binding_count;
+			total_binding_stages += binding_count;
+		}
+		if (set_idx == PUSH_CONSTANT_GROUP) {
+			set3_dense_binding_count = next_wgpu_binding;
 		}
 	}
 
-	// Step 2: Push constants go to group = uniform_sets.size(), binding = 0.
+	wgpu_binding_stages.resize(total_binding_stages);
+	if (total_binding_stages > 0) {
+		memset(wgpu_binding_stages.ptrw(), 0, total_binding_stages * sizeof(uint32_t));
+	}
+	wgpu_header.total_binding_stages_count = total_binding_stages;
+
+	// Step 2: Push constants share the last bind group (group 3).
+	// If the shader has set 3, the push binding is appended after set 3's dense bindings;
+	// otherwise group 3 is synthesised with the push binding at binding 0.
 	if (p_shader.push_constant_size > 0) {
-		wgpu_header.push_constant_group = p_shader.uniform_sets.size();
-		wgpu_header.push_constant_binding = 0;
+		wgpu_header.push_constant_group = PUSH_CONSTANT_GROUP;
+		wgpu_header.push_constant_binding = (p_shader.uniform_sets.size() > PUSH_CONSTANT_GROUP) ? set3_dense_binding_count : 0U;
 		wgpu_header.push_constant_size = STEPIFY(p_shader.push_constant_size, 16U);
 		wgpu_header.push_constant_stages = uint32_t(p_shader.push_constant_stages);
 		options.push_constant_group = wgpu_header.push_constant_group;
@@ -209,19 +232,26 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 	// Step 3: Translate each stage to WGSL and merge translator-observed resource usage.
 	const LocalVector<ReflectShaderStage> &stages = p_shader.shader_stages;
 	shaders.resize(stages.size());
+	uint32_t actual_push_constant_stages = 0;
 
 	for (uint32_t i = 0; i < stages.size(); i++) {
 		const ReflectShaderStage &stage_data = stages[i];
 		const RDC::ShaderStage stage = stage_data.shader_stage;
+		const uint32_t stage_bit = 1U << uint32_t(stage);
 		const Span<uint32_t> spirv = stage_data.spirv();
 
 		String wgsl;
 		LocalVector<WebGPUResourceUsage> stage_usages;
 		String error;
-		const Error err = webgpu_spirv_to_wgsl(spirv.ptr(), spirv.size(), options, wgsl, stage_usages, error);
+		bool stage_uses_push_constants = false;
+		const Error err = webgpu_spirv_to_wgsl(spirv.ptr(), spirv.size(), options, wgsl, stage_usages, error, &stage_uses_push_constants);
 		if (err != OK) {
 			ERR_PRINT(vformat("WebGPU: Failed to translate SPIR-V to WGSL for shader '%s' stage %s: %s", name_str, RDC::SHADER_STAGE_NAMES[stage], error));
 			return false;
+		}
+
+		if (stage_uses_push_constants) {
+			actual_push_constant_stages |= stage_bit;
 		}
 
 		for (uint32_t u_i = 0; u_i < stage_usages.size(); u_i++) {
@@ -230,7 +260,25 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 			if (!idx_ptr) {
 				continue;
 			}
-			UniformAccum &acc = accums[*idx_ptr];
+			const uint32_t u_flat_idx = *idx_ptr;
+			const UniformData &ud = wgpu_uniforms_data[u_flat_idx];
+			const RDC::UniformType rtype = RDC::UniformType(ud.rd_type);
+			uint32_t *stages_w = wgpu_binding_stages.ptrw();
+
+			for (uint32_t e_i = 0; e_i < usage.used_elements.size(); e_i++) {
+				const uint32_t elem = usage.used_elements[e_i];
+				if (rtype == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE) {
+					const uint32_t array_len = MAX(1U, ud.binding_count / 2U);
+					if (elem < array_len) {
+						stages_w[ud.binding_stages_offset + elem] |= stage_bit;
+						stages_w[ud.binding_stages_offset + array_len + elem] |= stage_bit;
+					}
+				} else if (elem < ud.binding_count) {
+					stages_w[ud.binding_stages_offset + elem] |= stage_bit;
+				}
+			}
+
+			UniformAccum &acc = accums[u_flat_idx];
 			acc.any_sampled |= usage.sampled;
 			acc.any_loaded |= usage.loaded;
 			acc.any_depth |= usage.is_depth;
@@ -261,6 +309,9 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 	}
 
 	// Step 4: Finalize manifest entries from merged per-stage usage.
+	if (p_shader.push_constant_size > 0) {
+		wgpu_header.push_constant_stages = actual_push_constant_stages;
+	}
 	for (uint32_t i = 0; i < uint32_t(wgpu_uniforms_data.size()); i++) {
 		UniformData &ud = wgpu_uniforms_data.ptrw()[i];
 		const UniformAccum &acc = accums[i];
@@ -308,10 +359,14 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 }
 
 uint32_t RenderingShaderContainerWebGPU::_to_bytes_reflection_extra_data(uint8_t *p_bytes) const {
+	const uint32_t stages_bytes = uint32_t(wgpu_binding_stages.size()) * uint32_t(sizeof(uint32_t));
 	if (p_bytes != nullptr) {
 		memcpy(p_bytes, &wgpu_header, sizeof(HeaderData));
+		if (stages_bytes > 0) {
+			memcpy(p_bytes + sizeof(HeaderData), wgpu_binding_stages.ptr(), stages_bytes);
+		}
 	}
-	return sizeof(HeaderData);
+	return uint32_t(sizeof(HeaderData)) + stages_bytes;
 }
 
 uint32_t RenderingShaderContainerWebGPU::_to_bytes_reflection_binding_uniform_extra_data(uint8_t *p_bytes, uint32_t p_index) const {
@@ -323,8 +378,15 @@ uint32_t RenderingShaderContainerWebGPU::_to_bytes_reflection_binding_uniform_ex
 
 uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_extra_data(const uint8_t *p_bytes) {
 	wgpu_uniforms_data.clear();
+	wgpu_binding_stages.clear();
 	memcpy(&wgpu_header, p_bytes, sizeof(HeaderData));
-	return sizeof(HeaderData);
+	const uint32_t stages_count = wgpu_header.total_binding_stages_count;
+	wgpu_binding_stages.resize(stages_count);
+	const uint32_t stages_bytes = stages_count * uint32_t(sizeof(uint32_t));
+	if (stages_bytes > 0) {
+		memcpy(wgpu_binding_stages.ptrw(), p_bytes + sizeof(HeaderData), stages_bytes);
+	}
+	return uint32_t(sizeof(HeaderData)) + stages_bytes;
 }
 
 uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes) {
@@ -340,6 +402,7 @@ uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_binding_uniform_
 RenderingShaderContainerWebGPU::WebGPUShaderManifest RenderingShaderContainerWebGPU::get_webgpu_manifest() const {
 	WebGPUShaderManifest manifest;
 	manifest.header = wgpu_header;
+	manifest.binding_stages = wgpu_binding_stages;
 
 	const uint32_t set_count = reflection_binding_set_uniforms_count.size();
 	manifest.uniform_sets.resize(set_count);

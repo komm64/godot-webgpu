@@ -142,6 +142,7 @@ string CompilerWGSL::compile()
 	analyze_single_store_variables();
 	analyze_transient_16bit_integers();
 	prepare_buffer_layouts();
+	analyze_active_resources();
 
 	uint32_t pass_count = 0;
 	do
@@ -2695,6 +2696,96 @@ void CompilerWGSL::set_sampler_part_binding(VariableID id, uint32_t binding)
 	sampler_part_bindings[id] = binding;
 }
 
+bool CompilerWGSL::is_resource_active(VariableID id) const
+{
+	if (ir.is_library_module)
+		return true;
+	return active_resource_vars.count(id) != 0;
+}
+
+bool CompilerWGSL::is_resource_array_element_active(VariableID id, uint32_t element) const
+{
+	if (ir.is_library_module)
+		return true;
+	if (active_resource_vars.count(id) == 0)
+		return false;
+	auto itr = active_resource_array_elements.find(id);
+	if (itr == active_resource_array_elements.end())
+		return true;
+	return itr->second.count(element) != 0;
+}
+
+void CompilerWGSL::analyze_active_resources()
+{
+	active_resource_vars.clear();
+	active_resource_array_elements.clear();
+
+	if (ir.is_library_module)
+		return;
+
+	active_resource_vars = get_active_interface_variables();
+
+	struct ResourceArrayUsageHandler : OpcodeHandler
+	{
+		const CompilerWGSL &wgsl;
+		std::unordered_map<VariableID, std::unordered_set<uint32_t>> &elements;
+
+		ResourceArrayUsageHandler(CompilerWGSL &compiler_,
+		                          std::unordered_map<VariableID, std::unordered_set<uint32_t>> &elements_)
+		    : OpcodeHandler(compiler_)
+		    , wgsl(compiler_)
+		    , elements(elements_)
+		{
+		}
+
+		bool handle(Op opcode, const uint32_t *args, uint32_t length) override
+		{
+			if ((opcode == OpAccessChain || opcode == OpInBoundsAccessChain) && length >= 4)
+			{
+				uint32_t array_size = 0;
+				uint32_t var_id = args[2];
+				if (wgsl.is_resource_array_variable(var_id, array_size))
+				{
+					uint32_t idx_id = args[3];
+					auto &set = elements[VariableID(var_id)];
+					auto *c = wgsl.maybe_get<SPIRConstant>(idx_id);
+					if (c && !c->specialization)
+					{
+						uint32_t ci = c->scalar();
+						if (ci >= array_size)
+							ci = array_size - 1;
+						set.insert(ci);
+					}
+					else
+					{
+						for (uint32_t i = 0; i < array_size; i++)
+							set.insert(i);
+					}
+				}
+			}
+			return true;
+		}
+	};
+
+	ResourceArrayUsageHandler handler(*this, active_resource_array_elements);
+	traverse_all_reachable_opcodes(get<SPIRFunction>(ir.default_entry_point), handler);
+
+	for (VariableID var_id : active_resource_vars)
+	{
+		uint32_t array_size = 0;
+		if (is_resource_array_variable(var_id, array_size))
+		{
+			auto itr = active_resource_array_elements.find(var_id);
+			if (itr == active_resource_array_elements.end() || itr->second.empty())
+			{
+				auto &set = active_resource_array_elements[var_id];
+				for (uint32_t i = 0; i < array_size; i++)
+					set.insert(i);
+			}
+		}
+	}
+}
+
 string CompilerWGSL::binding_attributes(uint32_t var_id, bool sampler_part, uint32_t binding_offset)
 {
 	uint32_t group = get_decoration(var_id, DecorationDescriptorSet);
@@ -3022,6 +3113,9 @@ void CompilerWGSL::emit_uniform(const SPIRVariable &var)
 		auto &elem_type = get<SPIRType>(get_variable_data_type(var).parent_type);
 		for (uint32_t i = 0; i < count; i++)
 		{
+			if (wgsl_options.omit_unused_resources && !ir.is_library_module &&
+			    !is_resource_array_element_active(var.self, i))
+				continue;
 			string elem_name = join(name, "_", i);
 			resource_names.insert(elem_name);
 			switch (type.basetype)
@@ -3078,6 +3172,8 @@ void CompilerWGSL::emit_resources()
 
 	bool emitted = false;
 
+	const bool filter_unused = wgsl_options.omit_unused_resources && !ir.is_library_module;
+
 	// Output UBOs and SSBOs
 	ir.for_each_typed_id<SPIRVariable>(
 	    [&](uint32_t, SPIRVariable &var)
@@ -3091,6 +3187,8 @@ void CompilerWGSL::emit_resources()
 		    if (var.storage != StorageClassFunction && type.pointer && is_block_storage && !is_hidden_variable(var) &&
 		        has_block_flags)
 		    {
+			    if (filter_unused && !is_resource_active(var.self))
+				    return;
 			    emit_buffer_block(var);
 			    emitted = true;
 		    }
@@ -3104,6 +3202,8 @@ void CompilerWGSL::emit_resources()
 		    if (var.storage != StorageClassFunction && type.pointer && type.storage == StorageClassPushConstant &&
 		        !is_hidden_variable(var))
 		    {
+			    if (filter_unused && !is_resource_active(var.self))
+				    return;
 			    emit_push_constant_block(var);
 			    emitted = true;
 		    }
@@ -3117,6 +3217,8 @@ void CompilerWGSL::emit_resources()
 		    if (var.storage != StorageClassFunction && !is_builtin_variable(var) && !var.remapped_variable &&
 		        type.pointer && type.storage == StorageClassUniformConstant && !is_hidden_variable(var))
 		    {
+			    if (filter_unused && !is_resource_active(var.self))
+				    return;
 			    emit_uniform(var);
 			    emitted = true;
 		    }

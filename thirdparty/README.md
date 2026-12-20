@@ -1064,6 +1064,10 @@ Patches:
 - `0003-resource-arrays-subpass.patch` (Godot-specific): expand texture/sampler/storage-image
   arrays to individual consecutive WGSL bindings with dynamic indexing lowered to a `switch`,
   and support `DimSubpassData` / `subpassLoad` via `textureLoad` with `@builtin(position)`.
+- `0004-omit-unused-resources.patch` (Godot-specific): add `omit_unused_resources` option and
+  `is_resource_active` / `is_resource_array_element_active` queries to `CompilerWGSL`, using
+  active-interface and reachable `OpAccessChain` analysis so only referenced resources and
+  expanded array elements are emitted in WGSL and counted per stage.
 - `0005-unreachable-return.patch` (Godot-specific): emit a zero-value `return` where a switch case leads to an
   `OpUnreachable` block in a value-returning function, which WGSL requires.
 

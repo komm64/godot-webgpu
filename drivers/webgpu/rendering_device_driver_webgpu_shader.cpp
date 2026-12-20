@@ -327,10 +327,16 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 		shader->modules[stage] = mod;
 	}
 
-	// 2. Build one WGPUBindGroupLayout per set (including empty sets in between)
-	//    plus the synthesised push-constant group if push_constant_size > 0.
+	// 2. Build one WGPUBindGroupLayout per set (including empty sets in between).
+	//    When push constants are used, they live in group 3: appended to set 3 if
+	//    the shader has set 3, or in a synthesised group 3 with empty layouts for gaps.
 	const bool has_push_constants = manifest.header.push_constant_size > 0 && manifest.header.push_constant_group != UINT32_MAX;
 	const uint32_t set_count = uint32_t(manifest.uniform_sets.size());
+	if (set_count > 4U) {
+		cleanup_on_error();
+		ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' uses %d uniform sets, exceeding the maximum of 4.", shader_name, set_count));
+	}
+	const bool push_shared_with_set = has_push_constants && (manifest.header.push_constant_group < set_count);
 	const uint32_t total_groups = has_push_constants ? MAX(set_count, manifest.header.push_constant_group + 1U) : set_count;
 
 	if (limits.maxBindGroups != WGPU_LIMIT_U32_UNDEFINED && total_groups > limits.maxBindGroups) {
@@ -347,9 +353,29 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 
 	// Reserve one dynamic UBO slot for push constants when present.
 	shader->push_constant_dynamic_offset = has_push_constants && (max_dyn_ubo >= 1U);
+	shader->push_constant_shared_with_set = push_shared_with_set;
+	shader->empty_bind_group_mask = 0;
 	const uint32_t dyn_ubo_budget = shader->push_constant_dynamic_offset ? (max_dyn_ubo - 1U) : max_dyn_ubo;
 	uint32_t dyn_ubo_used = 0;
 	uint32_t dyn_ssbo_used = 0;
+
+	auto make_push_constant_entry = [&]() -> WGPUBindGroupLayoutEntry {
+		WGPUBindGroupLayoutEntry pc_entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+		pc_entry.binding = manifest.header.push_constant_binding;
+		pc_entry.visibility = _rd_stages_to_wgpu(manifest.header.push_constant_stages);
+		pc_entry.buffer.type = WGPUBufferBindingType_Uniform;
+		pc_entry.buffer.hasDynamicOffset = shader->push_constant_dynamic_offset;
+		pc_entry.buffer.minBindingSize = manifest.header.push_constant_size;
+		return pc_entry;
+	};
+
+	auto get_binding_vis = [&](const RenderingShaderContainerWebGPU::UniformData &p_ud, uint32_t p_local_offset) -> WGPUShaderStage {
+		const uint32_t idx = p_ud.binding_stages_offset + p_local_offset;
+		if (idx < uint32_t(manifest.binding_stages.size())) {
+			return _rd_stages_to_wgpu(manifest.binding_stages[idx]);
+		}
+		return _rd_stages_to_wgpu(p_ud.stages);
+	};
 
 	shader->binding_has_dynamic_offset.resize(set_count);
 	shader->bind_group_layouts.resize(total_groups);
@@ -357,15 +383,17 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 		shader->bind_group_layouts[g] = nullptr;
 	}
 
+	LocalVector<LocalVector<WGPUBindGroupLayoutEntry>> group_entries;
+	group_entries.resize(total_groups);
+
 	for (uint32_t set_idx = 0; set_idx < set_count; set_idx++) {
 		const Vector<RenderingShaderContainerWebGPU::UniformData> &set_uniforms = manifest.uniform_sets[set_idx];
 		shader->binding_has_dynamic_offset[set_idx].resize(set_uniforms.size());
 
-		LocalVector<WGPUBindGroupLayoutEntry> entries;
+		LocalVector<WGPUBindGroupLayoutEntry> &entries = group_entries[set_idx];
 		for (int64_t u_idx = 0; u_idx < set_uniforms.size(); u_idx++) {
 			const RenderingShaderContainerWebGPU::UniformData &ud = set_uniforms[u_idx];
 			const UniformType rtype = UniformType(ud.rd_type);
-			const WGPUShaderStage vis = _rd_stages_to_wgpu(ud.stages);
 			shader->binding_has_dynamic_offset[set_idx][uint32_t(u_idx)] = false;
 
 			switch (rtype) {
@@ -380,7 +408,7 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 
 					WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 					entry.binding = ud.wgpu_binding;
-					entry.visibility = vis;
+					entry.visibility = get_binding_vis(ud, 0);
 					entry.buffer.type = WGPUBufferBindingType_Uniform;
 					entry.buffer.hasDynamicOffset = use_dyn;
 					entry.buffer.minBindingSize = 0;
@@ -398,7 +426,7 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 
 					WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 					entry.binding = ud.wgpu_binding;
-					entry.visibility = vis;
+					entry.visibility = get_binding_vis(ud, 0);
 					entry.buffer.type = (ud.writable != 0) ? WGPUBufferBindingType_Storage : WGPUBufferBindingType_ReadOnlyStorage;
 					entry.buffer.hasDynamicOffset = use_dyn;
 					entry.buffer.minBindingSize = 0;
@@ -410,7 +438,7 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 					for (uint32_t j = 0; j < count; j++) {
 						WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 						entry.binding = ud.wgpu_binding + j;
-						entry.visibility = vis;
+						entry.visibility = get_binding_vis(ud, j);
 						entry.sampler.type = _sampler_kind_to_wgpu(WebGPUSamplerKind(ud.sampler_kind));
 						entries.push_back(entry);
 					}
@@ -422,7 +450,7 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 					for (uint32_t j = 0; j < count; j++) {
 						WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 						entry.binding = ud.wgpu_binding + j;
-						entry.visibility = vis;
+						entry.visibility = get_binding_vis(ud, j);
 						entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind), features.float32_filterable);
 						entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
 						entry.texture.multisampled = (ud.multisampled != 0);
@@ -435,7 +463,7 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 					for (uint32_t j = 0; j < count; j++) {
 						WGPUBindGroupLayoutEntry tex_entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 						tex_entry.binding = ud.wgpu_binding + j;
-						tex_entry.visibility = vis;
+						tex_entry.visibility = get_binding_vis(ud, j);
 						tex_entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind), features.float32_filterable);
 						tex_entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
 						tex_entry.texture.multisampled = (ud.multisampled != 0);
@@ -445,7 +473,7 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 					for (uint32_t j = 0; j < count; j++) {
 						WGPUBindGroupLayoutEntry samp_entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 						samp_entry.binding = ud.wgpu_binding + count + j;
-						samp_entry.visibility = vis;
+						samp_entry.visibility = get_binding_vis(ud, count + j);
 						samp_entry.sampler.type = _sampler_kind_to_wgpu(WebGPUSamplerKind(ud.sampler_kind));
 						entries.push_back(samp_entry);
 					}
@@ -461,7 +489,7 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 					for (uint32_t j = 0; j < count; j++) {
 						WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 						entry.binding = ud.wgpu_binding + j;
-						entry.visibility = vis;
+						entry.visibility = get_binding_vis(ud, j);
 						entry.storageTexture.access = _storage_access_to_wgpu(WebGPUStorageAccess(ud.storage_access));
 						entry.storageTexture.format = storage_fmt;
 						entry.storageTexture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
@@ -476,6 +504,90 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 			}
 		}
 
+		if (push_shared_with_set && set_idx == manifest.header.push_constant_group) {
+			entries.push_back(make_push_constant_entry());
+		}
+	}
+
+	if (has_push_constants && !push_shared_with_set) {
+		group_entries[manifest.header.push_constant_group].push_back(make_push_constant_entry());
+	}
+
+	// Check per-stage resource counts from real visibility against device limits before calling WebGPU.
+	struct StageCounts {
+		WGPUShaderStage bit = WGPUShaderStage_None;
+		const char *name = "";
+		uint32_t samplers = 0;
+		uint32_t sampled_textures = 0;
+		uint32_t storage_buffers = 0;
+		uint32_t storage_textures = 0;
+		uint32_t uniform_buffers = 0;
+	};
+	StageCounts stage_counts[3] = {
+		{ WGPUShaderStage_Vertex, "vertex" },
+		{ WGPUShaderStage_Fragment, "fragment" },
+		{ WGPUShaderStage_Compute, "compute" },
+	};
+
+	for (uint32_t g = 0; g < total_groups; g++) {
+		const LocalVector<WGPUBindGroupLayoutEntry> &entries = group_entries[g];
+		for (uint32_t e = 0; e < entries.size(); e++) {
+			const WGPUBindGroupLayoutEntry &entry = entries[e];
+			if (entry.visibility == WGPUShaderStage_None) {
+				continue;
+			}
+			for (uint32_t s = 0; s < 3; s++) {
+				if ((entry.visibility & stage_counts[s].bit) == 0) {
+					continue;
+				}
+				if (entry.sampler.type != WGPUSamplerBindingType_BindingNotUsed) {
+					stage_counts[s].samplers++;
+				}
+				if (entry.texture.sampleType != WGPUTextureSampleType_BindingNotUsed) {
+					stage_counts[s].sampled_textures++;
+				}
+				if (entry.storageTexture.access != WGPUStorageTextureAccess_BindingNotUsed) {
+					stage_counts[s].storage_textures++;
+				}
+				if (entry.buffer.type == WGPUBufferBindingType_Uniform) {
+					stage_counts[s].uniform_buffers++;
+				} else if (entry.buffer.type == WGPUBufferBindingType_Storage || entry.buffer.type == WGPUBufferBindingType_ReadOnlyStorage) {
+					stage_counts[s].storage_buffers++;
+				}
+			}
+		}
+	}
+
+	for (uint32_t s = 0; s < 3; s++) {
+		const StageCounts &sc = stage_counts[s];
+		if (limits.maxSamplersPerShaderStage != WGPU_LIMIT_U32_UNDEFINED && sc.samplers > limits.maxSamplersPerShaderStage) {
+			cleanup_on_error();
+			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' uses %d samplers in the %s stage, exceeding maxSamplersPerShaderStage (%d).", shader_name, sc.samplers, sc.name, limits.maxSamplersPerShaderStage));
+		}
+		if (limits.maxSampledTexturesPerShaderStage != WGPU_LIMIT_U32_UNDEFINED && sc.sampled_textures > limits.maxSampledTexturesPerShaderStage) {
+			cleanup_on_error();
+			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' uses %d sampled textures in the %s stage, exceeding maxSampledTexturesPerShaderStage (%d).", shader_name, sc.sampled_textures, sc.name, limits.maxSampledTexturesPerShaderStage));
+		}
+		if (limits.maxStorageBuffersPerShaderStage != WGPU_LIMIT_U32_UNDEFINED && sc.storage_buffers > limits.maxStorageBuffersPerShaderStage) {
+			cleanup_on_error();
+			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' uses %d storage buffers in the %s stage, exceeding maxStorageBuffersPerShaderStage (%d).", shader_name, sc.storage_buffers, sc.name, limits.maxStorageBuffersPerShaderStage));
+		}
+		if (limits.maxStorageTexturesPerShaderStage != WGPU_LIMIT_U32_UNDEFINED && sc.storage_textures > limits.maxStorageTexturesPerShaderStage) {
+			cleanup_on_error();
+			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' uses %d storage textures in the %s stage, exceeding maxStorageTexturesPerShaderStage (%d).", shader_name, sc.storage_textures, sc.name, limits.maxStorageTexturesPerShaderStage));
+		}
+		if (limits.maxUniformBuffersPerShaderStage != WGPU_LIMIT_U32_UNDEFINED && sc.uniform_buffers > limits.maxUniformBuffersPerShaderStage) {
+			cleanup_on_error();
+			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' uses %d uniform buffers in the %s stage, exceeding maxUniformBuffersPerShaderStage (%d).", shader_name, sc.uniform_buffers, sc.name, limits.maxUniformBuffersPerShaderStage));
+		}
+	}
+
+	for (uint32_t g = 0; g < total_groups; g++) {
+		const LocalVector<WGPUBindGroupLayoutEntry> &entries = group_entries[g];
+		if (entries.is_empty() && g < 32U) {
+			shader->empty_bind_group_mask |= (1U << g);
+		}
+
 		WGPUBindGroupLayoutDescriptor bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
 		bgl_desc.entryCount = entries.size();
 		bgl_desc.entries = entries.is_empty() ? nullptr : entries.ptr();
@@ -483,47 +595,9 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 		WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(device, &bgl_desc);
 		if (!bgl) {
 			cleanup_on_error();
-			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: failed to create bind group layout for shader '%s' set %d.", shader_name, set_idx));
+			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: failed to create bind group layout for shader '%s' group %d.", shader_name, g));
 		}
-		shader->bind_group_layouts[set_idx] = bgl;
-	}
-
-	// Push-constant group layout (and any empty gap if needed).
-	if (has_push_constants) {
-		for (uint32_t g = set_count; g < manifest.header.push_constant_group; g++) {
-			WGPUBindGroupLayoutDescriptor empty_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-			empty_desc.entryCount = 0;
-			empty_desc.entries = nullptr;
-			WGPUBindGroupLayout empty_bgl = wgpuDeviceCreateBindGroupLayout(device, &empty_desc);
-			if (!empty_bgl) {
-				cleanup_on_error();
-				ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: failed to create empty bind group layout for shader '%s' group %d.", shader_name, g));
-			}
-			shader->bind_group_layouts[g] = empty_bgl;
-		}
-
-		WGPUShaderStage pc_vis = _rd_stages_to_wgpu(manifest.header.push_constant_stages);
-		if (pc_vis == WGPUShaderStage_None) {
-			pc_vis = _rd_stages_to_wgpu(uint32_t(refl.stages_bits));
-		}
-
-		WGPUBindGroupLayoutEntry pc_entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-		pc_entry.binding = manifest.header.push_constant_binding;
-		pc_entry.visibility = pc_vis;
-		pc_entry.buffer.type = WGPUBufferBindingType_Uniform;
-		pc_entry.buffer.hasDynamicOffset = shader->push_constant_dynamic_offset;
-		pc_entry.buffer.minBindingSize = manifest.header.push_constant_size;
-
-		WGPUBindGroupLayoutDescriptor pc_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-		pc_desc.entryCount = 1;
-		pc_desc.entries = &pc_entry;
-
-		WGPUBindGroupLayout pc_bgl = wgpuDeviceCreateBindGroupLayout(device, &pc_desc);
-		if (!pc_bgl) {
-			cleanup_on_error();
-			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: failed to create push-constant bind group layout for shader '%s'.", shader_name));
-		}
-		shader->bind_group_layouts[manifest.header.push_constant_group] = pc_bgl;
+		shader->bind_group_layouts[g] = bgl;
 	}
 
 	// 3. Create the WGPUPipelineLayout.
@@ -748,19 +822,47 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 	return UniformSetID(uset);
 }
 
-WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSet *p_set, uint32_t p_frame) {
+WGPUBindGroup RenderingDeviceDriverWebGPU::_get_empty_bind_group() {
+	ERR_FAIL_NULL_V(device, nullptr);
+	if (empty_bind_group) {
+		return empty_bind_group;
+	}
+
+	WGPUBindGroupLayoutDescriptor bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+	bgl_desc.entryCount = 0;
+	bgl_desc.entries = nullptr;
+	empty_bind_group_layout = wgpuDeviceCreateBindGroupLayout(device, &bgl_desc);
+	ERR_FAIL_NULL_V_MSG(empty_bind_group_layout, nullptr, "WebGPU: failed to create shared empty bind group layout.");
+
+	WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+	bg_desc.layout = empty_bind_group_layout;
+	bg_desc.entryCount = 0;
+	bg_desc.entries = nullptr;
+	empty_bind_group = wgpuDeviceCreateBindGroup(device, &bg_desc);
+	ERR_FAIL_NULL_V_MSG(empty_bind_group, nullptr, "WebGPU: failed to create shared empty bind group.");
+	return empty_bind_group;
+}
+
+WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSet *p_set, WGPUBindGroupLayout p_layout, uint32_t p_frame, const PushBindingInfo *p_push, bool *r_retire_after_submit) {
+	if (r_retire_after_submit) {
+		*r_retire_after_submit = false;
+	}
 	ERR_FAIL_NULL_V(p_set, nullptr);
 	ERR_FAIL_NULL_V(device, nullptr);
-	ERR_FAIL_NULL_V(p_set->layout, nullptr);
 
+	WGPUBindGroupLayout layout = p_layout ? p_layout : p_set->layout;
+	ERR_FAIL_NULL_V(layout, nullptr);
 
-	WGPUBindGroupLayout layout = p_set->layout;
+	const bool with_push = (p_push != nullptr && p_push->enabled);
+	if (with_push) {
+		ERR_FAIL_NULL_V(p_push->buffer, nullptr);
+	}
 
 	// Build the physical resource key and WGPUBindGroupEntry list.
 	// If any dynamic buffer fell back to static (has_dynamic_offset == false),
 	// its per-frame slice offset is baked into the bind group and included in the key.
 	LocalVector<uint64_t> key;
-	key.reserve(p_set->bindings.size() * 3U);
+	key.reserve(p_set->bindings.size() * 3U + (with_push ? 4U : 0U));
 
 	bool has_static_fallback_dynamic = false;
 	for (uint32_t i = 0; i < p_set->bindings.size(); i++) {
@@ -832,7 +934,18 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 		}
 	}
 
-	const uint32_t cache_slice = has_static_fallback_dynamic ? (p_frame % MAX(1U, frame_count)) : 0U;
+	if (with_push) {
+		key.push_back(p_push->ring_id);
+		key.push_back(uint64_t(uintptr_t(p_push->buffer)));
+		key.push_back((uint64_t(p_push->binding) << 32) | uint64_t(p_push->size));
+		key.push_back(p_push->dynamic_offset ? 0ULL : uint64_t(p_push->offset));
+	}
+
+	const uint32_t slot_count = MAX(1U, frame_count);
+	const uint32_t ring_slot = with_push ? (current_frame_slot % slot_count) : 0U;
+	const uint32_t dyn_slot = has_static_fallback_dynamic ? (p_frame % slot_count) : 0U;
+	const uint32_t cache_slice = ring_slot * slot_count + dyn_slot;
+	const bool is_transient = with_push && !p_push->dynamic_offset;
 
 	// Mark referenced resources as used by the upcoming submission.
 	auto mark_all_used = [&]() {
@@ -864,21 +977,24 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 
 	// Fast path: cache hit.
 	int stale_slot = -1;
-	for (uint32_t i = 0; i < p_set->cached_groups.size(); i++) {
-		UniformSet::CachedBindGroup &entry = p_set->cached_groups[i];
-		if (entry.layout == layout && entry.frame_slice == cache_slice) {
-			if (_resource_keys_equal(entry.resource_key, key)) {
-				entry.last_use_generation = submitted_generation + 1;
-				mark_all_used();
-				return entry.bind_group;
+	if (!is_transient) {
+		for (uint32_t i = 0; i < p_set->cached_groups.size(); i++) {
+			UniformSet::CachedBindGroup &entry = p_set->cached_groups[i];
+			if (entry.layout == layout && entry.frame_slice == cache_slice) {
+				if (_resource_keys_equal(entry.resource_key, key)) {
+					entry.last_use_generation = submitted_generation + 1;
+					entry.lru_stamp = ++p_set->cache_lru_counter;
+					mark_all_used();
+					return entry.bind_group;
+				}
+				stale_slot = int(i);
 			}
-			stale_slot = int(i);
 		}
 	}
 
 	// Cache miss: build the WGPUBindGroup.
 	LocalVector<WGPUBindGroupEntry> bg_entries;
-	bg_entries.reserve(p_set->bindings.size() * 2U);
+	bg_entries.reserve(p_set->bindings.size() * 2U + (with_push ? 1U : 0U));
 
 	for (uint32_t i = 0; i < p_set->bindings.size(); i++) {
 		const UniformSet::Binding &b = p_set->bindings[i];
@@ -944,6 +1060,15 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 		}
 	}
 
+	if (with_push) {
+		WGPUBindGroupEntry pc_e = WGPU_BIND_GROUP_ENTRY_INIT;
+		pc_e.binding = p_push->binding;
+		pc_e.buffer = p_push->buffer;
+		pc_e.offset = p_push->dynamic_offset ? 0ULL : uint64_t(p_push->offset);
+		pc_e.size = p_push->size;
+		bg_entries.push_back(pc_e);
+	}
+
 	WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
 	bg_desc.layout = layout;
 	bg_desc.entryCount = bg_entries.size();
@@ -951,6 +1076,17 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 
 	WGPUBindGroup bg = wgpuDeviceCreateBindGroup(device, &bg_desc);
 	ERR_FAIL_NULL_V_MSG(bg, nullptr, "WebGPU: wgpuDeviceCreateBindGroup failed.");
+
+	if (is_transient) {
+		if (r_retire_after_submit) {
+			*r_retire_after_submit = true;
+		}
+		mark_all_used();
+		return bg;
+	}
+
+	static constexpr uint32_t MAX_CACHED_BIND_GROUPS = 16;
+	const uint64_t stamp = ++p_set->cache_lru_counter;
 
 	if (stale_slot >= 0) {
 		UniformSet::CachedBindGroup &entry = p_set->cached_groups[stale_slot];
@@ -960,6 +1096,24 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 		entry.frame_slice = cache_slice;
 		entry.resource_key = key;
 		entry.last_use_generation = submitted_generation + 1;
+		entry.lru_stamp = stamp;
+	} else if (p_set->cached_groups.size() >= MAX_CACHED_BIND_GROUPS) {
+		uint32_t lru_idx = 0;
+		uint64_t min_stamp = p_set->cached_groups[0].lru_stamp;
+		for (uint32_t i = 1; i < p_set->cached_groups.size(); i++) {
+			if (p_set->cached_groups[i].lru_stamp < min_stamp) {
+				min_stamp = p_set->cached_groups[i].lru_stamp;
+				lru_idx = i;
+			}
+		}
+		UniformSet::CachedBindGroup &entry = p_set->cached_groups[lru_idx];
+		_retire_resource(RetiredResource::KIND_BIND_GROUP, entry.bind_group, entry.last_use_generation);
+		entry.bind_group = bg;
+		entry.layout = layout;
+		entry.frame_slice = cache_slice;
+		entry.resource_key = key;
+		entry.last_use_generation = submitted_generation + 1;
+		entry.lru_stamp = stamp;
 	} else {
 		UniformSet::CachedBindGroup entry;
 		entry.bind_group = bg;
@@ -967,6 +1121,7 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 		entry.frame_slice = cache_slice;
 		entry.resource_key = key;
 		entry.last_use_generation = submitted_generation + 1;
+		entry.lru_stamp = stamp;
 		p_set->cached_groups.push_back(entry);
 	}
 

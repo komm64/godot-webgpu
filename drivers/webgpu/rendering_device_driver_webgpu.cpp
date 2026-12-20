@@ -2599,15 +2599,89 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 	_mark_used(pipe);
 	_mark_used(shader);
 
-	// Bind dirty uniform sets lazily.
+	const uint32_t total_groups = MIN(uint32_t(shader->bind_group_layouts.size()), ReplayState::MAX_BIND_GROUPS);
+	const bool has_push_constants = shader->push_constant_size > 0 && shader->push_constant_group != UINT32_MAX;
+	const bool push_shared_with_set = has_push_constants && shader->push_constant_shared_with_set;
+
+	// Allocate push constants first so group 3 (whether shared with set 3 or synthesised) has an up-to-date ring slice.
+	if (has_push_constants) {
+		if (r_state.push_constants_dirty || r_state.last_push_shader != shader || !r_state.last_push_buffer) {
+			WGPUBuffer ring_buf = nullptr;
+			uint64_t ring_id = 0;
+			uint32_t ring_offset = 0;
+			const uint32_t copy_bytes = MIN(shader->push_constant_size, uint32_t(r_state.push_constants_data.size()));
+			if (!_push_ring_allocate(r_state, shader->push_constant_size, copy_bytes > 0 ? r_state.push_constants_data.ptr() : nullptr, copy_bytes, ring_buf, ring_id, ring_offset)) {
+				return false;
+			}
+			r_state.last_push_buffer = ring_buf;
+			r_state.last_push_ring_id = ring_id;
+			r_state.last_push_offset = ring_offset;
+			r_state.push_constants_dirty = false;
+			r_state.last_push_shader = shader;
+
+			if (push_shared_with_set) {
+				if (shader->push_constant_group < ReplayState::MAX_BIND_GROUPS) {
+					r_state.render_sets_dirty_mask |= (1U << shader->push_constant_group);
+				}
+			} else {
+				bool retire_bg = false;
+				WGPUBindGroup pc_bg = _shader_get_push_bind_group(shader, ring_buf, ring_id, ring_offset, retire_bg);
+				if (!pc_bg) {
+					return false;
+				}
+				if (shader->push_constant_dynamic_offset) {
+					wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, shader->push_constant_group, pc_bg, 1, &ring_offset);
+				} else {
+					wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, shader->push_constant_group, pc_bg, 0, nullptr);
+				}
+				if (retire_bg) {
+					_retire_resource(RetiredResource::KIND_BIND_GROUP, pc_bg, submitted_generation + 1);
+				}
+				if (shader->push_constant_group < ReplayState::MAX_BIND_GROUPS) {
+					r_state.render_sets_dirty_mask &= ~(1U << shader->push_constant_group);
+				}
+			}
+		}
+	}
+
+	// Bind dirty uniform sets and empty gap layouts lazily.
 	LocalVector<uint32_t> dyn_offsets;
-	for (uint32_t g = 0; g < shader_set_count; g++) {
+	for (uint32_t g = 0; g < total_groups; g++) {
+		if (has_push_constants && !push_shared_with_set && g == shader->push_constant_group) {
+			continue;
+		}
 		if ((r_state.render_sets_dirty_mask & (1U << g)) == 0) {
 			continue;
 		}
+		if ((shader->empty_bind_group_mask & (1U << g)) != 0) {
+			WGPUBindGroup empty_bg = _get_empty_bind_group();
+			if (!empty_bg) {
+				return false;
+			}
+			wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, g, empty_bg, 0, nullptr);
+			r_state.render_sets_dirty_mask &= ~(1U << g);
+			continue;
+		}
+
 		ReplayState::BoundUniformSetSlot &slot = r_state.render_sets[g];
 		UniformSet *uset = slot.set;
 		if (!uset) {
+			if (push_shared_with_set && g == shader->push_constant_group && g < shader_set_count && shader->manifest.uniform_sets[g].is_empty()) {
+				bool retire_bg = false;
+				WGPUBindGroup pc_bg = _shader_get_push_bind_group(shader, r_state.last_push_buffer, r_state.last_push_ring_id, r_state.last_push_offset, retire_bg);
+				if (!pc_bg) {
+					return false;
+				}
+				if (shader->push_constant_dynamic_offset) {
+					wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, g, pc_bg, 1, &r_state.last_push_offset);
+				} else {
+					wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, g, pc_bg, 0, nullptr);
+				}
+				if (retire_bg) {
+					_retire_resource(RetiredResource::KIND_BIND_GROUP, pc_bg, submitted_generation + 1);
+				}
+				r_state.render_sets_dirty_mask &= ~(1U << g);
+			}
 			continue;
 		}
 
@@ -2631,7 +2705,24 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 			}
 		}
 
-		WGPUBindGroup bg = _uniform_set_get_bind_group(uset, fallback_slice);
+		PushBindingInfo push_info;
+		const PushBindingInfo *push_ptr = nullptr;
+		if (push_shared_with_set && g == shader->push_constant_group) {
+			push_info.enabled = true;
+			push_info.binding = shader->manifest.header.push_constant_binding;
+			push_info.buffer = r_state.last_push_buffer;
+			push_info.ring_id = r_state.last_push_ring_id;
+			push_info.offset = r_state.last_push_offset;
+			push_info.size = shader->push_constant_size;
+			push_info.dynamic_offset = shader->push_constant_dynamic_offset;
+			push_ptr = &push_info;
+			if (shader->push_constant_dynamic_offset) {
+				dyn_offsets.push_back(r_state.last_push_offset);
+			}
+		}
+
+		bool retire_bg = false;
+		WGPUBindGroup bg = _uniform_set_get_bind_group(uset, shader->bind_group_layouts[g], fallback_slice, push_ptr, &retire_bg);
 		if (!bg) {
 			return false;
 		}
@@ -2641,35 +2732,10 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 				bg,
 				dyn_offsets.size(),
 				dyn_offsets.is_empty() ? nullptr : dyn_offsets.ptr());
-		r_state.render_sets_dirty_mask &= ~(1U << g);
-	}
-
-	// Bind push constants if the shader uses them.
-	if (shader->push_constant_size > 0 && shader->push_constant_group != UINT32_MAX) {
-		if (r_state.push_constants_dirty || r_state.last_push_shader != shader) {
-			WGPUBuffer ring_buf = nullptr;
-			uint64_t ring_id = 0;
-			uint32_t ring_offset = 0;
-			const uint32_t copy_bytes = MIN(shader->push_constant_size, uint32_t(r_state.push_constants_data.size()));
-			if (!_push_ring_allocate(r_state, shader->push_constant_size, copy_bytes > 0 ? r_state.push_constants_data.ptr() : nullptr, copy_bytes, ring_buf, ring_id, ring_offset)) {
-				return false;
-			}
-			bool retire_bg = false;
-			WGPUBindGroup pc_bg = _shader_get_push_bind_group(shader, ring_buf, ring_id, ring_offset, retire_bg);
-			if (!pc_bg) {
-				return false;
-			}
-			if (shader->push_constant_dynamic_offset) {
-				wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, shader->push_constant_group, pc_bg, 1, &ring_offset);
-			} else {
-				wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, shader->push_constant_group, pc_bg, 0, nullptr);
-			}
-			if (retire_bg) {
-				_retire_resource(RetiredResource::KIND_BIND_GROUP, pc_bg, submitted_generation + 1);
-			}
-			r_state.push_constants_dirty = false;
-			r_state.last_push_shader = shader;
+		if (retire_bg) {
+			_retire_resource(RetiredResource::KIND_BIND_GROUP, bg, submitted_generation + 1);
 		}
+		r_state.render_sets_dirty_mask &= ~(1U << g);
 	}
 
 	r_state.pass_has_draws = true;
@@ -2711,14 +2777,87 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 	_mark_used(pipe);
 	_mark_used(shader);
 
+	const uint32_t total_groups = MIN(uint32_t(shader->bind_group_layouts.size()), ReplayState::MAX_BIND_GROUPS);
+	const bool has_push_constants = shader->push_constant_size > 0 && shader->push_constant_group != UINT32_MAX;
+	const bool push_shared_with_set = has_push_constants && shader->push_constant_shared_with_set;
+
+	if (has_push_constants) {
+		if (r_state.push_constants_dirty || r_state.last_push_shader != shader || !r_state.last_push_buffer) {
+			WGPUBuffer ring_buf = nullptr;
+			uint64_t ring_id = 0;
+			uint32_t ring_offset = 0;
+			const uint32_t copy_bytes = MIN(shader->push_constant_size, uint32_t(r_state.push_constants_data.size()));
+			if (!_push_ring_allocate(r_state, shader->push_constant_size, copy_bytes > 0 ? r_state.push_constants_data.ptr() : nullptr, copy_bytes, ring_buf, ring_id, ring_offset)) {
+				return false;
+			}
+			r_state.last_push_buffer = ring_buf;
+			r_state.last_push_ring_id = ring_id;
+			r_state.last_push_offset = ring_offset;
+			r_state.push_constants_dirty = false;
+			r_state.last_push_shader = shader;
+
+			if (push_shared_with_set) {
+				if (shader->push_constant_group < ReplayState::MAX_BIND_GROUPS) {
+					r_state.compute_sets_dirty_mask |= (1U << shader->push_constant_group);
+				}
+			} else {
+				bool retire_bg = false;
+				WGPUBindGroup pc_bg = _shader_get_push_bind_group(shader, ring_buf, ring_id, ring_offset, retire_bg);
+				if (!pc_bg) {
+					return false;
+				}
+				if (shader->push_constant_dynamic_offset) {
+					wgpuComputePassEncoderSetBindGroup(r_state.compute_encoder, shader->push_constant_group, pc_bg, 1, &ring_offset);
+				} else {
+					wgpuComputePassEncoderSetBindGroup(r_state.compute_encoder, shader->push_constant_group, pc_bg, 0, nullptr);
+				}
+				if (retire_bg) {
+					_retire_resource(RetiredResource::KIND_BIND_GROUP, pc_bg, submitted_generation + 1);
+				}
+				if (shader->push_constant_group < ReplayState::MAX_BIND_GROUPS) {
+					r_state.compute_sets_dirty_mask &= ~(1U << shader->push_constant_group);
+				}
+			}
+		}
+	}
+
 	LocalVector<uint32_t> dyn_offsets;
-	for (uint32_t g = 0; g < shader_set_count; g++) {
+	for (uint32_t g = 0; g < total_groups; g++) {
+		if (has_push_constants && !push_shared_with_set && g == shader->push_constant_group) {
+			continue;
+		}
 		if ((r_state.compute_sets_dirty_mask & (1U << g)) == 0) {
 			continue;
 		}
+		if ((shader->empty_bind_group_mask & (1U << g)) != 0) {
+			WGPUBindGroup empty_bg = _get_empty_bind_group();
+			if (!empty_bg) {
+				return false;
+			}
+			wgpuComputePassEncoderSetBindGroup(r_state.compute_encoder, g, empty_bg, 0, nullptr);
+			r_state.compute_sets_dirty_mask &= ~(1U << g);
+			continue;
+		}
+
 		ReplayState::BoundUniformSetSlot &slot = r_state.compute_sets[g];
 		UniformSet *uset = slot.set;
 		if (!uset) {
+			if (push_shared_with_set && g == shader->push_constant_group && g < shader_set_count && shader->manifest.uniform_sets[g].is_empty()) {
+				bool retire_bg = false;
+				WGPUBindGroup pc_bg = _shader_get_push_bind_group(shader, r_state.last_push_buffer, r_state.last_push_ring_id, r_state.last_push_offset, retire_bg);
+				if (!pc_bg) {
+					return false;
+				}
+				if (shader->push_constant_dynamic_offset) {
+					wgpuComputePassEncoderSetBindGroup(r_state.compute_encoder, g, pc_bg, 1, &r_state.last_push_offset);
+				} else {
+					wgpuComputePassEncoderSetBindGroup(r_state.compute_encoder, g, pc_bg, 0, nullptr);
+				}
+				if (retire_bg) {
+					_retire_resource(RetiredResource::KIND_BIND_GROUP, pc_bg, submitted_generation + 1);
+				}
+				r_state.compute_sets_dirty_mask &= ~(1U << g);
+			}
 			continue;
 		}
 
@@ -2740,7 +2879,24 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 			}
 		}
 
-		WGPUBindGroup bg = _uniform_set_get_bind_group(uset, fallback_slice);
+		PushBindingInfo push_info;
+		const PushBindingInfo *push_ptr = nullptr;
+		if (push_shared_with_set && g == shader->push_constant_group) {
+			push_info.enabled = true;
+			push_info.binding = shader->manifest.header.push_constant_binding;
+			push_info.buffer = r_state.last_push_buffer;
+			push_info.ring_id = r_state.last_push_ring_id;
+			push_info.offset = r_state.last_push_offset;
+			push_info.size = shader->push_constant_size;
+			push_info.dynamic_offset = shader->push_constant_dynamic_offset;
+			push_ptr = &push_info;
+			if (shader->push_constant_dynamic_offset) {
+				dyn_offsets.push_back(r_state.last_push_offset);
+			}
+		}
+
+		bool retire_bg = false;
+		WGPUBindGroup bg = _uniform_set_get_bind_group(uset, shader->bind_group_layouts[g], fallback_slice, push_ptr, &retire_bg);
 		if (!bg) {
 			return false;
 		}
@@ -2750,34 +2906,10 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 				bg,
 				dyn_offsets.size(),
 				dyn_offsets.is_empty() ? nullptr : dyn_offsets.ptr());
-		r_state.compute_sets_dirty_mask &= ~(1U << g);
-	}
-
-	if (shader->push_constant_size > 0 && shader->push_constant_group != UINT32_MAX) {
-		if (r_state.push_constants_dirty || r_state.last_push_shader != shader) {
-			WGPUBuffer ring_buf = nullptr;
-			uint64_t ring_id = 0;
-			uint32_t ring_offset = 0;
-			const uint32_t copy_bytes = MIN(shader->push_constant_size, uint32_t(r_state.push_constants_data.size()));
-			if (!_push_ring_allocate(r_state, shader->push_constant_size, copy_bytes > 0 ? r_state.push_constants_data.ptr() : nullptr, copy_bytes, ring_buf, ring_id, ring_offset)) {
-				return false;
-			}
-			bool retire_bg = false;
-			WGPUBindGroup pc_bg = _shader_get_push_bind_group(shader, ring_buf, ring_id, ring_offset, retire_bg);
-			if (!pc_bg) {
-				return false;
-			}
-			if (shader->push_constant_dynamic_offset) {
-				wgpuComputePassEncoderSetBindGroup(r_state.compute_encoder, shader->push_constant_group, pc_bg, 1, &ring_offset);
-			} else {
-				wgpuComputePassEncoderSetBindGroup(r_state.compute_encoder, shader->push_constant_group, pc_bg, 0, nullptr);
-			}
-			if (retire_bg) {
-				_retire_resource(RetiredResource::KIND_BIND_GROUP, pc_bg, submitted_generation + 1);
-			}
-			r_state.push_constants_dirty = false;
-			r_state.last_push_shader = shader;
+		if (retire_bg) {
+			_retire_resource(RetiredResource::KIND_BIND_GROUP, bg, submitted_generation + 1);
 		}
+		r_state.compute_sets_dirty_mask &= ~(1U << g);
 	}
 
 	return true;
@@ -5110,6 +5242,14 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 	}
 	_clear_pipelines_shutdown();
 	_push_ring_shutdown();
+	if (empty_bind_group) {
+		_retire_resource(RetiredResource::KIND_BIND_GROUP, empty_bind_group, submitted_generation);
+		empty_bind_group = nullptr;
+	}
+	if (empty_bind_group_layout) {
+		_retire_resource(RetiredResource::KIND_BIND_GROUP_LAYOUT, empty_bind_group_layout, submitted_generation);
+		empty_bind_group_layout = nullptr;
+	}
 	_drain_retire_list(true);
 	for (uint32_t i = 0; i < pending_submissions.size(); i++) {
 		if (pending_submissions[i].context) {

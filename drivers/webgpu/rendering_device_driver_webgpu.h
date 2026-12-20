@@ -151,8 +151,10 @@ private:
 		RenderingShaderContainerWebGPU::WebGPUShaderManifest manifest;
 		LocalVector<LocalVector<bool>> binding_has_dynamic_offset;
 		bool push_constant_dynamic_offset = false;
+		bool push_constant_shared_with_set = false;
 		uint32_t push_constant_size = 0;
 		uint32_t push_constant_group = UINT32_MAX;
+		uint32_t empty_bind_group_mask = 0;
 		uint32_t compute_local_size[3] = {};
 		uint64_t vertex_input_mask = 0;
 		uint32_t fragment_output_mask = 0;
@@ -191,6 +193,7 @@ private:
 			uint32_t frame_slice = 0;
 			LocalVector<uint64_t> resource_key;
 			uint64_t last_use_generation = 0;
+			uint64_t lru_stamp = 0;
 		};
 
 		Shader *shader = nullptr;
@@ -201,10 +204,22 @@ private:
 		LocalVector<Sampler *> samplers;
 		LocalVector<Buffer *> dynamic_buffers;
 		LocalVector<CachedBindGroup> cached_groups;
+		uint64_t cache_lru_counter = 0;
 		uint64_t last_use_generation = 0;
 	};
 
-	WGPUBindGroup _uniform_set_get_bind_group(UniformSet *p_set, uint32_t p_frame);
+	struct PushBindingInfo {
+		bool enabled = false;
+		uint32_t binding = 0;
+		WGPUBuffer buffer = nullptr;
+		uint64_t ring_id = 0;
+		uint32_t offset = 0;
+		uint32_t size = 0;
+		bool dynamic_offset = true;
+	};
+
+	WGPUBindGroup _uniform_set_get_bind_group(UniformSet *p_set, WGPUBindGroupLayout p_layout, uint32_t p_frame, const PushBindingInfo *p_push = nullptr, bool *r_retire_after_submit = nullptr);
+	WGPUBindGroup _get_empty_bind_group();
 
 	struct VertexFormat {
 		struct Binding {
@@ -401,14 +416,17 @@ private:
 		bool has_index_buffer = false;
 
 		BoundUniformSetSlot render_sets[MAX_BIND_GROUPS];
-		uint32_t render_sets_dirty_mask = 0;
+		uint32_t render_sets_dirty_mask = 0xFFFFFFFFU;
 
 		BoundUniformSetSlot compute_sets[MAX_BIND_GROUPS];
-		uint32_t compute_sets_dirty_mask = 0;
+		uint32_t compute_sets_dirty_mask = 0xFFFFFFFFU;
 
 		LocalVector<uint8_t> push_constants_data;
 		bool push_constants_dirty = false;
 		Shader *last_push_shader = nullptr;
+		WGPUBuffer last_push_buffer = nullptr;
+		uint64_t last_push_ring_id = 0;
+		uint32_t last_push_offset = 0;
 	};
 
 	RenderingContextDriverWebGPU *context_driver = nullptr;
@@ -445,6 +463,10 @@ private:
 	LocalVector<PushConstantRing> push_rings;
 	uint32_t current_frame_slot = 0;
 	uint64_t next_push_ring_id = 1;
+
+	// Shared empty bind group for gap/empty bind group layouts.
+	WGPUBindGroupLayout empty_bind_group_layout = nullptr;
+	WGPUBindGroup empty_bind_group = nullptr;
 
 	// Internal CLEAR_ATTACHMENTS draw pipeline cache.
 	WGPUBindGroupLayout clear_bind_group_layout = nullptr;

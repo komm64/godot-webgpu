@@ -38,13 +38,14 @@ class RenderingShaderContainerWebGPU : public RenderingShaderContainer {
 
 public:
 	static constexpr uint32_t FORMAT_MAGIC = 0x57475055; // 'WGPU'
-	static constexpr uint32_t FORMAT_VERSION = 2;
+	static constexpr uint32_t FORMAT_VERSION = 3;
 
 	struct HeaderData {
 		uint32_t push_constant_group = UINT32_MAX;
 		uint32_t push_constant_binding = 0;
 		uint32_t push_constant_size = 0; // Rounded up to 16 bytes, or 0 if unused.
 		uint32_t push_constant_stages = 0; // BitField<RDC::ShaderStage>
+		uint32_t total_binding_stages_count = 0; // Number of uint32_t entries in binding_stages.
 	};
 
 	struct UniformData {
@@ -66,16 +67,21 @@ public:
 		uint32_t multisampled = 0; // 0 or 1
 		uint32_t storage_format = 0; // RDC::DataFormat
 		uint32_t storage_access = 0; // WebGPUStorageAccess
+		// Offset into WebGPUShaderManifest::binding_stages; length is binding_count.
+		// Each entry is a BitField<RDC::ShaderStage> of stages whose WGSL references that dense binding.
+		uint32_t binding_stages_offset = 0;
 	};
 
 	struct WebGPUShaderManifest {
 		HeaderData header;
 		Vector<Vector<UniformData>> uniform_sets;
+		Vector<uint32_t> binding_stages;
 	};
 
 private:
 	HeaderData wgpu_header;
 	Vector<UniformData> wgpu_uniforms_data;
+	Vector<uint32_t> wgpu_binding_stages;
 
 protected:
 	virtual uint32_t _format() const override final;

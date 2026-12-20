@@ -252,10 +252,14 @@ Error webgpu_spirv_to_wgsl(
 		const WebGPUSpirvToWgslOptions &p_options,
 		String &r_wgsl,
 		LocalVector<WebGPUResourceUsage> &r_usages,
-		String &r_error) {
+		String &r_error,
+		bool *r_push_constants_used) {
 	r_wgsl = String();
 	r_usages.clear();
 	r_error = String();
+	if (r_push_constants_used) {
+		*r_push_constants_used = false;
+	}
 
 	if (p_spirv_words == nullptr || p_word_count < 5) {
 		r_error = "Invalid SPIR-V input: fewer than 5 words.";
@@ -267,6 +271,7 @@ Error webgpu_spirv_to_wgsl(
 
 		SPIRV_CROSS_NAMESPACE::CompilerWGSL::Options wgsl_opts = compiler.get_wgsl_options();
 		wgsl_opts.resolve_binding_conflicts = false;
+		wgsl_opts.omit_unused_resources = true;
 		wgsl_opts.push_constant_group = p_options.push_constant_group;
 		wgsl_opts.push_constant_binding = p_options.push_constant_binding;
 		compiler.set_wgsl_options(wgsl_opts);
@@ -279,6 +284,7 @@ Error webgpu_spirv_to_wgsl(
 		}
 
 		struct TrackedResource {
+			SPIRV_CROSS_NAMESPACE::VariableID var_id = 0;
 			uint32_t rd_set = 0;
 			uint32_t rd_binding = 0;
 			uint32_t wgpu_group = 0;
@@ -306,19 +312,18 @@ Error webgpu_spirv_to_wgsl(
 					if (p_is_combined && rm.wgpu_sampler_binding != UINT32_MAX) {
 						compiler.set_sampler_part_binding(res.id, rm.wgpu_sampler_binding);
 					}
-					if (p_has_texture || p_has_sampler) {
-						TrackedResource tr;
-						tr.rd_set = orig_set;
-						tr.rd_binding = orig_binding;
-						tr.wgpu_group = rm.wgpu_group;
-						tr.wgpu_binding = rm.wgpu_binding;
-						tr.wgpu_sampler_binding = p_is_combined ? rm.wgpu_sampler_binding : (p_has_sampler ? rm.wgpu_binding : UINT32_MAX);
-						tr.array_length = rm.array_length > 0 ? rm.array_length : 1U;
-						tr.has_texture = p_has_texture;
-						tr.has_sampler = p_has_sampler;
-						tr.is_storage_image = p_is_storage_image;
-						tracked.push_back(tr);
-					}
+					TrackedResource tr;
+					tr.var_id = res.id;
+					tr.rd_set = orig_set;
+					tr.rd_binding = orig_binding;
+					tr.wgpu_group = rm.wgpu_group;
+					tr.wgpu_binding = rm.wgpu_binding;
+					tr.wgpu_sampler_binding = p_is_combined ? rm.wgpu_sampler_binding : (p_has_sampler ? rm.wgpu_binding : UINT32_MAX);
+					tr.array_length = rm.array_length > 0 ? rm.array_length : 1U;
+					tr.has_texture = p_has_texture;
+					tr.has_sampler = p_has_sampler;
+					tr.is_storage_image = p_is_storage_image;
+					tracked.push_back(tr);
 				}
 			}
 		};
@@ -333,6 +338,15 @@ Error webgpu_spirv_to_wgsl(
 
 		std::string wgsl = compiler.compile();
 
+		if (r_push_constants_used) {
+			for (const auto &res : resources.push_constant_buffers) {
+				if (compiler.is_resource_active(res.id)) {
+					*r_push_constants_used = true;
+					break;
+				}
+			}
+		}
+
 		// Warnings mark lossy but valid output (e.g. gl_PointSize dropped, non-finite constants
 		// emitted through a helper); they are logged, not fatal.
 		for (const auto &warning : compiler.get_warnings()) {
@@ -340,16 +354,29 @@ Error webgpu_spirv_to_wgsl(
 			print_verbose(String("WebGPU: SPIR-V to WGSL [") + name + "] " + String::utf8(warning.message.c_str(), static_cast<int>(warning.message.size())));
 		}
 
-		// Inspect the emitted WGSL declarations and usage for each tracked texture/sampler.
+		// Inspect active usage and emitted WGSL declarations for each tracked resource.
 		for (uint32_t i = 0; i < tracked.size(); i++) {
 			const TrackedResource &tr = tracked[i];
 			WebGPUResourceUsage usage;
 			usage.rd_set = tr.rd_set;
 			usage.rd_binding = tr.rd_binding;
 
-			if (tr.has_texture) {
-				bool parsed_type = false;
+			if (tr.array_length <= 1U) {
+				if (compiler.is_resource_active(tr.var_id)) {
+					usage.used_elements.push_back(0U);
+				}
+			} else {
 				for (uint32_t elem = 0; elem < tr.array_length; elem++) {
+					if (compiler.is_resource_array_element_active(tr.var_id, elem)) {
+						usage.used_elements.push_back(elem);
+					}
+				}
+			}
+
+			if (tr.has_texture && !usage.used_elements.is_empty()) {
+				bool parsed_type = false;
+				for (uint32_t u_i = 0; u_i < usage.used_elements.size(); u_i++) {
+					const uint32_t elem = usage.used_elements[u_i];
 					std::string var_name;
 					std::string var_type;
 					size_t decl_end = 0;
@@ -365,8 +392,9 @@ Error webgpu_spirv_to_wgsl(
 				}
 			}
 
-			if (tr.has_sampler && tr.wgpu_sampler_binding != UINT32_MAX) {
-				for (uint32_t elem = 0; elem < tr.array_length; elem++) {
+			if (tr.has_sampler && tr.wgpu_sampler_binding != UINT32_MAX && !usage.used_elements.is_empty()) {
+				for (uint32_t u_i = 0; u_i < usage.used_elements.size(); u_i++) {
+					const uint32_t elem = usage.used_elements[u_i];
 					std::string samp_name;
 					std::string samp_type;
 					size_t decl_end = 0;

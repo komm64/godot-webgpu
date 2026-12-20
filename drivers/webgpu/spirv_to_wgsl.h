@@ -97,6 +97,9 @@ struct WebGPUResourceUsage {
 	bool loaded = false;
 	bool is_depth = false;
 	bool is_comparison_sampler = false;
+	// Array element indices [0 .. array_length - 1] referenced by this stage's entry point.
+	// For non-array resources, contains {0} if referenced and is empty if unused.
+	LocalVector<uint32_t> used_elements;
 };
 
 // Translates SPIR-V words into WGSL source with explicit dense binding remaps
@@ -110,7 +113,8 @@ Error webgpu_spirv_to_wgsl(
 		const WebGPUSpirvToWgslOptions &p_options,
 		String &r_wgsl,
 		LocalVector<WebGPUResourceUsage> &r_usages,
-		String &r_error);
+		String &r_error,
+		bool *r_push_constants_used = nullptr);
 
 // Convenience overload with default options.
 Error webgpu_spirv_to_wgsl(const uint32_t *p_spirv_words, size_t p_word_count, String &r_wgsl, String &r_error);
