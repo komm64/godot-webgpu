@@ -247,10 +247,13 @@ const Engine = (function () {
 						// Read by RenderingContextDriverWebGPU::initialize().
 						me.rtenv['preinitializedWebGPUDevice'] = me.config.preinitializedWebGPUDevice;
 						me.rtenv['webgpuAdapterInfo'] = me.config.webgpuAdapterInfo;
-						me.rtenv['callMain'](me.config.args);
-						initPromise = null;
-						me.installServiceWorker();
-						resolve();
+						// Under JSPI (-sJSPI=1), callMain wraps main() via WebAssembly.promising()
+						// and returns a Promise; await it before treating startup as complete.
+						Promise.resolve(me.rtenv['callMain'](me.config.args)).then(function () {
+							initPromise = null;
+							me.installServiceWorker();
+							resolve();
+						}, reject);
 					});
 				});
 			},

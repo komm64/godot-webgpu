@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/templates/local_vector.h"
 #include "drivers/webgpu/rendering_shader_container_webgpu.h"
 #include "servers/rendering/rendering_device_driver.h"
 
@@ -38,12 +39,42 @@
 class RenderingContextDriverWebGPU;
 
 class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
+public:
+	struct WorkDoneContext {
+		RenderingDeviceDriverWebGPU *driver = nullptr;
+		uint64_t generation = 0;
+	};
+
+	static void _on_work_done(WGPUQueueWorkDoneStatus p_status, WorkDoneContext *p_ctx);
+
 private:
+	struct Fence {
+		uint64_t generation = 0;
+	};
+
+	struct PendingSubmission {
+		uint64_t generation = 0;
+		WGPUFuture future = {};
+		WorkDoneContext *context = nullptr;
+	};
+
 	RenderingContextDriverWebGPU *context_driver = nullptr;
 	WGPUInstance instance = nullptr;
 	WGPUAdapter adapter = nullptr;
 	WGPUDevice device = nullptr;
 	WGPUSurface surface = nullptr;
+
+	uint64_t submitted_generation = 0;
+	uint64_t completed_generation = 0;
+	bool device_lost = false;
+	LocalVector<PendingSubmission> pending_submissions;
+
+	uint32_t frame_queue_size = 2;
+	LocalVector<uint64_t> present_generations;
+	uint64_t present_count = 0;
+
+	Error _submit_and_signal(Fence *p_fence, uint64_t *r_generation = nullptr);
+	void _prune_completed_submissions(WorkDoneContext *p_fired_ctx);
 
 	RenderingShaderContainerFormatWebGPU shader_container_format;
 
@@ -384,6 +415,8 @@ public:
 	virtual const RenderingShaderContainerFormat &get_shader_container_format() const override final;
 
 	/******************/
+
+	bool frame_ready() const;
 
 	RenderingDeviceDriverWebGPU(RenderingContextDriverWebGPU *p_context_driver);
 	virtual ~RenderingDeviceDriverWebGPU() override;

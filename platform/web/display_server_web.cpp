@@ -52,6 +52,7 @@
 
 #ifdef WEBGPU_ENABLED
 #include "drivers/webgpu/rendering_context_driver_webgpu.h"
+#include "drivers/webgpu/rendering_device_driver_webgpu.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/rendering_device.h"
 #endif
@@ -85,6 +86,19 @@ bool DisplayServerWeb::check_size_force_redraw() {
 	}
 	return size_changed;
 }
+
+#ifdef WEBGPU_ENABLED
+bool DisplayServerWeb::webgpu_frame_ready() const {
+	if (!rendering_context) {
+		return true;
+	}
+	RenderingDeviceDriverWebGPU *rdd = static_cast<RenderingContextDriverWebGPU *>(rendering_context)->get_driver();
+	if (!rdd) {
+		return true;
+	}
+	return rdd->frame_ready();
+}
+#endif
 
 void DisplayServerWeb::fullscreen_change_callback(int p_fullscreen) {
 #ifdef PROXY_TO_PTHREAD_ENABLED

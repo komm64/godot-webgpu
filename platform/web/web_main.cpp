@@ -78,6 +78,12 @@ void cleanup_after_sync() {
 }
 
 void main_loop_callback() {
+#ifdef WEBGPU_ENABLED
+	DisplayServerWeb *ds = DisplayServerWeb::get_singleton();
+	if (ds && !ds->webgpu_frame_ready()) {
+		return;
+	}
+#endif
 #ifndef PROXY_TO_PTHREAD_ENABLED
 	uint64_t current_ticks = os->get_ticks_usec();
 #endif
@@ -104,11 +110,21 @@ void main_loop_callback() {
 #endif
 
 	if (os->main_loop_iterate()) {
+#ifdef WEBGPU_ENABLED
+		godot_js_webgpu_loop_stop();
+#else
 		emscripten_cancel_main_loop(); // Cancel current loop and set the cleanup one.
+#endif
 		emscripten_set_main_loop(exit_callback, -1, false);
 		godot_js_os_finish_async(cleanup_after_sync);
 	}
 }
+
+#ifdef WEBGPU_ENABLED
+extern "C" EMSCRIPTEN_KEEPALIVE void godot_web_frame() {
+	main_loop_callback();
+}
+#endif
 
 void print_web_header() {
 	// Emscripten.
@@ -172,7 +188,11 @@ extern EMSCRIPTEN_KEEPALIVE int godot_web_main(int argc, char *argv[]) {
 		SceneTree::get_singleton()->get_root()->emit_signal(SNAME("files_dropped"), ps);
 	}
 #endif
+#ifdef WEBGPU_ENABLED
+	godot_js_webgpu_loop_start(godot_web_frame);
+#else
 	emscripten_set_main_loop(main_loop_callback, -1, false);
+#endif
 	// Immediately run the first iteration.
 	// We are inside an animation frame, we want to immediately draw on the newly setup canvas.
 	main_loop_callback();

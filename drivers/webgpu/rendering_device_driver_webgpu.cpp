@@ -32,7 +32,100 @@
 
 #include "rendering_context_driver_webgpu.h"
 
+#include "core/config/project_settings.h"
+
 #include <webgpu/webgpu.h>
+
+#include <cstdint>
+
+static void _work_done_callback(WGPUQueueWorkDoneStatus p_status, void *p_userdata1, void *p_userdata2) {
+	RenderingDeviceDriverWebGPU::_on_work_done(p_status, static_cast<RenderingDeviceDriverWebGPU::WorkDoneContext *>(p_userdata1));
+}
+
+void RenderingDeviceDriverWebGPU::_on_work_done(WGPUQueueWorkDoneStatus p_status, WorkDoneContext *p_ctx) {
+	if (!p_ctx) {
+		return;
+	}
+	RenderingDeviceDriverWebGPU *driver = p_ctx->driver;
+	uint64_t gen = p_ctx->generation;
+	if (!driver) {
+		memdelete(p_ctx);
+		return;
+	}
+
+	if (p_status == WGPUQueueWorkDoneStatus_Success) {
+		if (gen > driver->completed_generation) {
+			driver->completed_generation = gen;
+		}
+	} else {
+		driver->device_lost = true;
+		ERR_PRINT(vformat("WebGPU: queue work done failed with status %d.", int(p_status)));
+	}
+
+	driver->_prune_completed_submissions(p_ctx);
+	memdelete(p_ctx);
+}
+
+void RenderingDeviceDriverWebGPU::_prune_completed_submissions(WorkDoneContext *p_fired_ctx) {
+	uint32_t write_idx = 0;
+	for (uint32_t i = 0; i < pending_submissions.size(); i++) {
+		PendingSubmission &entry = pending_submissions[i];
+		if (entry.context == p_fired_ctx) {
+			continue;
+		}
+		if (entry.generation <= completed_generation) {
+			if (entry.context) {
+				entry.context->driver = nullptr;
+			}
+			continue;
+		}
+		if (write_idx != i) {
+			pending_submissions[write_idx] = entry;
+		}
+		write_idx++;
+	}
+	pending_submissions.resize(write_idx);
+}
+
+Error RenderingDeviceDriverWebGPU::_submit_and_signal(Fence *p_fence, uint64_t *r_generation) {
+	if (device_lost) {
+		ERR_FAIL_V_MSG(FAILED, "WebGPU: cannot submit because the device was lost.");
+	}
+	WGPUQueue queue = context_driver ? context_driver->wgpu_queue() : nullptr;
+	ERR_FAIL_NULL_V_MSG(queue, FAILED, "WebGPU: cannot submit without a valid queue.");
+
+	// C2: replay recorded command buffers into a WGPUCommandBuffer list before submitting.
+	wgpuQueueSubmit(queue, 0, nullptr);
+
+	uint64_t gen = ++submitted_generation;
+	if (p_fence) {
+		p_fence->generation = gen;
+	}
+	if (r_generation) {
+		*r_generation = gen;
+	}
+
+	WorkDoneContext *ctx = memnew(WorkDoneContext);
+	ctx->driver = this;
+	ctx->generation = gen;
+
+	WGPUQueueWorkDoneCallbackInfo cb = {};
+	cb.mode = WGPUCallbackMode_AllowSpontaneous;
+	cb.callback = _work_done_callback;
+	cb.userdata1 = ctx;
+	cb.userdata2 = nullptr;
+
+	WGPUFuture future = wgpuQueueOnSubmittedWorkDone(queue, cb);
+	// Guard against the callback having already fired synchronously during registration.
+	if (completed_generation < gen && !device_lost) {
+		PendingSubmission pending;
+		pending.generation = gen;
+		pending.future = future;
+		pending.context = ctx;
+		pending_submissions.push_back(pending);
+	}
+	return OK;
+}
 
 /*****************/
 /**** GENERIC ****/
@@ -174,15 +267,62 @@ void RenderingDeviceDriverWebGPU::command_pipeline_barrier(
 /****************/
 
 RDD::FenceID RenderingDeviceDriverWebGPU::fence_create() {
-	ERR_FAIL_V_MSG(FenceID(), "WebGPU: fence_create is not implemented yet.");
+	Fence *fence = memnew(Fence);
+	return FenceID(fence);
 }
 
 Error RenderingDeviceDriverWebGPU::fence_wait(FenceID p_fence) {
-	ERR_FAIL_V_MSG(ERR_UNAVAILABLE, "WebGPU: fence_wait is not implemented yet.");
+	ERR_FAIL_COND_V(!p_fence, ERR_INVALID_PARAMETER);
+	const Fence *fence = reinterpret_cast<const Fence *>(uintptr_t(p_fence.id));
+
+	if (device_lost) {
+		ERR_FAIL_V_MSG(FAILED, "WebGPU: fence_wait failed because the device was lost.");
+	}
+	if (completed_generation >= fence->generation) {
+		return OK;
+	}
+
+	WGPUInstance inst = context_driver ? context_driver->wgpu_instance() : nullptr;
+	ERR_FAIL_NULL_V_MSG(inst, FAILED, "WebGPU: fence_wait called without a valid instance.");
+
+	WGPUFuture target_future = {};
+	bool found = false;
+	for (uint32_t i = 0; i < pending_submissions.size(); i++) {
+		if (pending_submissions[i].generation >= fence->generation) {
+			target_future = pending_submissions[i].future;
+			found = true;
+			break;
+		}
+	}
+	if (!found) {
+		if (completed_generation >= fence->generation) {
+			return OK;
+		}
+		ERR_FAIL_V_MSG(FAILED, "WebGPU: fence_wait could not find pending submission for fence generation.");
+	}
+
+	WGPUFutureWaitInfo wait_info = {};
+	wait_info.future = target_future;
+	wait_info.completed = false;
+
+	WGPUWaitStatus status = wgpuInstanceWaitAny(inst, 1, &wait_info, UINT64_MAX);
+	if (status != WGPUWaitStatus_Success) {
+		device_lost = true;
+		ERR_FAIL_V_MSG(FAILED, vformat("WebGPU: wgpuInstanceWaitAny failed with status %d.", int(status)));
+	}
+	if (device_lost) {
+		ERR_FAIL_V_MSG(FAILED, "WebGPU: device was lost while waiting on fence.");
+	}
+	if (completed_generation < fence->generation) {
+		ERR_FAIL_V_MSG(FAILED, "WebGPU: fence generation did not complete after wait.");
+	}
+	return OK;
 }
 
 void RenderingDeviceDriverWebGPU::fence_free(FenceID p_fence) {
-	ERR_FAIL_MSG("WebGPU: fence_free is not implemented yet.");
+	ERR_FAIL_COND(!p_fence);
+	Fence *fence = reinterpret_cast<Fence *>(uintptr_t(p_fence.id));
+	memdelete(fence);
 }
 
 /********************/
@@ -190,11 +330,11 @@ void RenderingDeviceDriverWebGPU::fence_free(FenceID p_fence) {
 /********************/
 
 RDD::SemaphoreID RenderingDeviceDriverWebGPU::semaphore_create() {
-	ERR_FAIL_V_MSG(SemaphoreID(), "WebGPU: semaphore_create is not implemented yet.");
+	// WebGPU executes all submissions in order on a single queue.
+	return SemaphoreID(uint64_t(1));
 }
 
 void RenderingDeviceDriverWebGPU::semaphore_free(SemaphoreID p_semaphore) {
-	ERR_FAIL_MSG("WebGPU: semaphore_free is not implemented yet.");
 }
 
 /*************************/
@@ -204,21 +344,45 @@ void RenderingDeviceDriverWebGPU::semaphore_free(SemaphoreID p_semaphore) {
 // ----- QUEUE FAMILY -----
 
 RDD::CommandQueueFamilyID RenderingDeviceDriverWebGPU::command_queue_family_get(BitField<CommandQueueFamilyBits> p_cmd_queue_family_bits, RenderingContextDriver::SurfaceID p_surface) {
-	ERR_FAIL_V_MSG(CommandQueueFamilyID(), "WebGPU: command_queue_family_get is not implemented yet.");
+	// Graphics, compute and transfer all share the single WebGPU queue.
+	return CommandQueueFamilyID(uint64_t(1));
 }
 
 // ----- QUEUE -----
 
 RDD::CommandQueueID RenderingDeviceDriverWebGPU::command_queue_create(CommandQueueFamilyID p_cmd_queue_family, bool p_identify_as_main_queue) {
-	ERR_FAIL_V_MSG(CommandQueueID(), "WebGPU: command_queue_create is not implemented yet.");
+	ERR_FAIL_COND_V(!p_cmd_queue_family, CommandQueueID());
+	WGPUQueue queue = context_driver ? context_driver->wgpu_queue() : nullptr;
+	ERR_FAIL_NULL_V_MSG(queue, CommandQueueID(), "WebGPU: queue is not initialized.");
+	return CommandQueueID(queue);
 }
 
 Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) {
-	ERR_FAIL_V_MSG(ERR_UNAVAILABLE, "WebGPU: command_queue_execute_and_present is not implemented yet.");
+	ERR_FAIL_COND_V(!p_cmd_queue, ERR_INVALID_PARAMETER);
+
+	if (!p_cmd_buffers.is_empty()) {
+		// C2: replay recorded command buffers into WGPUCommandBuffer handles.
+	}
+
+	Fence *fence = p_cmd_fence ? reinterpret_cast<Fence *>(uintptr_t(p_cmd_fence.id)) : nullptr;
+	uint64_t gen = 0;
+	if (fence || !p_swap_chains.is_empty()) {
+		Error err = _submit_and_signal(fence, &gen);
+		if (err != OK) {
+			return err;
+		}
+	}
+
+	if (!p_swap_chains.is_empty()) {
+		// C2: present swap chains (release surface textures so the browser composites them).
+		present_generations[present_count % frame_queue_size] = gen;
+		present_count++;
+	}
+
+	return OK;
 }
 
 void RenderingDeviceDriverWebGPU::command_queue_free(CommandQueueID p_cmd_queue) {
-	ERR_FAIL_MSG("WebGPU: command_queue_free is not implemented yet.");
 }
 
 // ----- POOL -----
@@ -756,8 +920,36 @@ const RenderingShaderContainerFormat &RenderingDeviceDriverWebGPU::get_shader_co
 
 /******************/
 
-RenderingDeviceDriverWebGPU::RenderingDeviceDriverWebGPU(RenderingContextDriverWebGPU *p_context_driver) :
-		context_driver(p_context_driver) {
+bool RenderingDeviceDriverWebGPU::frame_ready() const {
+	// RD's swap_buffers() submits the current frame slot and then immediately
+	// calls _begin_frame() on the next slot, which waits on that slot's fence.
+	// With Q frame slots, before iteration k runs there have been k presents;
+	// the upcoming iteration will submit slot (k % Q) and then _begin_frame()
+	// will wait on slot ((k + 1) % Q), which was submitted Q - 1 presents ago.
+	// While fewer than Q - 1 presents have occurred, that slot has never been
+	// submitted yet, so the gate is open.
+	const uint64_t slots_ahead = frame_queue_size - 1;
+	if (present_count < slots_ahead) {
+		return true;
+	}
+	const uint64_t required_gen = present_generations[(present_count - slots_ahead) % frame_queue_size];
+	return completed_generation >= required_gen;
 }
 
-RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {}
+RenderingDeviceDriverWebGPU::RenderingDeviceDriverWebGPU(RenderingContextDriverWebGPU *p_context_driver) :
+		context_driver(p_context_driver) {
+	frame_queue_size = MAX(2U, uint32_t(GLOBAL_GET("rendering/rendering_device/vsync/frame_queue_size")));
+	present_generations.resize(frame_queue_size);
+	for (uint32_t i = 0; i < frame_queue_size; i++) {
+		present_generations[i] = 0;
+	}
+}
+
+RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
+	for (uint32_t i = 0; i < pending_submissions.size(); i++) {
+		if (pending_submissions[i].context) {
+			pending_submissions[i].context->driver = nullptr;
+		}
+	}
+	pending_submissions.clear();
+}

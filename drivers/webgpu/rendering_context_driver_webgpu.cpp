@@ -64,9 +64,14 @@ static uint32_t _match_vendor(const String &p_vendor) {
 }
 
 Error RenderingContextDriverWebGPU::initialize() {
+	static const WGPUInstanceFeatureName required_features[] = {
+		WGPUInstanceFeatureName_TimedWaitAny,
+	};
 	WGPUInstanceDescriptor inst_desc = {};
+	inst_desc.requiredFeatureCount = 1;
+	inst_desc.requiredFeatures = required_features;
 	instance = wgpuCreateInstance(&inst_desc);
-	ERR_FAIL_NULL_V_MSG(instance, ERR_CANT_CREATE, "WebGPU: failed to create instance.");
+	ERR_FAIL_NULL_V_MSG(instance, ERR_CANT_CREATE, "WebGPU: failed to create instance with TimedWaitAny.");
 
 	device_handle = (WGPUDevice)(uintptr_t)EM_ASM_PTR({
 		var d = Module["preinitializedWebGPUDevice"];
@@ -135,10 +140,17 @@ bool RenderingContextDriverWebGPU::device_supports_present(uint32_t p_device_ind
 }
 
 RenderingDeviceDriver *RenderingContextDriverWebGPU::driver_create() {
-	return memnew(RenderingDeviceDriverWebGPU(this));
+	RenderingDeviceDriverWebGPU *driver = memnew(RenderingDeviceDriverWebGPU(this));
+	if (main_driver == nullptr) {
+		main_driver = driver;
+	}
+	return driver;
 }
 
 void RenderingContextDriverWebGPU::driver_free(RenderingDeviceDriver *p_driver) {
+	if (main_driver == p_driver) {
+		main_driver = nullptr;
+	}
 	memdelete(p_driver);
 }
 

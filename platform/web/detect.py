@@ -272,6 +272,9 @@ def configure(env: "SConsEnvironment"):
         # Pass --use-port=emdawnwebgpu to both CCFLAGS (for headers) and LINKFLAGS (for JS glue).
         env.Append(CCFLAGS=["--use-port=emdawnwebgpu"])
         env.Append(LINKFLAGS=["--use-port=emdawnwebgpu"])
+        # JSPI: emscripten wraps main() with WebAssembly.promising(); the frame loop in
+        # library_godot_webgpu.js wraps each frame itself (README section 5).
+        env.Append(LINKFLAGS=["-sJSPI=1"])
 
     if env["javascript_eval"]:
         env.Append(CPPDEFINES=["JAVASCRIPT_EVAL_ENABLED"])
