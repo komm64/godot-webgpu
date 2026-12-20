@@ -20047,6 +20047,8 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 				// OpReturnValue can return Undef, so don't emit anything for this case.
 				if (ir.ids[block.return_value].get_type() != TypeUndef)
 					statement("return ", to_unpacked_expression(block.return_value), ";");
+				else if (control_flow.unreachable_requires_return)
+					statement("return ", type_to_glsl(type), "();"); // WGSL needs a return on every path.
 			}
 		}
 		else if (!cfg.node_terminates_control_flow_in_sub_graph(current_function->entry_block, block.self) ||
