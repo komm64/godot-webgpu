@@ -32,6 +32,7 @@
 
 #include "core/templates/local_vector.h"
 #include "drivers/webgpu/rendering_shader_container_webgpu.h"
+#include "drivers/webgpu/webgpu_command_list.h"
 #include "servers/rendering/rendering_device_driver.h"
 
 #include <webgpu/webgpu.h>
@@ -87,6 +88,8 @@ private:
 		void *handle = nullptr;
 	};
 
+	struct SwapChain;
+
 	struct Buffer {
 		WGPUBuffer gpu = nullptr;
 		uint64_t size = 0;
@@ -96,6 +99,7 @@ private:
 		uint32_t slice_count = 1;
 		uint32_t slice = 0;
 		uint64_t slice_stride = 0;
+		uint32_t dirty_slice_mask = 0;
 		DataFormat texel_format = DATA_FORMAT_MAX;
 		uint64_t last_use_generation = 0;
 #ifdef DEBUG_ENABLED
@@ -121,6 +125,8 @@ private:
 		uint32_t layer_count = 1;
 		TextureSwizzle swizzle[4] = { TEXTURE_SWIZZLE_R, TEXTURE_SWIZZLE_G, TEXTURE_SWIZZLE_B, TEXTURE_SWIZZLE_A };
 		bool needs_shader_swizzle = false;
+		bool is_swap_chain_image = false;
+		SwapChain *swap_chain = nullptr;
 		LocalVector<WGPUTextureFormat> view_formats;
 		uint64_t alloc_size = 0;
 		uint64_t last_use_generation = 0;
@@ -141,6 +147,65 @@ private:
 		LocalVector<Binding> bindings;
 	};
 
+	struct CommandPool {
+		CommandBufferType type = COMMAND_BUFFER_TYPE_PRIMARY;
+		LocalVector<WebGPUCommandList *> buffers;
+	};
+
+	struct RenderPass {
+		LocalVector<Attachment> attachments;
+		LocalVector<Subpass> subpasses;
+		LocalVector<uint32_t> first_use_subpass;
+		LocalVector<uint32_t> last_use_subpass;
+	};
+
+	struct Framebuffer {
+		LocalVector<Texture *> attachments;
+		uint32_t width = 0;
+		uint32_t height = 0;
+		uint32_t layers = 1;
+	};
+
+	struct SwapChain {
+		RenderingContextDriver::SurfaceID surface_id = 0;
+		WGPUSurface wgpu_surface = nullptr;
+		WGPUTextureFormat wgpu_format = WGPUTextureFormat_Undefined;
+		DataFormat data_format = DATA_FORMAT_MAX;
+		uint32_t width = 0;
+		uint32_t height = 0;
+		bool configured = false;
+		RenderPassID render_pass;
+		FramebufferID framebuffer;
+		Texture *placeholder_texture = nullptr;
+	};
+
+	struct UploadedRange {
+		Buffer *buffer = nullptr;
+		uint64_t start = 0;
+		uint64_t end = 0;
+	};
+
+	struct AcquiredSwapChain {
+		SwapChain *swap_chain = nullptr;
+		WGPUTexture texture = nullptr;
+		WGPUTextureView view = nullptr;
+	};
+
+	struct ReplayState {
+		WGPUQueue queue = nullptr;
+		WGPUCommandEncoder encoder = nullptr;
+		WGPURenderPassEncoder pass_encoder = nullptr;
+		const RenderPass *render_pass = nullptr;
+		const Framebuffer *framebuffer = nullptr;
+		uint32_t subpass_index = 0;
+		Rect2i render_area;
+		Rect2i current_viewport;
+		Rect2i current_scissor;
+		bool has_viewport = false;
+		bool has_scissor = false;
+		bool skip_render_pass = false;
+	};
+
 	RenderingContextDriverWebGPU *context_driver = nullptr;
 	WGPUInstance instance = nullptr;
 	WGPUAdapter adapter = nullptr;
@@ -157,12 +222,21 @@ private:
 	bool device_lost = false;
 	LocalVector<PendingSubmission> pending_submissions;
 	LocalVector<RetiredResource> retire_list;
+	LocalVector<Buffer *> persistent_buffers;
+
+	// Reusable per-submission scratch storage (no per-frame heap allocation beyond growth).
+	LocalVector<UploadedRange> replay_uploaded_ranges;
+	LocalVector<Texture *> replay_used_textures;
+	LocalVector<AcquiredSwapChain> replay_acquired_swap_chains;
+	LocalVector<RenderPassClearValue> replay_clear_values;
+	LocalVector<WGPURenderPassColorAttachment> replay_color_attachments;
+	LocalVector<uint8_t> replay_clear_scratch;
 
 	uint32_t frame_queue_size = 2;
 	LocalVector<uint64_t> present_generations;
 	uint64_t present_count = 0;
 
-	Error _submit_and_signal(Fence *p_fence, uint64_t *r_generation = nullptr);
+	Error _submit_and_signal(Fence *p_fence, uint64_t *r_generation = nullptr, WGPUCommandBuffer p_cmd_buf = nullptr);
 	void _prune_completed_submissions(WorkDoneContext *p_fired_ctx);
 
 	template <typename T>
@@ -172,11 +246,27 @@ private:
 		}
 	}
 
+	void _mark_texture_used(Texture *p_tex);
+	void _record_texture_used_in_batch(Texture *p_tex);
+	bool _is_texture_used_in_batch(Texture *p_tex) const;
+	Error _flush_and_reopen_encoder(ReplayState &r_state);
+	Error _upload_cpu_buffer_range(ReplayState &r_state, Buffer *p_buf, uint64_t p_offset, uint64_t p_size);
+	void _upload_dirty_persistent_buffers(WGPUQueue p_queue);
+	WGPUTextureView _acquire_swap_chain_view(SwapChain *p_swap_chain);
+	void _release_acquired_swap_chains();
+	void _begin_subpass(ReplayState &r_state, const AttachmentClear *p_clear_overrides, uint32_t p_clear_override_count);
+	void _end_subpass(ReplayState &r_state);
+	Error _replay_command_buffer(ReplayState &r_state, const WebGPUCommandList &p_cmd_list);
+
 	static void _destroy_and_release(RetiredResource::Kind p_kind, void *p_handle);
 	void _retire_resource(RetiredResource::Kind p_kind, void *p_handle, uint64_t p_last_use_generation);
 	void _drain_retire_list(bool p_force = false);
 
 	WGPUTextureFormat _format_to_wgpu(DataFormat p_format) const;
+	static DataFormat _wgpu_format_to_rd(WGPUTextureFormat p_format);
+	static bool _wgpu_format_has_depth(WGPUTextureFormat p_format);
+	static bool _wgpu_format_has_stencil(WGPUTextureFormat p_format);
+	static bool _encode_clear_color_pixel(DataFormat p_format, const Color &p_color, uint8_t r_pixel[16], uint32_t &r_pixel_size);
 	bool _is_format_supported(DataFormat p_format) const;
 	static bool _are_formats_view_compatible(WGPUTextureFormat p_a, WGPUTextureFormat p_b);
 	static WGPUTextureAspect _default_aspect_for_format(DataFormat p_format);
