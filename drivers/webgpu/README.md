@@ -158,6 +158,15 @@ Prototype 0 compares three ways to do that and keeps the first that passes:
      mid-wait: it only queues work and never touches the renderer.
    - No wait while the swapchain texture of the frame is held; the texture
      is taken at submit.
+   - At most one wasm stack may be suspended at a time. All stacks share one
+     C shadow stack (`__stack_pointer`), so a second suspended stack that
+     returns first leaves the stack pointer above the first one's frames and
+     later calls overwrite them. `godot_web_main()` therefore only starts the
+     loop and does not run the first frame itself (that crashed in
+     `texture_create` and, earlier, in `wgpuInstanceWaitAny()`).
+   - The suspending import is our own `godot_js_webgpu_queue_wait()`, which
+     awaits `queue.onSubmittedWorkDone()`; it keeps no state of its own on
+     the C side across the wait.
 2. **Device on another thread.** The engine runs in a worker and blocks on an
    atomic; the main thread owns the device and services it. Threads builds
    only.

@@ -189,13 +189,15 @@ extern EMSCRIPTEN_KEEPALIVE int godot_web_main(int argc, char *argv[]) {
 	}
 #endif
 #ifdef WEBGPU_ENABLED
+	// The first frame runs from the loop, not here: a frame can suspend (JSPI), and two
+	// suspended wasm stacks would share one C shadow stack and corrupt each other.
 	godot_js_webgpu_loop_start(godot_web_frame);
 #else
 	emscripten_set_main_loop(main_loop_callback, -1, false);
-#endif
 	// Immediately run the first iteration.
 	// We are inside an animation frame, we want to immediately draw on the newly setup canvas.
 	main_loop_callback();
+#endif
 
 	return os->get_exit_code();
 }

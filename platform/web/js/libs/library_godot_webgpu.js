@@ -55,6 +55,24 @@ const GodotWebGPU = {
 		},
 	},
 
+	// fence_wait() suspends here through JSPI until the queue has finished all
+	// submitted work. The driver's own AllowSpontaneous work-done callbacks were
+	// registered earlier, so they have run by the time this resolves. Replaces
+	// wgpuInstanceWaitAny, whose i64 future id and C++ state did not survive the
+	// suspension (std::overflow_error from a corrupted local unordered_map).
+	godot_js_webgpu_queue_wait__deps: ['$WebGPU'],
+	godot_js_webgpu_queue_wait__sig: 'ip',
+	godot_js_webgpu_queue_wait__async: true,
+	godot_js_webgpu_queue_wait: (p_queue) => Asyncify.handleAsync(async () => {
+		try {
+			await WebGPU.getJsObject(p_queue).onSubmittedWorkDone();
+			return 1;
+		} catch (err) {
+			console.error(err); // eslint-disable-line no-console
+			return 0;
+		}
+	}),
+
 	// The loop replaces emscripten_set_main_loop, so it must hold the runtime
 	// alive itself: otherwise returning from main exits the runtime.
 	godot_js_webgpu_loop_start__deps: ['$runtimeKeepalivePush'],

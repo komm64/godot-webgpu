@@ -39,6 +39,8 @@
 
 #include <cstdint>
 
+extern "C" int godot_js_webgpu_queue_wait(WGPUQueue p_queue); // library_godot_webgpu.js, suspends via JSPI.
+
 static void _work_done_callback(WGPUQueueWorkDoneStatus p_status, void *p_userdata1, void *p_userdata2) {
 	RenderingDeviceDriverWebGPU::_on_work_done(p_status, static_cast<RenderingDeviceDriverWebGPU::WorkDoneContext *>(p_userdata1));
 }
@@ -1942,33 +1944,15 @@ Error RenderingDeviceDriverWebGPU::fence_wait(FenceID p_fence) {
 		return OK;
 	}
 
-	WGPUInstance inst = context_driver ? context_driver->wgpu_instance() : nullptr;
-	ERR_FAIL_NULL_V_MSG(inst, FAILED, "WebGPU: fence_wait called without a valid instance.");
+	WGPUQueue queue = context_driver ? context_driver->wgpu_queue() : nullptr;
+	ERR_FAIL_NULL_V_MSG(queue, FAILED, "WebGPU: fence_wait called without a queue.");
 
-	WGPUFuture target_future = {};
-	bool found = false;
-	for (uint32_t i = 0; i < pending_submissions.size(); i++) {
-		if (pending_submissions[i].generation >= fence->generation) {
-			target_future = pending_submissions[i].future;
-			found = true;
-			break;
+	// Each wait covers all submitted work, so one normally suffices; the bound
+	// only guards against a callback that never arrives.
+	for (int attempt = 0; attempt < 4 && completed_generation < fence->generation && !device_lost; attempt++) {
+		if (!godot_js_webgpu_queue_wait(queue)) {
+			device_lost = true;
 		}
-	}
-	if (!found) {
-		if (completed_generation >= fence->generation) {
-			return OK;
-		}
-		ERR_FAIL_V_MSG(FAILED, "WebGPU: fence_wait could not find pending submission for fence generation.");
-	}
-
-	WGPUFutureWaitInfo wait_info = {};
-	wait_info.future = target_future;
-	wait_info.completed = false;
-
-	WGPUWaitStatus status = wgpuInstanceWaitAny(inst, 1, &wait_info, UINT64_MAX);
-	if (status != WGPUWaitStatus_Success) {
-		device_lost = true;
-		ERR_FAIL_V_MSG(FAILED, vformat("WebGPU: wgpuInstanceWaitAny failed with status %d.", int(status)));
 	}
 	if (device_lost) {
 		ERR_FAIL_V_MSG(FAILED, "WebGPU: device was lost while waiting on fence.");
