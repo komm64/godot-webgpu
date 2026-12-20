@@ -218,8 +218,14 @@ struct WebGPUCommandList {
 		};
 
 		Cmd() {
-			memset(this, 0, sizeof(Cmd));
+			memset((void *)this, 0, sizeof(Cmd));
 			type = CmdType::END_RENDER_PASS;
+		}
+		// Every payload is plain data; the union's members only lack trivial constructors.
+		Cmd(const Cmd &p_other) { memcpy((void *)this, (const void *)&p_other, sizeof(Cmd)); }
+		Cmd &operator=(const Cmd &p_other) {
+			memcpy((void *)this, (const void *)&p_other, sizeof(Cmd));
+			return *this;
 		}
 	};
 
