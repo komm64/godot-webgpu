@@ -29,6 +29,7 @@ const Engine = (function () {
 	function Engine(initConfig) { // eslint-disable-line no-shadow
 		this.config = new InternalConfig(initConfig);
 		this.rtenv = null;
+		this.gpuPromise = null;
 	}
 
 	/**
@@ -59,6 +60,76 @@ const Engine = (function () {
 	Engine.unload = function () {
 		loadPromise = null;
 	};
+
+	/**
+	 * Request a WebGPU device with the adapter's full limits and features.
+	 *
+	 * @returns {Promise<{device: Object, adapterInfo: Object}>} A Promise resolving to the device and adapter info.
+	 *
+	 * @function Engine.requestWebGPUDevice
+	 */
+	Engine.requestWebGPUDevice = function () {
+		if (typeof navigator === 'undefined' || !navigator.gpu) {
+			return Promise.reject(new Error('WebGPU is not available in this browser.'));
+		}
+		return navigator.gpu.requestAdapter().then(function (adapter) {
+			if (!adapter) {
+				return Promise.reject(new Error('WebGPU is not available in this browser.'));
+			}
+			const requiredLimits = {};
+			if (adapter.limits) {
+				const proto = Object.getPrototypeOf(adapter.limits);
+				const keys = (proto && proto !== Object.prototype) ? Object.getOwnPropertyNames(proto) : Object.keys(adapter.limits);
+				for (let i = 0; i < keys.length; i++) {
+					const key = keys[i];
+					if (key === 'constructor') {
+						continue;
+					}
+					const val = adapter.limits[key];
+					if (typeof val === 'number') {
+						requiredLimits[key] = val;
+					}
+				}
+			}
+			const requiredFeatures = adapter.features ? Array.from(adapter.features) : [];
+			const info = adapter.info || {};
+			const adapterInfo = {
+				'vendor': info.vendor || '',
+				'architecture': info.architecture || '',
+				'device': info.device || '',
+				'description': info.description || '',
+			};
+			return adapter.requestDevice({
+				requiredFeatures: requiredFeatures,
+				requiredLimits: requiredLimits,
+			}).then(function (device) {
+				device.lost.then(function (lostInfo) {
+					console.error('WebGPU device lost:', lostInfo.reason, lostInfo.message); // eslint-disable-line no-console
+				});
+				device.addEventListener('uncapturederror', function (e) {
+					console.error('WebGPU error:', e.error.message); // eslint-disable-line no-console
+				});
+				return {
+					device: device,
+					adapterInfo: adapterInfo,
+				};
+			});
+		});
+	};
+
+	// Requests the device once per instance when the WebGPU driver is selected.
+	function requestGPU(me) {
+		if (me.config.renderingDriver !== 'webgpu' || me.config.preinitializedWebGPUDevice) {
+			return Promise.resolve();
+		}
+		if (!me.gpuPromise) {
+			me.gpuPromise = Engine.requestWebGPUDevice().then(function (result) {
+				me.config.preinitializedWebGPUDevice = result.device;
+				me.config.webgpuAdapterInfo = result.adapterInfo;
+			});
+		}
+		return me.gpuPromise;
+	}
 
 	/**
 	 * Safe Engine constructor, creates a new prototype for every new instance to avoid prototype pollution.
@@ -146,7 +217,8 @@ const Engine = (function () {
 			start: function (override) {
 				this.config.update(override);
 				const me = this;
-				return me.init().then(function () {
+				// The device request runs alongside the engine download.
+				return Promise.all([requestGPU(me), me.init()]).then(function () {
 					if (!me.rtenv) {
 						return Promise.reject(new Error('The engine must be initialized before it can be started'));
 					}
@@ -172,6 +244,9 @@ const Engine = (function () {
 							me.rtenv['copyToFS'](file.path, file.buffer);
 						}
 						preloader.preloadedFiles.length = 0; // Clear memory
+						// Read by RenderingContextDriverWebGPU::initialize().
+						me.rtenv['preinitializedWebGPUDevice'] = me.config.preinitializedWebGPUDevice;
+						me.rtenv['webgpuAdapterInfo'] = me.config.webgpuAdapterInfo;
 						me.rtenv['callMain'](me.config.args);
 						initPromise = null;
 						me.installServiceWorker();
@@ -202,8 +277,9 @@ const Engine = (function () {
 				// Start and init with execName as loadPath if not inited.
 				const me = this;
 				return Promise.all([
-					this.init(exe),
-					this.preloadFile(pack, pack),
+					requestGPU(me),
+					me.init(exe),
+					me.preloadFile(pack, pack),
 				]).then(function () {
 					return me.start.apply(me);
 				});
@@ -269,6 +345,7 @@ const Engine = (function () {
 	// Closure compiler exported static methods.
 	SafeEngine['load'] = Engine.load;
 	SafeEngine['unload'] = Engine.unload;
+	SafeEngine['requestWebGPUDevice'] = Engine.requestWebGPUDevice;
 
 	// Feature-detection utilities.
 	SafeEngine['isWebGLAvailable'] = Features.isWebGLAvailable;

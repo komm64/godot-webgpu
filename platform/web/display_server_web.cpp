@@ -50,6 +50,12 @@
 #include "drivers/gles3/rasterizer_gles3.h"
 #endif
 
+#ifdef WEBGPU_ENABLED
+#include "drivers/webgpu/rendering_context_driver_webgpu.h"
+#include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
+#include "servers/rendering/rendering_device.h"
+#endif
+
 #include <emscripten.h>
 #include <png.h>
 
@@ -71,6 +77,11 @@ bool DisplayServerWeb::check_size_force_redraw() {
 		Variant size = Rect2i(Point2i(), window_size); // TODO use window_get_position if implemented.
 		rect_changed_callback.call(size);
 		emscripten_set_canvas_element_size(canvas_id, window_size.x, window_size.y);
+#ifdef WEBGPU_ENABLED
+		if (rendering_context) {
+			rendering_context->window_set_size(DisplayServerEnums::MAIN_WINDOW_ID, window_size.x, window_size.y);
+		}
+#endif
 	}
 	return size_changed;
 }
@@ -1003,6 +1014,9 @@ void DisplayServerWeb::process_joypads() {
 
 Vector<String> DisplayServerWeb::get_rendering_drivers_func() {
 	Vector<String> drivers;
+#ifdef WEBGPU_ENABLED
+	drivers.push_back("webgpu");
+#endif
 #ifdef GLES3_ENABLED
 	drivers.push_back("opengl3");
 #endif
@@ -1110,6 +1124,55 @@ void DisplayServerWeb::_dispatch_input_event(const Ref<InputEvent> &p_event) {
 	}
 }
 
+#ifdef WEBGPU_ENABLED
+Error DisplayServerWeb::_init_webgpu(DisplayServerEnums::VSyncMode p_vsync_mode) {
+	rendering_context = memnew(RenderingContextDriverWebGPU);
+	Error err = rendering_context->initialize();
+	if (err != OK) {
+		memdelete(rendering_context);
+		rendering_context = nullptr;
+		ERR_FAIL_V_MSG(err, "WebGPU: failed to initialize rendering context.");
+	}
+
+	RenderingContextDriverWebGPU::WindowPlatformData platform_data;
+	platform_data.canvas_selector = canvas_id;
+	err = rendering_context->window_create(DisplayServerEnums::MAIN_WINDOW_ID, &platform_data);
+	if (err != OK) {
+		memdelete(rendering_context);
+		rendering_context = nullptr;
+		ERR_FAIL_V_MSG(err, "WebGPU: failed to create window surface.");
+	}
+
+	Size2i canvas_size = window_get_size();
+	rendering_context->window_set_size(DisplayServerEnums::MAIN_WINDOW_ID, canvas_size.width, canvas_size.height);
+	rendering_context->window_set_vsync_mode(DisplayServerEnums::MAIN_WINDOW_ID, p_vsync_mode);
+
+	rendering_device = memnew(RenderingDevice);
+	err = rendering_device->initialize(rendering_context, DisplayServerEnums::MAIN_WINDOW_ID);
+	if (err != OK) {
+		memdelete(rendering_device);
+		rendering_device = nullptr;
+		rendering_context->window_destroy(DisplayServerEnums::MAIN_WINDOW_ID);
+		memdelete(rendering_context);
+		rendering_context = nullptr;
+		ERR_FAIL_V_MSG(err, "WebGPU: failed to initialize RenderingDevice.");
+	}
+
+	err = rendering_device->screen_create(DisplayServerEnums::MAIN_WINDOW_ID);
+	if (err != OK) {
+		memdelete(rendering_device);
+		rendering_device = nullptr;
+		rendering_context->window_destroy(DisplayServerEnums::MAIN_WINDOW_ID);
+		memdelete(rendering_context);
+		rendering_context = nullptr;
+		ERR_FAIL_V_MSG(err, "WebGPU: failed to create screen.");
+	}
+
+	RendererCompositorRD::make_current();
+	return OK;
+}
+#endif
+
 DisplayServer *DisplayServerWeb::create_func(const String &p_rendering_driver, DisplayServerEnums::WindowMode p_window_mode, DisplayServerEnums::VSyncMode p_vsync_mode, uint32_t p_flags, const Point2i *p_position, const Size2i &p_resolution, int p_screen, DisplayServerEnums::Context p_context, int64_t p_parent_window, Error &r_error) {
 	return memnew(DisplayServerWeb(p_rendering_driver, p_window_mode, p_vsync_mode, p_flags, p_position, p_resolution, p_screen, p_context, p_parent_window, r_error));
 }
@@ -1131,35 +1194,48 @@ DisplayServerWeb::DisplayServerWeb(const String &p_rendering_driver, DisplayServ
 	// Expose method for requesting quit.
 	godot_js_os_request_quit_cb(request_quit_callback);
 
-#ifdef GLES3_ENABLED
-	bool webgl2_inited = false;
-	if (godot_js_display_has_webgl(2)) {
-		EmscriptenWebGLContextAttributes attributes;
-		emscripten_webgl_init_context_attributes(&attributes);
-		attributes.alpha = OS::get_singleton()->is_layered_allowed();
-		attributes.antialias = false;
-		attributes.majorVersion = 2;
-		attributes.explicitSwapControl = true;
-
-		webgl_ctx = emscripten_webgl_create_context(canvas_id, &attributes);
-		webgl2_inited = webgl_ctx && emscripten_webgl_make_context_current(webgl_ctx) == EMSCRIPTEN_RESULT_SUCCESS;
-	}
-	if (webgl2_inited) {
-		if (!emscripten_webgl_enable_extension(webgl_ctx, "OVR_multiview2")) {
-			print_verbose("Failed to enable WebXR extension.");
+	bool renderer_inited = false;
+#ifdef WEBGPU_ENABLED
+	if (p_rendering_driver == "webgpu") {
+		r_error = _init_webgpu(p_vsync_mode);
+		if (r_error != OK) {
+			return;
 		}
-		RasterizerGLES3::make_current(false);
-
-	} else {
-		OS::get_singleton()->alert(
-				"Your browser seems not to support WebGL 2.\n\n"
-				"If possible, consider updating your browser version and video card drivers.",
-				"Unable to initialize WebGL 2 video driver");
-		RasterizerDummy::make_current();
+		renderer_inited = true;
 	}
-#else
-	RasterizerDummy::make_current();
 #endif
+
+	if (!renderer_inited) {
+#ifdef GLES3_ENABLED
+		bool webgl2_inited = false;
+		if (godot_js_display_has_webgl(2)) {
+			EmscriptenWebGLContextAttributes attributes;
+			emscripten_webgl_init_context_attributes(&attributes);
+			attributes.alpha = OS::get_singleton()->is_layered_allowed();
+			attributes.antialias = false;
+			attributes.majorVersion = 2;
+			attributes.explicitSwapControl = true;
+
+			webgl_ctx = emscripten_webgl_create_context(canvas_id, &attributes);
+			webgl2_inited = webgl_ctx && emscripten_webgl_make_context_current(webgl_ctx) == EMSCRIPTEN_RESULT_SUCCESS;
+		}
+		if (webgl2_inited) {
+			if (!emscripten_webgl_enable_extension(webgl_ctx, "OVR_multiview2")) {
+				print_verbose("Failed to enable WebXR extension.");
+			}
+			RasterizerGLES3::make_current(false);
+
+		} else {
+			OS::get_singleton()->alert(
+					"Your browser seems not to support WebGL 2.\n\n"
+					"If possible, consider updating your browser version and video card drivers.",
+					"Unable to initialize WebGL 2 video driver");
+			RasterizerDummy::make_current();
+		}
+#else
+		RasterizerDummy::make_current();
+#endif
+	}
 
 	// JS Input interface (js/libs/library_godot_input.js)
 	godot_js_input_mouse_button_cb(&DisplayServerWeb::mouse_button_callback);
@@ -1190,6 +1266,18 @@ DisplayServerWeb::~DisplayServerWeb() {
 		memdelete(native_menu);
 		native_menu = nullptr;
 	}
+#ifdef WEBGPU_ENABLED
+	if (rendering_device) {
+		rendering_device->screen_free(DisplayServerEnums::MAIN_WINDOW_ID);
+		memdelete(rendering_device);
+		rendering_device = nullptr;
+	}
+	if (rendering_context) {
+		rendering_context->window_destroy(DisplayServerEnums::MAIN_WINDOW_ID);
+		memdelete(rendering_context);
+		rendering_context = nullptr;
+	}
+#endif
 #ifdef GLES3_ENABLED
 	if (webgl_ctx) {
 		emscripten_webgl_commit_frame();

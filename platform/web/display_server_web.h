@@ -42,6 +42,10 @@
 class InputEvent;
 class InputEventWithModifiers;
 class NativeMenu;
+#ifdef WEBGPU_ENABLED
+class RenderingContextDriver;
+class RenderingDevice;
+#endif
 
 class DisplayServerWeb : public DisplayServer {
 	GDSOFTCLASS(DisplayServerWeb, DisplayServer);
@@ -62,6 +66,12 @@ private:
 
 #ifdef GLES3_ENABLED
 	EMSCRIPTEN_WEBGL_CONTEXT_HANDLE webgl_ctx = 0;
+#endif
+#ifdef WEBGPU_ENABLED
+	RenderingContextDriver *rendering_context = nullptr;
+	RenderingDevice *rendering_device = nullptr;
+
+	Error _init_webgpu(DisplayServerEnums::VSyncMode p_vsync_mode);
 #endif
 
 	HashMap<int64_t, CharString> utterance_ids;

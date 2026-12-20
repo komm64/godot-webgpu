@@ -155,6 +155,8 @@ void EditorExportPlatformWeb::_fix_html(Vector<uint8_t> &p_html, const Ref<Edito
 
 	config["godotPoolSize"] = p_preset->get("threads/godot_pool_size");
 	config["emscriptenPoolSize"] = p_preset->get("threads/emscripten_pool_size");
+	const String rendering_method = get_project_setting(p_preset, "rendering/renderer/rendering_method.web");
+	config["renderingDriver"] = (rendering_method == "forward_plus" || rendering_method == "mobile") ? "webgpu" : "opengl3";
 
 	String head_include;
 	if (p_preset->get("html/export_icon")) {

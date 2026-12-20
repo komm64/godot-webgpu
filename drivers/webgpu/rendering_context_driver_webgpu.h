@@ -35,12 +35,27 @@
 #include <webgpu/webgpu.h>
 
 class RenderingContextDriverWebGPU : public RenderingContextDriver {
+public:
+	struct WindowPlatformData {
+		const char *canvas_selector = nullptr;
+	};
+
 private:
+	struct Surface {
+		WGPUSurface surface = nullptr;
+		uint32_t width = 0;
+		uint32_t height = 0;
+		DisplayServerEnums::VSyncMode vsync_mode = DisplayServerEnums::VSYNC_ENABLED;
+		bool needs_resize = false;
+		float hdr_reference_luminance = 200.0f;
+		float hdr_max_luminance = 1000.0f;
+		float hdr_linear_luminance_scale = 200.0f;
+	};
+
 	Device device;
 	WGPUInstance instance = nullptr;
-	WGPUAdapter adapter = nullptr;
-	WGPUDevice wgpu_device = nullptr;
-	WGPUSurface surface = nullptr;
+	WGPUDevice device_handle = nullptr;
+	WGPUQueue queue = nullptr;
 
 public:
 	virtual Error initialize() override final;
@@ -68,6 +83,11 @@ public:
 	virtual bool surface_get_needs_resize(SurfaceID p_surface) const override final;
 	virtual void surface_destroy(SurfaceID p_surface) override final;
 	virtual bool is_debug_utils_enabled() const override final;
+
+	WGPUInstance wgpu_instance() const { return instance; }
+	WGPUDevice wgpu_device() const { return device_handle; }
+	WGPUQueue wgpu_queue() const { return queue; }
+	WGPUSurface surface_get_wgpu(SurfaceID p_surface) const;
 
 	RenderingContextDriverWebGPU();
 	virtual ~RenderingContextDriverWebGPU() override;

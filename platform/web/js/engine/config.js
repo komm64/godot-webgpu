@@ -114,6 +114,24 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		 */
 		serviceWorker: '',
 		/**
+		 * The rendering driver to use (e.g. ``'webgpu'`` or ``'opengl3'``).
+		 *
+		 * @memberof EngineConfig
+		 * @default
+		 * @type {string}
+		 */
+		renderingDriver: '',
+		/**
+		 * @ignore
+		 * @type {?Object}
+		 */
+		preinitializedWebGPUDevice: null,
+		/**
+		 * @ignore
+		 * @type {?Object}
+		 */
+		webgpuAdapterInfo: null,
+		/**
 		 * @ignore
 		 * @type {Array.<string>}
 		 */
@@ -267,6 +285,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		this.experimentalVK = parse('experimentalVK', this.experimentalVK);
 		this.focusCanvas = parse('focusCanvas', this.focusCanvas);
 		this.serviceWorker = parse('serviceWorker', this.serviceWorker);
+		this.renderingDriver = parse('renderingDriver', this.renderingDriver);
 		this.gdextensionLibs = parse('gdextensionLibs', this.gdextensionLibs);
 		this.fileSizes = parse('fileSizes', this.fileSizes);
 		this.emscriptenPoolSize = parse('emscriptenPoolSize', this.emscriptenPoolSize);
