@@ -2660,6 +2660,11 @@ void CompilerWGSL::emit_constants_and_structs()
 		statement("");
 }
 
+void CompilerWGSL::set_sampler_part_binding(VariableID id, uint32_t binding)
+{
+	sampler_part_bindings[id] = binding;
+}
+
 string CompilerWGSL::binding_attributes(uint32_t var_id, bool sampler_part)
 {
 	uint32_t group = get_decoration(var_id, DecorationDescriptorSet);
@@ -2673,7 +2678,13 @@ string CompilerWGSL::binding_attributes(uint32_t var_id, bool sampler_part)
 			binding = itr->second;
 	}
 	else if (sampler_part)
-		binding += wgsl_options.combined_sampler_binding_offset;
+	{
+		auto itr = sampler_part_bindings.find(var_id);
+		if (itr != sampler_part_bindings.end())
+			binding = itr->second;
+		else
+			binding += wgsl_options.combined_sampler_binding_offset;
+	}
 
 	return join("@group(", group, ") @binding(", binding, ") ");
 }

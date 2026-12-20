@@ -1058,6 +1058,9 @@ Patches:
 
 - `0001-storage-16bit-norm-formats.patch` (Godot-specific): map the 16-bit unorm/snorm
   storage image formats (`texture_formats_tier1`), as Tint does.
+- `0002-sampler-part-binding.patch` (Godot-specific): add `CompilerWGSL::set_sampler_part_binding`
+  so the WebGPU shader container can assign explicit dense bindings for the sampler part of
+  combined image samplers.
 
 
 ## spirv-headers

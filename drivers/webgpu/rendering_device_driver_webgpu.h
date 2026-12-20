@@ -81,6 +81,10 @@ private:
 			KIND_TEXTURE,
 			KIND_TEXTURE_VIEW,
 			KIND_SAMPLER,
+			KIND_SHADER_MODULE,
+			KIND_BIND_GROUP_LAYOUT,
+			KIND_PIPELINE_LAYOUT,
+			KIND_BIND_GROUP,
 		};
 
 		uint64_t generation = 0;
@@ -136,6 +140,57 @@ private:
 		WGPUSampler sampler = nullptr;
 		uint64_t last_use_generation = 0;
 	};
+
+	struct Shader {
+		String name;
+		WGPUShaderModule modules[SHADER_STAGE_MAX] = {};
+		LocalVector<WGPUBindGroupLayout> bind_group_layouts;
+		WGPUPipelineLayout pipeline_layout = nullptr;
+		RenderingShaderContainerWebGPU::WebGPUShaderManifest manifest;
+		LocalVector<LocalVector<bool>> binding_has_dynamic_offset;
+		bool push_constant_dynamic_offset = false;
+		uint32_t push_constant_size = 0;
+		uint32_t push_constant_group = UINT32_MAX;
+		uint32_t compute_local_size[3] = {};
+		uint64_t vertex_input_mask = 0;
+		uint32_t fragment_output_mask = 0;
+		BitField<ShaderStage> stages_bits = {};
+		bool is_compute = false;
+		LocalVector<ShaderSpecializationConstant> specialization_constants;
+		Vector<ImmutableSampler> immutable_samplers;
+		uint64_t last_use_generation = 0;
+	};
+
+	struct UniformSet {
+		struct Binding {
+			UniformType type = UNIFORM_TYPE_MAX;
+			uint32_t rd_binding = 0;
+			uint32_t wgpu_binding = 0;
+			uint32_t binding_count = 0;
+			bool has_dynamic_offset = false;
+			Buffer *buffer = nullptr;
+			Texture *texture = nullptr;
+			Sampler *sampler = nullptr;
+		};
+
+		struct CachedBindGroup {
+			WGPUBindGroup bind_group = nullptr;
+			WGPUBindGroupLayout layout = nullptr;
+			uint32_t frame_slice = 0;
+			LocalVector<uint64_t> resource_key;
+			uint64_t last_use_generation = 0;
+		};
+
+		Shader *shader = nullptr;
+		uint32_t set_index = 0;
+		WGPUBindGroupLayout layout = nullptr;
+		LocalVector<Binding> bindings;
+		LocalVector<Buffer *> dynamic_buffers;
+		LocalVector<CachedBindGroup> cached_groups;
+		uint64_t last_use_generation = 0;
+	};
+
+	WGPUBindGroup _uniform_set_get_bind_group(UniformSet *p_set, uint32_t p_frame);
 
 	struct VertexFormat {
 		struct Binding {
@@ -421,6 +476,7 @@ public:
 
 	virtual UniformSetID uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) override final;
 	virtual void uniform_set_free(UniformSetID p_uniform_set) override final;
+	virtual bool uniform_sets_have_linear_pools() const override final;
 	virtual uint32_t uniform_sets_get_dynamic_offsets(VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count) const override final;
 
 	// ----- COMMANDS -----

@@ -135,6 +135,8 @@ public:
 		wgsl_options = opts;
 	}
 
+	void set_sampler_part_binding(VariableID id, uint32_t binding);
+
 	std::string compile() override;
 
 	// Warnings produced by the last call to compile(). Disabled warnings are not reported.
@@ -318,6 +320,9 @@ private:
 	// of combined image samplers.
 	std::unordered_map<uint32_t, uint32_t> resolved_bindings;
 	std::unordered_map<uint32_t, uint32_t> resolved_sampler_bindings;
+
+	// Explicit bindings for the sampler part of combined image samplers, set by set_sampler_part_binding().
+	std::unordered_map<uint32_t, uint32_t> sampler_part_bindings;
 
 	// WGSL has no 16-bit integers. If they are only used as truncated intermediates of int to float conversions,
 	// they are carried in 32-bit integers.

@@ -1,0 +1,921 @@
+/**************************************************************************/
+/*  rendering_device_driver_webgpu_shader.cpp                             */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#include "rendering_device_driver_webgpu.h"
+
+#include "rendering_shader_container_webgpu.h"
+#include "spirv_to_wgsl.h"
+
+#include <webgpu/webgpu.h>
+
+#include <cstdint>
+
+namespace {
+
+struct ShaderCompilationContext {
+	String shader_name;
+	String stage_name;
+	bool *callback_fired_out = nullptr;
+	bool *has_error_out = nullptr;
+};
+
+static void _shader_compilation_info_callback(
+		WGPUCompilationInfoRequestStatus p_status,
+		WGPUCompilationInfo const *p_compilation_info,
+		void *p_userdata1,
+		void *p_userdata2) {
+	ShaderCompilationContext *ctx = static_cast<ShaderCompilationContext *>(p_userdata1);
+	if (!ctx) {
+		return;
+	}
+
+	bool found_error = false;
+	if (p_status != WGPUCompilationInfoRequestStatus_Success) {
+		found_error = true;
+		ERR_PRINT(vformat("WebGPU: failed to get compilation info for shader '%s' (%s), status %d.",
+				ctx->shader_name, ctx->stage_name, int(p_status)));
+	} else if (p_compilation_info != nullptr) {
+		for (size_t i = 0; i < p_compilation_info->messageCount; i++) {
+			const WGPUCompilationMessage &msg = p_compilation_info->messages[i];
+			String text;
+			if (msg.message.data != nullptr) {
+				if (msg.message.length == WGPU_STRLEN) {
+					text = String::utf8(msg.message.data);
+				} else if (msg.message.length > 0) {
+					text = String::utf8(msg.message.data, int(msg.message.length));
+				}
+			}
+			if (msg.type == WGPUCompilationMessageType_Error) {
+				found_error = true;
+				ERR_PRINT(vformat("WebGPU WGSL error in shader '%s' (%s) line %d:%d: %s",
+						ctx->shader_name, ctx->stage_name, uint64_t(msg.lineNum), uint64_t(msg.linePos), text));
+			} else if (msg.type == WGPUCompilationMessageType_Warning) {
+				WARN_PRINT(vformat("WebGPU WGSL warning in shader '%s' (%s) line %d:%d: %s",
+						ctx->shader_name, ctx->stage_name, uint64_t(msg.lineNum), uint64_t(msg.linePos), text));
+			}
+		}
+	}
+
+	if (ctx->has_error_out) {
+		*ctx->has_error_out = found_error;
+	}
+	if (ctx->callback_fired_out) {
+		*ctx->callback_fired_out = true;
+	}
+	memdelete(ctx);
+}
+
+static WGPUShaderStage _rd_stages_to_wgpu(uint32_t p_stages_mask) {
+	WGPUShaderStage vis = WGPUShaderStage_None;
+	if (p_stages_mask & RDD::SHADER_STAGE_VERTEX_BIT) {
+		vis |= WGPUShaderStage_Vertex;
+	}
+	if (p_stages_mask & RDD::SHADER_STAGE_FRAGMENT_BIT) {
+		vis |= WGPUShaderStage_Fragment;
+	}
+	if (p_stages_mask & RDD::SHADER_STAGE_COMPUTE_BIT) {
+		vis |= WGPUShaderStage_Compute;
+	}
+	return vis;
+}
+
+static WGPUTextureViewDimension _view_dim_to_wgpu(WebGPUTextureViewDim p_dim) {
+	switch (p_dim) {
+		case WEBGPU_VIEW_DIM_1D:
+			return WGPUTextureViewDimension_1D;
+		case WEBGPU_VIEW_DIM_2D:
+			return WGPUTextureViewDimension_2D;
+		case WEBGPU_VIEW_DIM_2D_ARRAY:
+			return WGPUTextureViewDimension_2DArray;
+		case WEBGPU_VIEW_DIM_CUBE:
+			return WGPUTextureViewDimension_Cube;
+		case WEBGPU_VIEW_DIM_CUBE_ARRAY:
+			return WGPUTextureViewDimension_CubeArray;
+		case WEBGPU_VIEW_DIM_3D:
+			return WGPUTextureViewDimension_3D;
+		default:
+			return WGPUTextureViewDimension_2D;
+	}
+}
+
+static WGPUTextureSampleType _sample_kind_to_wgpu(WebGPUTextureSampleKind p_kind, bool p_float32_filterable) {
+	switch (p_kind) {
+		case WEBGPU_SAMPLE_KIND_FLOAT:
+			if (!p_float32_filterable) {
+				WARN_PRINT_ONCE("WebGPU: device lacks float32-filterable; float texture bindings use Float sampleType until emulated filtering is implemented.");
+			}
+			return WGPUTextureSampleType_Float;
+		case WEBGPU_SAMPLE_KIND_UNFILTERABLE_FLOAT:
+			return WGPUTextureSampleType_UnfilterableFloat;
+		case WEBGPU_SAMPLE_KIND_DEPTH:
+			return WGPUTextureSampleType_Depth;
+		case WEBGPU_SAMPLE_KIND_SINT:
+			return WGPUTextureSampleType_Sint;
+		case WEBGPU_SAMPLE_KIND_UINT:
+			return WGPUTextureSampleType_Uint;
+		default:
+			return WGPUTextureSampleType_Float;
+	}
+}
+
+static WGPUSamplerBindingType _sampler_kind_to_wgpu(WebGPUSamplerKind p_kind) {
+	switch (p_kind) {
+		case WEBGPU_SAMPLER_KIND_COMPARISON:
+			return WGPUSamplerBindingType_Comparison;
+		case WEBGPU_SAMPLER_KIND_NON_FILTERING:
+			return WGPUSamplerBindingType_NonFiltering;
+		case WEBGPU_SAMPLER_KIND_FILTERING:
+		default:
+			return WGPUSamplerBindingType_Filtering;
+	}
+}
+
+static WGPUStorageTextureAccess _storage_access_to_wgpu(WebGPUStorageAccess p_access) {
+	switch (p_access) {
+		case WEBGPU_STORAGE_ACCESS_READ_ONLY:
+			return WGPUStorageTextureAccess_ReadOnly;
+		case WEBGPU_STORAGE_ACCESS_READ_WRITE:
+			return WGPUStorageTextureAccess_ReadWrite;
+		case WEBGPU_STORAGE_ACCESS_WRITE_ONLY:
+		default:
+			return WGPUStorageTextureAccess_WriteOnly;
+	}
+}
+
+static bool _resource_keys_equal(const LocalVector<uint64_t> &p_a, const LocalVector<uint64_t> &p_b) {
+	if (p_a.size() != p_b.size()) {
+		return false;
+	}
+	for (uint32_t i = 0; i < p_a.size(); i++) {
+		if (p_a[i] != p_b[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+} // namespace
+
+/****************/
+/**** SHADER ****/
+/****************/
+
+RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) {
+	ERR_FAIL_NULL_V_MSG(device, ShaderID(), "WebGPU: device is not initialized.");
+	ERR_FAIL_COND_V_MSG(p_shader_container.is_null(), ShaderID(), "WebGPU: shader container is null.");
+
+
+	Ref<RenderingShaderContainerWebGPU> wgpu_container = p_shader_container;
+	ERR_FAIL_COND_V_MSG(wgpu_container.is_null(), ShaderID(), "WebGPU: shader container is not a RenderingShaderContainerWebGPU.");
+
+	const ShaderReflection refl = wgpu_container->get_shader_reflection();
+	const RenderingShaderContainerWebGPU::WebGPUShaderManifest manifest = wgpu_container->get_webgpu_manifest();
+	const String shader_name = String::utf8(wgpu_container->shader_name.get_data(), wgpu_container->shader_name.length());
+
+	Shader *shader = memnew(Shader);
+	shader->name = shader_name;
+	shader->manifest = manifest;
+	shader->push_constant_size = manifest.header.push_constant_size;
+	shader->push_constant_group = manifest.header.push_constant_group;
+	shader->compute_local_size[0] = refl.compute_local_size[0];
+	shader->compute_local_size[1] = refl.compute_local_size[1];
+	shader->compute_local_size[2] = refl.compute_local_size[2];
+	shader->vertex_input_mask = refl.vertex_input_mask;
+	shader->fragment_output_mask = refl.fragment_output_mask;
+	shader->stages_bits = refl.stages_bits;
+	shader->is_compute = (refl.pipeline_type == PIPELINE_TYPE_COMPUTE);
+	shader->immutable_samplers = p_immutable_samplers;
+
+	shader->specialization_constants.resize(refl.specialization_constants.size());
+	for (int64_t i = 0; i < refl.specialization_constants.size(); i++) {
+		shader->specialization_constants[uint32_t(i)] = refl.specialization_constants[i];
+	}
+
+	auto cleanup_on_error = [&]() {
+		if (shader->pipeline_layout) {
+			wgpuPipelineLayoutRelease(shader->pipeline_layout);
+		}
+		for (uint32_t i = 0; i < shader->bind_group_layouts.size(); i++) {
+			if (shader->bind_group_layouts[i]) {
+				wgpuBindGroupLayoutRelease(shader->bind_group_layouts[i]);
+			}
+		}
+		for (uint32_t i = 0; i < SHADER_STAGE_MAX; i++) {
+			if (shader->modules[i]) {
+				wgpuShaderModuleRelease(shader->modules[i]);
+			}
+		}
+		memdelete(shader);
+	};
+
+	// 1. Create a WGPUShaderModule per stage from WGSL.
+	for (int64_t i = 0; i < wgpu_container->shaders.size(); i++) {
+		const RenderingShaderContainer::Shader &stage_shader = wgpu_container->shaders[i];
+		const ShaderStage stage = stage_shader.shader_stage;
+		if (stage >= SHADER_STAGE_MAX) {
+			cleanup_on_error();
+			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: invalid shader stage %d in shader '%s'.", int(stage), shader_name));
+		}
+
+		Vector<uint8_t> decompressed;
+		const char *wgsl_ptr = nullptr;
+		size_t wgsl_len = 0;
+
+		if (stage_shader.code_compression_flags != 0) {
+			decompressed.resize(stage_shader.code_decompressed_size);
+			if (!wgpu_container->decompress_code(
+						stage_shader.code_compressed_bytes.ptr(),
+						stage_shader.code_compressed_bytes.size(),
+						stage_shader.code_compression_flags,
+						decompressed.ptrw(),
+						stage_shader.code_decompressed_size)) {
+				cleanup_on_error();
+				ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: failed to decompress WGSL for shader '%s' stage %s.", shader_name, SHADER_STAGE_NAMES[stage]));
+			}
+			wgsl_ptr = reinterpret_cast<const char *>(decompressed.ptr());
+			wgsl_len = decompressed.size();
+		} else {
+			wgsl_ptr = reinterpret_cast<const char *>(stage_shader.code_compressed_bytes.ptr());
+			wgsl_len = stage_shader.code_compressed_bytes.size();
+		}
+
+		if (wgsl_ptr == nullptr || wgsl_len == 0) {
+			cleanup_on_error();
+			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: empty WGSL source for shader '%s' stage %s.", shader_name, SHADER_STAGE_NAMES[stage]));
+		}
+
+		const String stage_label = shader_name + " (" + String(SHADER_STAGE_NAMES[stage]) + ")";
+		const CharString label_utf8 = stage_label.utf8();
+
+		WGPUShaderSourceWGSL wgsl_source = WGPU_SHADER_SOURCE_WGSL_INIT;
+		wgsl_source.code = WGPUStringView{ wgsl_ptr, wgsl_len };
+
+		WGPUShaderModuleDescriptor mod_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+		mod_desc.nextInChain = &wgsl_source.chain;
+		mod_desc.label = WGPUStringView{ label_utf8.get_data(), size_t(label_utf8.length()) };
+
+		WGPUShaderModule mod = wgpuDeviceCreateShaderModule(device, &mod_desc);
+		if (!mod) {
+			cleanup_on_error();
+			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: wgpuDeviceCreateShaderModule failed for shader '%s' stage %s.", shader_name, SHADER_STAGE_NAMES[stage]));
+		}
+
+		bool callback_fired = false;
+		bool has_compile_error = false;
+		ShaderCompilationContext *comp_ctx = memnew(ShaderCompilationContext);
+		comp_ctx->shader_name = shader_name;
+		comp_ctx->stage_name = SHADER_STAGE_NAMES[stage];
+		comp_ctx->callback_fired_out = &callback_fired;
+		comp_ctx->has_error_out = &has_compile_error;
+
+		WGPUCompilationInfoCallbackInfo cb = WGPU_COMPILATION_INFO_CALLBACK_INFO_INIT;
+		cb.mode = WGPUCallbackMode_AllowSpontaneous;
+		cb.callback = _shader_compilation_info_callback;
+		cb.userdata1 = comp_ctx;
+		cb.userdata2 = nullptr;
+
+		wgpuShaderModuleGetCompilationInfo(mod, cb);
+		if (instance && !callback_fired) {
+			wgpuInstanceProcessEvents(instance);
+		}
+		if (!callback_fired) {
+			// Callback will run asynchronously later; detach stack pointers.
+			comp_ctx->callback_fired_out = nullptr;
+			comp_ctx->has_error_out = nullptr;
+		}
+		if (has_compile_error) {
+			wgpuShaderModuleRelease(mod);
+			cleanup_on_error();
+			return ShaderID();
+		}
+
+		shader->modules[stage] = mod;
+	}
+
+	// 2. Build one WGPUBindGroupLayout per set (including empty sets in between)
+	//    plus the synthesised push-constant group if push_constant_size > 0.
+	const bool has_push_constants = manifest.header.push_constant_size > 0 && manifest.header.push_constant_group != UINT32_MAX;
+	const uint32_t set_count = uint32_t(manifest.uniform_sets.size());
+	const uint32_t total_groups = has_push_constants ? MAX(set_count, manifest.header.push_constant_group + 1U) : set_count;
+
+	if (limits.maxBindGroups != WGPU_LIMIT_U32_UNDEFINED && total_groups > limits.maxBindGroups) {
+		cleanup_on_error();
+		ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' requires %d bind groups, exceeding maxBindGroups (%d).", shader_name, total_groups, limits.maxBindGroups));
+	}
+
+	const uint32_t max_dyn_ubo = (limits.maxDynamicUniformBuffersPerPipelineLayout != WGPU_LIMIT_U32_UNDEFINED)
+			? limits.maxDynamicUniformBuffersPerPipelineLayout
+			: 8U;
+	const uint32_t max_dyn_ssbo = (limits.maxDynamicStorageBuffersPerPipelineLayout != WGPU_LIMIT_U32_UNDEFINED)
+			? limits.maxDynamicStorageBuffersPerPipelineLayout
+			: 4U;
+
+	// Reserve one dynamic UBO slot for push constants when present.
+	shader->push_constant_dynamic_offset = has_push_constants && (max_dyn_ubo >= 1U);
+	const uint32_t dyn_ubo_budget = shader->push_constant_dynamic_offset ? (max_dyn_ubo - 1U) : max_dyn_ubo;
+	uint32_t dyn_ubo_used = 0;
+	uint32_t dyn_ssbo_used = 0;
+
+	shader->binding_has_dynamic_offset.resize(set_count);
+	shader->bind_group_layouts.resize(total_groups);
+	for (uint32_t g = 0; g < total_groups; g++) {
+		shader->bind_group_layouts[g] = nullptr;
+	}
+
+	for (uint32_t set_idx = 0; set_idx < set_count; set_idx++) {
+		const Vector<RenderingShaderContainerWebGPU::UniformData> &set_uniforms = manifest.uniform_sets[set_idx];
+		shader->binding_has_dynamic_offset[set_idx].resize(set_uniforms.size());
+
+		LocalVector<WGPUBindGroupLayoutEntry> entries;
+		for (int64_t u_idx = 0; u_idx < set_uniforms.size(); u_idx++) {
+			const RenderingShaderContainerWebGPU::UniformData &ud = set_uniforms[u_idx];
+			const UniformType rtype = UniformType(ud.rd_type);
+			const WGPUShaderStage vis = _rd_stages_to_wgpu(ud.stages);
+			shader->binding_has_dynamic_offset[set_idx][uint32_t(u_idx)] = false;
+
+			switch (rtype) {
+				case UNIFORM_TYPE_UNIFORM_BUFFER:
+				case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC: {
+					bool use_dyn = false;
+					if (rtype == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC && dyn_ubo_used < dyn_ubo_budget) {
+						use_dyn = true;
+						dyn_ubo_used++;
+					}
+					shader->binding_has_dynamic_offset[set_idx][uint32_t(u_idx)] = use_dyn;
+
+					WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+					entry.binding = ud.wgpu_binding;
+					entry.visibility = vis;
+					entry.buffer.type = WGPUBufferBindingType_Uniform;
+					entry.buffer.hasDynamicOffset = use_dyn;
+					entry.buffer.minBindingSize = 0;
+					entries.push_back(entry);
+				} break;
+
+				case UNIFORM_TYPE_STORAGE_BUFFER:
+				case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC: {
+					bool use_dyn = false;
+					if (rtype == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC && dyn_ssbo_used < max_dyn_ssbo) {
+						use_dyn = true;
+						dyn_ssbo_used++;
+					}
+					shader->binding_has_dynamic_offset[set_idx][uint32_t(u_idx)] = use_dyn;
+
+					WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+					entry.binding = ud.wgpu_binding;
+					entry.visibility = vis;
+					entry.buffer.type = (ud.writable != 0) ? WGPUBufferBindingType_Storage : WGPUBufferBindingType_ReadOnlyStorage;
+					entry.buffer.hasDynamicOffset = use_dyn;
+					entry.buffer.minBindingSize = 0;
+					entries.push_back(entry);
+				} break;
+
+				case UNIFORM_TYPE_SAMPLER: {
+					WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+					entry.binding = ud.wgpu_binding;
+					entry.visibility = vis;
+					entry.sampler.type = _sampler_kind_to_wgpu(WebGPUSamplerKind(ud.sampler_kind));
+					entries.push_back(entry);
+				} break;
+
+				case UNIFORM_TYPE_TEXTURE:
+				case UNIFORM_TYPE_INPUT_ATTACHMENT: {
+					WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+					entry.binding = ud.wgpu_binding;
+					entry.visibility = vis;
+					entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind), features.float32_filterable);
+					entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
+					entry.texture.multisampled = (ud.multisampled != 0);
+					entries.push_back(entry);
+				} break;
+
+				case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
+					WGPUBindGroupLayoutEntry tex_entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+					tex_entry.binding = ud.wgpu_binding;
+					tex_entry.visibility = vis;
+					tex_entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind), features.float32_filterable);
+					tex_entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
+					tex_entry.texture.multisampled = (ud.multisampled != 0);
+					entries.push_back(tex_entry);
+
+					WGPUBindGroupLayoutEntry samp_entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+					samp_entry.binding = ud.wgpu_binding + 1U;
+					samp_entry.visibility = vis;
+					samp_entry.sampler.type = _sampler_kind_to_wgpu(WebGPUSamplerKind(ud.sampler_kind));
+					entries.push_back(samp_entry);
+				} break;
+
+				case UNIFORM_TYPE_IMAGE: {
+					const WGPUTextureFormat storage_fmt = _format_to_wgpu(DataFormat(ud.storage_format));
+					if (storage_fmt == WGPUTextureFormat_Undefined) {
+						cleanup_on_error();
+						ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' set %d binding %d uses unsupported storage image format %d.", shader_name, set_idx, ud.rd_binding, ud.storage_format));
+					}
+					WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+					entry.binding = ud.wgpu_binding;
+					entry.visibility = vis;
+					entry.storageTexture.access = _storage_access_to_wgpu(WebGPUStorageAccess(ud.storage_access));
+					entry.storageTexture.format = storage_fmt;
+					entry.storageTexture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
+					entries.push_back(entry);
+				} break;
+
+				default: {
+					cleanup_on_error();
+					ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' set %d binding %d has unsupported uniform type %d.", shader_name, set_idx, ud.rd_binding, int(rtype)));
+				}
+			}
+		}
+
+		WGPUBindGroupLayoutDescriptor bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+		bgl_desc.entryCount = entries.size();
+		bgl_desc.entries = entries.is_empty() ? nullptr : entries.ptr();
+
+		WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(device, &bgl_desc);
+		if (!bgl) {
+			cleanup_on_error();
+			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: failed to create bind group layout for shader '%s' set %d.", shader_name, set_idx));
+		}
+		shader->bind_group_layouts[set_idx] = bgl;
+	}
+
+	// Push-constant group layout (and any empty gap if needed).
+	if (has_push_constants) {
+		for (uint32_t g = set_count; g < manifest.header.push_constant_group; g++) {
+			WGPUBindGroupLayoutDescriptor empty_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+			empty_desc.entryCount = 0;
+			empty_desc.entries = nullptr;
+			WGPUBindGroupLayout empty_bgl = wgpuDeviceCreateBindGroupLayout(device, &empty_desc);
+			if (!empty_bgl) {
+				cleanup_on_error();
+				ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: failed to create empty bind group layout for shader '%s' group %d.", shader_name, g));
+			}
+			shader->bind_group_layouts[g] = empty_bgl;
+		}
+
+		WGPUShaderStage pc_vis = _rd_stages_to_wgpu(manifest.header.push_constant_stages);
+		if (pc_vis == WGPUShaderStage_None) {
+			pc_vis = _rd_stages_to_wgpu(uint32_t(refl.stages_bits));
+		}
+
+		WGPUBindGroupLayoutEntry pc_entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+		pc_entry.binding = manifest.header.push_constant_binding;
+		pc_entry.visibility = pc_vis;
+		pc_entry.buffer.type = WGPUBufferBindingType_Uniform;
+		pc_entry.buffer.hasDynamicOffset = shader->push_constant_dynamic_offset;
+		pc_entry.buffer.minBindingSize = manifest.header.push_constant_size;
+
+		WGPUBindGroupLayoutDescriptor pc_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+		pc_desc.entryCount = 1;
+		pc_desc.entries = &pc_entry;
+
+		WGPUBindGroupLayout pc_bgl = wgpuDeviceCreateBindGroupLayout(device, &pc_desc);
+		if (!pc_bgl) {
+			cleanup_on_error();
+			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: failed to create push-constant bind group layout for shader '%s'.", shader_name));
+		}
+		shader->bind_group_layouts[manifest.header.push_constant_group] = pc_bgl;
+	}
+
+	// 3. Create the WGPUPipelineLayout.
+	WGPUPipelineLayoutDescriptor pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+	pl_desc.bindGroupLayoutCount = shader->bind_group_layouts.size();
+	pl_desc.bindGroupLayouts = shader->bind_group_layouts.is_empty() ? nullptr : shader->bind_group_layouts.ptr();
+
+	shader->pipeline_layout = wgpuDeviceCreatePipelineLayout(device, &pl_desc);
+	if (!shader->pipeline_layout) {
+		cleanup_on_error();
+		ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: failed to create pipeline layout for shader '%s'.", shader_name));
+	}
+
+	return ShaderID(shader);
+}
+
+void RenderingDeviceDriverWebGPU::shader_free(ShaderID p_shader) {
+	ERR_FAIL_COND(!p_shader);
+	Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_shader.id));
+
+	for (uint32_t i = 0; i < SHADER_STAGE_MAX; i++) {
+		if (shader->modules[i]) {
+			_retire_resource(RetiredResource::KIND_SHADER_MODULE, shader->modules[i], shader->last_use_generation);
+			shader->modules[i] = nullptr;
+		}
+	}
+	for (uint32_t i = 0; i < shader->bind_group_layouts.size(); i++) {
+		if (shader->bind_group_layouts[i]) {
+			_retire_resource(RetiredResource::KIND_BIND_GROUP_LAYOUT, shader->bind_group_layouts[i], shader->last_use_generation);
+			shader->bind_group_layouts[i] = nullptr;
+		}
+	}
+	if (shader->pipeline_layout) {
+		_retire_resource(RetiredResource::KIND_PIPELINE_LAYOUT, shader->pipeline_layout, shader->last_use_generation);
+		shader->pipeline_layout = nullptr;
+	}
+
+	memdelete(shader);
+}
+
+void RenderingDeviceDriverWebGPU::shader_destroy_modules(ShaderID p_shader) {
+	ERR_FAIL_COND(!p_shader);
+	Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_shader.id));
+
+	for (uint32_t i = 0; i < SHADER_STAGE_MAX; i++) {
+		if (shader->modules[i]) {
+			// WebGPU pipelines keep their own reference to the compiled shader module.
+			wgpuShaderModuleRelease(shader->modules[i]);
+			shader->modules[i] = nullptr;
+		}
+	}
+}
+
+/*********************/
+/**** UNIFORM SET ****/
+/*********************/
+
+RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) {
+	ERR_FAIL_NULL_V_MSG(device, UniformSetID(), "WebGPU: device is not initialized.");
+	ERR_FAIL_COND_V(!p_shader, UniformSetID());
+
+
+	Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_shader.id));
+	ERR_FAIL_COND_V_MSG(p_set_index >= uint32_t(shader->manifest.uniform_sets.size()), UniformSetID(),
+			vformat("WebGPU: uniform set index %d out of range for shader '%s' (set count %d).", p_set_index, shader->name, shader->manifest.uniform_sets.size()));
+
+	const Vector<RenderingShaderContainerWebGPU::UniformData> &manifest_set = shader->manifest.uniform_sets[p_set_index];
+	const LocalVector<bool> &dyn_flags = shader->binding_has_dynamic_offset[p_set_index];
+
+	UniformSet *uset = memnew(UniformSet);
+	uset->shader = shader;
+	uset->set_index = p_set_index;
+	uset->layout = shader->bind_group_layouts[p_set_index];
+
+	for (int64_t m_idx = 0; m_idx < manifest_set.size(); m_idx++) {
+		const RenderingShaderContainerWebGPU::UniformData &ud = manifest_set[m_idx];
+		const UniformType expected_type = UniformType(ud.rd_type);
+
+		// Find matching BoundUniform by RD binding.
+		const BoundUniform *bound = nullptr;
+		for (uint32_t i = 0; i < p_uniforms.size(); i++) {
+			if (p_uniforms[i].binding == ud.rd_binding) {
+				bound = &p_uniforms[i];
+				break;
+			}
+		}
+
+		// Handle immutable samplers embedded on the shader if not passed in p_uniforms.
+		const ImmutableSampler *imm_sampler = nullptr;
+		if ((!bound || bound->immutable_sampler) && expected_type == UNIFORM_TYPE_SAMPLER) {
+			for (int64_t k = 0; k < shader->immutable_samplers.size(); k++) {
+				if (shader->immutable_samplers[k].binding == ud.rd_binding) {
+					imm_sampler = &shader->immutable_samplers[k];
+					break;
+				}
+			}
+		}
+
+		if (!bound && !imm_sampler) {
+			memdelete(uset);
+			ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: missing binding %d in uniform set %d for shader '%s'.", ud.rd_binding, p_set_index, shader->name));
+		}
+
+		UniformSet::Binding b;
+		b.type = expected_type;
+		b.rd_binding = ud.rd_binding;
+		b.wgpu_binding = ud.wgpu_binding;
+		b.binding_count = ud.binding_count;
+		b.has_dynamic_offset = dyn_flags[uint32_t(m_idx)];
+
+		switch (expected_type) {
+			case UNIFORM_TYPE_UNIFORM_BUFFER:
+			case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC:
+			case UNIFORM_TYPE_STORAGE_BUFFER:
+			case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC: {
+				if (bound->ids.is_empty() || !bound->ids[0].id) {
+					memdelete(uset);
+					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: null buffer for set %d binding %d in shader '%s'.", p_set_index, ud.rd_binding, shader->name));
+				}
+				Buffer *buf = reinterpret_cast<Buffer *>(uintptr_t(bound->ids[0].id));
+				const bool is_dyn_uniform = (expected_type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC || expected_type == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC);
+				if (is_dyn_uniform && !buf->is_dynamic()) {
+					memdelete(uset);
+					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: buffer without BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT bound to dynamic binding %d in set %d.", ud.rd_binding, p_set_index));
+				}
+				if (!is_dyn_uniform && buf->is_dynamic()) {
+					memdelete(uset);
+					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: persistent dynamic buffer bound to non-dynamic binding %d in set %d.", ud.rd_binding, p_set_index));
+				}
+				b.buffer = buf;
+				if (is_dyn_uniform) {
+					uset->dynamic_buffers.push_back(buf);
+				}
+			} break;
+
+			case UNIFORM_TYPE_SAMPLER: {
+				const LocalVector<ID> &ids = imm_sampler ? imm_sampler->ids : bound->ids;
+				if (ids.is_empty() || !ids[0].id) {
+					memdelete(uset);
+					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: null sampler for set %d binding %d in shader '%s'.", p_set_index, ud.rd_binding, shader->name));
+				}
+				b.sampler = reinterpret_cast<Sampler *>(uintptr_t(ids[0].id));
+			} break;
+
+			case UNIFORM_TYPE_TEXTURE:
+			case UNIFORM_TYPE_IMAGE:
+			case UNIFORM_TYPE_INPUT_ATTACHMENT: {
+				if (bound->ids.is_empty() || !bound->ids[0].id) {
+					memdelete(uset);
+					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: null texture for set %d binding %d in shader '%s'.", p_set_index, ud.rd_binding, shader->name));
+				}
+				b.texture = reinterpret_cast<Texture *>(uintptr_t(bound->ids[0].id));
+			} break;
+
+			case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
+				if (bound->ids.size() < 2 || !bound->ids[0].id || !bound->ids[1].id) {
+					memdelete(uset);
+					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: invalid sampler+texture pair for set %d binding %d in shader '%s'.", p_set_index, ud.rd_binding, shader->name));
+				}
+				// RD packs SAMPLER_WITH_TEXTURE as [sampler_id, texture_id].
+				b.sampler = reinterpret_cast<Sampler *>(uintptr_t(bound->ids[0].id));
+				b.texture = reinterpret_cast<Texture *>(uintptr_t(bound->ids[1].id));
+			} break;
+
+			default: {
+				memdelete(uset);
+				ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: unsupported uniform type %d in uniform_set_create.", int(expected_type)));
+			}
+		}
+
+		uset->bindings.push_back(b);
+	}
+
+	return UniformSetID(uset);
+}
+
+WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSet *p_set, uint32_t p_frame) {
+	ERR_FAIL_NULL_V(p_set, nullptr);
+	ERR_FAIL_NULL_V(device, nullptr);
+	ERR_FAIL_NULL_V(p_set->layout, nullptr);
+
+
+	WGPUBindGroupLayout layout = p_set->layout;
+
+	// Build the physical resource key and WGPUBindGroupEntry list.
+	// If any dynamic buffer fell back to static (has_dynamic_offset == false),
+	// its per-frame slice offset is baked into the bind group and included in the key.
+	LocalVector<uint64_t> key;
+	key.reserve(p_set->bindings.size() * 3U);
+
+	bool has_static_fallback_dynamic = false;
+	for (uint32_t i = 0; i < p_set->bindings.size(); i++) {
+		const UniformSet::Binding &b = p_set->bindings[i];
+		const bool is_dyn = (b.type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC || b.type == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC);
+		if (is_dyn && !b.has_dynamic_offset) {
+			has_static_fallback_dynamic = true;
+		}
+
+		switch (b.type) {
+			case UNIFORM_TYPE_UNIFORM_BUFFER:
+			case UNIFORM_TYPE_STORAGE_BUFFER: {
+				ERR_FAIL_NULL_V(b.buffer, nullptr);
+				ERR_FAIL_NULL_V(b.buffer->gpu, nullptr);
+				key.push_back(uint64_t(uintptr_t(b.buffer->gpu)));
+				key.push_back(0ULL);
+				key.push_back(b.buffer->alloc_size);
+			} break;
+
+			case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC:
+			case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC: {
+				ERR_FAIL_NULL_V(b.buffer, nullptr);
+				ERR_FAIL_NULL_V(b.buffer->gpu, nullptr);
+				const uint32_t slice = b.has_dynamic_offset ? 0U : (p_frame % MAX(1U, b.buffer->slice_count));
+				const uint64_t offset = uint64_t(slice) * b.buffer->slice_stride;
+				const uint64_t size = b.buffer->slice_stride;
+				key.push_back(uint64_t(uintptr_t(b.buffer->gpu)));
+				key.push_back(offset);
+				key.push_back(size);
+			} break;
+
+			case UNIFORM_TYPE_SAMPLER: {
+				ERR_FAIL_NULL_V(b.sampler, nullptr);
+				ERR_FAIL_NULL_V(b.sampler->sampler, nullptr);
+				key.push_back(uint64_t(uintptr_t(b.sampler->sampler)));
+			} break;
+
+			case UNIFORM_TYPE_TEXTURE:
+			case UNIFORM_TYPE_IMAGE:
+			case UNIFORM_TYPE_INPUT_ATTACHMENT: {
+				ERR_FAIL_NULL_V(b.texture, nullptr);
+				ERR_FAIL_NULL_V(b.texture->view, nullptr);
+				key.push_back(uint64_t(uintptr_t(b.texture->view)));
+			} break;
+
+			case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
+				ERR_FAIL_NULL_V(b.texture, nullptr);
+				ERR_FAIL_NULL_V(b.texture->view, nullptr);
+				ERR_FAIL_NULL_V(b.sampler, nullptr);
+				ERR_FAIL_NULL_V(b.sampler->sampler, nullptr);
+				key.push_back(uint64_t(uintptr_t(b.texture->view)));
+				key.push_back(uint64_t(uintptr_t(b.sampler->sampler)));
+			} break;
+
+			default:
+				ERR_FAIL_V(nullptr);
+		}
+	}
+
+	const uint32_t cache_slice = has_static_fallback_dynamic ? (p_frame % MAX(1U, frame_count)) : 0U;
+
+	// Mark referenced resources as used by the upcoming submission.
+	auto mark_all_used = [&]() {
+		_mark_used(p_set);
+		if (p_set->shader) {
+			_mark_used(p_set->shader);
+		}
+		for (uint32_t i = 0; i < p_set->bindings.size(); i++) {
+			const UniformSet::Binding &b = p_set->bindings[i];
+			if (b.buffer) {
+				_mark_used(b.buffer);
+			}
+			if (b.texture) {
+				_mark_used(b.texture);
+				if (b.texture->owner) {
+					_mark_used(b.texture->owner);
+				}
+			}
+			if (b.sampler) {
+				_mark_used(b.sampler);
+			}
+		}
+	};
+
+	// Fast path: cache hit.
+	int stale_slot = -1;
+	for (uint32_t i = 0; i < p_set->cached_groups.size(); i++) {
+		UniformSet::CachedBindGroup &entry = p_set->cached_groups[i];
+		if (entry.layout == layout && entry.frame_slice == cache_slice) {
+			if (_resource_keys_equal(entry.resource_key, key)) {
+				entry.last_use_generation = submitted_generation + 1;
+				mark_all_used();
+				return entry.bind_group;
+			}
+			stale_slot = int(i);
+		}
+	}
+
+	// Cache miss: build the WGPUBindGroup.
+	LocalVector<WGPUBindGroupEntry> bg_entries;
+	bg_entries.reserve(p_set->bindings.size() * 2U);
+
+	for (uint32_t i = 0; i < p_set->bindings.size(); i++) {
+		const UniformSet::Binding &b = p_set->bindings[i];
+		switch (b.type) {
+			case UNIFORM_TYPE_UNIFORM_BUFFER:
+			case UNIFORM_TYPE_STORAGE_BUFFER: {
+				WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
+				e.binding = b.wgpu_binding;
+				e.buffer = b.buffer->gpu;
+				e.offset = 0;
+				e.size = b.buffer->alloc_size;
+				bg_entries.push_back(e);
+			} break;
+
+			case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC:
+			case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC: {
+				const uint32_t slice = b.has_dynamic_offset ? 0U : (p_frame % MAX(1U, b.buffer->slice_count));
+				WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
+				e.binding = b.wgpu_binding;
+				e.buffer = b.buffer->gpu;
+				e.offset = uint64_t(slice) * b.buffer->slice_stride;
+				e.size = b.buffer->slice_stride;
+				bg_entries.push_back(e);
+			} break;
+
+			case UNIFORM_TYPE_SAMPLER: {
+				WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
+				e.binding = b.wgpu_binding;
+				e.sampler = b.sampler->sampler;
+				bg_entries.push_back(e);
+			} break;
+
+			case UNIFORM_TYPE_TEXTURE:
+			case UNIFORM_TYPE_IMAGE:
+			case UNIFORM_TYPE_INPUT_ATTACHMENT: {
+				WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
+				e.binding = b.wgpu_binding;
+				e.textureView = b.texture->view;
+				bg_entries.push_back(e);
+			} break;
+
+			case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
+				WGPUBindGroupEntry tex_e = WGPU_BIND_GROUP_ENTRY_INIT;
+				tex_e.binding = b.wgpu_binding;
+				tex_e.textureView = b.texture->view;
+				bg_entries.push_back(tex_e);
+
+				WGPUBindGroupEntry samp_e = WGPU_BIND_GROUP_ENTRY_INIT;
+				samp_e.binding = b.wgpu_binding + 1U;
+				samp_e.sampler = b.sampler->sampler;
+				bg_entries.push_back(samp_e);
+			} break;
+
+			default:
+				ERR_FAIL_V(nullptr);
+		}
+	}
+
+	WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+	bg_desc.layout = layout;
+	bg_desc.entryCount = bg_entries.size();
+	bg_desc.entries = bg_entries.is_empty() ? nullptr : bg_entries.ptr();
+
+	WGPUBindGroup bg = wgpuDeviceCreateBindGroup(device, &bg_desc);
+	ERR_FAIL_NULL_V_MSG(bg, nullptr, "WebGPU: wgpuDeviceCreateBindGroup failed.");
+
+	if (stale_slot >= 0) {
+		UniformSet::CachedBindGroup &entry = p_set->cached_groups[stale_slot];
+		_retire_resource(RetiredResource::KIND_BIND_GROUP, entry.bind_group, entry.last_use_generation);
+		entry.bind_group = bg;
+		entry.layout = layout;
+		entry.frame_slice = cache_slice;
+		entry.resource_key = key;
+		entry.last_use_generation = submitted_generation + 1;
+	} else {
+		UniformSet::CachedBindGroup entry;
+		entry.bind_group = bg;
+		entry.layout = layout;
+		entry.frame_slice = cache_slice;
+		entry.resource_key = key;
+		entry.last_use_generation = submitted_generation + 1;
+		p_set->cached_groups.push_back(entry);
+	}
+
+	mark_all_used();
+	return bg;
+}
+
+void RenderingDeviceDriverWebGPU::uniform_set_free(UniformSetID p_uniform_set) {
+	ERR_FAIL_COND(!p_uniform_set);
+	UniformSet *uset = reinterpret_cast<UniformSet *>(uintptr_t(p_uniform_set.id));
+
+	for (uint32_t i = 0; i < uset->cached_groups.size(); i++) {
+		const UniformSet::CachedBindGroup &entry = uset->cached_groups[i];
+		if (entry.bind_group) {
+			_retire_resource(RetiredResource::KIND_BIND_GROUP, entry.bind_group, MAX(uset->last_use_generation, entry.last_use_generation));
+		}
+	}
+	uset->cached_groups.clear();
+
+	memdelete(uset);
+}
+
+bool RenderingDeviceDriverWebGPU::uniform_sets_have_linear_pools() const {
+	return false;
+}
+
+uint32_t RenderingDeviceDriverWebGPU::uniform_sets_get_dynamic_offsets(VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count) const {
+	uint32_t mask = 0U;
+	uint32_t shift = 0U;
+
+	for (uint32_t i = 0; i < p_set_count; i++) {
+		if (!p_uniform_sets[i]) {
+			continue;
+		}
+		const UniformSet *uset = reinterpret_cast<const UniformSet *>(uintptr_t(p_uniform_sets[i].id));
+		for (uint32_t j = 0; j < uset->dynamic_buffers.size(); j++) {
+			const Buffer *buf = uset->dynamic_buffers[j];
+			if (shift < 32U) {
+				mask |= uint32_t(buf->slice & 0xFU) << shift;
+				shift += 4U;
+			}
+		}
+	}
+
+	return mask;
+}

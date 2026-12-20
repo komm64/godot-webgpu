@@ -91,6 +91,18 @@ void RenderingDeviceDriverWebGPU::_destroy_and_release(RetiredResource::Kind p_k
 			WGPUSampler samp = static_cast<WGPUSampler>(p_handle);
 			wgpuSamplerRelease(samp);
 		} break;
+		case RetiredResource::KIND_SHADER_MODULE:
+			wgpuShaderModuleRelease(static_cast<WGPUShaderModule>(p_handle));
+			break;
+		case RetiredResource::KIND_BIND_GROUP_LAYOUT:
+			wgpuBindGroupLayoutRelease(static_cast<WGPUBindGroupLayout>(p_handle));
+			break;
+		case RetiredResource::KIND_PIPELINE_LAYOUT:
+			wgpuPipelineLayoutRelease(static_cast<WGPUPipelineLayout>(p_handle));
+			break;
+		case RetiredResource::KIND_BIND_GROUP:
+			wgpuBindGroupRelease(static_cast<WGPUBindGroup>(p_handle));
+			break;
 	}
 }
 
@@ -3323,34 +3335,13 @@ void RenderingDeviceDriverWebGPU::framebuffer_free(FramebufferID p_framebuffer) 
 /****************/
 /**** SHADER ****/
 /****************/
-
-RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) {
-	ERR_FAIL_V_MSG(ShaderID(), "WebGPU: shader_create_from_container is not implemented yet.");
-}
-
-void RenderingDeviceDriverWebGPU::shader_free(ShaderID p_shader) {
-	ERR_FAIL_MSG("WebGPU: shader_free is not implemented yet.");
-}
-
-void RenderingDeviceDriverWebGPU::shader_destroy_modules(ShaderID p_shader) {
-	ERR_FAIL_MSG("WebGPU: shader_destroy_modules is not implemented yet.");
-}
+// Implemented in rendering_device_driver_webgpu_shader.cpp.
 
 /*********************/
 /**** UNIFORM SET ****/
 /*********************/
-
-RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) {
-	ERR_FAIL_V_MSG(UniformSetID(), "WebGPU: uniform_set_create is not implemented yet.");
-}
-
-void RenderingDeviceDriverWebGPU::uniform_set_free(UniformSetID p_uniform_set) {
-	ERR_FAIL_MSG("WebGPU: uniform_set_free is not implemented yet.");
-}
-
-uint32_t RenderingDeviceDriverWebGPU::uniform_sets_get_dynamic_offsets(VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count) const {
-	ERR_FAIL_V_MSG(0, "WebGPU: uniform_sets_get_dynamic_offsets is not implemented yet.");
-}
+// uniform_set_create, uniform_set_free, uniform_sets_have_linear_pools,
+// uniform_sets_get_dynamic_offsets are implemented in rendering_device_driver_webgpu_shader.cpp.
 
 // ----- COMMANDS -----
 

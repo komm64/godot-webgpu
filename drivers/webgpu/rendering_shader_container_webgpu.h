@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "drivers/webgpu/spirv_to_wgsl.h"
 #include "servers/rendering/rendering_shader_container.h"
 
 class RenderingShaderContainerWebGPU : public RenderingShaderContainer {
@@ -37,14 +38,54 @@ class RenderingShaderContainerWebGPU : public RenderingShaderContainer {
 
 public:
 	static constexpr uint32_t FORMAT_MAGIC = 0x57475055; // 'WGPU'
-	static constexpr uint32_t FORMAT_VERSION = 1;
+	static constexpr uint32_t FORMAT_VERSION = 2;
+
+	struct HeaderData {
+		uint32_t push_constant_group = UINT32_MAX;
+		uint32_t push_constant_binding = 0;
+		uint32_t push_constant_size = 0; // Rounded up to 16 bytes, or 0 if unused.
+		uint32_t push_constant_stages = 0; // BitField<RDC::ShaderStage>
+	};
+
+	struct UniformData {
+		uint32_t rd_type = 0; // RDC::UniformType
+		uint32_t rd_binding = 0;
+		uint32_t wgpu_binding = 0; // First WebGPU binding in group (= set index).
+		uint32_t binding_count = 0; // 1 for ordinary, 2 for SAMPLER_WITH_TEXTURE.
+		uint32_t stages = 0; // BitField<RDC::ShaderStage>
+		uint32_t writable = 0; // 0 or 1
+		uint32_t view_dimension = 0; // WebGPUTextureViewDim
+		uint32_t sample_kind = 0; // WebGPUTextureSampleKind
+		uint32_t sampler_kind = 0; // WebGPUSamplerKind
+		uint32_t multisampled = 0; // 0 or 1
+		uint32_t storage_format = 0; // RDC::DataFormat
+		uint32_t storage_access = 0; // WebGPUStorageAccess
+	};
+
+	struct WebGPUShaderManifest {
+		HeaderData header;
+		Vector<Vector<UniformData>> uniform_sets;
+	};
+
+private:
+	HeaderData wgpu_header;
+	Vector<UniformData> wgpu_uniforms_data;
 
 protected:
 	virtual uint32_t _format() const override final;
 	virtual uint32_t _format_version() const override final;
 	virtual bool _set_code_from_spirv(const ReflectShader &p_shader) override final;
 
+	virtual uint32_t _from_bytes_reflection_extra_data(const uint8_t *p_bytes) override final;
+	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes) override final;
+	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint32_t p_index) override final;
+
+	virtual uint32_t _to_bytes_reflection_extra_data(uint8_t *p_bytes) const override final;
+	virtual uint32_t _to_bytes_reflection_binding_uniform_extra_data(uint8_t *p_bytes, uint32_t p_index) const override final;
+
 public:
+	WebGPUShaderManifest get_webgpu_manifest() const;
+
 	RenderingShaderContainerWebGPU() = default;
 	virtual ~RenderingShaderContainerWebGPU() override = default;
 };
@@ -57,5 +98,5 @@ public:
 	virtual ShaderLanguageVersion get_shader_language_version() const override final;
 	virtual ShaderSpirvVersion get_shader_spirv_version() const override final;
 	RenderingShaderContainerFormatWebGPU() = default;
-	virtual ~RenderingShaderContainerFormatWebGPU() = default;
+	virtual ~RenderingShaderContainerFormatWebGPU() override = default;
 };
