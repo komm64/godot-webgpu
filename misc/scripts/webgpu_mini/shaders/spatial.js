@@ -277,11 +277,15 @@ globalThis.createMiniSpatial = async (device, image, _upload, _render, sceneDept
 		}
 		return autoLayouts.get(pipeline);
 	}
+	// By raster >> 3, which also carries the index format of a strip.
+	const topologies = ['triangle-list', 'triangle-strip', 'line-list', 'line-strip', 'point-list'];
+	const stripIndex = [undefined, 'uint16', 'uint32'];
+	const stripBits = (raster, words) => words[1] && topologies[raster >> 3].endsWith('strip') ? (words[3] ? 2 : 1) << 6 : 0;
 	function pipelineDescriptor(program, {colorFormat, depthFormat, samples, compare, write, raster}, layouts) {
 		return {
 			layout: program.layout?.layout ?? 'auto',
 			multisample: {count: samples},
-			primitive: {topology: program.color?.topology ?? 'triangle-list', cullMode: ['none', 'front', 'back'][raster & 3], frontFace: raster & 4 ? 'ccw' : 'cw'},
+			primitive: {topology: topologies[raster >> 3 & 7], stripIndexFormat: stripIndex[raster >> 6], cullMode: ['none', 'front', 'back'][raster & 3], frontFace: raster & 4 ? 'ccw' : 'cw'},
 			vertex: {...program.vert, buffers: layouts},
 			// A depth-only fragment stage can still discard fragments.
 			fragment: program.frag && {...program.frag, targets: colorFormat ? [{format: colorFormat, blend: program.color?.blend, writeMask: program.color?.writeMask}] : []},
@@ -392,8 +396,8 @@ globalThis.createMiniSpatial = async (device, image, _upload, _render, sceneDept
 			// WebGPU requires ONE for min/max, for which RD ignores both factors.
 			return {operation: ops[op], srcFactor: op >= 3 ? 'one' : factors[src], dstFactor: op >= 3 ? 'one' : factors[dst]};
 		};
-		const [lineList, writeMask, blend, rgbOp, rgbSrc, rgbDst, aOp, aSrc, aDst] = words;
-		return {topology: lineList ? 'line-list' : 'triangle-list', writeMask,
+		const [writeMask, blend, rgbOp, rgbSrc, rgbDst, aOp, aSrc, aDst] = words;
+		return {writeMask,
 			blend: blend ? {color: component(rgbOp, rgbSrc, rgbDst, false),
 				alpha: component(aOp, aSrc, aDst, true)} : undefined};
 	}
@@ -867,7 +871,8 @@ globalThis.createMiniSpatial = async (device, image, _upload, _render, sceneDept
 			try {
 				if (canvas !== program.canvas || (!target && !depth)) throw new Error('incompatible raster attachment route');
 				const {pipeline, groups, slots} = variant(program, words, decode,
-					{colorFormat: target ? colorFormat : undefined, depthFormat: depth?.format, samples: sampleCount, compare, write, raster});
+					{colorFormat: target ? colorFormat : undefined, depthFormat: depth?.format, samples: sampleCount, compare, write,
+						raster: raster | stripBits(raster, words)});
 				// A sampled view may record a lazy texture copy. Resolve all
 				// resources before opening a pass or taking an upload span.
 				const sets = groups.map((layout, i) => bindGroup(program, layout, i, bind, targetSlice ?? target, targetRange, depth));

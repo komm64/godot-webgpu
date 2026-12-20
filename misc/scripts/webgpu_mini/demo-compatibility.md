@@ -65,7 +65,7 @@ mis-handle application-defined materials/RD targets, or create cross-driver
 maintenance and merge conflicts.
 
 The new route is a single-color, single-view, one-sample first subpass for
-triangle- or line-list draws. Support for dual-source blending, arbitrary
+triangle, triangle-strip, line, line-strip and point draws. Support for dual-source blending, arbitrary
 Canvas multisampling/attachment configurations, backing-buffer copies and
 effects, point-size emulation, and parity of all 2D lights/shadows is not
 implied. Browser software verification alone is not hardware or FPS evidence.

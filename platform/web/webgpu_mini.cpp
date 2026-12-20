@@ -204,10 +204,28 @@ class MiniDriver final : public RenderingDeviceDriver {
 			}
 			return s.sampler;
 		}
-		void color_words(uint32_t (&r_words)[9]) const {
+		// Index into the topology list in spatial.js, or -1. WebGPU draws points
+		// one pixel wide and always honors the strip restart index.
+		int32_t topology() const {
+			switch (primitive) {
+				case RENDER_PRIMITIVE_TRIANGLES:
+					return 0;
+				case RENDER_PRIMITIVE_TRIANGLE_STRIPS:
+				case RENDER_PRIMITIVE_TRIANGLE_STRIPS_WITH_RESTART_INDEX:
+					return 1;
+				case RENDER_PRIMITIVE_LINES:
+					return 2;
+				case RENDER_PRIMITIVE_LINESTRIPS:
+					return 3;
+				case RENDER_PRIMITIVE_POINTS:
+					return 4;
+				default:
+					return -1;
+			}
+		}
+		void color_words(uint32_t (&r_words)[8]) const {
 			const auto &b = color_blend;
 			const uint32_t words[] = {
-				uint32_t(primitive == RENDER_PRIMITIVE_LINES),
 				uint32_t(b.write_r) | (uint32_t(b.write_g) << 1) | (uint32_t(b.write_b) << 2) | (uint32_t(b.write_a) << 3),
 				uint32_t(b.enable_blend),
 				uint32_t(b.color_blend_op), uint32_t(b.src_color_blend_factor), uint32_t(b.dst_color_blend_factor),
@@ -1489,10 +1507,11 @@ public:
 				!p_depth_stencil_state.enable_stencil &&
 				!p_blend_state.enable_logic_op && p_blend_state.attachments.size() == 1 &&
 				(!p_blend_state.attachments[0].enable_blend || spatial_scene_color_enabled);
-		program->raster_flags = uint32_t(p_rasterization_state.cull_mode) | (uint32_t(p_rasterization_state.front_face) << 2);
+		program->raster_flags = uint32_t(p_rasterization_state.cull_mode) | (uint32_t(p_rasterization_state.front_face) << 2) |
+				(uint32_t(MAX(program->topology(), 0)) << 3);
 		const bool color_subpass = program->subpass_tonemap ? p_render_subpass == 1 : !p_render_subpass;
 		program->color_only_pipeline = spatial_canvas_enabled && program->color_only_raster() && color_subpass &&
-				(p_render_primitive == RENDER_PRIMITIVE_TRIANGLES || p_render_primitive == RENDER_PRIMITIVE_LINES) &&
+				program->topology() >= 0 &&
 				p_rasterization_state.cull_mode < POLYGON_CULL_MAX &&
 				!p_rasterization_state.enable_depth_clamp && !p_rasterization_state.depth_bias_enabled &&
 				!p_rasterization_state.discard_primitives && !p_rasterization_state.wireframe &&
@@ -1541,12 +1560,12 @@ public:
 		const bool color = route.scene_color_depth;
 		const bool caster = route.color == UINT32_MAX && route.samples == 1 &&
 				(route.depth_format == DATA_FORMAT_D16_UNORM || route.depth_format == DATA_FORMAT_D32_SFLOAT);
-		if (program.raster_vertex.is_empty() || program.color_only_raster() || program.primitive != RENDER_PRIMITIVE_TRIANGLES ||
+		if (program.raster_vertex.is_empty() || program.color_only_raster() || program.topology() < 0 ||
 				(color ? !spatial_scene_color_enabled || !program.mobile_color || program.raster_samples != route.samples || program.raster_fragment.is_empty() :
 						 !caster || !spatial_depth_enabled || !program.mini_depth_raster || program.viewport_sky)) {
 			return;
 		}
-		uint32_t color_pipeline[9];
+		uint32_t color_pipeline[8];
 		program.color_words(color_pipeline);
 		LocalVector<uint32_t> attributes;
 		for (const VertexAttribute &attr : program.attributes) {
@@ -1575,7 +1594,7 @@ public:
 			}
 			return Module["wgMini"]["spatial"]["prepare"]($0, HEAPU8.subarray($1, $1 + $2),
 					HEAPU8.subarray($3, $3 + $4), HEAPU32.subarray($5 / 4, $5 / 4 + $6),
-					$9 ? HEAPU32.subarray($9 / 4, $9 / 4 + 9) : null, false, {
+					$9 ? HEAPU32.subarray($9 / 4, $9 / 4 + 8) : null, false, {
 						colorFormat: $9 ? "rgb10a2unorm" : null, depthFormat: UTF8ToString($10), samples: $11,
 						compare: $12, write: $13, raster: $14, attributes: attributes,
 					});
@@ -1985,7 +2004,7 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	const bool supported = program.color_only_raster() ?
 			program.color_only_pipeline && color_format && target.width && target.height &&
 					(!clear_color || state.render_area == Rect2i(Point2i(), Size2i(target.width, target.height))) :
-			program.primitive == RENDER_PRIMITIVE_TRIANGLES && (dst ? program.mobile_color &&
+			program.topology() >= 0 && (dst ? program.mobile_color &&
 					route.samples == program.raster_samples && (route.samples == 1 || msaa) : depth_only && program.mini_depth_raster);
 	if (program.viewport_sky) {
 		const Rect2i full(Point2i(), Size2i(target.width, target.height));
@@ -2009,13 +2028,13 @@ bool MiniDriver::draw_spatial(Program &program, uint32_t dst, uint32_t depth, bo
 	if (!program.raster_id) {
 		const auto &vert = program.raster_vertex;
 		const auto &frag = program.raster_fragment;
-		uint32_t color_pipeline[9];
+		uint32_t color_pipeline[8];
 		program.color_words(color_pipeline);
 		program.raster_id = EM_ASM_INT({
 			return Module["wgMini"]["spatial"]["compile"]($9, HEAPU8.subarray($0, $0 + $1),
 					HEAPU8.subarray($2, $2 + $3), HEAPU32.subarray($4 / 4, $4 / 4 + $5),
-					$6 ? HEAPU32.subarray($6 / 4, $6 / 4 + 9) : null,
-					$7 ? HEAPU32.subarray($7 / 4, $7 / 4 + 9) : null, !!$8);
+					$6 ? HEAPU32.subarray($6 / 4, $6 / 4 + 8) : null,
+					$7 ? HEAPU32.subarray($7 / 4, $7 / 4 + 8) : null, !!$8);
 		}, vert.ptr(), uint32_t(vert.size()), frag.ptr(), uint32_t(frag.size()), program.constants.ptr(), program.constants.size(),
 				program.color_only_raster() ? color_pipeline : nullptr,
 				dst && program.mobile_color && spatial_scene_color_enabled ? color_pipeline : nullptr, subpass_color, program.serial);
