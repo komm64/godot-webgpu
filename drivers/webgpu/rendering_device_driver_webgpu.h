@@ -85,6 +85,8 @@ private:
 			KIND_BIND_GROUP_LAYOUT,
 			KIND_PIPELINE_LAYOUT,
 			KIND_BIND_GROUP,
+			KIND_RENDER_PIPELINE,
+			KIND_COMPUTE_PIPELINE,
 		};
 
 		uint64_t generation = 0;
@@ -158,6 +160,14 @@ private:
 		bool is_compute = false;
 		LocalVector<ShaderSpecializationConstant> specialization_constants;
 		Vector<ImmutableSampler> immutable_samplers;
+
+		struct PushBindGroupEntry {
+			uint64_t ring_id = 0;
+			WGPUBindGroup bind_group = nullptr;
+			uint64_t last_use_generation = 0;
+		};
+		LocalVector<PushBindGroupEntry> push_bind_groups;
+
 		uint64_t last_use_generation = 0;
 	};
 
@@ -200,6 +210,94 @@ private:
 			LocalVector<WGPUVertexAttribute> attributes;
 		};
 		LocalVector<Binding> bindings;
+	};
+
+	struct Pipeline {
+		bool is_compute = false;
+		bool is_strip = false;
+		bool enable_stencil = false;
+		bool has_static_blend_constant = false;
+		uint32_t stencil_reference = 0;
+		Color blend_constant;
+		Shader *shader = nullptr;
+		WGPUComputePipeline compute_pipeline = nullptr;
+		WGPURenderPipeline render_pipeline_undefined = nullptr;
+		WGPURenderPipeline render_pipeline_u16 = nullptr;
+		WGPURenderPipeline render_pipeline_u32 = nullptr;
+
+		// Retained immutable inputs for lazy strip-index-format variant creation.
+		struct StripVariantDesc {
+			WGPUShaderModule vert_module = nullptr;
+			WGPUShaderModule frag_module = nullptr;
+			WGPUPipelineLayout pipeline_layout = nullptr;
+			WGPUPrimitiveTopology topology = WGPUPrimitiveTopology_TriangleList;
+			WGPUFrontFace front_face = WGPUFrontFace_CW;
+			WGPUCullMode cull_mode = WGPUCullMode_None;
+			bool unclipped_depth = false;
+			uint32_t sample_count = 1;
+			uint32_t sample_mask = 0xFFFFFFFFU;
+			bool alpha_to_coverage = false;
+			bool has_depth_stencil = false;
+			WGPUDepthStencilState depth_stencil = WGPU_DEPTH_STENCIL_STATE_INIT;
+			LocalVector<VertexFormat::Binding> vertex_bindings;
+			LocalVector<WGPUColorTargetState> color_targets;
+			LocalVector<WGPUBlendState> blend_states;
+			LocalVector<bool> color_target_has_blend;
+			LocalVector<PipelineSpecializationConstant> spec_constants;
+			LocalVector<ShaderSpecializationConstant> shader_spec_constants;
+		};
+		StripVariantDesc *strip_desc = nullptr;
+
+		uint64_t last_use_generation = 0;
+	};
+
+	struct PushConstantRing {
+		WGPUBuffer gpu = nullptr;
+		uint64_t ring_id = 0;
+		uint64_t capacity = 0;
+		uint64_t submit_start = 0;
+		uint64_t cursor = 0;
+		uint64_t last_use_generation = 0;
+		LocalVector<uint8_t> staging;
+	};
+
+	struct ClearPipelineKey {
+		static constexpr uint32_t MAX_COLOR_TARGETS = 8;
+		uint32_t color_count = 0;
+		WGPUTextureFormat color_formats[MAX_COLOR_TARGETS] = {};
+		uint8_t color_write_mask = 0;
+		WGPUTextureFormat depth_stencil_format = WGPUTextureFormat_Undefined;
+		uint32_t sample_count = 1;
+		bool clear_depth = false;
+		bool clear_stencil = false;
+
+		bool operator==(const ClearPipelineKey &p_other) const {
+			if (color_count != p_other.color_count ||
+					color_write_mask != p_other.color_write_mask ||
+					depth_stencil_format != p_other.depth_stencil_format ||
+					sample_count != p_other.sample_count ||
+					clear_depth != p_other.clear_depth ||
+					clear_stencil != p_other.clear_stencil) {
+				return false;
+			}
+			for (uint32_t i = 0; i < color_count; i++) {
+				if (color_formats[i] != p_other.color_formats[i]) {
+					return false;
+				}
+			}
+			return true;
+		}
+	};
+
+	struct ClearPipelineEntry {
+		ClearPipelineKey key;
+		WGPURenderPipeline pipeline = nullptr;
+	};
+
+	struct ClearBindGroupEntry {
+		uint64_t ring_id = 0;
+		WGPUBindGroup bind_group = nullptr;
+		uint64_t last_use_generation = 0;
 	};
 
 	struct CommandPool {
@@ -247,9 +345,24 @@ private:
 	};
 
 	struct ReplayState {
+		static constexpr uint32_t MAX_VERTEX_BINDINGS = 16;
+		static constexpr uint32_t MAX_BIND_GROUPS = 8;
+
+		struct BoundVertexBuffer {
+			Buffer *buffer = nullptr;
+			uint64_t offset = 0;
+			bool bound = false;
+		};
+
+		struct BoundUniformSetSlot {
+			UniformSet *set = nullptr;
+			LocalVector<uint32_t> dynamic_slices;
+		};
+
 		WGPUQueue queue = nullptr;
 		WGPUCommandEncoder encoder = nullptr;
 		WGPURenderPassEncoder pass_encoder = nullptr;
+		WGPUComputePassEncoder compute_encoder = nullptr;
 		const RenderPass *render_pass = nullptr;
 		const Framebuffer *framebuffer = nullptr;
 		uint32_t subpass_index = 0;
@@ -258,7 +371,40 @@ private:
 		Rect2i current_scissor;
 		bool has_viewport = false;
 		bool has_scissor = false;
+		Color blend_constants;
+		bool has_blend_constants = false;
+		uint32_t stencil_reference = 0;
+		bool has_stencil_reference = false;
 		bool skip_render_pass = false;
+		bool subpass_depth_read_only = false;
+		bool subpass_stencil_read_only = false;
+		bool pass_has_draws = false;
+
+		Pipeline *render_pipeline = nullptr;
+		WGPURenderPipeline active_wgpu_render_pipeline = nullptr;
+		bool render_pipeline_dirty = false;
+
+		Pipeline *compute_pipeline = nullptr;
+		WGPUComputePipeline active_wgpu_compute_pipeline = nullptr;
+		bool compute_pipeline_dirty = false;
+
+		BoundVertexBuffer vertex_buffers[MAX_VERTEX_BINDINGS];
+		uint32_t vertex_buffer_count = 0;
+
+		Buffer *index_buffer = nullptr;
+		WGPUIndexFormat index_format = WGPUIndexFormat_Undefined;
+		uint64_t index_offset = 0;
+		bool has_index_buffer = false;
+
+		BoundUniformSetSlot render_sets[MAX_BIND_GROUPS];
+		uint32_t render_sets_dirty_mask = 0;
+
+		BoundUniformSetSlot compute_sets[MAX_BIND_GROUPS];
+		uint32_t compute_sets_dirty_mask = 0;
+
+		LocalVector<uint8_t> push_constants_data;
+		bool push_constants_dirty = false;
+		Shader *last_push_shader = nullptr;
 	};
 
 	RenderingContextDriverWebGPU *context_driver = nullptr;
@@ -291,6 +437,17 @@ private:
 	LocalVector<uint64_t> present_generations;
 	uint64_t present_count = 0;
 
+	// Push constant uniform rings (one per frame slot).
+	LocalVector<PushConstantRing> push_rings;
+	uint32_t current_frame_slot = 0;
+	uint64_t next_push_ring_id = 1;
+
+	// Internal CLEAR_ATTACHMENTS draw pipeline cache.
+	WGPUBindGroupLayout clear_bind_group_layout = nullptr;
+	WGPUPipelineLayout clear_pipeline_layout = nullptr;
+	LocalVector<ClearPipelineEntry> clear_pipelines;
+	LocalVector<ClearBindGroupEntry> clear_bind_groups;
+
 	Error _submit_and_signal(Fence *p_fence, uint64_t *r_generation = nullptr, WGPUCommandBuffer p_cmd_buf = nullptr);
 	void _prune_completed_submissions(WorkDoneContext *p_fired_ctx);
 
@@ -309,8 +466,43 @@ private:
 	void _upload_dirty_persistent_buffers(WGPUQueue p_queue);
 	WGPUTextureView _acquire_swap_chain_view(SwapChain *p_swap_chain);
 	void _release_acquired_swap_chains();
-	void _begin_subpass(ReplayState &r_state, const AttachmentClear *p_clear_overrides, uint32_t p_clear_override_count);
+	void _begin_subpass(ReplayState &r_state, const AttachmentClear *p_clear_overrides, uint32_t p_clear_override_count, bool p_force_load = false, bool p_force_depth_read_only = false, bool p_force_stencil_read_only = false);
 	void _end_subpass(ReplayState &r_state);
+	void _end_compute_pass(ReplayState &r_state);
+	void _split_render_pass(ReplayState &r_state, bool p_force_depth_read_only, bool p_force_stencil_read_only);
+	WGPURenderPipeline _create_render_pipeline_variant(
+			const String &p_label,
+			WGPUShaderModule p_vert_module,
+			WGPUShaderModule p_frag_module,
+			WGPUPipelineLayout p_pipeline_layout,
+			WGPUPrimitiveTopology p_topology,
+			WGPUIndexFormat p_strip_index_format,
+			WGPUFrontFace p_front_face,
+			WGPUCullMode p_cull_mode,
+			bool p_unclipped_depth,
+			uint32_t p_sample_count,
+			uint32_t p_sample_mask,
+			bool p_alpha_to_coverage,
+			bool p_has_depth_stencil,
+			const WGPUDepthStencilState &p_depth_stencil,
+			const LocalVector<VertexFormat::Binding> &p_vertex_bindings,
+			const LocalVector<WGPUColorTargetState> &p_color_targets,
+			const LocalVector<WGPUBlendState> &p_blend_states,
+			const LocalVector<bool> &p_color_target_has_blend,
+			const LocalVector<ShaderSpecializationConstant> &p_shader_specs,
+			const PipelineSpecializationConstant *p_spec_values,
+			uint32_t p_spec_value_count) const;
+	WGPURenderPipeline _render_pipeline_get_variant(Pipeline *p_pipeline, WGPUIndexFormat p_strip_index_format);
+	void _push_ring_init();
+	void _push_ring_shutdown();
+	bool _push_ring_allocate(ReplayState &r_state, uint32_t p_slice_bytes, const uint8_t *p_data, uint32_t p_data_bytes, WGPUBuffer &r_buffer, uint64_t &r_ring_id, uint32_t &r_offset);
+	void _push_ring_flush(WGPUQueue p_queue);
+	WGPUBindGroup _shader_get_push_bind_group(Shader *p_shader, WGPUBuffer p_buffer, uint64_t p_ring_id, uint32_t p_offset, bool &r_retire_after_submit);
+	Error _upload_uniform_set_buffers(ReplayState &r_state, UniformSet *p_set);
+	bool _prepare_render_draw(ReplayState &r_state, bool p_indexed);
+	bool _prepare_compute_dispatch(ReplayState &r_state);
+	void _replay_clear_attachments(ReplayState &r_state, const AttachmentClear *p_clears, uint32_t p_clear_count, const Rect2i *p_rects, uint32_t p_rect_count);
+	void _clear_pipelines_shutdown();
 	Error _replay_command_buffer(ReplayState &r_state, const WebGPUCommandList &p_cmd_list);
 
 	static void _destroy_and_release(RetiredResource::Kind p_kind, void *p_handle);

@@ -103,6 +103,12 @@ void RenderingDeviceDriverWebGPU::_destroy_and_release(RetiredResource::Kind p_k
 		case RetiredResource::KIND_BIND_GROUP:
 			wgpuBindGroupRelease(static_cast<WGPUBindGroup>(p_handle));
 			break;
+		case RetiredResource::KIND_RENDER_PIPELINE:
+			wgpuRenderPipelineRelease(static_cast<WGPURenderPipeline>(p_handle));
+			break;
+		case RetiredResource::KIND_COMPUTE_PIPELINE:
+			wgpuComputePipelineRelease(static_cast<WGPUComputePipeline>(p_handle));
+			break;
 	}
 }
 
@@ -254,6 +260,8 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 	multiview_capabilities = MultiviewCapabilities();
 	fsr_capabilities = FragmentShadingRateCapabilities();
 	fdm_capabilities = FragmentDensityMapCapabilities();
+
+	_push_ring_init();
 
 	return OK;
 }
@@ -2006,6 +2014,8 @@ bool RenderingDeviceDriverWebGPU::_is_texture_used_in_batch(Texture *p_tex) cons
 }
 
 Error RenderingDeviceDriverWebGPU::_flush_and_reopen_encoder(ReplayState &r_state) {
+	_end_compute_pass(r_state);
+	_push_ring_flush(r_state.queue);
 	if (r_state.encoder) {
 		WGPUCommandBuffer cmd_buf = wgpuCommandEncoderFinish(r_state.encoder, nullptr);
 		wgpuCommandEncoderRelease(r_state.encoder);
@@ -2189,8 +2199,15 @@ static void _clamp_rect_to_fb(const Rect2i &p_rect, uint32_t p_fb_width, uint32_
 	r_h = uint32_t(y1 - y0);
 }
 
-void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const AttachmentClear *p_clear_overrides, uint32_t p_clear_override_count) {
+void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const AttachmentClear *p_clear_overrides, uint32_t p_clear_override_count, bool p_force_load, bool p_force_depth_read_only, bool p_force_stencil_read_only) {
 	r_state.skip_render_pass = false;
+	r_state.subpass_depth_read_only = false;
+	r_state.subpass_stencil_read_only = false;
+	r_state.pass_has_draws = false;
+	r_state.active_wgpu_render_pipeline = nullptr;
+	r_state.render_pipeline_dirty = true;
+	r_state.render_sets_dirty_mask = 0xFFFFFFFFU;
+	r_state.push_constants_dirty = true;
 	ERR_FAIL_NULL(r_state.encoder);
 	ERR_FAIL_NULL(r_state.render_pass);
 	ERR_FAIL_NULL(r_state.framebuffer);
@@ -2234,7 +2251,7 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 		}
 
 		const Attachment &att = rp->attachments[ref.attachment];
-		const bool is_first = (rp->first_use_subpass[ref.attachment] == r_state.subpass_index);
+		const bool is_first = !p_force_load && (rp->first_use_subpass[ref.attachment] == r_state.subpass_index);
 		const bool is_last = (rp->last_use_subpass[ref.attachment] == r_state.subpass_index);
 		ca.loadOp = _resolve_load_op(att.load_op, is_first);
 		ca.storeOp = _resolve_store_op(att.store_op, is_last);
@@ -2246,11 +2263,13 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 			ca.clearValue = { 0.0, 0.0, 0.0, 0.0 };
 		}
 
-		for (uint32_t ov = 0; ov < p_clear_override_count; ov++) {
-			const AttachmentClear &ac = p_clear_overrides[ov];
-			if (ac.aspect.has_flag(TEXTURE_ASPECT_COLOR_BIT) && ac.color_attachment == i) {
-				ca.loadOp = WGPULoadOp_Clear;
-				ca.clearValue = { double(ac.value.color.r), double(ac.value.color.g), double(ac.value.color.b), double(ac.value.color.a) };
+		if (!p_force_load) {
+			for (uint32_t ov = 0; ov < p_clear_override_count; ov++) {
+				const AttachmentClear &ac = p_clear_overrides[ov];
+				if (ac.aspect.has_flag(TEXTURE_ASPECT_COLOR_BIT) && ac.color_attachment == i) {
+					ca.loadOp = WGPULoadOp_Clear;
+					ca.clearValue = { double(ac.value.color.r), double(ac.value.color.g), double(ac.value.color.b), double(ac.value.color.a) };
+				}
 			}
 		}
 
@@ -2287,12 +2306,15 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 			const bool has_depth = _wgpu_format_has_depth(ds_tex->wgpu_format);
 			const bool has_stencil = _wgpu_format_has_stencil(ds_tex->wgpu_format);
 			const bool is_read_only = (ds_ref.layout == TEXTURE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
-			const bool is_first = (rp->first_use_subpass[ds_ref.attachment] == r_state.subpass_index);
+			const bool depth_ro = is_read_only || p_force_depth_read_only;
+			const bool stencil_ro = is_read_only || p_force_stencil_read_only;
+			const bool is_first = !p_force_load && (rp->first_use_subpass[ds_ref.attachment] == r_state.subpass_index);
 			const bool is_last = (rp->last_use_subpass[ds_ref.attachment] == r_state.subpass_index);
 
 			dsa.view = ds_tex->view;
 			if (has_depth) {
-				if (is_read_only) {
+				r_state.subpass_depth_read_only = depth_ro;
+				if (depth_ro) {
 					dsa.depthReadOnly = true;
 					dsa.depthLoadOp = WGPULoadOp_Undefined;
 					dsa.depthStoreOp = WGPUStoreOp_Undefined;
@@ -2305,7 +2327,8 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 				}
 			}
 			if (has_stencil) {
-				if (is_read_only) {
+				r_state.subpass_stencil_read_only = stencil_ro;
+				if (stencil_ro) {
 					dsa.stencilReadOnly = true;
 					dsa.stencilLoadOp = WGPULoadOp_Undefined;
 					dsa.stencilStoreOp = WGPUStoreOp_Undefined;
@@ -2317,15 +2340,17 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 				}
 			}
 
-			for (uint32_t ov = 0; ov < p_clear_override_count; ov++) {
-				const AttachmentClear &ac = p_clear_overrides[ov];
-				if (ac.aspect.has_flag(TEXTURE_ASPECT_DEPTH_BIT) && has_depth && !dsa.depthReadOnly) {
-					dsa.depthLoadOp = WGPULoadOp_Clear;
-					dsa.depthClearValue = CLAMP(ac.value.depth, 0.0f, 1.0f);
-				}
-				if (ac.aspect.has_flag(TEXTURE_ASPECT_STENCIL_BIT) && has_stencil && !dsa.stencilReadOnly) {
-					dsa.stencilLoadOp = WGPULoadOp_Clear;
-					dsa.stencilClearValue = ac.value.stencil;
+			if (!p_force_load) {
+				for (uint32_t ov = 0; ov < p_clear_override_count; ov++) {
+					const AttachmentClear &ac = p_clear_overrides[ov];
+					if (ac.aspect.has_flag(TEXTURE_ASPECT_DEPTH_BIT) && has_depth && !dsa.depthReadOnly) {
+						dsa.depthLoadOp = WGPULoadOp_Clear;
+						dsa.depthClearValue = CLAMP(ac.value.depth, 0.0f, 1.0f);
+					}
+					if (ac.aspect.has_flag(TEXTURE_ASPECT_STENCIL_BIT) && has_stencil && !dsa.stencilReadOnly) {
+						dsa.stencilLoadOp = WGPULoadOp_Clear;
+						dsa.stencilClearValue = ac.value.stencil;
+					}
 				}
 			}
 
@@ -2343,15 +2368,17 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 	r_state.pass_encoder = wgpuCommandEncoderBeginRenderPass(r_state.encoder, &rp_desc);
 	ERR_FAIL_NULL_MSG(r_state.pass_encoder, "WebGPU: wgpuCommandEncoderBeginRenderPass failed.");
 
-	uint32_t rx = 0, ry = 0, rw = 0, rh = 0;
-	_clamp_rect_to_fb(r_state.render_area, fb->width, fb->height, rx, ry, rw, rh);
-	if (rw > 0 && rh > 0) {
-		wgpuRenderPassEncoderSetViewport(r_state.pass_encoder, float(rx), float(ry), float(rw), float(rh), 0.0f, 1.0f);
-		wgpuRenderPassEncoderSetScissorRect(r_state.pass_encoder, rx, ry, rw, rh);
-		r_state.current_viewport = Rect2i(int32_t(rx), int32_t(ry), int32_t(rw), int32_t(rh));
-		r_state.current_scissor = r_state.current_viewport;
-		r_state.has_viewport = true;
-		r_state.has_scissor = true;
+	if (!p_force_load) {
+		uint32_t rx = 0, ry = 0, rw = 0, rh = 0;
+		_clamp_rect_to_fb(r_state.render_area, fb->width, fb->height, rx, ry, rw, rh);
+		if (rw > 0 && rh > 0) {
+			wgpuRenderPassEncoderSetViewport(r_state.pass_encoder, float(rx), float(ry), float(rw), float(rh), 0.0f, 1.0f);
+			wgpuRenderPassEncoderSetScissorRect(r_state.pass_encoder, rx, ry, rw, rh);
+			r_state.current_viewport = Rect2i(int32_t(rx), int32_t(ry), int32_t(rw), int32_t(rh));
+			r_state.current_scissor = r_state.current_viewport;
+			r_state.has_viewport = true;
+			r_state.has_scissor = true;
+		}
 	}
 }
 
@@ -2361,6 +2388,369 @@ void RenderingDeviceDriverWebGPU::_end_subpass(ReplayState &r_state) {
 		wgpuRenderPassEncoderRelease(r_state.pass_encoder);
 		r_state.pass_encoder = nullptr;
 	}
+	r_state.active_wgpu_render_pipeline = nullptr;
+	r_state.render_pipeline_dirty = true;
+	r_state.render_sets_dirty_mask = 0xFFFFFFFFU;
+	r_state.push_constants_dirty = true;
+}
+
+void RenderingDeviceDriverWebGPU::_end_compute_pass(ReplayState &r_state) {
+	if (r_state.compute_encoder) {
+		wgpuComputePassEncoderEnd(r_state.compute_encoder);
+		wgpuComputePassEncoderRelease(r_state.compute_encoder);
+		r_state.compute_encoder = nullptr;
+	}
+	r_state.active_wgpu_compute_pipeline = nullptr;
+	r_state.compute_pipeline_dirty = true;
+	r_state.compute_sets_dirty_mask = 0xFFFFFFFFU;
+	r_state.push_constants_dirty = true;
+}
+
+void RenderingDeviceDriverWebGPU::_split_render_pass(ReplayState &r_state, bool p_force_depth_read_only, bool p_force_stencil_read_only) {
+	if (!r_state.pass_encoder || !r_state.render_pass || !r_state.framebuffer) {
+		return;
+	}
+	_end_subpass(r_state);
+	_begin_subpass(r_state, nullptr, 0, true, p_force_depth_read_only, p_force_stencil_read_only);
+	if (!r_state.pass_encoder || r_state.skip_render_pass) {
+		return;
+	}
+
+	// Restore viewport, scissor, blend constants, stencil reference, vertex and index buffers.
+	if (r_state.has_viewport) {
+		wgpuRenderPassEncoderSetViewport(
+				r_state.pass_encoder,
+				float(r_state.current_viewport.position.x),
+				float(r_state.current_viewport.position.y),
+				float(r_state.current_viewport.size.x),
+				float(r_state.current_viewport.size.y),
+				0.0f,
+				1.0f);
+	}
+	if (r_state.has_scissor) {
+		wgpuRenderPassEncoderSetScissorRect(
+				r_state.pass_encoder,
+				uint32_t(r_state.current_scissor.position.x),
+				uint32_t(r_state.current_scissor.position.y),
+				uint32_t(r_state.current_scissor.size.x),
+				uint32_t(r_state.current_scissor.size.y));
+	}
+	if (r_state.has_blend_constants) {
+		WGPUColor c = { double(r_state.blend_constants.r), double(r_state.blend_constants.g), double(r_state.blend_constants.b), double(r_state.blend_constants.a) };
+		wgpuRenderPassEncoderSetBlendConstant(r_state.pass_encoder, &c);
+	}
+	if (r_state.has_stencil_reference) {
+		wgpuRenderPassEncoderSetStencilReference(r_state.pass_encoder, r_state.stencil_reference);
+	}
+	for (uint32_t b = 0; b < r_state.vertex_buffer_count && b < ReplayState::MAX_VERTEX_BINDINGS; b++) {
+		const ReplayState::BoundVertexBuffer &vb = r_state.vertex_buffers[b];
+		if (vb.bound && vb.buffer && vb.buffer->gpu) {
+			wgpuRenderPassEncoderSetVertexBuffer(r_state.pass_encoder, b, vb.buffer->gpu, vb.offset, WGPU_WHOLE_SIZE);
+		}
+	}
+	if (r_state.has_index_buffer && r_state.index_buffer && r_state.index_buffer->gpu) {
+		wgpuRenderPassEncoderSetIndexBuffer(r_state.pass_encoder, r_state.index_buffer->gpu, r_state.index_format, r_state.index_offset, WGPU_WHOLE_SIZE);
+	}
+}
+
+Error RenderingDeviceDriverWebGPU::_upload_uniform_set_buffers(ReplayState &r_state, UniformSet *p_set) {
+	if (!p_set) {
+		return OK;
+	}
+	for (uint32_t i = 0; i < p_set->bindings.size(); i++) {
+		const UniformSet::Binding &b = p_set->bindings[i];
+		if (b.buffer && b.buffer->cpu && !b.buffer->is_dynamic()) {
+			Error err = _upload_cpu_buffer_range(r_state, b.buffer, 0, b.buffer->alloc_size);
+			if (err != OK) {
+				return err;
+			}
+		}
+	}
+	return OK;
+}
+
+bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, bool p_indexed) {
+	if (r_state.skip_render_pass || !r_state.pass_encoder) {
+		return false;
+	}
+	Pipeline *pipe = r_state.render_pipeline;
+	if (!pipe || !pipe->shader) {
+		return false;
+	}
+	Shader *shader = pipe->shader;
+
+	const WGPUIndexFormat strip_fmt = (pipe->is_strip && p_indexed) ? r_state.index_format : WGPUIndexFormat_Undefined;
+	WGPURenderPipeline wgpu_pipe = _render_pipeline_get_variant(pipe, strip_fmt);
+	if (!wgpu_pipe) {
+		return false;
+	}
+
+	const uint32_t shader_set_count = MIN(uint32_t(shader->manifest.uniform_sets.size()), ReplayState::MAX_BIND_GROUPS);
+
+	auto textures_overlap_subresources = [](const Texture *p_a, const Texture *p_b) -> bool {
+		if (!p_a || !p_b) {
+			return false;
+		}
+		const Texture *owner_a = p_a->owner ? p_a->owner : p_a;
+		const Texture *owner_b = p_b->owner ? p_b->owner : p_b;
+		if (owner_a != owner_b) {
+			return false;
+		}
+		const bool mip_overlap = (p_a->base_mip < p_b->base_mip + p_b->mip_count) && (p_b->base_mip < p_a->base_mip + p_a->mip_count);
+		const bool layer_overlap = (p_a->base_layer < p_b->base_layer + p_b->layer_count) && (p_b->base_layer < p_a->base_layer + p_a->layer_count);
+		return mip_overlap && layer_overlap;
+	};
+
+	// Detect sampled use of a texture that the current render pass writes.
+	if (r_state.render_pass && r_state.framebuffer && r_state.subpass_index < r_state.render_pass->subpasses.size()) {
+		const Subpass &sp = r_state.render_pass->subpasses[r_state.subpass_index];
+		const Framebuffer *fb = r_state.framebuffer;
+
+		bool depth_conflict = false;
+		bool color_conflict = false;
+
+		Texture *ds_tex = nullptr;
+		if (sp.depth_stencil_reference.attachment != AttachmentReference::UNUSED && sp.depth_stencil_reference.attachment < fb->attachments.size()) {
+			ds_tex = fb->attachments[sp.depth_stencil_reference.attachment];
+		}
+
+		for (uint32_t g = 0; g < shader_set_count; g++) {
+			UniformSet *uset = r_state.render_sets[g].set;
+			if (!uset) {
+				continue;
+			}
+			for (uint32_t b_idx = 0; b_idx < uset->bindings.size(); b_idx++) {
+				const UniformSet::Binding &b = uset->bindings[b_idx];
+				if (!b.texture) {
+					continue;
+				}
+				if (ds_tex && !r_state.subpass_depth_read_only && textures_overlap_subresources(b.texture, ds_tex)) {
+					depth_conflict = true;
+				}
+				for (uint32_t c = 0; c < sp.color_references.size(); c++) {
+					const AttachmentReference &ref = sp.color_references[c];
+					if (ref.attachment != AttachmentReference::UNUSED && ref.attachment < fb->attachments.size()) {
+						Texture *col_tex = fb->attachments[ref.attachment];
+						if (col_tex && textures_overlap_subresources(b.texture, col_tex)) {
+							color_conflict = true;
+						}
+					}
+				}
+			}
+		}
+
+		if (depth_conflict) {
+			_split_render_pass(r_state, true, r_state.subpass_stencil_read_only);
+		} else if (color_conflict && r_state.pass_has_draws) {
+			_split_render_pass(r_state, r_state.subpass_depth_read_only, r_state.subpass_stencil_read_only);
+		}
+		if (!r_state.pass_encoder || r_state.skip_render_pass) {
+			return false;
+		}
+	}
+
+	// Bind render pipeline if changed.
+	if (r_state.render_pipeline_dirty || r_state.active_wgpu_render_pipeline != wgpu_pipe) {
+		wgpuRenderPassEncoderSetPipeline(r_state.pass_encoder, wgpu_pipe);
+		r_state.active_wgpu_render_pipeline = wgpu_pipe;
+		r_state.render_pipeline_dirty = false;
+
+		if (pipe->enable_stencil) {
+			wgpuRenderPassEncoderSetStencilReference(r_state.pass_encoder, pipe->stencil_reference);
+			r_state.stencil_reference = pipe->stencil_reference;
+			r_state.has_stencil_reference = true;
+		}
+		if (pipe->has_static_blend_constant && !r_state.has_blend_constants) {
+			WGPUColor c = { double(pipe->blend_constant.r), double(pipe->blend_constant.g), double(pipe->blend_constant.b), double(pipe->blend_constant.a) };
+			wgpuRenderPassEncoderSetBlendConstant(r_state.pass_encoder, &c);
+		}
+	}
+
+	_mark_used(pipe);
+	_mark_used(shader);
+
+	// Bind dirty uniform sets lazily.
+	LocalVector<uint32_t> dyn_offsets;
+	for (uint32_t g = 0; g < shader_set_count; g++) {
+		if ((r_state.render_sets_dirty_mask & (1U << g)) == 0) {
+			continue;
+		}
+		ReplayState::BoundUniformSetSlot &slot = r_state.render_sets[g];
+		UniformSet *uset = slot.set;
+		if (!uset) {
+			continue;
+		}
+
+		_upload_uniform_set_buffers(r_state, uset);
+
+		dyn_offsets.clear();
+		uint32_t dyn_idx = 0;
+		uint32_t fallback_slice = 0;
+		for (uint32_t b_idx = 0; b_idx < uset->bindings.size(); b_idx++) {
+			const UniformSet::Binding &b = uset->bindings[b_idx];
+			const bool is_dyn = (b.type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC || b.type == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC);
+			if (!is_dyn || !b.buffer) {
+				continue;
+			}
+			const uint32_t slice = (dyn_idx < slot.dynamic_slices.size()) ? slot.dynamic_slices[dyn_idx] : b.buffer->slice;
+			dyn_idx++;
+			if (b.has_dynamic_offset) {
+				dyn_offsets.push_back(uint32_t(uint64_t(slice) * b.buffer->slice_stride));
+			} else {
+				fallback_slice = slice;
+			}
+		}
+
+		WGPUBindGroup bg = _uniform_set_get_bind_group(uset, fallback_slice);
+		if (!bg) {
+			return false;
+		}
+		wgpuRenderPassEncoderSetBindGroup(
+				r_state.pass_encoder,
+				g,
+				bg,
+				dyn_offsets.size(),
+				dyn_offsets.is_empty() ? nullptr : dyn_offsets.ptr());
+		r_state.render_sets_dirty_mask &= ~(1U << g);
+	}
+
+	// Bind push constants if the shader uses them.
+	if (shader->push_constant_size > 0 && shader->push_constant_group != UINT32_MAX) {
+		if (r_state.push_constants_dirty || r_state.last_push_shader != shader) {
+			WGPUBuffer ring_buf = nullptr;
+			uint64_t ring_id = 0;
+			uint32_t ring_offset = 0;
+			const uint32_t copy_bytes = MIN(shader->push_constant_size, uint32_t(r_state.push_constants_data.size()));
+			if (!_push_ring_allocate(r_state, shader->push_constant_size, copy_bytes > 0 ? r_state.push_constants_data.ptr() : nullptr, copy_bytes, ring_buf, ring_id, ring_offset)) {
+				return false;
+			}
+			bool retire_bg = false;
+			WGPUBindGroup pc_bg = _shader_get_push_bind_group(shader, ring_buf, ring_id, ring_offset, retire_bg);
+			if (!pc_bg) {
+				return false;
+			}
+			if (shader->push_constant_dynamic_offset) {
+				wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, shader->push_constant_group, pc_bg, 1, &ring_offset);
+			} else {
+				wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, shader->push_constant_group, pc_bg, 0, nullptr);
+			}
+			if (retire_bg) {
+				_retire_resource(RetiredResource::KIND_BIND_GROUP, pc_bg, submitted_generation + 1);
+			}
+			r_state.push_constants_dirty = false;
+			r_state.last_push_shader = shader;
+		}
+	}
+
+	r_state.pass_has_draws = true;
+	return true;
+}
+
+bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state) {
+	ERR_FAIL_COND_V_MSG(r_state.pass_encoder != nullptr, false, "WebGPU: compute dispatch replayed inside an open render pass.");
+	Pipeline *pipe = r_state.compute_pipeline;
+	if (!pipe || !pipe->shader || !pipe->compute_pipeline) {
+		return false;
+	}
+	Shader *shader = pipe->shader;
+
+	const uint32_t shader_set_count = MIN(uint32_t(shader->manifest.uniform_sets.size()), ReplayState::MAX_BIND_GROUPS);
+
+	// Upload any CPU-visible buffers referenced by dirty compute sets before opening the pass.
+	for (uint32_t g = 0; g < shader_set_count; g++) {
+		if ((r_state.compute_sets_dirty_mask & (1U << g)) != 0 && r_state.compute_sets[g].set) {
+			_upload_uniform_set_buffers(r_state, r_state.compute_sets[g].set);
+		}
+	}
+
+	if (!r_state.compute_encoder) {
+		r_state.compute_encoder = wgpuCommandEncoderBeginComputePass(r_state.encoder, nullptr);
+		ERR_FAIL_NULL_V_MSG(r_state.compute_encoder, false, "WebGPU: wgpuCommandEncoderBeginComputePass failed.");
+		r_state.active_wgpu_compute_pipeline = nullptr;
+		r_state.compute_pipeline_dirty = true;
+		r_state.compute_sets_dirty_mask = 0xFFFFFFFFU;
+		r_state.push_constants_dirty = true;
+	}
+
+	if (r_state.compute_pipeline_dirty || r_state.active_wgpu_compute_pipeline != pipe->compute_pipeline) {
+		wgpuComputePassEncoderSetPipeline(r_state.compute_encoder, pipe->compute_pipeline);
+		r_state.active_wgpu_compute_pipeline = pipe->compute_pipeline;
+		r_state.compute_pipeline_dirty = false;
+	}
+
+	_mark_used(pipe);
+	_mark_used(shader);
+
+	LocalVector<uint32_t> dyn_offsets;
+	for (uint32_t g = 0; g < shader_set_count; g++) {
+		if ((r_state.compute_sets_dirty_mask & (1U << g)) == 0) {
+			continue;
+		}
+		ReplayState::BoundUniformSetSlot &slot = r_state.compute_sets[g];
+		UniformSet *uset = slot.set;
+		if (!uset) {
+			continue;
+		}
+
+		dyn_offsets.clear();
+		uint32_t dyn_idx = 0;
+		uint32_t fallback_slice = 0;
+		for (uint32_t b_idx = 0; b_idx < uset->bindings.size(); b_idx++) {
+			const UniformSet::Binding &b = uset->bindings[b_idx];
+			const bool is_dyn = (b.type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC || b.type == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC);
+			if (!is_dyn || !b.buffer) {
+				continue;
+			}
+			const uint32_t slice = (dyn_idx < slot.dynamic_slices.size()) ? slot.dynamic_slices[dyn_idx] : b.buffer->slice;
+			dyn_idx++;
+			if (b.has_dynamic_offset) {
+				dyn_offsets.push_back(uint32_t(uint64_t(slice) * b.buffer->slice_stride));
+			} else {
+				fallback_slice = slice;
+			}
+		}
+
+		WGPUBindGroup bg = _uniform_set_get_bind_group(uset, fallback_slice);
+		if (!bg) {
+			return false;
+		}
+		wgpuComputePassEncoderSetBindGroup(
+				r_state.compute_encoder,
+				g,
+				bg,
+				dyn_offsets.size(),
+				dyn_offsets.is_empty() ? nullptr : dyn_offsets.ptr());
+		r_state.compute_sets_dirty_mask &= ~(1U << g);
+	}
+
+	if (shader->push_constant_size > 0 && shader->push_constant_group != UINT32_MAX) {
+		if (r_state.push_constants_dirty || r_state.last_push_shader != shader) {
+			WGPUBuffer ring_buf = nullptr;
+			uint64_t ring_id = 0;
+			uint32_t ring_offset = 0;
+			const uint32_t copy_bytes = MIN(shader->push_constant_size, uint32_t(r_state.push_constants_data.size()));
+			if (!_push_ring_allocate(r_state, shader->push_constant_size, copy_bytes > 0 ? r_state.push_constants_data.ptr() : nullptr, copy_bytes, ring_buf, ring_id, ring_offset)) {
+				return false;
+			}
+			bool retire_bg = false;
+			WGPUBindGroup pc_bg = _shader_get_push_bind_group(shader, ring_buf, ring_id, ring_offset, retire_bg);
+			if (!pc_bg) {
+				return false;
+			}
+			if (shader->push_constant_dynamic_offset) {
+				wgpuComputePassEncoderSetBindGroup(r_state.compute_encoder, shader->push_constant_group, pc_bg, 1, &ring_offset);
+			} else {
+				wgpuComputePassEncoderSetBindGroup(r_state.compute_encoder, shader->push_constant_group, pc_bg, 0, nullptr);
+			}
+			if (retire_bg) {
+				_retire_resource(RetiredResource::KIND_BIND_GROUP, pc_bg, submitted_generation + 1);
+			}
+			r_state.push_constants_dirty = false;
+			r_state.last_push_shader = shader;
+		}
+	}
+
+	return true;
 }
 
 Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, const WebGPUCommandList &p_cmd_list) {
@@ -2368,6 +2758,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 		const WebGPUCommandList::Cmd &cmd = p_cmd_list.cmds[i];
 		switch (cmd.type) {
 			case WebGPUCommandList::CmdType::CLEAR_BUFFER: {
+				_end_compute_pass(r_state);
 				ERR_FAIL_COND_V_MSG(r_state.pass_encoder != nullptr, ERR_INVALID_DATA, "WebGPU: command_clear_buffer replayed inside an open render pass.");
 				Buffer *buf = reinterpret_cast<Buffer *>(uintptr_t(cmd.clear_buffer.buffer.id));
 				ERR_CONTINUE(!buf || !buf->gpu);
@@ -2377,6 +2768,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 			} break;
 
 			case WebGPUCommandList::CmdType::COPY_BUFFER: {
+				_end_compute_pass(r_state);
 				ERR_FAIL_COND_V_MSG(r_state.pass_encoder != nullptr, ERR_INVALID_DATA, "WebGPU: command_copy_buffer replayed inside an open render pass.");
 				Buffer *src = reinterpret_cast<Buffer *>(uintptr_t(cmd.copy_buffer.src_buffer.id));
 				Buffer *dst = reinterpret_cast<Buffer *>(uintptr_t(cmd.copy_buffer.dst_buffer.id));
@@ -2417,6 +2809,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 			} break;
 
 			case WebGPUCommandList::CmdType::COPY_TEXTURE: {
+				_end_compute_pass(r_state);
 				ERR_FAIL_COND_V_MSG(r_state.pass_encoder != nullptr, ERR_INVALID_DATA, "WebGPU: command_copy_texture replayed inside an open render pass.");
 				Texture *src = reinterpret_cast<Texture *>(uintptr_t(cmd.copy_texture.src_texture.id));
 				Texture *dst = reinterpret_cast<Texture *>(uintptr_t(cmd.copy_texture.dst_texture.id));
@@ -2458,6 +2851,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 
 			case WebGPUCommandList::CmdType::COPY_BUFFER_TO_TEXTURE:
 			case WebGPUCommandList::CmdType::COPY_TEXTURE_TO_BUFFER: {
+				_end_compute_pass(r_state);
 				const bool is_b2t = (cmd.type == WebGPUCommandList::CmdType::COPY_BUFFER_TO_TEXTURE);
 				ERR_FAIL_COND_V_MSG(r_state.pass_encoder != nullptr, ERR_INVALID_DATA, "WebGPU: buffer/texture copy replayed inside an open render pass.");
 				Buffer *buf = reinterpret_cast<Buffer *>(uintptr_t(cmd.copy_buffer_texture.buffer.id));
@@ -2552,6 +2946,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 			} break;
 
 			case WebGPUCommandList::CmdType::RESOLVE_TEXTURE: {
+				_end_compute_pass(r_state);
 				ERR_FAIL_COND_V_MSG(r_state.pass_encoder != nullptr, ERR_INVALID_DATA, "WebGPU: command_resolve_texture replayed inside an open render pass.");
 				Texture *src = reinterpret_cast<Texture *>(uintptr_t(cmd.resolve_texture.src_texture.id));
 				Texture *dst = reinterpret_cast<Texture *>(uintptr_t(cmd.resolve_texture.dst_texture.id));
@@ -2612,6 +3007,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 			} break;
 
 			case WebGPUCommandList::CmdType::CLEAR_COLOR_TEXTURE: {
+				_end_compute_pass(r_state);
 				ERR_FAIL_COND_V_MSG(r_state.pass_encoder != nullptr, ERR_INVALID_DATA, "WebGPU: command_clear_color_texture replayed inside an open render pass.");
 				Texture *tex = reinterpret_cast<Texture *>(uintptr_t(cmd.clear_color_texture.texture.id));
 				ERR_CONTINUE(!tex || !tex->tex);
@@ -2757,6 +3153,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 			} break;
 
 			case WebGPUCommandList::CmdType::CLEAR_DEPTH_STENCIL_TEXTURE: {
+				_end_compute_pass(r_state);
 				ERR_FAIL_COND_V_MSG(r_state.pass_encoder != nullptr, ERR_INVALID_DATA, "WebGPU: command_clear_depth_stencil_texture replayed inside an open render pass.");
 				Texture *tex = reinterpret_cast<Texture *>(uintptr_t(cmd.clear_depth_stencil_texture.texture.id));
 				ERR_CONTINUE(!tex || !tex->tex);
@@ -2822,6 +3219,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 			} break;
 
 			case WebGPUCommandList::CmdType::BEGIN_RENDER_PASS: {
+				_end_compute_pass(r_state);
 				ERR_FAIL_COND_V_MSG(r_state.pass_encoder != nullptr, ERR_INVALID_DATA, "WebGPU: nested command_begin_render_pass.");
 				r_state.render_pass = reinterpret_cast<const RenderPass *>(uintptr_t(cmd.begin_render_pass.render_pass.id));
 				r_state.framebuffer = reinterpret_cast<const Framebuffer *>(uintptr_t(cmd.begin_render_pass.framebuffer.id));
@@ -2829,6 +3227,15 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				r_state.render_area = cmd.begin_render_pass.rect;
 				r_state.has_viewport = false;
 				r_state.has_scissor = false;
+				r_state.has_blend_constants = false;
+				r_state.has_stencil_reference = false;
+				r_state.render_pipeline = nullptr;
+				r_state.vertex_buffer_count = 0;
+				r_state.has_index_buffer = false;
+				for (uint32_t g = 0; g < ReplayState::MAX_BIND_GROUPS; g++) {
+					r_state.render_sets[g].set = nullptr;
+					r_state.render_sets[g].dynamic_slices.clear();
+				}
 
 				replay_clear_values.resize(cmd.data_count);
 				if (cmd.data_count > 0) {
@@ -2883,10 +3290,12 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 			} break;
 
 			case WebGPUCommandList::CmdType::CLEAR_ATTACHMENTS: {
-				if (r_state.skip_render_pass) {
+				if (r_state.skip_render_pass || !r_state.pass_encoder) {
 					break;
 				}
-				ERR_PRINT_ONCE("WebGPU: partial or mid-pass command_render_clear_attachments draw path is not implemented yet (C2c).");
+				const AttachmentClear *clears = p_cmd_list.get_array<AttachmentClear>(cmd.data_offset);
+				const Rect2i *rects = p_cmd_list.get_array<Rect2i>(cmd.aux_offset);
+				_replay_clear_attachments(r_state, clears, cmd.data_count, rects, cmd.aux_count);
 			} break;
 
 			case WebGPUCommandList::CmdType::BIND_VERTEX_BUFFERS: {
@@ -2894,9 +3303,17 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 					break;
 				}
 				const WebGPUCommandList::VertexBufferBinding *bindings = p_cmd_list.get_array<WebGPUCommandList::VertexBufferBinding>(cmd.data_offset);
+				if (cmd.data_count > r_state.vertex_buffer_count) {
+					r_state.vertex_buffer_count = MIN(cmd.data_count, ReplayState::MAX_VERTEX_BINDINGS);
+				}
 				for (uint32_t b = 0; b < cmd.data_count; b++) {
 					if (!bindings[b].buffer.id) {
 						wgpuRenderPassEncoderSetVertexBuffer(r_state.pass_encoder, b, nullptr, 0, 0);
+						if (b < ReplayState::MAX_VERTEX_BINDINGS) {
+							r_state.vertex_buffers[b].buffer = nullptr;
+							r_state.vertex_buffers[b].offset = 0;
+							r_state.vertex_buffers[b].bound = false;
+						}
 						continue;
 					}
 					Buffer *buf = reinterpret_cast<Buffer *>(uintptr_t(bindings[b].buffer.id));
@@ -2910,6 +3327,11 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 					}
 					_mark_used(buf);
 					wgpuRenderPassEncoderSetVertexBuffer(r_state.pass_encoder, b, buf->gpu, off, WGPU_WHOLE_SIZE);
+					if (b < ReplayState::MAX_VERTEX_BINDINGS) {
+						r_state.vertex_buffers[b].buffer = buf;
+						r_state.vertex_buffers[b].offset = off;
+						r_state.vertex_buffers[b].bound = true;
+					}
 				}
 			} break;
 
@@ -2929,6 +3351,10 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				_mark_used(buf);
 				const WGPUIndexFormat idx_fmt = (cmd.bind_index_buffer.format == INDEX_BUFFER_FORMAT_UINT16) ? WGPUIndexFormat_Uint16 : WGPUIndexFormat_Uint32;
 				wgpuRenderPassEncoderSetIndexBuffer(r_state.pass_encoder, buf->gpu, idx_fmt, off, WGPU_WHOLE_SIZE);
+				r_state.index_buffer = buf;
+				r_state.index_format = idx_fmt;
+				r_state.index_offset = off;
+				r_state.has_index_buffer = true;
 			} break;
 
 			case WebGPUCommandList::CmdType::SET_BLEND_CONSTANTS: {
@@ -2938,6 +3364,8 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				const Color &c = cmd.blend_constants.constants;
 				WGPUColor wgpu_c = { double(c.r), double(c.g), double(c.b), double(c.a) };
 				wgpuRenderPassEncoderSetBlendConstant(r_state.pass_encoder, &wgpu_c);
+				r_state.blend_constants = c;
+				r_state.has_blend_constants = true;
 			} break;
 
 			case WebGPUCommandList::CmdType::SET_LINE_WIDTH: {
@@ -2946,21 +3374,221 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				}
 			} break;
 
-			// C2c commands (pipelines, uniform sets, push constants, draws, dispatches).
-			case WebGPUCommandList::CmdType::BIND_RENDER_PIPELINE:
-			case WebGPUCommandList::CmdType::BIND_RENDER_UNIFORM_SETS:
-			case WebGPUCommandList::CmdType::BIND_PUSH_CONSTANTS:
-			case WebGPUCommandList::CmdType::DRAW:
-			case WebGPUCommandList::CmdType::DRAW_INDEXED:
+			case WebGPUCommandList::CmdType::BIND_RENDER_PIPELINE: {
+				if (r_state.skip_render_pass) {
+					break;
+				}
+				Pipeline *pipe = cmd.bind_pipeline.pipeline.id ? reinterpret_cast<Pipeline *>(uintptr_t(cmd.bind_pipeline.pipeline.id)) : nullptr;
+				if (r_state.render_pipeline != pipe) {
+					r_state.render_pipeline = pipe;
+					r_state.render_pipeline_dirty = true;
+					r_state.render_sets_dirty_mask = 0xFFFFFFFFU;
+					r_state.push_constants_dirty = true;
+				}
+			} break;
+
+			case WebGPUCommandList::CmdType::BIND_RENDER_UNIFORM_SETS: {
+				if (r_state.skip_render_pass) {
+					break;
+				}
+				const UniformSetID *sets = p_cmd_list.get_array<UniformSetID>(cmd.data_offset);
+				const uint32_t *slices = cmd.aux_count > 0 ? p_cmd_list.get_array<uint32_t>(cmd.aux_offset) : nullptr;
+				uint32_t slice_cursor = 0;
+				for (uint32_t s = 0; s < cmd.bind_uniform_sets.set_count; s++) {
+					const uint32_t group_idx = cmd.bind_uniform_sets.first_set_index + s;
+					UniformSet *uset = (s < cmd.data_count && sets[s].id) ? reinterpret_cast<UniformSet *>(uintptr_t(sets[s].id)) : nullptr;
+					const uint32_t dyn_count = uset ? uset->dynamic_buffers.size() : 0U;
+					if (group_idx < ReplayState::MAX_BIND_GROUPS) {
+						ReplayState::BoundUniformSetSlot &slot = r_state.render_sets[group_idx];
+						slot.set = uset;
+						slot.dynamic_slices.resize(dyn_count);
+						for (uint32_t d = 0; d < dyn_count; d++) {
+							slot.dynamic_slices[d] = (slices && slice_cursor < cmd.aux_count) ? slices[slice_cursor] : uset->dynamic_buffers[d]->slice;
+							slice_cursor++;
+						}
+						r_state.render_sets_dirty_mask |= (1U << group_idx);
+					} else {
+						slice_cursor += dyn_count;
+					}
+				}
+			} break;
+
+			case WebGPUCommandList::CmdType::BIND_PUSH_CONSTANTS: {
+				if (cmd.data_count == 0) {
+					break;
+				}
+				const uint32_t *words = p_cmd_list.get_array<uint32_t>(cmd.data_offset);
+				const uint32_t byte_offset = cmd.push_constants.first_index * 4U;
+				const uint32_t byte_size = cmd.data_count * 4U;
+				const uint32_t required = byte_offset + byte_size;
+				if (r_state.push_constants_data.size() < required) {
+					const uint32_t old_size = r_state.push_constants_data.size();
+					r_state.push_constants_data.resize(required);
+					memset(r_state.push_constants_data.ptr() + old_size, 0, required - old_size);
+				}
+				memcpy(r_state.push_constants_data.ptr() + byte_offset, words, byte_size);
+				r_state.push_constants_dirty = true;
+			} break;
+
+			case WebGPUCommandList::CmdType::DRAW: {
+				if (!_prepare_render_draw(r_state, false)) {
+					break;
+				}
+				wgpuRenderPassEncoderDraw(
+						r_state.pass_encoder,
+						cmd.draw.vertex_count,
+						cmd.draw.instance_count,
+						cmd.draw.base_vertex,
+						cmd.draw.first_instance);
+			} break;
+
+			case WebGPUCommandList::CmdType::DRAW_INDEXED: {
+				if (!_prepare_render_draw(r_state, true)) {
+					break;
+				}
+				wgpuRenderPassEncoderDrawIndexed(
+						r_state.pass_encoder,
+						cmd.draw_indexed.index_count,
+						cmd.draw_indexed.instance_count,
+						cmd.draw_indexed.first_index,
+						cmd.draw_indexed.vertex_offset,
+						cmd.draw_indexed.first_instance);
+			} break;
+
 			case WebGPUCommandList::CmdType::DRAW_INDIRECT:
-			case WebGPUCommandList::CmdType::DRAW_INDEXED_INDIRECT:
+			case WebGPUCommandList::CmdType::DRAW_INDEXED_INDIRECT: {
+				const bool indexed = (cmd.type == WebGPUCommandList::CmdType::DRAW_INDEXED_INDIRECT);
+				if (cmd.draw_indirect.draw_count == 0) {
+					break;
+				}
+				Buffer *ind_buf = reinterpret_cast<Buffer *>(uintptr_t(cmd.draw_indirect.indirect_buffer.id));
+				ERR_CONTINUE(!ind_buf || !ind_buf->gpu);
+				const uint32_t min_stride = indexed ? 20U : 16U;
+				const uint32_t stride = cmd.draw_indirect.stride > 0 ? cmd.draw_indirect.stride : min_stride;
+				const uint64_t total_bytes = uint64_t(cmd.draw_indirect.draw_count - 1U) * stride + min_stride;
+				Error err = _upload_cpu_buffer_range(r_state, ind_buf, cmd.draw_indirect.offset, total_bytes);
+				if (err != OK) {
+					return err;
+				}
+				_mark_used(ind_buf);
+				if (!_prepare_render_draw(r_state, indexed)) {
+					break;
+				}
+				for (uint32_t d = 0; d < cmd.draw_indirect.draw_count; d++) {
+					const uint64_t draw_off = cmd.draw_indirect.offset + uint64_t(d) * stride;
+					if (indexed) {
+						wgpuRenderPassEncoderDrawIndexedIndirect(r_state.pass_encoder, ind_buf->gpu, draw_off);
+					} else {
+						wgpuRenderPassEncoderDrawIndirect(r_state.pass_encoder, ind_buf->gpu, draw_off);
+					}
+				}
+			} break;
+
 			case WebGPUCommandList::CmdType::DRAW_INDIRECT_COUNT:
-			case WebGPUCommandList::CmdType::DRAW_INDEXED_INDIRECT_COUNT:
-			case WebGPUCommandList::CmdType::BIND_COMPUTE_PIPELINE:
-			case WebGPUCommandList::CmdType::BIND_COMPUTE_UNIFORM_SETS:
-			case WebGPUCommandList::CmdType::DISPATCH:
+			case WebGPUCommandList::CmdType::DRAW_INDEXED_INDIRECT_COUNT: {
+				const bool indexed = (cmd.type == WebGPUCommandList::CmdType::DRAW_INDEXED_INDIRECT_COUNT);
+				if (cmd.draw_indirect.draw_count == 0) {
+					break;
+				}
+				Buffer *ind_buf = reinterpret_cast<Buffer *>(uintptr_t(cmd.draw_indirect.indirect_buffer.id));
+				Buffer *cnt_buf = cmd.draw_indirect.count_buffer.id ? reinterpret_cast<Buffer *>(uintptr_t(cmd.draw_indirect.count_buffer.id)) : nullptr;
+				ERR_CONTINUE(!ind_buf || !ind_buf->gpu);
+
+				uint32_t draw_count = cmd.draw_indirect.draw_count;
+				if (cnt_buf) {
+					_mark_used(cnt_buf);
+					if (cnt_buf->cpu && cmd.draw_indirect.count_buffer_offset + sizeof(uint32_t) <= cnt_buf->alloc_size) {
+						uint32_t cpu_count = 0;
+						memcpy(&cpu_count, cnt_buf->cpu + cmd.draw_indirect.count_buffer_offset, sizeof(uint32_t));
+						draw_count = MIN(draw_count, cpu_count);
+					} else {
+						WARN_PRINT_ONCE("WebGPU: multi-draw-indirect count buffer is unavailable; issuing max_draw_count draws without modifying user buffer.");
+					}
+				}
+				if (draw_count == 0) {
+					break;
+				}
+
+				const uint32_t min_stride = indexed ? 20U : 16U;
+				const uint32_t stride = cmd.draw_indirect.stride > 0 ? cmd.draw_indirect.stride : min_stride;
+				const uint64_t total_bytes = uint64_t(draw_count - 1U) * stride + min_stride;
+				Error err = _upload_cpu_buffer_range(r_state, ind_buf, cmd.draw_indirect.offset, total_bytes);
+				if (err != OK) {
+					return err;
+				}
+				_mark_used(ind_buf);
+				if (!_prepare_render_draw(r_state, indexed)) {
+					break;
+				}
+				for (uint32_t d = 0; d < draw_count; d++) {
+					const uint64_t draw_off = cmd.draw_indirect.offset + uint64_t(d) * stride;
+					if (indexed) {
+						wgpuRenderPassEncoderDrawIndexedIndirect(r_state.pass_encoder, ind_buf->gpu, draw_off);
+					} else {
+						wgpuRenderPassEncoderDrawIndirect(r_state.pass_encoder, ind_buf->gpu, draw_off);
+					}
+				}
+			} break;
+
+			case WebGPUCommandList::CmdType::BIND_COMPUTE_PIPELINE: {
+				Pipeline *pipe = cmd.bind_pipeline.pipeline.id ? reinterpret_cast<Pipeline *>(uintptr_t(cmd.bind_pipeline.pipeline.id)) : nullptr;
+				if (r_state.compute_pipeline != pipe) {
+					r_state.compute_pipeline = pipe;
+					r_state.compute_pipeline_dirty = true;
+					r_state.compute_sets_dirty_mask = 0xFFFFFFFFU;
+					r_state.push_constants_dirty = true;
+				}
+			} break;
+
+			case WebGPUCommandList::CmdType::BIND_COMPUTE_UNIFORM_SETS: {
+				const UniformSetID *sets = p_cmd_list.get_array<UniformSetID>(cmd.data_offset);
+				const uint32_t *slices = cmd.aux_count > 0 ? p_cmd_list.get_array<uint32_t>(cmd.aux_offset) : nullptr;
+				uint32_t slice_cursor = 0;
+				for (uint32_t s = 0; s < cmd.bind_uniform_sets.set_count; s++) {
+					const uint32_t group_idx = cmd.bind_uniform_sets.first_set_index + s;
+					UniformSet *uset = (s < cmd.data_count && sets[s].id) ? reinterpret_cast<UniformSet *>(uintptr_t(sets[s].id)) : nullptr;
+					const uint32_t dyn_count = uset ? uset->dynamic_buffers.size() : 0U;
+					if (group_idx < ReplayState::MAX_BIND_GROUPS) {
+						ReplayState::BoundUniformSetSlot &slot = r_state.compute_sets[group_idx];
+						slot.set = uset;
+						slot.dynamic_slices.resize(dyn_count);
+						for (uint32_t d = 0; d < dyn_count; d++) {
+							slot.dynamic_slices[d] = (slices && slice_cursor < cmd.aux_count) ? slices[slice_cursor] : uset->dynamic_buffers[d]->slice;
+							slice_cursor++;
+						}
+						r_state.compute_sets_dirty_mask |= (1U << group_idx);
+					} else {
+						slice_cursor += dyn_count;
+					}
+				}
+			} break;
+
+			case WebGPUCommandList::CmdType::DISPATCH: {
+				if (!_prepare_compute_dispatch(r_state)) {
+					break;
+				}
+				wgpuComputePassEncoderDispatchWorkgroups(
+						r_state.compute_encoder,
+						cmd.dispatch.x_groups,
+						cmd.dispatch.y_groups,
+						cmd.dispatch.z_groups);
+			} break;
+
 			case WebGPUCommandList::CmdType::DISPATCH_INDIRECT: {
-				ERR_PRINT_ONCE("WebGPU: pipeline/draw/dispatch replay is not implemented yet (C2c).");
+				Buffer *ind_buf = reinterpret_cast<Buffer *>(uintptr_t(cmd.dispatch_indirect.indirect_buffer.id));
+				ERR_CONTINUE(!ind_buf || !ind_buf->gpu);
+				Error err = _upload_cpu_buffer_range(r_state, ind_buf, cmd.dispatch_indirect.offset, 12ULL);
+				if (err != OK) {
+					return err;
+				}
+				_mark_used(ind_buf);
+				if (!_prepare_compute_dispatch(r_state)) {
+					break;
+				}
+				wgpuComputePassEncoderDispatchWorkgroupsIndirect(
+						r_state.compute_encoder,
+						ind_buf->gpu,
+						cmd.dispatch_indirect.offset);
 			} break;
 		}
 	}
@@ -3006,6 +3634,9 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 		if (state.pass_encoder) {
 			_end_subpass(state);
 		}
+		if (state.compute_encoder) {
+			_end_compute_pass(state);
+		}
 
 		if (replay_err != OK) {
 			if (state.encoder) {
@@ -3014,6 +3645,9 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 			_release_acquired_swap_chains();
 			return replay_err;
 		}
+
+		// Flush all batched push-constant staging writes before submitting the encoder.
+		_push_ring_flush(queue);
 
 		final_cmd_buf = wgpuCommandEncoderFinish(state.encoder, nullptr);
 		wgpuCommandEncoderRelease(state.encoder);
@@ -3346,7 +3980,7 @@ void RenderingDeviceDriverWebGPU::framebuffer_free(FramebufferID p_framebuffer) 
 // ----- COMMANDS -----
 
 void RenderingDeviceDriverWebGPU::command_uniform_set_prepare_for_use(CommandBufferID p_cmd_buffer, UniformSetID p_uniform_set, ShaderID p_shader, uint32_t p_set_index) {
-	ERR_FAIL_MSG("WebGPU: command_uniform_set_prepare_for_use is not implemented yet.");
+	// Bind groups and CPU buffer uploads are prepared lazily before draw/dispatch.
 }
 
 /******************/
@@ -3477,15 +4111,24 @@ void RenderingDeviceDriverWebGPU::command_copy_texture_to_buffer(CommandBufferID
 /******************/
 /**** PIPELINE ****/
 /******************/
-
-void RenderingDeviceDriverWebGPU::pipeline_free(PipelineID p_pipeline) {
-	ERR_FAIL_MSG("WebGPU: pipeline_free is not implemented yet.");
-}
+// pipeline_free, render_pipeline_create, compute_pipeline_create are implemented
+// in rendering_device_driver_webgpu_pipeline.cpp.
 
 // ----- BINDING -----
 
 void RenderingDeviceDriverWebGPU::command_bind_push_constants(CommandBufferID p_cmd_buffer, ShaderID p_shader, uint32_t p_first_index, VectorView<uint32_t> p_data) {
-	ERR_FAIL_MSG("WebGPU: command_bind_push_constants is not implemented yet.");
+	ERR_FAIL_COND(!p_cmd_buffer.id);
+	if (p_data.size() == 0) {
+		return;
+	}
+	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
+	WebGPUCommandList::Cmd cmd;
+	cmd.type = WebGPUCommandList::CmdType::BIND_PUSH_CONSTANTS;
+	cmd.push_constants.shader = p_shader;
+	cmd.push_constants.first_index = p_first_index;
+	cmd.data_offset = cmd_list->push_array(p_data.ptr(), p_data.size());
+	cmd.data_count = p_data.size();
+	cmd_list->cmds.push_back(cmd);
 }
 
 // ----- CACHE -----
@@ -3495,7 +4138,6 @@ bool RenderingDeviceDriverWebGPU::pipeline_cache_create(const Vector<uint8_t> &p
 }
 
 void RenderingDeviceDriverWebGPU::pipeline_cache_free() {
-	ERR_FAIL_MSG("WebGPU: pipeline_cache_free is not implemented yet.");
 }
 
 size_t RenderingDeviceDriverWebGPU::pipeline_cache_query_size() {
@@ -3688,37 +4330,140 @@ void RenderingDeviceDriverWebGPU::command_render_clear_attachments(CommandBuffer
 // Binding.
 
 void RenderingDeviceDriverWebGPU::command_bind_render_pipeline(CommandBufferID p_cmd_buffer, PipelineID p_pipeline) {
-	ERR_FAIL_MSG("WebGPU: command_bind_render_pipeline is not implemented yet.");
+	ERR_FAIL_COND(!p_cmd_buffer.id);
+	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
+	WebGPUCommandList::Cmd cmd;
+	cmd.type = WebGPUCommandList::CmdType::BIND_RENDER_PIPELINE;
+	cmd.bind_pipeline.pipeline = p_pipeline;
+	cmd_list->cmds.push_back(cmd);
 }
 
 void RenderingDeviceDriverWebGPU::command_bind_render_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) {
-	ERR_FAIL_MSG("WebGPU: command_bind_render_uniform_sets is not implemented yet.");
+	ERR_FAIL_COND(!p_cmd_buffer.id);
+	if (p_set_count == 0) {
+		return;
+	}
+	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
+
+	// Unpack per-dynamic-buffer slice indices at record time so replay uses exact slices.
+	LocalVector<uint32_t> slices;
+	uint32_t shift = 0;
+	for (uint32_t i = 0; i < p_set_count; i++) {
+		if (!p_uniform_sets[i].id) {
+			continue;
+		}
+		const UniformSet *uset = reinterpret_cast<const UniformSet *>(uintptr_t(p_uniform_sets[i].id));
+		for (uint32_t j = 0; j < uset->dynamic_buffers.size(); j++) {
+			uint32_t slice = uset->dynamic_buffers[j]->slice;
+			if (shift < 32U) {
+				slice = (p_dynamic_offsets >> shift) & 0xFU;
+				shift += 4U;
+			}
+			slices.push_back(slice);
+		}
+	}
+
+	WebGPUCommandList::Cmd cmd;
+	cmd.type = WebGPUCommandList::CmdType::BIND_RENDER_UNIFORM_SETS;
+	cmd.bind_uniform_sets.shader = p_shader;
+	cmd.bind_uniform_sets.first_set_index = p_first_set_index;
+	cmd.bind_uniform_sets.set_count = p_set_count;
+	cmd.data_offset = cmd_list->push_array(p_uniform_sets.ptr(), p_set_count);
+	cmd.data_count = p_set_count;
+	if (!slices.is_empty()) {
+		cmd.aux_offset = cmd_list->push_array(slices.ptr(), slices.size());
+		cmd.aux_count = slices.size();
+	}
+	cmd_list->cmds.push_back(cmd);
 }
 
 // Drawing.
 
 void RenderingDeviceDriverWebGPU::command_render_draw(CommandBufferID p_cmd_buffer, uint32_t p_vertex_count, uint32_t p_instance_count, uint32_t p_base_vertex, uint32_t p_first_instance) {
-	ERR_FAIL_MSG("WebGPU: command_render_draw is not implemented yet.");
+	ERR_FAIL_COND(!p_cmd_buffer.id);
+	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
+	WebGPUCommandList::Cmd cmd;
+	cmd.type = WebGPUCommandList::CmdType::DRAW;
+	cmd.draw.vertex_count = p_vertex_count;
+	cmd.draw.instance_count = p_instance_count;
+	cmd.draw.base_vertex = p_base_vertex;
+	cmd.draw.first_instance = p_first_instance;
+	cmd_list->subpass_has_draw = true;
+	cmd_list->cmds.push_back(cmd);
 }
 
 void RenderingDeviceDriverWebGPU::command_render_draw_indexed(CommandBufferID p_cmd_buffer, uint32_t p_index_count, uint32_t p_instance_count, uint32_t p_first_index, int32_t p_vertex_offset, uint32_t p_first_instance) {
-	ERR_FAIL_MSG("WebGPU: command_render_draw_indexed is not implemented yet.");
+	ERR_FAIL_COND(!p_cmd_buffer.id);
+	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
+	WebGPUCommandList::Cmd cmd;
+	cmd.type = WebGPUCommandList::CmdType::DRAW_INDEXED;
+	cmd.draw_indexed.index_count = p_index_count;
+	cmd.draw_indexed.instance_count = p_instance_count;
+	cmd.draw_indexed.first_index = p_first_index;
+	cmd.draw_indexed.vertex_offset = p_vertex_offset;
+	cmd.draw_indexed.first_instance = p_first_instance;
+	cmd_list->subpass_has_draw = true;
+	cmd_list->cmds.push_back(cmd);
 }
 
 void RenderingDeviceDriverWebGPU::command_render_draw_indexed_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
-	ERR_FAIL_MSG("WebGPU: command_render_draw_indexed_indirect is not implemented yet.");
+	ERR_FAIL_COND(!p_cmd_buffer.id);
+	ERR_FAIL_COND(!p_indirect_buffer.id);
+	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
+	WebGPUCommandList::Cmd cmd;
+	cmd.type = WebGPUCommandList::CmdType::DRAW_INDEXED_INDIRECT;
+	cmd.draw_indirect.indirect_buffer = p_indirect_buffer;
+	cmd.draw_indirect.offset = p_offset;
+	cmd.draw_indirect.draw_count = p_draw_count;
+	cmd.draw_indirect.stride = p_stride;
+	cmd_list->subpass_has_draw = true;
+	cmd_list->cmds.push_back(cmd);
 }
 
 void RenderingDeviceDriverWebGPU::command_render_draw_indexed_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) {
-	ERR_FAIL_MSG("WebGPU: command_render_draw_indexed_indirect_count is not implemented yet.");
+	ERR_FAIL_COND(!p_cmd_buffer.id);
+	ERR_FAIL_COND(!p_indirect_buffer.id);
+	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
+	WebGPUCommandList::Cmd cmd;
+	cmd.type = WebGPUCommandList::CmdType::DRAW_INDEXED_INDIRECT_COUNT;
+	cmd.draw_indirect.indirect_buffer = p_indirect_buffer;
+	cmd.draw_indirect.offset = p_offset;
+	cmd.draw_indirect.count_buffer = p_count_buffer;
+	cmd.draw_indirect.count_buffer_offset = p_count_buffer_offset;
+	cmd.draw_indirect.draw_count = p_max_draw_count;
+	cmd.draw_indirect.stride = p_stride;
+	cmd_list->subpass_has_draw = true;
+	cmd_list->cmds.push_back(cmd);
 }
 
 void RenderingDeviceDriverWebGPU::command_render_draw_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
-	ERR_FAIL_MSG("WebGPU: command_render_draw_indirect is not implemented yet.");
+	ERR_FAIL_COND(!p_cmd_buffer.id);
+	ERR_FAIL_COND(!p_indirect_buffer.id);
+	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
+	WebGPUCommandList::Cmd cmd;
+	cmd.type = WebGPUCommandList::CmdType::DRAW_INDIRECT;
+	cmd.draw_indirect.indirect_buffer = p_indirect_buffer;
+	cmd.draw_indirect.offset = p_offset;
+	cmd.draw_indirect.draw_count = p_draw_count;
+	cmd.draw_indirect.stride = p_stride;
+	cmd_list->subpass_has_draw = true;
+	cmd_list->cmds.push_back(cmd);
 }
 
 void RenderingDeviceDriverWebGPU::command_render_draw_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) {
-	ERR_FAIL_MSG("WebGPU: command_render_draw_indirect_count is not implemented yet.");
+	ERR_FAIL_COND(!p_cmd_buffer.id);
+	ERR_FAIL_COND(!p_indirect_buffer.id);
+	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
+	WebGPUCommandList::Cmd cmd;
+	cmd.type = WebGPUCommandList::CmdType::DRAW_INDIRECT_COUNT;
+	cmd.draw_indirect.indirect_buffer = p_indirect_buffer;
+	cmd.draw_indirect.offset = p_offset;
+	cmd.draw_indirect.count_buffer = p_count_buffer;
+	cmd.draw_indirect.count_buffer_offset = p_count_buffer_offset;
+	cmd.draw_indirect.draw_count = p_max_draw_count;
+	cmd.draw_indirect.stride = p_stride;
+	cmd_list->subpass_has_draw = true;
+	cmd_list->cmds.push_back(cmd);
 }
 
 // Buffer binding.
@@ -3788,22 +4533,7 @@ void RenderingDeviceDriverWebGPU::command_render_set_line_width(CommandBufferID 
 }
 
 // ----- PIPELINE -----
-
-RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
-		ShaderID p_shader,
-		VertexFormatID p_vertex_format,
-		RenderPrimitive p_render_primitive,
-		PipelineRasterizationState p_rasterization_state,
-		PipelineMultisampleState p_multisample_state,
-		PipelineDepthStencilState p_depth_stencil_state,
-		PipelineColorBlendState p_blend_state,
-		VectorView<int32_t> p_color_attachments,
-		BitField<PipelineDynamicStateFlags> p_dynamic_state,
-		RenderPassID p_render_pass,
-		uint32_t p_render_subpass,
-		VectorView<PipelineSpecializationConstant> p_specialization_constants) {
-	ERR_FAIL_V_MSG(PipelineID(), "WebGPU: render_pipeline_create is not implemented yet.");
-}
+// render_pipeline_create is implemented in rendering_device_driver_webgpu_pipeline.cpp.
 
 /*****************/
 /**** COMPUTE ****/
@@ -3814,28 +4544,78 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 // Binding.
 
 void RenderingDeviceDriverWebGPU::command_bind_compute_pipeline(CommandBufferID p_cmd_buffer, PipelineID p_pipeline) {
-	ERR_FAIL_MSG("WebGPU: command_bind_compute_pipeline is not implemented yet.");
+	ERR_FAIL_COND(!p_cmd_buffer.id);
+	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
+	WebGPUCommandList::Cmd cmd;
+	cmd.type = WebGPUCommandList::CmdType::BIND_COMPUTE_PIPELINE;
+	cmd.bind_pipeline.pipeline = p_pipeline;
+	cmd_list->cmds.push_back(cmd);
 }
 
 void RenderingDeviceDriverWebGPU::command_bind_compute_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) {
-	ERR_FAIL_MSG("WebGPU: command_bind_compute_uniform_sets is not implemented yet.");
+	ERR_FAIL_COND(!p_cmd_buffer.id);
+	if (p_set_count == 0) {
+		return;
+	}
+	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
+
+	LocalVector<uint32_t> slices;
+	uint32_t shift = 0;
+	for (uint32_t i = 0; i < p_set_count; i++) {
+		if (!p_uniform_sets[i].id) {
+			continue;
+		}
+		const UniformSet *uset = reinterpret_cast<const UniformSet *>(uintptr_t(p_uniform_sets[i].id));
+		for (uint32_t j = 0; j < uset->dynamic_buffers.size(); j++) {
+			uint32_t slice = uset->dynamic_buffers[j]->slice;
+			if (shift < 32U) {
+				slice = (p_dynamic_offsets >> shift) & 0xFU;
+				shift += 4U;
+			}
+			slices.push_back(slice);
+		}
+	}
+
+	WebGPUCommandList::Cmd cmd;
+	cmd.type = WebGPUCommandList::CmdType::BIND_COMPUTE_UNIFORM_SETS;
+	cmd.bind_uniform_sets.shader = p_shader;
+	cmd.bind_uniform_sets.first_set_index = p_first_set_index;
+	cmd.bind_uniform_sets.set_count = p_set_count;
+	cmd.data_offset = cmd_list->push_array(p_uniform_sets.ptr(), p_set_count);
+	cmd.data_count = p_set_count;
+	if (!slices.is_empty()) {
+		cmd.aux_offset = cmd_list->push_array(slices.ptr(), slices.size());
+		cmd.aux_count = slices.size();
+	}
+	cmd_list->cmds.push_back(cmd);
 }
 
 // Dispatching.
 
 void RenderingDeviceDriverWebGPU::command_compute_dispatch(CommandBufferID p_cmd_buffer, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) {
-	ERR_FAIL_MSG("WebGPU: command_compute_dispatch is not implemented yet.");
+	ERR_FAIL_COND(!p_cmd_buffer.id);
+	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
+	WebGPUCommandList::Cmd cmd;
+	cmd.type = WebGPUCommandList::CmdType::DISPATCH;
+	cmd.dispatch.x_groups = p_x_groups;
+	cmd.dispatch.y_groups = p_y_groups;
+	cmd.dispatch.z_groups = p_z_groups;
+	cmd_list->cmds.push_back(cmd);
 }
 
 void RenderingDeviceDriverWebGPU::command_compute_dispatch_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset) {
-	ERR_FAIL_MSG("WebGPU: command_compute_dispatch_indirect is not implemented yet.");
+	ERR_FAIL_COND(!p_cmd_buffer.id);
+	ERR_FAIL_COND(!p_indirect_buffer.id);
+	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
+	WebGPUCommandList::Cmd cmd;
+	cmd.type = WebGPUCommandList::CmdType::DISPATCH_INDIRECT;
+	cmd.dispatch_indirect.indirect_buffer = p_indirect_buffer;
+	cmd.dispatch_indirect.offset = p_offset;
+	cmd_list->cmds.push_back(cmd);
 }
 
 // ----- PIPELINE -----
-
-RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_specialization_constants) {
-	ERR_FAIL_V_MSG(PipelineID(), "WebGPU: compute_pipeline_create is not implemented yet.");
-}
+// compute_pipeline_create is implemented in rendering_device_driver_webgpu_pipeline.cpp.
 
 /********************/
 /**** RAYTRACING ****/
@@ -3908,29 +4688,29 @@ void RenderingDeviceDriverWebGPU::command_trace_rays(CommandBufferID p_cmd_buffe
 // Basic.
 
 RDD::QueryPoolID RenderingDeviceDriverWebGPU::timestamp_query_pool_create(uint32_t p_query_count) {
-	ERR_FAIL_V_MSG(QueryPoolID(), "WebGPU: timestamp_query_pool_create is not implemented yet.");
+	// Return a non-null sentinel; timestamps read zero (matching Metal without timestamp queries).
+	return QueryPoolID(uint64_t(1));
 }
 
 void RenderingDeviceDriverWebGPU::timestamp_query_pool_free(QueryPoolID p_pool_id) {
-	ERR_FAIL_MSG("WebGPU: timestamp_query_pool_free is not implemented yet.");
 }
 
 void RenderingDeviceDriverWebGPU::timestamp_query_pool_get_results(QueryPoolID p_pool_id, uint32_t p_query_count, uint64_t *r_results) {
-	ERR_FAIL_MSG("WebGPU: timestamp_query_pool_get_results is not implemented yet.");
+	if (r_results && p_query_count > 0) {
+		memset(r_results, 0, p_query_count * sizeof(uint64_t));
+	}
 }
 
 uint64_t RenderingDeviceDriverWebGPU::timestamp_query_result_to_time(uint64_t p_result) {
-	ERR_FAIL_V_MSG(0, "WebGPU: timestamp_query_result_to_time is not implemented yet.");
+	return p_result;
 }
 
 // Commands.
 
 void RenderingDeviceDriverWebGPU::command_timestamp_query_pool_reset(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_query_count) {
-	ERR_FAIL_MSG("WebGPU: command_timestamp_query_pool_reset is not implemented yet.");
 }
 
 void RenderingDeviceDriverWebGPU::command_timestamp_write(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_index) {
-	ERR_FAIL_MSG("WebGPU: command_timestamp_write is not implemented yet.");
 }
 
 /****************/
@@ -3938,11 +4718,9 @@ void RenderingDeviceDriverWebGPU::command_timestamp_write(CommandBufferID p_cmd_
 /****************/
 
 void RenderingDeviceDriverWebGPU::command_begin_label(CommandBufferID p_cmd_buffer, const char *p_label_name, const Color &p_color) {
-	ERR_FAIL_MSG("WebGPU: command_begin_label is not implemented yet.");
 }
 
 void RenderingDeviceDriverWebGPU::command_end_label(CommandBufferID p_cmd_buffer) {
-	ERR_FAIL_MSG("WebGPU: command_end_label is not implemented yet.");
 }
 
 /****************/
@@ -3950,7 +4728,6 @@ void RenderingDeviceDriverWebGPU::command_end_label(CommandBufferID p_cmd_buffer
 /****************/
 
 void RenderingDeviceDriverWebGPU::command_insert_breadcrumb(CommandBufferID p_cmd_buffer, uint32_t p_data) {
-	ERR_FAIL_MSG("WebGPU: command_insert_breadcrumb is not implemented yet.");
 }
 
 /********************/
@@ -3958,11 +4735,14 @@ void RenderingDeviceDriverWebGPU::command_insert_breadcrumb(CommandBufferID p_cm
 /********************/
 
 void RenderingDeviceDriverWebGPU::begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) {
-	ERR_FAIL_MSG("WebGPU: begin_segment is not implemented yet.");
+	if (!push_rings.is_empty()) {
+		current_frame_slot = p_frame_index % push_rings.size();
+		push_rings[current_frame_slot].cursor = 0;
+		push_rings[current_frame_slot].submit_start = 0;
+	}
 }
 
 void RenderingDeviceDriverWebGPU::end_segment() {
-	ERR_FAIL_MSG("WebGPU: end_segment is not implemented yet.");
 }
 
 /**************/
@@ -3970,7 +4750,61 @@ void RenderingDeviceDriverWebGPU::end_segment() {
 /**************/
 
 void RenderingDeviceDriverWebGPU::set_object_name(ObjectType p_type, ID p_driver_id, const String &p_name) {
-	ERR_FAIL_MSG("WebGPU: set_object_name is not implemented yet.");
+	if (!p_driver_id.id) {
+		return;
+	}
+	const CharString utf8 = p_name.utf8();
+	const WGPUStringView label = WGPUStringView{ utf8.get_data(), size_t(utf8.length()) };
+	switch (p_type) {
+		case OBJECT_TYPE_BUFFER: {
+			Buffer *buf = reinterpret_cast<Buffer *>(uintptr_t(p_driver_id.id));
+			if (buf->gpu) {
+				wgpuBufferSetLabel(buf->gpu, label);
+			}
+		} break;
+		case OBJECT_TYPE_TEXTURE: {
+			Texture *tex = reinterpret_cast<Texture *>(uintptr_t(p_driver_id.id));
+			if (!tex->owner && tex->tex) {
+				wgpuTextureSetLabel(tex->tex, label);
+			}
+			if (tex->view) {
+				wgpuTextureViewSetLabel(tex->view, label);
+			}
+		} break;
+		case OBJECT_TYPE_SAMPLER: {
+			Sampler *samp = reinterpret_cast<Sampler *>(uintptr_t(p_driver_id.id));
+			if (samp->sampler) {
+				wgpuSamplerSetLabel(samp->sampler, label);
+			}
+		} break;
+		case OBJECT_TYPE_SHADER: {
+			Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_driver_id.id));
+			shader->name = p_name;
+			if (shader->pipeline_layout) {
+				wgpuPipelineLayoutSetLabel(shader->pipeline_layout, label);
+			}
+		} break;
+		case OBJECT_TYPE_PIPELINE: {
+			Pipeline *pipe = reinterpret_cast<Pipeline *>(uintptr_t(p_driver_id.id));
+			if (pipe->compute_pipeline) {
+				wgpuComputePipelineSetLabel(pipe->compute_pipeline, label);
+			}
+			if (pipe->render_pipeline_undefined) {
+				wgpuRenderPipelineSetLabel(pipe->render_pipeline_undefined, label);
+			}
+			if (pipe->render_pipeline_u16) {
+				wgpuRenderPipelineSetLabel(pipe->render_pipeline_u16, label);
+			}
+			if (pipe->render_pipeline_u32) {
+				wgpuRenderPipelineSetLabel(pipe->render_pipeline_u32, label);
+			}
+		} break;
+		case OBJECT_TYPE_UNIFORM_SET:
+		case OBJECT_TYPE_ACCELERATION_STRUCTURE:
+		case OBJECT_TYPE_RAYTRACING_PIPELINE:
+		default:
+			break;
+	}
 }
 
 uint64_t RenderingDeviceDriverWebGPU::get_resource_native_handle(DriverResource p_type, ID p_driver_id) {
@@ -4018,6 +4852,20 @@ uint64_t RenderingDeviceDriverWebGPU::get_resource_native_handle(DriverResource 
 			}
 			const Sampler *samp = reinterpret_cast<const Sampler *>(uintptr_t(p_driver_id.id));
 			return (uint64_t)(uintptr_t)samp->sampler;
+		}
+		case DRIVER_RESOURCE_RENDER_PIPELINE: {
+			if (!p_driver_id.id) {
+				return 0;
+			}
+			const Pipeline *pipe = reinterpret_cast<const Pipeline *>(uintptr_t(p_driver_id.id));
+			return (uint64_t)(uintptr_t)pipe->render_pipeline_undefined;
+		}
+		case DRIVER_RESOURCE_COMPUTE_PIPELINE: {
+			if (!p_driver_id.id) {
+				return 0;
+			}
+			const Pipeline *pipe = reinterpret_cast<const Pipeline *>(uintptr_t(p_driver_id.id));
+			return (uint64_t)(uintptr_t)pipe->compute_pipeline;
 		}
 		default: {
 			return 0;
@@ -4230,6 +5078,8 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		idle_fence.generation = submitted_generation;
 		fence_wait(FenceID(&idle_fence));
 	}
+	_clear_pipelines_shutdown();
+	_push_ring_shutdown();
 	_drain_retire_list(true);
 	for (uint32_t i = 0; i < pending_submissions.size(); i++) {
 		if (pending_submissions[i].context) {

@@ -1,0 +1,1384 @@
+/**************************************************************************/
+/*  rendering_device_driver_webgpu_pipeline.cpp                           */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#include "rendering_device_driver_webgpu.h"
+
+#include "core/math/math_funcs.h"
+
+#include <webgpu/webgpu.h>
+
+#include <cstdint>
+#include <cstring>
+#include <string>
+
+namespace {
+
+struct PipelineErrorScopeContext {
+	String context_name;
+	bool *callback_fired_out = nullptr;
+	bool *has_error_out = nullptr;
+};
+
+static void _pipeline_error_scope_callback(
+		WGPUPopErrorScopeStatus p_status,
+		WGPUErrorType p_type,
+		WGPUStringView p_message,
+		void *p_userdata1,
+		void *p_userdata2) {
+	PipelineErrorScopeContext *ctx = static_cast<PipelineErrorScopeContext *>(p_userdata1);
+	if (!ctx) {
+		return;
+	}
+
+	bool has_error = false;
+	if (p_status != WGPUPopErrorScopeStatus_Success) {
+		has_error = true;
+		ERR_PRINT(vformat("WebGPU: popErrorScope failed for %s (status %d).", ctx->context_name, int(p_status)));
+	} else if (p_type != WGPUErrorType_NoError) {
+		has_error = true;
+		String msg;
+		if (p_message.data != nullptr) {
+			if (p_message.length == WGPU_STRLEN) {
+				msg = String::utf8(p_message.data);
+			} else if (p_message.length > 0) {
+				msg = String::utf8(p_message.data, int(p_message.length));
+			}
+		}
+		ERR_PRINT(vformat("WebGPU: pipeline creation error (%s, type %d): %s", ctx->context_name, int(p_type), msg));
+	}
+
+	if (ctx->has_error_out) {
+		*ctx->has_error_out = has_error;
+	}
+	if (ctx->callback_fired_out) {
+		*ctx->callback_fired_out = true;
+	}
+	memdelete(ctx);
+}
+
+static bool _pop_pipeline_error_scope(WGPUDevice p_device, WGPUInstance p_instance, const String &p_context_name) {
+	bool callback_fired = false;
+	bool has_error = false;
+	PipelineErrorScopeContext *ctx = memnew(PipelineErrorScopeContext);
+	ctx->context_name = p_context_name;
+	ctx->callback_fired_out = &callback_fired;
+	ctx->has_error_out = &has_error;
+
+	WGPUPopErrorScopeCallbackInfo cb = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+	cb.mode = WGPUCallbackMode_AllowSpontaneous;
+	cb.callback = _pipeline_error_scope_callback;
+	cb.userdata1 = ctx;
+	cb.userdata2 = nullptr;
+
+	wgpuDevicePopErrorScope(p_device, cb);
+	if (p_instance && !callback_fired) {
+		wgpuInstanceProcessEvents(p_instance);
+	}
+	if (!callback_fired) {
+		ctx->callback_fired_out = nullptr;
+		ctx->has_error_out = nullptr;
+	}
+	return has_error;
+}
+
+static WGPUCompareFunction _pipeline_compare_op_to_wgpu(RDD::CompareOperator p_op) {
+	switch (p_op) {
+		case RDD::COMPARE_OP_NEVER:
+			return WGPUCompareFunction_Never;
+		case RDD::COMPARE_OP_LESS:
+			return WGPUCompareFunction_Less;
+		case RDD::COMPARE_OP_EQUAL:
+			return WGPUCompareFunction_Equal;
+		case RDD::COMPARE_OP_LESS_OR_EQUAL:
+			return WGPUCompareFunction_LessEqual;
+		case RDD::COMPARE_OP_GREATER:
+			return WGPUCompareFunction_Greater;
+		case RDD::COMPARE_OP_NOT_EQUAL:
+			return WGPUCompareFunction_NotEqual;
+		case RDD::COMPARE_OP_GREATER_OR_EQUAL:
+			return WGPUCompareFunction_GreaterEqual;
+		case RDD::COMPARE_OP_ALWAYS:
+		default:
+			return WGPUCompareFunction_Always;
+	}
+}
+
+static WGPUStencilOperation _stencil_op_to_wgpu(RDD::StencilOperation p_op) {
+	switch (p_op) {
+		case RDD::STENCIL_OP_KEEP:
+			return WGPUStencilOperation_Keep;
+		case RDD::STENCIL_OP_ZERO:
+			return WGPUStencilOperation_Zero;
+		case RDD::STENCIL_OP_REPLACE:
+			return WGPUStencilOperation_Replace;
+		case RDD::STENCIL_OP_INCREMENT_AND_CLAMP:
+			return WGPUStencilOperation_IncrementClamp;
+		case RDD::STENCIL_OP_DECREMENT_AND_CLAMP:
+			return WGPUStencilOperation_DecrementClamp;
+		case RDD::STENCIL_OP_INVERT:
+			return WGPUStencilOperation_Invert;
+		case RDD::STENCIL_OP_INCREMENT_AND_WRAP:
+			return WGPUStencilOperation_IncrementWrap;
+		case RDD::STENCIL_OP_DECREMENT_AND_WRAP:
+			return WGPUStencilOperation_DecrementWrap;
+		default:
+			return WGPUStencilOperation_Keep;
+	}
+}
+
+static WGPUBlendFactor _blend_factor_to_wgpu(RDD::BlendFactor p_factor) {
+	switch (p_factor) {
+		case RDD::BLEND_FACTOR_ZERO:
+			return WGPUBlendFactor_Zero;
+		case RDD::BLEND_FACTOR_ONE:
+			return WGPUBlendFactor_One;
+		case RDD::BLEND_FACTOR_SRC_COLOR:
+			return WGPUBlendFactor_Src;
+		case RDD::BLEND_FACTOR_ONE_MINUS_SRC_COLOR:
+			return WGPUBlendFactor_OneMinusSrc;
+		case RDD::BLEND_FACTOR_DST_COLOR:
+			return WGPUBlendFactor_Dst;
+		case RDD::BLEND_FACTOR_ONE_MINUS_DST_COLOR:
+			return WGPUBlendFactor_OneMinusDst;
+		case RDD::BLEND_FACTOR_SRC_ALPHA:
+			return WGPUBlendFactor_SrcAlpha;
+		case RDD::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA:
+			return WGPUBlendFactor_OneMinusSrcAlpha;
+		case RDD::BLEND_FACTOR_DST_ALPHA:
+			return WGPUBlendFactor_DstAlpha;
+		case RDD::BLEND_FACTOR_ONE_MINUS_DST_ALPHA:
+			return WGPUBlendFactor_OneMinusDstAlpha;
+		case RDD::BLEND_FACTOR_CONSTANT_COLOR:
+		case RDD::BLEND_FACTOR_CONSTANT_ALPHA:
+			return WGPUBlendFactor_Constant;
+		case RDD::BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR:
+		case RDD::BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA:
+			return WGPUBlendFactor_OneMinusConstant;
+		case RDD::BLEND_FACTOR_SRC_ALPHA_SATURATE:
+			return WGPUBlendFactor_SrcAlphaSaturated;
+		case RDD::BLEND_FACTOR_SRC1_COLOR:
+			return WGPUBlendFactor_Src1;
+		case RDD::BLEND_FACTOR_ONE_MINUS_SRC1_COLOR:
+			return WGPUBlendFactor_OneMinusSrc1;
+		case RDD::BLEND_FACTOR_SRC1_ALPHA:
+			return WGPUBlendFactor_Src1Alpha;
+		case RDD::BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA:
+			return WGPUBlendFactor_OneMinusSrc1Alpha;
+		default:
+			return WGPUBlendFactor_One;
+	}
+}
+
+static WGPUBlendOperation _blend_op_to_wgpu(RDD::BlendOperation p_op) {
+	switch (p_op) {
+		case RDD::BLEND_OP_ADD:
+			return WGPUBlendOperation_Add;
+		case RDD::BLEND_OP_SUBTRACT:
+			return WGPUBlendOperation_Subtract;
+		case RDD::BLEND_OP_REVERSE_SUBTRACT:
+			return WGPUBlendOperation_ReverseSubtract;
+		case RDD::BLEND_OP_MINIMUM:
+			return WGPUBlendOperation_Min;
+		case RDD::BLEND_OP_MAXIMUM:
+			return WGPUBlendOperation_Max;
+		default:
+			return WGPUBlendOperation_Add;
+	}
+}
+
+static bool _primitive_to_wgpu(RDD::RenderPrimitive p_prim, WGPUPrimitiveTopology &r_topology, bool &r_is_strip) {
+	r_is_strip = false;
+	switch (p_prim) {
+		case RDD::RENDER_PRIMITIVE_POINTS:
+			r_topology = WGPUPrimitiveTopology_PointList;
+			return true;
+		case RDD::RENDER_PRIMITIVE_LINES:
+			r_topology = WGPUPrimitiveTopology_LineList;
+			return true;
+		case RDD::RENDER_PRIMITIVE_LINESTRIPS:
+			r_topology = WGPUPrimitiveTopology_LineStrip;
+			r_is_strip = true;
+			return true;
+		case RDD::RENDER_PRIMITIVE_TRIANGLES:
+			r_topology = WGPUPrimitiveTopology_TriangleList;
+			return true;
+		case RDD::RENDER_PRIMITIVE_TRIANGLE_STRIPS:
+		case RDD::RENDER_PRIMITIVE_TRIANGLE_STRIPS_WITH_RESTART_INDEX:
+			r_topology = WGPUPrimitiveTopology_TriangleStrip;
+			r_is_strip = true;
+			return true;
+		default:
+			return false;
+	}
+}
+
+static WGPUCullMode _cull_mode_to_wgpu(RDD::PolygonCullMode p_mode) {
+	switch (p_mode) {
+		case RDD::POLYGON_CULL_FRONT:
+			return WGPUCullMode_Front;
+		case RDD::POLYGON_CULL_BACK:
+			return WGPUCullMode_Back;
+		case RDD::POLYGON_CULL_DISABLED:
+		default:
+			return WGPUCullMode_None;
+	}
+}
+
+// Godot flips nothing on Vulkan; keep a single direct CW/CCW mapping.
+static WGPUFrontFace _front_face_to_wgpu(RDD::PolygonFrontFace p_face) {
+	return (p_face == RDD::POLYGON_FRONT_FACE_COUNTER_CLOCKWISE) ? WGPUFrontFace_CCW : WGPUFrontFace_CW;
+}
+
+static uint32_t _sample_count_to_wgpu(RDD::TextureSamples p_samples) {
+	switch (p_samples) {
+		case RDD::TEXTURE_SAMPLES_4:
+			return 4;
+		case RDD::TEXTURE_SAMPLES_1:
+		default:
+			return 1;
+	}
+}
+
+static void _build_stage_constants(
+		const LocalVector<RDD::ShaderSpecializationConstant> &p_shader_specs,
+		const RDD::PipelineSpecializationConstant *p_values,
+		uint32_t p_value_count,
+		RDD::ShaderStage p_stage_bit,
+		LocalVector<std::string> &r_key_storage,
+		LocalVector<WGPUConstantEntry> &r_entries) {
+	r_key_storage.clear();
+	r_entries.clear();
+	if (p_value_count == 0 || !p_values) {
+		return;
+	}
+	r_key_storage.reserve(p_value_count);
+	r_entries.reserve(p_value_count);
+
+	for (uint32_t i = 0; i < p_value_count; i++) {
+		const RDD::PipelineSpecializationConstant &sc = p_values[i];
+		// Only pass specialization constants that the shader declares for this stage.
+		bool used_in_stage = p_shader_specs.is_empty();
+		for (uint32_t s = 0; s < p_shader_specs.size(); s++) {
+			if (p_shader_specs[s].constant_id == sc.constant_id) {
+				used_in_stage = p_shader_specs[s].stages.has_flag(p_stage_bit);
+				break;
+			}
+		}
+		if (!used_in_stage) {
+			continue;
+		}
+
+		r_key_storage.push_back(std::to_string(sc.constant_id));
+		WGPUConstantEntry entry = WGPU_CONSTANT_ENTRY_INIT;
+		entry.key = WGPUStringView{ nullptr, 0 }; // Fixed up below after vector stops reallocating.
+		switch (sc.type) {
+			case RDD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL:
+				entry.value = sc.bool_value ? 1.0 : 0.0;
+				break;
+			case RDD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT:
+				entry.value = double(int32_t(sc.int_value));
+				break;
+			case RDD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_FLOAT:
+				entry.value = double(sc.float_value);
+				break;
+		}
+		r_entries.push_back(entry);
+	}
+
+	for (uint32_t i = 0; i < r_entries.size(); i++) {
+		r_entries[i].key = WGPUStringView{ r_key_storage[i].c_str(), r_key_storage[i].size() };
+	}
+}
+
+static bool _wgpu_format_is_uint(WGPUTextureFormat p_fmt) {
+	switch (p_fmt) {
+		case WGPUTextureFormat_R8Uint:
+		case WGPUTextureFormat_RG8Uint:
+		case WGPUTextureFormat_RGBA8Uint:
+		case WGPUTextureFormat_R16Uint:
+		case WGPUTextureFormat_RG16Uint:
+		case WGPUTextureFormat_RGBA16Uint:
+		case WGPUTextureFormat_R32Uint:
+		case WGPUTextureFormat_RG32Uint:
+		case WGPUTextureFormat_RGBA32Uint:
+		case WGPUTextureFormat_RGB10A2Uint:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static bool _wgpu_format_is_sint(WGPUTextureFormat p_fmt) {
+	switch (p_fmt) {
+		case WGPUTextureFormat_R8Sint:
+		case WGPUTextureFormat_RG8Sint:
+		case WGPUTextureFormat_RGBA8Sint:
+		case WGPUTextureFormat_R16Sint:
+		case WGPUTextureFormat_RG16Sint:
+		case WGPUTextureFormat_RGBA16Sint:
+		case WGPUTextureFormat_R32Sint:
+		case WGPUTextureFormat_RG32Sint:
+		case WGPUTextureFormat_RGBA32Sint:
+			return true;
+		default:
+			return false;
+	}
+}
+
+} // namespace
+
+/******************/
+/**** PIPELINE ****/
+/******************/
+
+WGPURenderPipeline RenderingDeviceDriverWebGPU::_create_render_pipeline_variant(
+		const String &p_label,
+		WGPUShaderModule p_vert_module,
+		WGPUShaderModule p_frag_module,
+		WGPUPipelineLayout p_pipeline_layout,
+		WGPUPrimitiveTopology p_topology,
+		WGPUIndexFormat p_strip_index_format,
+		WGPUFrontFace p_front_face,
+		WGPUCullMode p_cull_mode,
+		bool p_unclipped_depth,
+		uint32_t p_sample_count,
+		uint32_t p_sample_mask,
+		bool p_alpha_to_coverage,
+		bool p_has_depth_stencil,
+		const WGPUDepthStencilState &p_depth_stencil,
+		const LocalVector<VertexFormat::Binding> &p_vertex_bindings,
+		const LocalVector<WGPUColorTargetState> &p_color_targets,
+		const LocalVector<WGPUBlendState> &p_blend_states,
+		const LocalVector<bool> &p_color_target_has_blend,
+		const LocalVector<ShaderSpecializationConstant> &p_shader_specs,
+		const PipelineSpecializationConstant *p_spec_values,
+		uint32_t p_spec_value_count) const {
+	// Build contiguous vertex buffer layouts indexed by binding slot.
+	uint32_t max_vb_slot = 0;
+	for (uint32_t i = 0; i < p_vertex_bindings.size(); i++) {
+		if (p_vertex_bindings[i].binding + 1U > max_vb_slot) {
+			max_vb_slot = p_vertex_bindings[i].binding + 1U;
+		}
+	}
+
+	LocalVector<WGPUVertexBufferLayout> vb_layouts;
+	vb_layouts.resize(max_vb_slot);
+	for (uint32_t i = 0; i < max_vb_slot; i++) {
+		vb_layouts[i] = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+		vb_layouts[i].stepMode = WGPUVertexStepMode_Undefined;
+		vb_layouts[i].arrayStride = 0;
+		vb_layouts[i].attributeCount = 0;
+		vb_layouts[i].attributes = nullptr;
+	}
+	for (uint32_t i = 0; i < p_vertex_bindings.size(); i++) {
+		const RenderingDeviceDriverWebGPU::VertexFormat::Binding &b = p_vertex_bindings[i];
+		WGPUVertexBufferLayout &vbl = vb_layouts[b.binding];
+		vbl.stepMode = b.step_mode;
+		vbl.arrayStride = b.stride;
+		vbl.attributeCount = b.attributes.size();
+		vbl.attributes = b.attributes.is_empty() ? nullptr : b.attributes.ptr();
+	}
+
+	LocalVector<std::string> vert_const_keys;
+	LocalVector<WGPUConstantEntry> vert_consts;
+	_build_stage_constants(p_shader_specs, p_spec_values, p_spec_value_count, RDD::SHADER_STAGE_VERTEX_BIT, vert_const_keys, vert_consts);
+
+	LocalVector<std::string> frag_const_keys;
+	LocalVector<WGPUConstantEntry> frag_consts;
+	if (p_frag_module) {
+		_build_stage_constants(p_shader_specs, p_spec_values, p_spec_value_count, RDD::SHADER_STAGE_FRAGMENT_BIT, frag_const_keys, frag_consts);
+	}
+
+	// Rebind color target blend pointers into the local blend_states copy.
+	LocalVector<WGPUColorTargetState> targets = p_color_targets;
+	for (uint32_t i = 0; i < targets.size(); i++) {
+		if (i < p_color_target_has_blend.size() && p_color_target_has_blend[i] && i < p_blend_states.size()) {
+			targets[i].blend = &p_blend_states[i];
+		} else {
+			targets[i].blend = nullptr;
+		}
+	}
+
+	CharString label_utf8 = p_label.utf8();
+	WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+	desc.label = WGPUStringView{ label_utf8.get_data(), size_t(label_utf8.length()) };
+	desc.layout = p_pipeline_layout;
+
+	desc.vertex.module = p_vert_module;
+	desc.vertex.entryPoint = WGPU_STRING_VIEW_INIT;
+	desc.vertex.constantCount = vert_consts.size();
+	desc.vertex.constants = vert_consts.is_empty() ? nullptr : vert_consts.ptr();
+	desc.vertex.bufferCount = vb_layouts.size();
+	desc.vertex.buffers = vb_layouts.is_empty() ? nullptr : vb_layouts.ptr();
+
+	desc.primitive.topology = p_topology;
+	desc.primitive.stripIndexFormat = p_strip_index_format;
+	desc.primitive.frontFace = p_front_face;
+	desc.primitive.cullMode = p_cull_mode;
+	desc.primitive.unclippedDepth = p_unclipped_depth;
+
+	WGPUDepthStencilState ds = p_depth_stencil;
+	desc.depthStencil = p_has_depth_stencil ? &ds : nullptr;
+
+	desc.multisample.count = p_sample_count;
+	desc.multisample.mask = p_sample_mask;
+	desc.multisample.alphaToCoverageEnabled = p_alpha_to_coverage;
+
+	WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
+	if (p_frag_module) {
+		frag.module = p_frag_module;
+		frag.entryPoint = WGPU_STRING_VIEW_INIT;
+		frag.constantCount = frag_consts.size();
+		frag.constants = frag_consts.is_empty() ? nullptr : frag_consts.ptr();
+		frag.targetCount = targets.size();
+		frag.targets = targets.is_empty() ? nullptr : targets.ptr();
+		desc.fragment = &frag;
+	} else {
+		desc.fragment = nullptr;
+	}
+
+	wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
+	WGPURenderPipeline wgpu_pipe = wgpuDeviceCreateRenderPipeline(device, &desc);
+	const bool has_error = _pop_pipeline_error_scope(device, instance, "render pipeline '" + p_label + "'");
+	if (has_error || !wgpu_pipe) {
+		if (wgpu_pipe) {
+			wgpuRenderPipelineRelease(wgpu_pipe);
+		}
+		return nullptr;
+	}
+	return wgpu_pipe;
+}
+
+RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
+		ShaderID p_shader,
+		VertexFormatID p_vertex_format,
+		RenderPrimitive p_render_primitive,
+		PipelineRasterizationState p_rasterization_state,
+		PipelineMultisampleState p_multisample_state,
+		PipelineDepthStencilState p_depth_stencil_state,
+		PipelineColorBlendState p_blend_state,
+		VectorView<int32_t> p_color_attachments,
+		BitField<PipelineDynamicStateFlags> p_dynamic_state,
+		RenderPassID p_render_pass,
+		uint32_t p_render_subpass,
+		VectorView<PipelineSpecializationConstant> p_specialization_constants) {
+	ERR_FAIL_NULL_V_MSG(device, PipelineID(), "WebGPU: device is not initialized.");
+	ERR_FAIL_COND_V(!p_shader.id, PipelineID());
+	ERR_FAIL_COND_V(!p_render_pass.id, PipelineID());
+
+	Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_shader.id));
+	ERR_FAIL_NULL_V_MSG(shader->modules[SHADER_STAGE_VERTEX], PipelineID(),
+			vformat("WebGPU: render_pipeline_create missing vertex module for shader '%s'.", shader->name));
+	ERR_FAIL_NULL_V_MSG(shader->pipeline_layout, PipelineID(),
+			vformat("WebGPU: render_pipeline_create missing pipeline layout for shader '%s'.", shader->name));
+
+	const RenderPass *rp = reinterpret_cast<const RenderPass *>(uintptr_t(p_render_pass.id));
+	ERR_FAIL_COND_V_MSG(p_render_subpass >= rp->subpasses.size(), PipelineID(), "WebGPU: render_pipeline_create subpass index out of range.");
+	const Subpass &sp = rp->subpasses[p_render_subpass];
+
+	WGPUPrimitiveTopology topology = WGPUPrimitiveTopology_TriangleList;
+	bool is_strip = false;
+	if (!_primitive_to_wgpu(p_render_primitive, topology, is_strip)) {
+		ERR_FAIL_V_MSG(PipelineID(), vformat("WebGPU: unsupported render primitive %d.", int(p_render_primitive)));
+	}
+
+	if (p_rasterization_state.line_width != 1.0f) {
+		ERR_PRINT_ONCE("WebGPU: line width other than 1.0 is not supported.");
+	}
+	if (p_rasterization_state.wireframe) {
+		WARN_PRINT_ONCE("WebGPU: wireframe polygon mode is not supported.");
+	}
+	if (p_rasterization_state.enable_depth_clamp && !features.depth_clip_control) {
+		WARN_PRINT_ONCE("WebGPU: depth clamp requested without depth-clip-control feature.");
+	}
+
+	const WGPUFrontFace front_face = _front_face_to_wgpu(p_rasterization_state.front_face);
+	const WGPUCullMode cull_mode = _cull_mode_to_wgpu(p_rasterization_state.cull_mode);
+	const bool unclipped_depth = p_rasterization_state.enable_depth_clamp && features.depth_clip_control;
+
+	const uint32_t sample_count = _sample_count_to_wgpu(p_multisample_state.sample_count);
+	const uint32_t sample_mask = p_multisample_state.sample_mask.is_empty() ? 0xFFFFFFFFU : p_multisample_state.sample_mask[0];
+	const bool alpha_to_coverage = p_multisample_state.enable_alpha_to_coverage;
+
+	// Vertex format bindings.
+	LocalVector<VertexFormat::Binding> vertex_bindings;
+	if (p_vertex_format.id) {
+		const VertexFormat *vf = reinterpret_cast<const VertexFormat *>(uintptr_t(p_vertex_format.id));
+		vertex_bindings = vf->bindings;
+	}
+
+	// Depth / stencil state (only if the subpass has a depth/stencil attachment).
+	bool has_depth_stencil = false;
+	WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+	const AttachmentReference &ds_ref = sp.depth_stencil_reference;
+	if (ds_ref.attachment != AttachmentReference::UNUSED && ds_ref.attachment < rp->attachments.size()) {
+		const WGPUTextureFormat ds_fmt = _format_to_wgpu(rp->attachments[ds_ref.attachment].format);
+		const bool has_depth = _wgpu_format_has_depth(ds_fmt);
+		const bool has_stencil = _wgpu_format_has_stencil(ds_fmt);
+		if (ds_fmt != WGPUTextureFormat_Undefined && (has_depth || has_stencil)) {
+			has_depth_stencil = true;
+			ds.format = ds_fmt;
+			if (has_depth) {
+				ds.depthWriteEnabled = p_depth_stencil_state.enable_depth_write ? WGPUOptionalBool_True : WGPUOptionalBool_False;
+				ds.depthCompare = p_depth_stencil_state.enable_depth_test
+						? _pipeline_compare_op_to_wgpu(p_depth_stencil_state.depth_compare_operator)
+						: WGPUCompareFunction_Always;
+			} else {
+				ds.depthWriteEnabled = WGPUOptionalBool_False;
+				ds.depthCompare = WGPUCompareFunction_Undefined;
+			}
+
+			if (p_rasterization_state.depth_bias_enabled) {
+				ds.depthBias = int32_t(p_rasterization_state.depth_bias_constant_factor);
+				ds.depthBiasSlopeScale = p_rasterization_state.depth_bias_slope_factor;
+				ds.depthBiasClamp = p_rasterization_state.depth_bias_clamp;
+			}
+
+			if (has_stencil && p_depth_stencil_state.enable_stencil) {
+				ds.stencilFront.compare = _pipeline_compare_op_to_wgpu(p_depth_stencil_state.front_op.compare);
+				ds.stencilFront.failOp = _stencil_op_to_wgpu(p_depth_stencil_state.front_op.fail);
+				ds.stencilFront.depthFailOp = _stencil_op_to_wgpu(p_depth_stencil_state.front_op.depth_fail);
+				ds.stencilFront.passOp = _stencil_op_to_wgpu(p_depth_stencil_state.front_op.pass);
+
+				ds.stencilBack.compare = _pipeline_compare_op_to_wgpu(p_depth_stencil_state.back_op.compare);
+				ds.stencilBack.failOp = _stencil_op_to_wgpu(p_depth_stencil_state.back_op.fail);
+				ds.stencilBack.depthFailOp = _stencil_op_to_wgpu(p_depth_stencil_state.back_op.depth_fail);
+				ds.stencilBack.passOp = _stencil_op_to_wgpu(p_depth_stencil_state.back_op.pass);
+
+				ds.stencilReadMask = p_depth_stencil_state.front_op.compare_mask;
+				ds.stencilWriteMask = p_depth_stencil_state.front_op.write_mask;
+			} else {
+				ds.stencilFront.compare = WGPUCompareFunction_Always;
+				ds.stencilFront.failOp = WGPUStencilOperation_Keep;
+				ds.stencilFront.depthFailOp = WGPUStencilOperation_Keep;
+				ds.stencilFront.passOp = WGPUStencilOperation_Keep;
+				ds.stencilBack = ds.stencilFront;
+				ds.stencilReadMask = 0xFFFFFFFFU;
+				ds.stencilWriteMask = 0U;
+			}
+		}
+	}
+
+	// Color targets from the subpass, matched with p_blend_state and p_color_attachments.
+	WGPUShaderModule frag_module = p_rasterization_state.discard_primitives ? nullptr : shader->modules[SHADER_STAGE_FRAGMENT];
+	LocalVector<WGPUColorTargetState> color_targets;
+	LocalVector<WGPUBlendState> blend_states;
+	LocalVector<bool> color_target_has_blend;
+
+	if (frag_module) {
+		const uint32_t target_count = sp.color_references.size();
+		color_targets.resize(target_count);
+		blend_states.resize(target_count);
+		color_target_has_blend.resize(target_count);
+
+		for (uint32_t i = 0; i < target_count; i++) {
+			color_targets[i] = WGPU_COLOR_TARGET_STATE_INIT;
+			blend_states[i] = WGPU_BLEND_STATE_INIT;
+			color_target_has_blend[i] = false;
+
+			const AttachmentReference &ref = sp.color_references[i];
+			if (ref.attachment == AttachmentReference::UNUSED || ref.attachment >= rp->attachments.size()) {
+				color_targets[i].format = WGPUTextureFormat_Undefined;
+				color_targets[i].writeMask = WGPUColorWriteMask_None;
+				continue;
+			}
+			const WGPUTextureFormat fmt = _format_to_wgpu(rp->attachments[ref.attachment].format);
+			if (fmt == WGPUTextureFormat_Undefined) {
+				ERR_FAIL_V_MSG(PipelineID(), vformat("WebGPU: unsupported color attachment format %d in render_pipeline_create.", int(rp->attachments[ref.attachment].format)));
+			}
+			color_targets[i].format = fmt;
+			color_targets[i].writeMask = WGPUColorWriteMask_None;
+		}
+
+		auto apply_blend_attachment = [&](uint32_t p_target_idx, const PipelineColorBlendState::Attachment &p_ba) {
+			if (p_target_idx >= target_count || color_targets[p_target_idx].format == WGPUTextureFormat_Undefined) {
+				return;
+			}
+			WGPUColorWriteMask mask = WGPUColorWriteMask_None;
+			if (p_ba.write_r) {
+				mask |= WGPUColorWriteMask_Red;
+			}
+			if (p_ba.write_g) {
+				mask |= WGPUColorWriteMask_Green;
+			}
+			if (p_ba.write_b) {
+				mask |= WGPUColorWriteMask_Blue;
+			}
+			if (p_ba.write_a) {
+				mask |= WGPUColorWriteMask_Alpha;
+			}
+			color_targets[p_target_idx].writeMask = mask;
+
+			if (p_ba.enable_blend) {
+				WGPUBlendState &bs = blend_states[p_target_idx];
+				bs.color.srcFactor = _blend_factor_to_wgpu(p_ba.src_color_blend_factor);
+				bs.color.dstFactor = _blend_factor_to_wgpu(p_ba.dst_color_blend_factor);
+				bs.color.operation = _blend_op_to_wgpu(p_ba.color_blend_op);
+				bs.alpha.srcFactor = _blend_factor_to_wgpu(p_ba.src_alpha_blend_factor);
+				bs.alpha.dstFactor = _blend_factor_to_wgpu(p_ba.dst_alpha_blend_factor);
+				bs.alpha.operation = _blend_op_to_wgpu(p_ba.alpha_blend_op);
+				color_target_has_blend[p_target_idx] = true;
+			}
+		};
+
+		if (p_color_attachments.size() > 0) {
+			for (uint32_t i = 0; i < p_color_attachments.size() && i < uint32_t(p_blend_state.attachments.size()); i++) {
+				const int32_t target_idx = p_color_attachments[i];
+				if (target_idx == ATTACHMENT_UNUSED || target_idx < 0) {
+					continue;
+				}
+				apply_blend_attachment(uint32_t(target_idx), p_blend_state.attachments[i]);
+			}
+		} else {
+			for (uint32_t i = 0; i < target_count && i < uint32_t(p_blend_state.attachments.size()); i++) {
+				apply_blend_attachment(i, p_blend_state.attachments[i]);
+			}
+		}
+	}
+
+	// Create the primary (non-strip or non-indexed strip) pipeline now.
+	WGPURenderPipeline base_pipe = _create_render_pipeline_variant(
+			shader->name,
+			shader->modules[SHADER_STAGE_VERTEX],
+			frag_module,
+			shader->pipeline_layout,
+			topology,
+			WGPUIndexFormat_Undefined,
+			front_face,
+			cull_mode,
+			unclipped_depth,
+			sample_count,
+			sample_mask,
+			alpha_to_coverage,
+			has_depth_stencil,
+			ds,
+			vertex_bindings,
+			color_targets,
+			blend_states,
+			color_target_has_blend,
+			shader->specialization_constants,
+			p_specialization_constants.ptr(),
+			p_specialization_constants.size());
+	if (!base_pipe) {
+		return PipelineID();
+	}
+
+	Pipeline *pipe = memnew(Pipeline);
+	pipe->is_compute = false;
+	pipe->is_strip = is_strip;
+	pipe->enable_stencil = has_depth_stencil && _wgpu_format_has_stencil(ds.format) && p_depth_stencil_state.enable_stencil;
+	pipe->stencil_reference = p_depth_stencil_state.front_op.reference;
+	pipe->has_static_blend_constant = !p_dynamic_state.has_flag(DYNAMIC_STATE_BLEND_CONSTANTS);
+	pipe->blend_constant = p_blend_state.blend_constant;
+	pipe->shader = shader;
+	pipe->render_pipeline_undefined = base_pipe;
+
+	if (is_strip) {
+		// Retain immutable inputs and refcount WebGPU handles so lazy strip variants
+		// remain valid even if shader_destroy_modules() is called later.
+		Pipeline::StripVariantDesc *sv = memnew(Pipeline::StripVariantDesc);
+		sv->vert_module = shader->modules[SHADER_STAGE_VERTEX];
+		wgpuShaderModuleAddRef(sv->vert_module);
+		sv->frag_module = frag_module;
+		if (sv->frag_module) {
+			wgpuShaderModuleAddRef(sv->frag_module);
+		}
+		sv->pipeline_layout = shader->pipeline_layout;
+		wgpuPipelineLayoutAddRef(sv->pipeline_layout);
+		sv->topology = topology;
+		sv->front_face = front_face;
+		sv->cull_mode = cull_mode;
+		sv->unclipped_depth = unclipped_depth;
+		sv->sample_count = sample_count;
+		sv->sample_mask = sample_mask;
+		sv->alpha_to_coverage = alpha_to_coverage;
+		sv->has_depth_stencil = has_depth_stencil;
+		sv->depth_stencil = ds;
+		sv->vertex_bindings = vertex_bindings;
+		sv->color_targets = color_targets;
+		sv->blend_states = blend_states;
+		sv->color_target_has_blend = color_target_has_blend;
+		sv->shader_spec_constants = shader->specialization_constants;
+		sv->spec_constants.resize(p_specialization_constants.size());
+		for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
+			sv->spec_constants[i] = p_specialization_constants[i];
+		}
+		pipe->strip_desc = sv;
+	}
+
+	return PipelineID(pipe);
+}
+
+WGPURenderPipeline RenderingDeviceDriverWebGPU::_render_pipeline_get_variant(Pipeline *p_pipeline, WGPUIndexFormat p_strip_index_format) {
+	ERR_FAIL_NULL_V(p_pipeline, nullptr);
+	if (!p_pipeline->is_strip || p_strip_index_format == WGPUIndexFormat_Undefined) {
+		return p_pipeline->render_pipeline_undefined;
+	}
+
+	WGPURenderPipeline *slot = (p_strip_index_format == WGPUIndexFormat_Uint16)
+			? &p_pipeline->render_pipeline_u16
+			: &p_pipeline->render_pipeline_u32;
+	if (*slot) {
+		return *slot;
+	}
+	ERR_FAIL_NULL_V(p_pipeline->strip_desc, nullptr);
+
+	const Pipeline::StripVariantDesc &sv = *p_pipeline->strip_desc;
+	const String label = (p_pipeline->shader ? p_pipeline->shader->name : String("strip")) +
+			((p_strip_index_format == WGPUIndexFormat_Uint16) ? " [u16]" : " [u32]");
+
+	WGPURenderPipeline variant = _create_render_pipeline_variant(
+			label,
+			sv.vert_module,
+			sv.frag_module,
+			sv.pipeline_layout,
+			sv.topology,
+			p_strip_index_format,
+			sv.front_face,
+			sv.cull_mode,
+			sv.unclipped_depth,
+			sv.sample_count,
+			sv.sample_mask,
+			sv.alpha_to_coverage,
+			sv.has_depth_stencil,
+			sv.depth_stencil,
+			sv.vertex_bindings,
+			sv.color_targets,
+			sv.blend_states,
+			sv.color_target_has_blend,
+			sv.shader_spec_constants,
+			sv.spec_constants.ptr(),
+			sv.spec_constants.size());
+	*slot = variant;
+	return variant;
+}
+
+RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_specialization_constants) {
+	ERR_FAIL_NULL_V_MSG(device, PipelineID(), "WebGPU: device is not initialized.");
+	ERR_FAIL_COND_V(!p_shader.id, PipelineID());
+
+	Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_shader.id));
+	ERR_FAIL_NULL_V_MSG(shader->modules[SHADER_STAGE_COMPUTE], PipelineID(),
+			vformat("WebGPU: compute_pipeline_create missing compute module for shader '%s'.", shader->name));
+	ERR_FAIL_NULL_V_MSG(shader->pipeline_layout, PipelineID(),
+			vformat("WebGPU: compute_pipeline_create missing pipeline layout for shader '%s'.", shader->name));
+
+	LocalVector<std::string> const_keys;
+	LocalVector<WGPUConstantEntry> consts;
+	_build_stage_constants(
+			shader->specialization_constants,
+			p_specialization_constants.ptr(),
+			p_specialization_constants.size(),
+			SHADER_STAGE_COMPUTE_BIT,
+			const_keys,
+			consts);
+
+	CharString label_utf8 = shader->name.utf8();
+	WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+	desc.label = WGPUStringView{ label_utf8.get_data(), size_t(label_utf8.length()) };
+	desc.layout = shader->pipeline_layout;
+	desc.compute.module = shader->modules[SHADER_STAGE_COMPUTE];
+	desc.compute.entryPoint = WGPU_STRING_VIEW_INIT;
+	desc.compute.constantCount = consts.size();
+	desc.compute.constants = consts.is_empty() ? nullptr : consts.ptr();
+
+	wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
+	WGPUComputePipeline wgpu_pipe = wgpuDeviceCreateComputePipeline(device, &desc);
+	const bool has_error = _pop_pipeline_error_scope(device, instance, "compute pipeline '" + shader->name + "'");
+	if (has_error || !wgpu_pipe) {
+		if (wgpu_pipe) {
+			wgpuComputePipelineRelease(wgpu_pipe);
+		}
+		return PipelineID();
+	}
+
+	Pipeline *pipe = memnew(Pipeline);
+	pipe->is_compute = true;
+	pipe->shader = shader;
+	pipe->compute_pipeline = wgpu_pipe;
+	return PipelineID(pipe);
+}
+
+void RenderingDeviceDriverWebGPU::pipeline_free(PipelineID p_pipeline) {
+	ERR_FAIL_COND(!p_pipeline.id);
+	Pipeline *pipe = reinterpret_cast<Pipeline *>(uintptr_t(p_pipeline.id));
+
+	if (pipe->compute_pipeline) {
+		_retire_resource(RetiredResource::KIND_COMPUTE_PIPELINE, pipe->compute_pipeline, pipe->last_use_generation);
+		pipe->compute_pipeline = nullptr;
+	}
+	if (pipe->render_pipeline_undefined) {
+		_retire_resource(RetiredResource::KIND_RENDER_PIPELINE, pipe->render_pipeline_undefined, pipe->last_use_generation);
+		pipe->render_pipeline_undefined = nullptr;
+	}
+	if (pipe->render_pipeline_u16) {
+		_retire_resource(RetiredResource::KIND_RENDER_PIPELINE, pipe->render_pipeline_u16, pipe->last_use_generation);
+		pipe->render_pipeline_u16 = nullptr;
+	}
+	if (pipe->render_pipeline_u32) {
+		_retire_resource(RetiredResource::KIND_RENDER_PIPELINE, pipe->render_pipeline_u32, pipe->last_use_generation);
+		pipe->render_pipeline_u32 = nullptr;
+	}
+	if (pipe->strip_desc) {
+		if (pipe->strip_desc->vert_module) {
+			_retire_resource(RetiredResource::KIND_SHADER_MODULE, pipe->strip_desc->vert_module, pipe->last_use_generation);
+		}
+		if (pipe->strip_desc->frag_module) {
+			_retire_resource(RetiredResource::KIND_SHADER_MODULE, pipe->strip_desc->frag_module, pipe->last_use_generation);
+		}
+		if (pipe->strip_desc->pipeline_layout) {
+			_retire_resource(RetiredResource::KIND_PIPELINE_LAYOUT, pipe->strip_desc->pipeline_layout, pipe->last_use_generation);
+		}
+		memdelete(pipe->strip_desc);
+		pipe->strip_desc = nullptr;
+	}
+
+	memdelete(pipe);
+}
+
+/************************/
+/**** PUSH CONSTANTS ****/
+/************************/
+
+void RenderingDeviceDriverWebGPU::_push_ring_init() {
+	const uint32_t slot_count = MAX(1U, frame_count);
+	push_rings.resize(slot_count);
+	current_frame_slot = 0;
+}
+
+void RenderingDeviceDriverWebGPU::_push_ring_shutdown() {
+	for (uint32_t i = 0; i < push_rings.size(); i++) {
+		if (push_rings[i].gpu) {
+			_retire_resource(RetiredResource::KIND_BUFFER, push_rings[i].gpu, push_rings[i].last_use_generation);
+			push_rings[i].gpu = nullptr;
+		}
+		push_rings[i].staging.clear();
+		push_rings[i].capacity = 0;
+		push_rings[i].cursor = 0;
+		push_rings[i].submit_start = 0;
+	}
+	push_rings.clear();
+}
+
+bool RenderingDeviceDriverWebGPU::_push_ring_allocate(
+		ReplayState &r_state,
+		uint32_t p_slice_bytes,
+		const uint8_t *p_data,
+		uint32_t p_data_bytes,
+		WGPUBuffer &r_buffer,
+		uint64_t &r_ring_id,
+		uint32_t &r_offset) {
+	ERR_FAIL_NULL_V(device, false);
+	if (push_rings.is_empty()) {
+		_push_ring_init();
+	}
+
+	PushConstantRing &ring = push_rings[current_frame_slot % push_rings.size()];
+	const uint64_t align = (limits.minUniformBufferOffsetAlignment > 0 && limits.minUniformBufferOffsetAlignment != WGPU_LIMIT_U32_UNDEFINED)
+			? uint64_t(limits.minUniformBufferOffsetAlignment)
+			: 256ULL;
+	const uint64_t slice_size = STEPIFY(MAX(16ULL, uint64_t(p_slice_bytes)), align);
+
+	if (!ring.gpu || ring.cursor + slice_size > ring.capacity) {
+		// Flush any staged writes targeting the previous ring buffer before retiring it.
+		if (ring.gpu && !ring.staging.is_empty() && r_state.queue) {
+			wgpuQueueWriteBuffer(r_state.queue, ring.gpu, ring.submit_start, ring.staging.ptr(), ring.staging.size());
+			ring.staging.clear();
+		}
+		if (ring.gpu) {
+			_retire_resource(RetiredResource::KIND_BUFFER, ring.gpu, ring.last_use_generation);
+			ring.gpu = nullptr;
+		}
+
+		uint64_t new_cap = (ring.capacity > 0) ? (ring.capacity * 2ULL) : 65536ULL;
+		while (new_cap < slice_size) {
+			new_cap *= 2ULL;
+		}
+
+		WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+		desc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+		desc.size = new_cap;
+		desc.mappedAtCreation = false;
+
+		ring.gpu = wgpuDeviceCreateBuffer(device, &desc);
+		ERR_FAIL_NULL_V_MSG(ring.gpu, false, "WebGPU: failed to allocate push constant ring buffer.");
+		ring.ring_id = next_push_ring_id++;
+		ring.capacity = new_cap;
+		ring.submit_start = 0;
+		ring.cursor = 0;
+		ring.staging.clear();
+	}
+
+	const uint64_t offset = ring.cursor;
+	ring.cursor += slice_size;
+
+	const uint32_t old_staging_size = ring.staging.size();
+	ring.staging.resize(old_staging_size + uint32_t(slice_size));
+	uint8_t *dst = ring.staging.ptr() + old_staging_size;
+	memset(dst, 0, size_t(slice_size));
+	const uint32_t copy_len = MIN(p_data_bytes, uint32_t(slice_size));
+	if (p_data && copy_len > 0) {
+		memcpy(dst, p_data, copy_len);
+	}
+
+	ring.last_use_generation = submitted_generation + 1;
+	r_buffer = ring.gpu;
+	r_ring_id = ring.ring_id;
+	r_offset = uint32_t(offset);
+	return true;
+}
+
+void RenderingDeviceDriverWebGPU::_push_ring_flush(WGPUQueue p_queue) {
+	if (!p_queue || push_rings.is_empty()) {
+		return;
+	}
+	for (uint32_t i = 0; i < push_rings.size(); i++) {
+		PushConstantRing &ring = push_rings[i];
+		if (ring.gpu && !ring.staging.is_empty()) {
+			wgpuQueueWriteBuffer(p_queue, ring.gpu, ring.submit_start, ring.staging.ptr(), ring.staging.size());
+			ring.submit_start = ring.cursor;
+			ring.staging.clear();
+		}
+	}
+}
+
+WGPUBindGroup RenderingDeviceDriverWebGPU::_shader_get_push_bind_group(
+		Shader *p_shader,
+		WGPUBuffer p_buffer,
+		uint64_t p_ring_id,
+		uint32_t p_offset,
+		bool &r_retire_after_submit) {
+	r_retire_after_submit = false;
+	ERR_FAIL_NULL_V(p_shader, nullptr);
+	ERR_FAIL_NULL_V(p_buffer, nullptr);
+	ERR_FAIL_COND_V(p_shader->push_constant_group >= p_shader->bind_group_layouts.size(), nullptr);
+
+	WGPUBindGroupLayout bgl = p_shader->bind_group_layouts[p_shader->push_constant_group];
+	ERR_FAIL_NULL_V(bgl, nullptr);
+
+	if (p_shader->push_constant_dynamic_offset) {
+		for (uint32_t i = 0; i < p_shader->push_bind_groups.size(); i++) {
+			Shader::PushBindGroupEntry &entry = p_shader->push_bind_groups[i];
+			if (entry.ring_id == p_ring_id) {
+				entry.last_use_generation = submitted_generation + 1;
+				return entry.bind_group;
+			}
+		}
+
+		WGPUBindGroupEntry bg_entry = WGPU_BIND_GROUP_ENTRY_INIT;
+		bg_entry.binding = p_shader->manifest.header.push_constant_binding;
+		bg_entry.buffer = p_buffer;
+		bg_entry.offset = 0;
+		bg_entry.size = p_shader->push_constant_size;
+
+		WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+		bg_desc.layout = bgl;
+		bg_desc.entryCount = 1;
+		bg_desc.entries = &bg_entry;
+
+		WGPUBindGroup bg = wgpuDeviceCreateBindGroup(device, &bg_desc);
+		ERR_FAIL_NULL_V_MSG(bg, nullptr, "WebGPU: failed to create push-constant bind group.");
+
+		Shader::PushBindGroupEntry entry;
+		entry.ring_id = p_ring_id;
+		entry.bind_group = bg;
+		entry.last_use_generation = submitted_generation + 1;
+		p_shader->push_bind_groups.push_back(entry);
+		return bg;
+	}
+
+	// Fallback when device has 0 dynamic UBO slots: transient static bind group at p_offset.
+	WGPUBindGroupEntry bg_entry = WGPU_BIND_GROUP_ENTRY_INIT;
+	bg_entry.binding = p_shader->manifest.header.push_constant_binding;
+	bg_entry.buffer = p_buffer;
+	bg_entry.offset = p_offset;
+	bg_entry.size = p_shader->push_constant_size;
+
+	WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+	bg_desc.layout = bgl;
+	bg_desc.entryCount = 1;
+	bg_desc.entries = &bg_entry;
+
+	WGPUBindGroup bg = wgpuDeviceCreateBindGroup(device, &bg_desc);
+	ERR_FAIL_NULL_V_MSG(bg, nullptr, "WebGPU: failed to create static push-constant bind group.");
+	r_retire_after_submit = true;
+	return bg;
+}
+
+/***************************/
+/**** CLEAR ATTACHMENTS ****/
+/***************************/
+
+void RenderingDeviceDriverWebGPU::_clear_pipelines_shutdown() {
+	for (uint32_t i = 0; i < clear_pipelines.size(); i++) {
+		if (clear_pipelines[i].pipeline) {
+			_retire_resource(RetiredResource::KIND_RENDER_PIPELINE, clear_pipelines[i].pipeline, submitted_generation);
+		}
+	}
+	clear_pipelines.clear();
+
+	for (uint32_t i = 0; i < clear_bind_groups.size(); i++) {
+		if (clear_bind_groups[i].bind_group) {
+			_retire_resource(RetiredResource::KIND_BIND_GROUP, clear_bind_groups[i].bind_group, clear_bind_groups[i].last_use_generation);
+		}
+	}
+	clear_bind_groups.clear();
+
+	if (clear_pipeline_layout) {
+		_retire_resource(RetiredResource::KIND_PIPELINE_LAYOUT, clear_pipeline_layout, submitted_generation);
+		clear_pipeline_layout = nullptr;
+	}
+	if (clear_bind_group_layout) {
+		_retire_resource(RetiredResource::KIND_BIND_GROUP_LAYOUT, clear_bind_group_layout, submitted_generation);
+		clear_bind_group_layout = nullptr;
+	}
+}
+
+void RenderingDeviceDriverWebGPU::_replay_clear_attachments(
+		ReplayState &r_state,
+		const AttachmentClear *p_clears,
+		uint32_t p_clear_count,
+		const Rect2i *p_rects,
+		uint32_t p_rect_count) {
+	if (!r_state.pass_encoder || !r_state.render_pass || !r_state.framebuffer || p_clear_count == 0 || p_rect_count == 0) {
+		return;
+	}
+
+	const RenderPass *rp = r_state.render_pass;
+	const Framebuffer *fb = r_state.framebuffer;
+	if (r_state.subpass_index >= rp->subpasses.size()) {
+		return;
+	}
+	const Subpass &sp = rp->subpasses[r_state.subpass_index];
+
+	// Lazily create shared bind group layout & pipeline layout for clear draws.
+	if (!clear_bind_group_layout) {
+		WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+		entry.binding = 0;
+		entry.visibility = WGPUShaderStage_Fragment;
+		entry.buffer.type = WGPUBufferBindingType_Uniform;
+		entry.buffer.hasDynamicOffset = true;
+		entry.buffer.minBindingSize = 32;
+
+		WGPUBindGroupLayoutDescriptor bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+		bgl_desc.entryCount = 1;
+		bgl_desc.entries = &entry;
+		clear_bind_group_layout = wgpuDeviceCreateBindGroupLayout(device, &bgl_desc);
+		ERR_FAIL_NULL(clear_bind_group_layout);
+
+		WGPUPipelineLayoutDescriptor pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+		pl_desc.bindGroupLayoutCount = 1;
+		pl_desc.bindGroupLayouts = &clear_bind_group_layout;
+		clear_pipeline_layout = wgpuDeviceCreatePipelineLayout(device, &pl_desc);
+		ERR_FAIL_NULL(clear_pipeline_layout);
+	}
+
+	// Determine subpass formats and sample count.
+	const uint32_t color_count = MIN(uint32_t(sp.color_references.size()), ClearPipelineKey::MAX_COLOR_TARGETS);
+	WGPUTextureFormat color_formats[ClearPipelineKey::MAX_COLOR_TARGETS] = {};
+	uint32_t sample_count = 1;
+	for (uint32_t i = 0; i < color_count; i++) {
+		const AttachmentReference &ref = sp.color_references[i];
+		if (ref.attachment != AttachmentReference::UNUSED && ref.attachment < rp->attachments.size()) {
+			color_formats[i] = _format_to_wgpu(rp->attachments[ref.attachment].format);
+			sample_count = _sample_count_to_wgpu(rp->attachments[ref.attachment].samples);
+		} else {
+			color_formats[i] = WGPUTextureFormat_Undefined;
+		}
+	}
+
+	WGPUTextureFormat ds_format = WGPUTextureFormat_Undefined;
+	if (sp.depth_stencil_reference.attachment != AttachmentReference::UNUSED && sp.depth_stencil_reference.attachment < rp->attachments.size()) {
+		ds_format = _format_to_wgpu(rp->attachments[sp.depth_stencil_reference.attachment].format);
+		if (color_count == 0) {
+			sample_count = _sample_count_to_wgpu(rp->attachments[sp.depth_stencil_reference.attachment].samples);
+		}
+	}
+
+	auto get_or_create_clear_pipeline = [&](const ClearPipelineKey &p_key) -> WGPURenderPipeline {
+		for (uint32_t i = 0; i < clear_pipelines.size(); i++) {
+			if (clear_pipelines[i].key == p_key) {
+				return clear_pipelines[i].pipeline;
+			}
+		}
+
+		// Build a minimal WGSL shader for this exact target signature.
+		std::string wgsl =
+				"struct ClearParams { color: vec4<f32>, depth: f32, _p0: f32, _p1: f32, _p2: f32 };\n"
+				"@group(0) @binding(0) var<uniform> params: ClearParams;\n"
+				"@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {\n"
+				"  var pos = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));\n"
+				"  return vec4<f32>(pos[vid], 0.0, 1.0);\n"
+				"}\n";
+
+		bool has_outputs = p_key.clear_depth || (p_key.color_write_mask != 0);
+		if (has_outputs) {
+			wgsl += "struct FragOut {\n";
+			for (uint32_t c = 0; c < p_key.color_count; c++) {
+				if ((p_key.color_write_mask & (1U << c)) == 0) {
+					continue;
+				}
+				const char *vec_ty = _wgpu_format_is_uint(p_key.color_formats[c])
+						? "vec4<u32>"
+						: (_wgpu_format_is_sint(p_key.color_formats[c]) ? "vec4<i32>" : "vec4<f32>");
+				wgsl += "  @location(" + std::to_string(c) + ") c" + std::to_string(c) + ": " + vec_ty + ",\n";
+			}
+			if (p_key.clear_depth) {
+				wgsl += "  @builtin(frag_depth) depth: f32,\n";
+			}
+			wgsl += "};\n@fragment fn fs_main() -> FragOut {\n  var o: FragOut;\n";
+			for (uint32_t c = 0; c < p_key.color_count; c++) {
+				if ((p_key.color_write_mask & (1U << c)) == 0) {
+					continue;
+				}
+				if (_wgpu_format_is_uint(p_key.color_formats[c])) {
+					wgsl += "  o.c" + std::to_string(c) + " = vec4<u32>(params.color);\n";
+				} else if (_wgpu_format_is_sint(p_key.color_formats[c])) {
+					wgsl += "  o.c" + std::to_string(c) + " = vec4<i32>(params.color);\n";
+				} else {
+					wgsl += "  o.c" + std::to_string(c) + " = params.color;\n";
+				}
+			}
+			if (p_key.clear_depth) {
+				wgsl += "  o.depth = params.depth;\n";
+			}
+			wgsl += "  return o;\n}\n";
+		} else {
+			wgsl += "@fragment fn fs_main() {}\n";
+		}
+
+		WGPUShaderSourceWGSL wgsl_src = WGPU_SHADER_SOURCE_WGSL_INIT;
+		wgsl_src.code = WGPUStringView{ wgsl.c_str(), wgsl.size() };
+		WGPUShaderModuleDescriptor mod_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+		mod_desc.nextInChain = &wgsl_src.chain;
+		WGPUShaderModule mod = wgpuDeviceCreateShaderModule(device, &mod_desc);
+		ERR_FAIL_NULL_V(mod, nullptr);
+
+		WGPUColorTargetState targets[ClearPipelineKey::MAX_COLOR_TARGETS];
+		for (uint32_t c = 0; c < p_key.color_count; c++) {
+			targets[c] = WGPU_COLOR_TARGET_STATE_INIT;
+			targets[c].format = p_key.color_formats[c];
+			targets[c].writeMask = (p_key.color_write_mask & (1U << c)) ? WGPUColorWriteMask_All : WGPUColorWriteMask_None;
+		}
+
+		WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
+		frag.module = mod;
+		frag.entryPoint = WGPUStringView{ "fs_main", 7 };
+		frag.targetCount = p_key.color_count;
+		frag.targets = (p_key.color_count > 0) ? targets : nullptr;
+
+		WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+		const bool has_ds = (p_key.depth_stencil_format != WGPUTextureFormat_Undefined);
+		if (has_ds) {
+			const bool fmt_has_depth = _wgpu_format_has_depth(p_key.depth_stencil_format);
+			ds.format = p_key.depth_stencil_format;
+			ds.depthWriteEnabled = (fmt_has_depth && p_key.clear_depth) ? WGPUOptionalBool_True : WGPUOptionalBool_False;
+			ds.depthCompare = fmt_has_depth ? WGPUCompareFunction_Always : WGPUCompareFunction_Undefined;
+			if (p_key.clear_stencil) {
+				ds.stencilFront.compare = WGPUCompareFunction_Always;
+				ds.stencilFront.failOp = WGPUStencilOperation_Replace;
+				ds.stencilFront.depthFailOp = WGPUStencilOperation_Replace;
+				ds.stencilFront.passOp = WGPUStencilOperation_Replace;
+				ds.stencilBack = ds.stencilFront;
+				ds.stencilReadMask = 0xFFU;
+				ds.stencilWriteMask = 0xFFU;
+			} else {
+				ds.stencilFront.compare = WGPUCompareFunction_Always;
+				ds.stencilFront.failOp = WGPUStencilOperation_Keep;
+				ds.stencilFront.depthFailOp = WGPUStencilOperation_Keep;
+				ds.stencilFront.passOp = WGPUStencilOperation_Keep;
+				ds.stencilBack = ds.stencilFront;
+				ds.stencilReadMask = 0xFFU;
+				ds.stencilWriteMask = 0U;
+			}
+		}
+
+		WGPURenderPipelineDescriptor pipe_desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+		pipe_desc.layout = clear_pipeline_layout;
+		pipe_desc.vertex.module = mod;
+		pipe_desc.vertex.entryPoint = WGPUStringView{ "vs_main", 7 };
+		pipe_desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+		pipe_desc.primitive.cullMode = WGPUCullMode_None;
+		pipe_desc.multisample.count = p_key.sample_count;
+		pipe_desc.multisample.mask = 0xFFFFFFFFU;
+		pipe_desc.depthStencil = has_ds ? &ds : nullptr;
+		pipe_desc.fragment = &frag;
+
+		wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
+		WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(device, &pipe_desc);
+		const bool err = _pop_pipeline_error_scope(device, instance, "internal clear_attachments pipeline");
+		wgpuShaderModuleRelease(mod);
+		if (err || !pipe) {
+			if (pipe) {
+				wgpuRenderPipelineRelease(pipe);
+			}
+			return nullptr;
+		}
+
+		ClearPipelineEntry entry;
+		entry.key = p_key;
+		entry.pipeline = pipe;
+		clear_pipelines.push_back(entry);
+		return pipe;
+	};
+
+	auto get_clear_bind_group = [&](WGPUBuffer p_buffer, uint64_t p_ring_id) -> WGPUBindGroup {
+		for (uint32_t i = 0; i < clear_bind_groups.size(); i++) {
+			if (clear_bind_groups[i].ring_id == p_ring_id) {
+				clear_bind_groups[i].last_use_generation = submitted_generation + 1;
+				return clear_bind_groups[i].bind_group;
+			}
+		}
+		WGPUBindGroupEntry bg_entry = WGPU_BIND_GROUP_ENTRY_INIT;
+		bg_entry.binding = 0;
+		bg_entry.buffer = p_buffer;
+		bg_entry.offset = 0;
+		bg_entry.size = 32;
+
+		WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+		bg_desc.layout = clear_bind_group_layout;
+		bg_desc.entryCount = 1;
+		bg_desc.entries = &bg_entry;
+
+		WGPUBindGroup bg = wgpuDeviceCreateBindGroup(device, &bg_desc);
+		ERR_FAIL_NULL_V(bg, nullptr);
+
+		ClearBindGroupEntry entry;
+		entry.ring_id = p_ring_id;
+		entry.bind_group = bg;
+		entry.last_use_generation = submitted_generation + 1;
+		clear_bind_groups.push_back(entry);
+		return bg;
+	};
+
+	struct ClearParams {
+		float color[4];
+		float depth;
+		float pad[3];
+	};
+
+	wgpuRenderPassEncoderSetViewport(r_state.pass_encoder, 0.0f, 0.0f, float(fb->width), float(fb->height), 0.0f, 1.0f);
+
+	for (uint32_t c = 0; c < p_clear_count; c++) {
+		const AttachmentClear &ac = p_clears[c];
+		ClearPipelineKey key;
+		key.color_count = color_count;
+		for (uint32_t i = 0; i < color_count; i++) {
+			key.color_formats[i] = color_formats[i];
+		}
+		key.depth_stencil_format = ds_format;
+		key.sample_count = sample_count;
+
+		ClearParams params = {};
+		if (ac.aspect.has_flag(TEXTURE_ASPECT_COLOR_BIT) && ac.color_attachment < color_count && color_formats[ac.color_attachment] != WGPUTextureFormat_Undefined) {
+			key.color_write_mask = uint8_t(1U << ac.color_attachment);
+			params.color[0] = ac.value.color.r;
+			params.color[1] = ac.value.color.g;
+			params.color[2] = ac.value.color.b;
+			params.color[3] = ac.value.color.a;
+		}
+		if (ac.aspect.has_flag(TEXTURE_ASPECT_DEPTH_BIT) && _wgpu_format_has_depth(ds_format) && !r_state.subpass_depth_read_only) {
+			key.clear_depth = true;
+			params.depth = CLAMP(ac.value.depth, 0.0f, 1.0f);
+		}
+		if (ac.aspect.has_flag(TEXTURE_ASPECT_STENCIL_BIT) && _wgpu_format_has_stencil(ds_format) && !r_state.subpass_stencil_read_only) {
+			key.clear_stencil = true;
+		}
+
+		if (key.color_write_mask == 0 && !key.clear_depth && !key.clear_stencil) {
+			continue;
+		}
+
+		WGPURenderPipeline clear_pipe = get_or_create_clear_pipeline(key);
+		if (!clear_pipe) {
+			continue;
+		}
+
+		WGPUBuffer ring_buf = nullptr;
+		uint64_t ring_id = 0;
+		uint32_t ring_offset = 0;
+		if (!_push_ring_allocate(r_state, sizeof(ClearParams), reinterpret_cast<const uint8_t *>(&params), sizeof(ClearParams), ring_buf, ring_id, ring_offset)) {
+			continue;
+		}
+		WGPUBindGroup bg = get_clear_bind_group(ring_buf, ring_id);
+		if (!bg) {
+			continue;
+		}
+
+		wgpuRenderPassEncoderSetPipeline(r_state.pass_encoder, clear_pipe);
+		wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, 0, bg, 1, &ring_offset);
+		if (key.clear_stencil) {
+			wgpuRenderPassEncoderSetStencilReference(r_state.pass_encoder, ac.value.stencil);
+		}
+
+		for (uint32_t r = 0; r < p_rect_count; r++) {
+			const Rect2i &rect = p_rects[r];
+			const int32_t x0 = CLAMP(rect.position.x, 0, int32_t(fb->width));
+			const int32_t y0 = CLAMP(rect.position.y, 0, int32_t(fb->height));
+			const int32_t x1 = CLAMP(rect.position.x + rect.size.x, x0, int32_t(fb->width));
+			const int32_t y1 = CLAMP(rect.position.y + rect.size.y, y0, int32_t(fb->height));
+			const uint32_t rw = uint32_t(x1 - x0);
+			const uint32_t rh = uint32_t(y1 - y0);
+			if (rw == 0 || rh == 0) {
+				continue;
+			}
+			wgpuRenderPassEncoderSetScissorRect(r_state.pass_encoder, uint32_t(x0), uint32_t(y0), rw, rh);
+			wgpuRenderPassEncoderDraw(r_state.pass_encoder, 3, 1, 0, 0);
+			r_state.pass_has_draws = true;
+		}
+	}
+
+	// Restore viewport, scissor, stencil reference, and mark user pipeline/bindings dirty.
+	if (r_state.has_viewport) {
+		wgpuRenderPassEncoderSetViewport(
+				r_state.pass_encoder,
+				float(r_state.current_viewport.position.x),
+				float(r_state.current_viewport.position.y),
+				float(r_state.current_viewport.size.x),
+				float(r_state.current_viewport.size.y),
+				0.0f,
+				1.0f);
+	}
+	if (r_state.has_scissor) {
+		wgpuRenderPassEncoderSetScissorRect(
+				r_state.pass_encoder,
+				uint32_t(r_state.current_scissor.position.x),
+				uint32_t(r_state.current_scissor.position.y),
+				uint32_t(r_state.current_scissor.size.x),
+				uint32_t(r_state.current_scissor.size.y));
+	}
+	if (r_state.has_stencil_reference) {
+		wgpuRenderPassEncoderSetStencilReference(r_state.pass_encoder, r_state.stencil_reference);
+	}
+	r_state.active_wgpu_render_pipeline = nullptr;
+	r_state.render_pipeline_dirty = true;
+	r_state.render_sets_dirty_mask = 0xFFFFFFFFU;
+	r_state.push_constants_dirty = true;
+}

@@ -232,7 +232,15 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 				wgpuShaderModuleRelease(shader->modules[i]);
 			}
 		}
-		memdelete(shader);
+		for (uint32_t i = 0; i < shader->push_bind_groups.size(); i++) {
+		const Shader::PushBindGroupEntry &entry = shader->push_bind_groups[i];
+		if (entry.bind_group) {
+			_retire_resource(RetiredResource::KIND_BIND_GROUP, entry.bind_group, MAX(shader->last_use_generation, entry.last_use_generation));
+		}
+	}
+	shader->push_bind_groups.clear();
+
+	memdelete(shader);
 	};
 
 	// 1. Create a WGPUShaderModule per stage from WGSL.
@@ -538,6 +546,14 @@ void RenderingDeviceDriverWebGPU::shader_free(ShaderID p_shader) {
 		_retire_resource(RetiredResource::KIND_PIPELINE_LAYOUT, shader->pipeline_layout, shader->last_use_generation);
 		shader->pipeline_layout = nullptr;
 	}
+
+	for (uint32_t i = 0; i < shader->push_bind_groups.size(); i++) {
+		const Shader::PushBindGroupEntry &entry = shader->push_bind_groups[i];
+		if (entry.bind_group) {
+			_retire_resource(RetiredResource::KIND_BIND_GROUP, entry.bind_group, MAX(shader->last_use_generation, entry.last_use_generation));
+		}
+	}
+	shader->push_bind_groups.clear();
 
 	memdelete(shader);
 }

@@ -164,18 +164,20 @@ struct WebGPUCommandList {
 				float width;
 			} line_width;
 
-			// C2c placeholders.
+			// C2c payloads.
 			struct {
 				RDD::PipelineID pipeline;
 			} bind_pipeline;
 
+			// UniformSetIDs are stored in [data_offset, data_count];
+			// per-dynamic-buffer slice indices (uint32_t) are stored in [aux_offset, aux_count].
 			struct {
 				RDD::ShaderID shader;
 				uint32_t first_set_index;
 				uint32_t set_count;
-				uint32_t dynamic_offsets;
 			} bind_uniform_sets;
 
+			// Push constant words (uint32_t) are stored in [data_offset, data_count].
 			struct {
 				RDD::ShaderID shader;
 				uint32_t first_index;
