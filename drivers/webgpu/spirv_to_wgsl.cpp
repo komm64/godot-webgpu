@@ -276,6 +276,13 @@ Error webgpu_spirv_to_wgsl(
 		wgsl_opts.push_constant_binding = p_options.push_constant_binding;
 		compiler.set_wgsl_options(wgsl_opts);
 
+		// RD shaders target Vulkan clip space (+Y down); WebGPU's is +Y up.
+		// Flipping in the vertex stage keeps framebuffer winding, gl_FragCoord
+		// and scissor rects identical to Vulkan (Metal does the same).
+		SPIRV_CROSS_NAMESPACE::CompilerGLSL::Options common_opts = compiler.get_common_options();
+		common_opts.vertex.flip_vert_y = true;
+		compiler.set_common_options(common_opts);
+
 		std::unordered_map<uint64_t, const WebGPUBindingRemap *> remap_map;
 		remap_map.reserve(p_options.remaps.size());
 		for (uint32_t i = 0; i < p_options.remaps.size(); i++) {
