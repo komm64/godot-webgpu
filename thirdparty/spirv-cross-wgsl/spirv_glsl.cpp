@@ -20078,20 +20078,20 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 			break;
 		}
 
-		// Only when a switch case branches here: that case emits a break and falls out of
-		// the switch. After if/else chains that return on every path, a return would be
-		// unreachable code.
+		// Only when this block ends a switch (its merge block or a case target): control
+		// leaves the switch through a break. After if/else chains that return on every
+		// path, a return would be unreachable code.
 		bool switch_target = false;
 		if (control_flow.unreachable_requires_return && current_function)
 		{
-			for (auto pred : get_cfg_for_current_function().get_preceding_edges(block.self))
+			for (auto id : current_function->blocks)
 			{
-				auto &pred_block = get<SPIRBlock>(pred);
-				if (pred_block.terminator != SPIRBlock::MultiSelect)
+				auto &sw = get<SPIRBlock>(id);
+				if (sw.terminator != SPIRBlock::MultiSelect)
 					continue;
-				if (pred_block.default_block == block.self)
+				if (sw.merge_block == block.self || sw.default_block == block.self)
 					switch_target = true;
-				for (auto &c : get_case_list(pred_block))
+				for (auto &c : get_case_list(sw))
 					if (c.block == block.self)
 						switch_target = true;
 			}
