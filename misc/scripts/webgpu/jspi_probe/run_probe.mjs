@@ -5,6 +5,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { chromium } from 'playwright';
 
 const outDir = path.resolve(process.env.OUT || process.argv[2] || './out');
+const probePage = (process.env.PROBE_PAGE || 'probe.html').replace(/^\/+/, '');
+const customPage = Boolean(process.env.PROBE_PAGE);
 const defaultArgs = ['--enable-unsafe-webgpu', '--enable-features=Vulkan'];
 const browserArgs = process.env.PROBE_BROWSER_ARGS
   ? process.env.PROBE_BROWSER_ARGS.trim().split(/\s+/).filter(Boolean)
@@ -34,7 +36,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
-    const relPath = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, '') || 'probe.html';
+    const relPath = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, '') || probePage;
     const filePath = path.resolve(outDir, relPath);
     if (!filePath.startsWith(outDir + path.sep) && filePath !== outDir) {
       res.writeHead(403);
@@ -60,7 +62,7 @@ try {
     server.listen(Number(process.env.PROBE_PORT || 0), process.env.PROBE_HOST || '127.0.0.1', resolve);
   });
   const addr = server.address();
-  const url = `http://${process.env.PROBE_HOST || '127.0.0.1'}:${addr.port}/probe.html`;
+  const url = `http://${process.env.PROBE_HOST || '127.0.0.1'}:${addr.port}/${probePage}`;
 
   // PROBE_EXE=<browser executable> opens the page there; PROBE_EXE=manual prints
   // the URL to open by hand (with PROBE_HOST set to a reachable address).
@@ -75,14 +77,18 @@ try {
       child = spawn(process.env.PROBE_EXE, [...extra, url], { stdio: 'ignore', detached: process.platform !== 'win32' });
     }
     const timeoutMs = Number(process.env.PROBE_TIMEOUT_MS || 30000);
-    const result = await Promise.race([posted, new Promise((r) => setTimeout(() => r(null), timeoutMs))]);
+    const TIMEOUT = Symbol('timeout');
+    const result = await Promise.race([posted, new Promise((r) => setTimeout(() => r(TIMEOUT), timeoutMs))]);
     if (child && process.platform === 'win32') {
       spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore' });
     } else if (child) {
       process.kill(-child.pid, 'SIGKILL');
     }
-    console.log(JSON.stringify(result));
-    exitCode = result && result.ok === true ? 0 : 1;
+    const output = result === TIMEOUT ? null : result;
+    console.log(JSON.stringify(output));
+    exitCode = customPage
+      ? (result !== TIMEOUT ? 0 : 1)
+      : (output && output.ok === true ? 0 : 1);
     throw null; // Skip the Playwright path; the finally block cleans up.
   }
 
@@ -101,15 +107,23 @@ try {
   });
 
   await page.goto(url, { waitUntil: 'domcontentloaded' });
-  const handle = await page.waitForFunction(
-    () => globalThis.JSPI_PROBE_RESULT !== undefined,
-    { timeout: 30000 }
-  );
-  await handle.dispose();
+  if (customPage) {
+    const timeoutMs = Number(process.env.PROBE_TIMEOUT_MS || 30000);
+    const TIMEOUT = Symbol('timeout');
+    const result = await Promise.race([posted, new Promise((r) => setTimeout(() => r(TIMEOUT), timeoutMs))]);
+    console.log(JSON.stringify(result === TIMEOUT ? null : result));
+    exitCode = result !== TIMEOUT ? 0 : 1;
+  } else {
+    const handle = await page.waitForFunction(
+      () => globalThis.JSPI_PROBE_RESULT !== undefined,
+      { timeout: 30000 }
+    );
+    await handle.dispose();
 
-  const result = await page.evaluate(() => globalThis.JSPI_PROBE_RESULT);
-  console.log(JSON.stringify(result));
-  exitCode = result && result.ok === true ? 0 : 1;
+    const result = await page.evaluate(() => globalThis.JSPI_PROBE_RESULT);
+    console.log(JSON.stringify(result));
+    exitCode = result && result.ok === true ? 0 : 1;
+  }
 } catch (err) {
   if (err === null) {
     // PROBE_EXE path finished.
