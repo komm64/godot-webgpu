@@ -987,6 +987,9 @@ protected:
 		// If true, a break is emitted after an OpUnreachable merge inside a switch case, so that languages
 		// with case fallthrough do not fall into the next case, e.g. after "if (cond) break; else discard;".
 		bool unreachable_requires_switch_break = true;
+		// If true, an OpUnreachable block in a function with a return value emits a zero-value return,
+		// for languages that reject a value-returning function whose end is reachable syntactically.
+		bool unreachable_requires_return = false;
 	} control_flow;
 
 	// Number of statements in the last continue block emitted by emit_continue_block().

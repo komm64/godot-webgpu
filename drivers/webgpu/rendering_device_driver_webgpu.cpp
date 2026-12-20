@@ -517,15 +517,15 @@ static const WGPUTextureFormat RD_TO_WGPU_TEXTURE_FORMAT[RDD::DATA_FORMAT_MAX] =
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_A2B10G10R10_SSCALED_PACK32
 	WGPUTextureFormat_RGB10A2Uint, // DATA_FORMAT_A2B10G10R10_UINT_PACK32
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_A2B10G10R10_SINT_PACK32
-	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16_UNORM (not in emdawnwebgpu WGPUTextureFormat)
-	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16_SNORM (not in emdawnwebgpu WGPUTextureFormat)
+	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16_UNORM (GPU-only stand-in, see _is_norm16_stand_in)
+	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16_SNORM (GPU-only stand-in, see _is_norm16_stand_in)
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16_USCALED
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16_SSCALED
 	WGPUTextureFormat_R16Uint, // DATA_FORMAT_R16_UINT
 	WGPUTextureFormat_R16Sint, // DATA_FORMAT_R16_SINT
 	WGPUTextureFormat_R16Float, // DATA_FORMAT_R16_SFLOAT
-	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16_UNORM (not in emdawnwebgpu WGPUTextureFormat)
-	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16_SNORM (not in emdawnwebgpu WGPUTextureFormat)
+	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16G16_UNORM (GPU-only stand-in, see _is_norm16_stand_in)
+	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16G16_SNORM (GPU-only stand-in, see _is_norm16_stand_in)
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16_USCALED
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16_SSCALED
 	WGPUTextureFormat_RG16Uint, // DATA_FORMAT_R16G16_UINT
@@ -538,8 +538,8 @@ static const WGPUTextureFormat RD_TO_WGPU_TEXTURE_FORMAT[RDD::DATA_FORMAT_MAX] =
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16B16_UINT
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16B16_SINT
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16B16_SFLOAT
-	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16B16A16_UNORM (not in emdawnwebgpu WGPUTextureFormat)
-	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16B16A16_SNORM (not in emdawnwebgpu WGPUTextureFormat)
+	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16G16B16A16_UNORM (GPU-only stand-in, see _is_norm16_stand_in)
+	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16G16B16A16_SNORM (GPU-only stand-in, see _is_norm16_stand_in)
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16B16A16_USCALED
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16B16A16_SSCALED
 	WGPUTextureFormat_RGBA16Uint, // DATA_FORMAT_R16G16B16A16_UINT
@@ -1060,6 +1060,26 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 	}
 }
 
+// WebGPU has no 16-bit normalized formats. Textures that only the GPU reads and
+// writes (the canvas SDF) use rgba16float instead: it is filterable and
+// storage-capable in core WebGPU, and the translator declares such storage
+// images as rgba16float to match. CPU uploads, copies and readback would need a
+// format conversion, so those usages are not offered and Godot falls back to
+// other formats for imported images.
+bool RenderingDeviceDriverWebGPU::_is_norm16_stand_in(DataFormat p_format) {
+	switch (p_format) {
+		case DATA_FORMAT_R16_UNORM:
+		case DATA_FORMAT_R16_SNORM:
+		case DATA_FORMAT_R16G16_UNORM:
+		case DATA_FORMAT_R16G16_SNORM:
+		case DATA_FORMAT_R16G16B16A16_UNORM:
+		case DATA_FORMAT_R16G16B16A16_SNORM:
+			return true;
+		default:
+			return false;
+	}
+}
+
 bool RenderingDeviceDriverWebGPU::_is_format_supported(DataFormat p_format) const {
 	return _format_to_wgpu(p_format) != WGPUTextureFormat_Undefined;
 }
@@ -1489,6 +1509,13 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 	usage.set_flag(TEXTURE_USAGE_CPU_READ_BIT);
 	usage.set_flag(TEXTURE_USAGE_INPUT_ATTACHMENT_BIT);
 	usage.set_flag(TEXTURE_USAGE_TRANSIENT_BIT);
+	if (_is_norm16_stand_in(p_format)) {
+		usage.clear_flag(TEXTURE_USAGE_CAN_UPDATE_BIT);
+		usage.clear_flag(TEXTURE_USAGE_CAN_COPY_FROM_BIT);
+		usage.clear_flag(TEXTURE_USAGE_CAN_COPY_TO_BIT);
+		usage.clear_flag(TEXTURE_USAGE_CPU_READ_BIT);
+		usage.clear_flag(TEXTURE_USAGE_INPUT_ATTACHMENT_BIT);
+	}
 
 	switch (fmt) {
 		// Renderable color formats (WebGPU Texture Format Capabilities).

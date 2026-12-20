@@ -94,6 +94,8 @@ string CompilerWGSL::compile()
 	control_flow.strip_condition_parentheses = true;
 	// Switch cases never fall through in WGSL, reaching the end of a case exits the switch.
 	control_flow.unreachable_requires_switch_break = false;
+	// A function must not reach its end without returning a value, even when that end is unreachable.
+	control_flow.unreachable_requires_return = true;
 
 	auto &execution = get_entry_point();
 	if (execution.model != ExecutionModelVertex && execution.model != ExecutionModelFragment &&
@@ -1072,18 +1074,15 @@ string CompilerWGSL::image_format_to_wgsl(ImageFormat fmt) const
 		return "rg16sint";
 	case ImageFormatRg16f:
 		return "rg16float";
+	// WebGPU has no 16-bit normalized storage formats; the Godot driver backs
+	// these images with rgba16float textures.
 	case ImageFormatR16:
-		return "r16unorm";
 	case ImageFormatR16Snorm:
-		return "r16snorm";
 	case ImageFormatRg16:
-		return "rg16unorm";
 	case ImageFormatRg16Snorm:
-		return "rg16snorm";
 	case ImageFormatRgba16:
-		return "rgba16unorm";
 	case ImageFormatRgba16Snorm:
-		return "rgba16snorm";
+		return "rgba16float";
 	case ImageFormatRgb10A2:
 		return "rgb10a2unorm";
 	case ImageFormatRgb10a2ui:

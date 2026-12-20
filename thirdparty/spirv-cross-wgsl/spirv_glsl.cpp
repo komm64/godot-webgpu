@@ -20078,6 +20078,34 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 			break;
 		}
 
+		// Only when a switch case branches here: that case emits a break and falls out of
+		// the switch. After if/else chains that return on every path, a return would be
+		// unreachable code.
+		bool switch_target = false;
+		if (control_flow.unreachable_requires_return && current_function)
+		{
+			for (auto pred : get_cfg_for_current_function().get_preceding_edges(block.self))
+			{
+				auto &pred_block = get<SPIRBlock>(pred);
+				if (pred_block.terminator != SPIRBlock::MultiSelect)
+					continue;
+				if (pred_block.default_block == block.self)
+					switch_target = true;
+				for (auto &c : get_case_list(pred_block))
+					if (c.block == block.self)
+						switch_target = true;
+			}
+		}
+		if (switch_target)
+		{
+			auto &ret_type = get<SPIRType>(current_function->return_type);
+			if (ret_type.basetype != SPIRType::Void)
+			{
+				statement("return ", type_to_glsl(ret_type), "();");
+				break;
+			}
+		}
+
 		// Avoid emitting false fallthrough, which can happen for
 		// if (cond) break; else discard; inside a case label.
 		// Discard is not always implementable as a terminator.

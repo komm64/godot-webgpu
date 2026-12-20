@@ -1056,14 +1056,16 @@ not clash with `thirdparty/spirv-cross` used by the Metal driver.
 
 Patches:
 
-- `0001-storage-16bit-norm-formats.patch` (Godot-specific): map the 16-bit unorm/snorm
-  storage image formats (`texture_formats_tier1`), as Tint does.
+- `0001-storage-16bit-norm-formats.patch` (Godot-specific): declare the 16-bit unorm/snorm
+  storage image formats as `rgba16float`, which the WebGPU driver uses to back them.
 - `0002-sampler-part-binding.patch` (Godot-specific): add `CompilerWGSL::set_sampler_part_binding`
   so the WebGPU shader container can assign explicit dense bindings for the sampler part of
   combined image samplers.
 - `0003-resource-arrays-subpass.patch` (Godot-specific): expand texture/sampler/storage-image
   arrays to individual consecutive WGSL bindings with dynamic indexing lowered to a `switch`,
   and support `DimSubpassData` / `subpassLoad` via `textureLoad` with `@builtin(position)`.
+- `0005-unreachable-return.patch` (Godot-specific): emit a zero-value `return` where a switch case leads to an
+  `OpUnreachable` block in a value-returning function, which WGSL requires.
 
 
 ## spirv-headers

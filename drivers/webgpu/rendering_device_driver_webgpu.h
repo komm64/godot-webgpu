@@ -518,6 +518,7 @@ private:
 	static bool _wgpu_format_has_depth(WGPUTextureFormat p_format);
 	static bool _wgpu_format_has_stencil(WGPUTextureFormat p_format);
 	static bool _encode_clear_color_pixel(DataFormat p_format, const Color &p_color, uint8_t r_pixel[16], uint32_t &r_pixel_size);
+	static bool _is_norm16_stand_in(DataFormat p_format);
 	bool _is_format_supported(DataFormat p_format) const;
 	static bool _are_formats_view_compatible(WGPUTextureFormat p_a, WGPUTextureFormat p_b);
 	static WGPUTextureAspect _default_aspect_for_format(DataFormat p_format);

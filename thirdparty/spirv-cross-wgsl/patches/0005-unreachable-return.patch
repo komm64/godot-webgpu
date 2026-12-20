@@ -1,0 +1,66 @@
+diff --git a/spirv_glsl.cpp b/spirv_glsl.cpp
+index 59455d7e070..8faf8ab6863 100644
+--- a/spirv_glsl.cpp
++++ b/spirv_glsl.cpp
+@@ -20078,6 +20078,34 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
+ 			break;
+ 		}
+ 
++		// Only when a switch case branches here: that case emits a break and falls out of
++		// the switch. After if/else chains that return on every path, a return would be
++		// unreachable code.
++		bool switch_target = false;
++		if (control_flow.unreachable_requires_return && current_function)
++		{
++			for (auto pred : get_cfg_for_current_function().get_preceding_edges(block.self))
++			{
++				auto &pred_block = get<SPIRBlock>(pred);
++				if (pred_block.terminator != SPIRBlock::MultiSelect)
++					continue;
++				if (pred_block.default_block == block.self)
++					switch_target = true;
++				for (auto &c : get_case_list(pred_block))
++					if (c.block == block.self)
++						switch_target = true;
++			}
++		}
++		if (switch_target)
++		{
++			auto &ret_type = get<SPIRType>(current_function->return_type);
++			if (ret_type.basetype != SPIRType::Void)
++			{
++				statement("return ", type_to_glsl(ret_type), "();");
++				break;
++			}
++		}
++
+ 		// Avoid emitting false fallthrough, which can happen for
+ 		// if (cond) break; else discard; inside a case label.
+ 		// Discard is not always implementable as a terminator.
+diff --git a/spirv_glsl.hpp b/spirv_glsl.hpp
+index 677f2e9c776..211d2cbf293 100644
+--- a/spirv_glsl.hpp
++++ b/spirv_glsl.hpp
+@@ -987,6 +987,9 @@ protected:
+ 		// If true, a break is emitted after an OpUnreachable merge inside a switch case, so that languages
+ 		// with case fallthrough do not fall into the next case, e.g. after "if (cond) break; else discard;".
+ 		bool unreachable_requires_switch_break = true;
++		// If true, an OpUnreachable block in a function with a return value emits a zero-value return,
++		// for languages that reject a value-returning function whose end is reachable syntactically.
++		bool unreachable_requires_return = false;
+ 	} control_flow;
+ 
+ 	// Number of statements in the last continue block emitted by emit_continue_block().
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+index 1f725e16df7..b005285c3d2 100644
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -94,6 +94,8 @@ string CompilerWGSL::compile()
+ 	control_flow.strip_condition_parentheses = true;
+ 	// Switch cases never fall through in WGSL, reaching the end of a case exits the switch.
+ 	control_flow.unreachable_requires_switch_break = false;
++	// A function must not reach its end without returning a value, even when that end is unreachable.
++	control_flow.unreachable_requires_return = true;
+ 
+ 	auto &execution = get_entry_point();
+ 	if (execution.model != ExecutionModelVertex && execution.model != ExecutionModelFragment &&
