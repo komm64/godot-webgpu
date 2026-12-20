@@ -361,4 +361,10 @@ measurement before the step that depends on it.
   are therefore given only the stages whose WGSL uses them, and unused ones
   are dropped from the layout; the counts after that are checked in step 2.
   Forward+ and SDFGI exceed 48 textures (up to 51) and are left to step 5.
+  `misc/scripts/webgpu/adapter_report` recorded, per stage (sampled
+  textures / samplers / storage buffers / storage textures / uniform
+  buffers, bind groups): Chrome 158 on Turing and Edge 159 on Intel Gen 11:
+  48/16/16/8/12, 4. Firefox 162 on Turing: 64 for each, 8. All three have
+  JSPI, WebGPU in workers and OffscreenCanvas, a device with every limit,
+  and exact bytes from the canvas copy, also after the next frame.
   Limits of Safari, iPad and Android adapters are still to be recorded.
