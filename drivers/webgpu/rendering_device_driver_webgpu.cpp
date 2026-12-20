@@ -1452,6 +1452,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared_from_slice(Tex
 void RenderingDeviceDriverWebGPU::texture_free(TextureID p_texture) {
 	ERR_FAIL_COND(!p_texture);
 	Texture *tex = reinterpret_cast<Texture *>(uintptr_t(p_texture.id));
+	_free_depth_float_copy(tex);
 	_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, tex->view, tex->last_use_generation);
 	if (tex->owner == nullptr) {
 		if (total_memory_used >= tex->alloc_size) {
@@ -2337,6 +2338,7 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 
 	WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
 	bool has_ds = false;
+	Texture *depth_written = nullptr;
 	const AttachmentReference &ds_ref = sp.depth_stencil_reference;
 	if (ds_ref.attachment != AttachmentReference::UNUSED && ds_ref.attachment < fb->attachments.size() && ds_ref.attachment < rp->attachments.size()) {
 		Texture *ds_tex = fb->attachments[ds_ref.attachment];
@@ -2396,6 +2398,9 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 			_mark_texture_used(ds_tex);
 			_record_texture_used_in_batch(ds_tex);
 			has_ds = true;
+			if (has_depth && !dsa.depthReadOnly) {
+				depth_written = ds_tex;
+			}
 		}
 	}
 
@@ -2404,6 +2409,12 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 	rp_desc.colorAttachments = replay_color_attachments.is_empty() ? nullptr : replay_color_attachments.ptr();
 	rp_desc.depthStencilAttachment = has_ds ? &dsa : nullptr;
 
+	if (!depth_float_copies.is_empty()) {
+		_refresh_depth_float_copies(r_state, depth_written);
+		if (depth_written) {
+			_mark_depth_float_copies_dirty(depth_written);
+		}
+	}
 	r_state.pass_encoder = wgpuCommandEncoderBeginRenderPass(r_state.encoder, &rp_desc);
 	ERR_FAIL_NULL_MSG(r_state.pass_encoder, "WebGPU: wgpuCommandEncoderBeginRenderPass failed.");
 
@@ -2772,6 +2783,9 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 	}
 
 	if (!r_state.compute_encoder) {
+		if (!depth_float_copies.is_empty()) {
+			_refresh_depth_float_copies(r_state);
+		}
 		r_state.compute_encoder = wgpuCommandEncoderBeginComputePass(r_state.encoder, nullptr);
 		ERR_FAIL_NULL_V_MSG(r_state.compute_encoder, false, "WebGPU: wgpuCommandEncoderBeginComputePass failed.");
 		r_state.active_wgpu_compute_pipeline = nullptr;
@@ -2993,6 +3007,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				_mark_texture_used(dst);
 				_record_texture_used_in_batch(src);
 				_record_texture_used_in_batch(dst);
+				_mark_depth_float_copies_dirty(dst);
 
 				const bool src_is_3d = (src->format.texture_type == TEXTURE_TYPE_3D);
 				const bool dst_is_3d = (dst->format.texture_type == TEXTURE_TYPE_3D);
@@ -3036,6 +3051,9 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				_mark_used(buf);
 				_mark_texture_used(tex);
 				_record_texture_used_in_batch(tex);
+				if (is_b2t) {
+					_mark_depth_float_copies_dirty(tex);
+				}
 
 				uint32_t bw = 1;
 				uint32_t bh = 1;
@@ -3178,6 +3196,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				_mark_texture_used(dst);
 				_record_texture_used_in_batch(src);
 				_record_texture_used_in_batch(dst);
+				_mark_depth_float_copies_dirty(dst);
 			} break;
 
 			case WebGPUCommandList::CmdType::CLEAR_COLOR_TEXTURE: {
@@ -3331,6 +3350,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				ERR_FAIL_COND_V_MSG(r_state.pass_encoder != nullptr, ERR_INVALID_DATA, "WebGPU: command_clear_depth_stencil_texture replayed inside an open render pass.");
 				Texture *tex = reinterpret_cast<Texture *>(uintptr_t(cmd.clear_depth_stencil_texture.texture.id));
 				ERR_CONTINUE(!tex || !tex->tex);
+				_mark_depth_float_copies_dirty(tex);
 
 				const TextureSubresourceRange &sr = cmd.clear_depth_stencil_texture.subresources;
 				const uint32_t base_mip = tex->base_mip + sr.base_mipmap;
@@ -5253,6 +5273,7 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		fence_wait(FenceID(&idle_fence));
 	}
 	_clear_pipelines_shutdown();
+	_depth_float_copies_shutdown();
 	_push_ring_shutdown();
 	if (empty_bind_group) {
 		_retire_resource(RetiredResource::KIND_BIND_GROUP, empty_bind_group, submitted_generation);

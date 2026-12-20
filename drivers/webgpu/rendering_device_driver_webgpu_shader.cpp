@@ -169,6 +169,17 @@ static WGPUStorageTextureAccess _storage_access_to_wgpu(WebGPUStorageAccess p_ac
 	}
 }
 
+static void _bitset_set(LocalVector<uint64_t> &r_bits, uint32_t p_bit) {
+	while (r_bits.size() <= (p_bit >> 6)) {
+		r_bits.push_back(0);
+	}
+	r_bits[p_bit >> 6] |= 1ULL << (p_bit & 63);
+}
+
+static bool _bitset_test(const LocalVector<uint64_t> &p_bits, uint32_t p_bit) {
+	return (p_bit >> 6) < p_bits.size() && ((p_bits[p_bit >> 6] >> (p_bit & 63)) & 1) != 0;
+}
+
 static bool _resource_keys_equal(const LocalVector<uint64_t> &p_a, const LocalVector<uint64_t> &p_b) {
 	if (p_a.size() != p_b.size()) {
 		return false;
@@ -386,19 +397,20 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 	LocalVector<LocalVector<WGPUBindGroupLayoutEntry>> group_entries;
 	group_entries.resize(total_groups);
 	shader->omitted_bindings.resize(total_groups);
+	shader->float_texture_bindings.resize(total_groups);
 
 	// Textures and samplers that no stage uses stay out of the layout: their declared type
 	// can't match every resource the engine binds there (depth textures, comparison samplers).
+	// Kept float texture slots are recorded so a depth texture bound there reads its float copy.
 	auto push_or_omit = [&](uint32_t p_group, const WGPUBindGroupLayoutEntry &p_entry) {
-		if (p_entry.visibility != WGPUShaderStage_None) {
-			group_entries[p_group].push_back(p_entry);
+		if (p_entry.visibility == WGPUShaderStage_None) {
+			_bitset_set(shader->omitted_bindings[p_group], p_entry.binding);
 			return;
 		}
-		LocalVector<uint64_t> &mask = shader->omitted_bindings[p_group];
-		while (mask.size() <= (p_entry.binding >> 6)) {
-			mask.push_back(0);
+		group_entries[p_group].push_back(p_entry);
+		if (p_entry.texture.sampleType == WGPUTextureSampleType_Float || p_entry.texture.sampleType == WGPUTextureSampleType_UnfilterableFloat) {
+			_bitset_set(shader->float_texture_bindings[p_group], p_entry.binding);
 		}
-		mask[p_entry.binding >> 6] |= 1ULL << (p_entry.binding & 63);
 	};
 
 	for (uint32_t set_idx = 0; set_idx < set_count; set_idx++) {
@@ -871,7 +883,15 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 	ERR_FAIL_NULL_V(layout, nullptr);
 	const LocalVector<uint64_t> &omitted = p_shader->omitted_bindings[p_group];
 	auto in_layout = [&](uint32_t p_binding) {
-		return (p_binding >> 6) >= omitted.size() || ((omitted[p_binding >> 6] >> (p_binding & 63)) & 1) == 0;
+		return !_bitset_test(omitted, p_binding);
+	};
+	// A depth texture in a float slot is read through its float copy (see the README).
+	const LocalVector<uint64_t> &float_slots = p_shader->float_texture_bindings[p_group];
+	auto texture_view_for = [&](Texture *p_tex, uint32_t p_binding) {
+		if (_wgpu_format_has_depth(p_tex->wgpu_format) && _bitset_test(float_slots, p_binding)) {
+			return _depth_float_copy_view(p_tex);
+		}
+		return p_tex->view;
 	};
 
 	const bool with_push = (p_push != nullptr && p_push->enabled);
@@ -1058,7 +1078,7 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 				for (uint32_t j = 0; j < b.texture_count; j++) {
 					WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
 					e.binding = b.wgpu_binding + j;
-					e.textureView = p_set->textures[b.texture_offset + j]->view;
+					e.textureView = texture_view_for(p_set->textures[b.texture_offset + j], e.binding);
 					if (in_layout(e.binding)) {
 						bg_entries.push_back(e);
 					}
@@ -1069,7 +1089,7 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 				for (uint32_t j = 0; j < b.texture_count; j++) {
 					WGPUBindGroupEntry tex_e = WGPU_BIND_GROUP_ENTRY_INIT;
 					tex_e.binding = b.wgpu_binding + j;
-					tex_e.textureView = p_set->textures[b.texture_offset + j]->view;
+					tex_e.textureView = texture_view_for(p_set->textures[b.texture_offset + j], tex_e.binding);
 					if (in_layout(tex_e.binding)) {
 						bg_entries.push_back(tex_e);
 					}

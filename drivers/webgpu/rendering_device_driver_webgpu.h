@@ -153,6 +153,9 @@ private:
 		// Per group, a bitset of texture and sampler bindings that no stage uses. They are
 		// left out of the layout, so bind groups for it must leave them out too.
 		LocalVector<LocalVector<uint64_t>> omitted_bindings;
+		// Per group, a bitset of texture bindings whose layout entry is (unfilterable) float.
+		// A depth texture bound there is replaced by its float copy.
+		LocalVector<LocalVector<uint64_t>> float_texture_bindings;
 		bool push_constant_dynamic_offset = false;
 		bool push_constant_shared_with_set = false;
 		uint32_t push_constant_size = 0;
@@ -477,6 +480,19 @@ private:
 	LocalVector<ClearPipelineEntry> clear_pipelines;
 	LocalVector<ClearBindGroupEntry> clear_bind_groups;
 
+	// Float copies of depth textures bound to float texture slots (see README, section 6).
+	struct DepthFloatCopy {
+		Texture *source = nullptr;
+		WGPUTexture tex = nullptr;
+		WGPUTextureView view = nullptr;
+		LocalVector<WGPUTextureView> layer_targets;
+		LocalVector<WGPUBindGroup> layer_bind_groups;
+		bool dirty = true;
+	};
+	LocalVector<DepthFloatCopy *> depth_float_copies;
+	WGPUBindGroupLayout depth_copy_bind_group_layout = nullptr;
+	WGPURenderPipeline depth_copy_pipeline = nullptr;
+
 	Error _submit_and_signal(Fence *p_fence, uint64_t *r_generation = nullptr, WGPUCommandBuffer p_cmd_buf = nullptr);
 	void _prune_completed_submissions(WorkDoneContext *p_fired_ctx);
 
@@ -532,6 +548,11 @@ private:
 	bool _prepare_compute_dispatch(ReplayState &r_state);
 	void _replay_clear_attachments(ReplayState &r_state, const AttachmentClear *p_clears, uint32_t p_clear_count, const Rect2i *p_rects, uint32_t p_rect_count);
 	void _clear_pipelines_shutdown();
+	WGPUTextureView _depth_float_copy_view(Texture *p_tex);
+	void _mark_depth_float_copies_dirty(const Texture *p_tex);
+	void _refresh_depth_float_copies(ReplayState &r_state, const Texture *p_skip = nullptr);
+	void _free_depth_float_copy(Texture *p_tex);
+	void _depth_float_copies_shutdown();
 	Error _replay_command_buffer(ReplayState &r_state, const WebGPUCommandList &p_cmd_list);
 
 	static void _destroy_and_release(RetiredResource::Kind p_kind, void *p_handle);

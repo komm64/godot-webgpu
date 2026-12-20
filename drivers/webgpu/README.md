@@ -228,6 +228,9 @@ frame slot, or groups local to one submission.
 where the shader samples it with a filtering sampler.
 
 - With `float32-filterable`, float formats are native. Depth never is.
+- A depth texture bound to a float slot is read through a float copy (R32F,
+  or R16F without `float32-filterable`). A blit refreshes the copy before the
+  next pass that follows a depth write, copy or clear.
 - A texture only read with `textureLoad()` is declared `unfilterable-float`.
 - Otherwise the translator builds the texture/sampler use graph across sets
   and stages, splits shared samplers so each pair has its own, and generates
