@@ -361,7 +361,6 @@ RDD::BufferID RenderingDeviceDriverWebGPU::buffer_create(uint64_t p_size, BitFie
 	buf->slice_count = slice_count;
 	buf->slice = 0;
 	buf->slice_stride = aligned_size;
-	buf->dirty_slice_mask = is_persistent ? 1U : 0U;
 	buf->texel_format = DATA_FORMAT_MAX;
 	buf->last_use_generation = 0;
 	buf->readback = is_download;

@@ -118,7 +118,7 @@ private:
 		uint32_t slice_count = 1;
 		uint32_t slice = 0;
 		uint64_t slice_stride = 0;
-		uint32_t dirty_slice_mask = 0;
+		uint32_t dirty_slice_mask = 0; // WebGPU buffers start zeroed. Only mapped slices need an upload.
 		DataFormat texel_format = DATA_FORMAT_MAX;
 		uint64_t last_use_generation = 0;
 		// Download buffer: its GPU twin is MapRead|CopyDst, and fence_wait copies
