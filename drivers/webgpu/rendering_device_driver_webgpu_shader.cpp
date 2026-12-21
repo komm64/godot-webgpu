@@ -39,59 +39,6 @@
 
 namespace {
 
-struct ShaderCompilationContext {
-	String shader_name;
-	String stage_name;
-	bool *callback_fired_out = nullptr;
-	bool *has_error_out = nullptr;
-};
-
-static void _shader_compilation_info_callback(
-		WGPUCompilationInfoRequestStatus p_status,
-		WGPUCompilationInfo const *p_compilation_info,
-		void *p_userdata1,
-		void *p_userdata2) {
-	ShaderCompilationContext *ctx = static_cast<ShaderCompilationContext *>(p_userdata1);
-	if (!ctx) {
-		return;
-	}
-
-	bool found_error = false;
-	if (p_status != WGPUCompilationInfoRequestStatus_Success) {
-		found_error = true;
-		ERR_PRINT(vformat("WebGPU: failed to get compilation info for shader '%s' (%s), status %d.",
-				ctx->shader_name, ctx->stage_name, int(p_status)));
-	} else if (p_compilation_info != nullptr) {
-		for (size_t i = 0; i < p_compilation_info->messageCount; i++) {
-			const WGPUCompilationMessage &msg = p_compilation_info->messages[i];
-			String text;
-			if (msg.message.data != nullptr) {
-				if (msg.message.length == WGPU_STRLEN) {
-					text = String::utf8(msg.message.data);
-				} else if (msg.message.length > 0) {
-					text = String::utf8(msg.message.data, int(msg.message.length));
-				}
-			}
-			if (msg.type == WGPUCompilationMessageType_Error) {
-				found_error = true;
-				ERR_PRINT(vformat("WebGPU WGSL error in shader '%s' (%s) line %d:%d: %s",
-						ctx->shader_name, ctx->stage_name, uint64_t(msg.lineNum), uint64_t(msg.linePos), text));
-			} else if (msg.type == WGPUCompilationMessageType_Warning) {
-				WARN_PRINT(vformat("WebGPU WGSL warning in shader '%s' (%s) line %d:%d: %s",
-						ctx->shader_name, ctx->stage_name, uint64_t(msg.lineNum), uint64_t(msg.linePos), text));
-			}
-		}
-	}
-
-	if (ctx->has_error_out) {
-		*ctx->has_error_out = found_error;
-	}
-	if (ctx->callback_fired_out) {
-		*ctx->callback_fired_out = true;
-	}
-	memdelete(ctx);
-}
-
 static WGPUShaderStage _rd_stages_to_wgpu(uint32_t p_stages_mask) {
 	WGPUShaderStage vis = WGPUShaderStage_None;
 	if (p_stages_mask & RDD::SHADER_STAGE_VERTEX_BIT) {
@@ -300,34 +247,15 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 		mod_desc.nextInChain = &wgsl_source.chain;
 		mod_desc.label = WGPUStringView{ label_utf8.get_data(), size_t(label_utf8.length()) };
 
+		// Compile errors come from a validation error scope, not from
+		// wgpuShaderModuleGetCompilationInfo: emdawnwebgpu (Emscripten 4.0.10) frees
+		// a garbage pointer when the info has no messages, corrupting the heap.
+		wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
 		WGPUShaderModule mod = wgpuDeviceCreateShaderModule(device, &mod_desc);
+		const bool has_compile_error = webgpu_pop_error_scope(device, instance, vformat("shader '%s' (%s)", shader_name, SHADER_STAGE_NAMES[stage]));
 		if (!mod) {
 			cleanup_on_error();
 			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: wgpuDeviceCreateShaderModule failed for shader '%s' stage %s.", shader_name, SHADER_STAGE_NAMES[stage]));
-		}
-
-		bool callback_fired = false;
-		bool has_compile_error = false;
-		ShaderCompilationContext *comp_ctx = memnew(ShaderCompilationContext);
-		comp_ctx->shader_name = shader_name;
-		comp_ctx->stage_name = SHADER_STAGE_NAMES[stage];
-		comp_ctx->callback_fired_out = &callback_fired;
-		comp_ctx->has_error_out = &has_compile_error;
-
-		WGPUCompilationInfoCallbackInfo cb = WGPU_COMPILATION_INFO_CALLBACK_INFO_INIT;
-		cb.mode = WGPUCallbackMode_AllowSpontaneous;
-		cb.callback = _shader_compilation_info_callback;
-		cb.userdata1 = comp_ctx;
-		cb.userdata2 = nullptr;
-
-		wgpuShaderModuleGetCompilationInfo(mod, cb);
-		if (instance && !callback_fired) {
-			wgpuInstanceProcessEvents(instance);
-		}
-		if (!callback_fired) {
-			// Callback will run asynchronously later; detach stack pointers.
-			comp_ctx->callback_fired_out = nullptr;
-			comp_ctx->has_error_out = nullptr;
 		}
 		if (has_compile_error) {
 			wgpuShaderModuleRelease(mod);

@@ -40,19 +40,19 @@
 
 namespace {
 
-struct PipelineErrorScopeContext {
+struct ErrorScopeContext {
 	String context_name;
 	bool *callback_fired_out = nullptr;
 	bool *has_error_out = nullptr;
 };
 
-static void _pipeline_error_scope_callback(
+static void _error_scope_callback(
 		WGPUPopErrorScopeStatus p_status,
 		WGPUErrorType p_type,
 		WGPUStringView p_message,
 		void *p_userdata1,
 		void *p_userdata2) {
-	PipelineErrorScopeContext *ctx = static_cast<PipelineErrorScopeContext *>(p_userdata1);
+	ErrorScopeContext *ctx = static_cast<ErrorScopeContext *>(p_userdata1);
 	if (!ctx) {
 		return;
 	}
@@ -71,7 +71,7 @@ static void _pipeline_error_scope_callback(
 				msg = String::utf8(p_message.data, int(p_message.length));
 			}
 		}
-		ERR_PRINT(vformat("WebGPU: pipeline creation error (%s, type %d): %s", ctx->context_name, int(p_type), msg));
+		ERR_PRINT(vformat("WebGPU: error in %s (type %d): %s", ctx->context_name, int(p_type), msg));
 	}
 
 	if (ctx->has_error_out) {
@@ -83,17 +83,19 @@ static void _pipeline_error_scope_callback(
 	memdelete(ctx);
 }
 
-static bool _pop_pipeline_error_scope(WGPUDevice p_device, WGPUInstance p_instance, const String &p_context_name) {
+} // namespace
+
+bool webgpu_pop_error_scope(WGPUDevice p_device, WGPUInstance p_instance, const String &p_context_name) {
 	bool callback_fired = false;
 	bool has_error = false;
-	PipelineErrorScopeContext *ctx = memnew(PipelineErrorScopeContext);
+	ErrorScopeContext *ctx = memnew(ErrorScopeContext);
 	ctx->context_name = p_context_name;
 	ctx->callback_fired_out = &callback_fired;
 	ctx->has_error_out = &has_error;
 
 	WGPUPopErrorScopeCallbackInfo cb = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
 	cb.mode = WGPUCallbackMode_AllowSpontaneous;
-	cb.callback = _pipeline_error_scope_callback;
+	cb.callback = _error_scope_callback;
 	cb.userdata1 = ctx;
 	cb.userdata2 = nullptr;
 
@@ -107,6 +109,8 @@ static bool _pop_pipeline_error_scope(WGPUDevice p_device, WGPUInstance p_instan
 	}
 	return has_error;
 }
+
+namespace {
 
 static WGPUCompareFunction _pipeline_compare_op_to_wgpu(RDD::CompareOperator p_op) {
 	switch (p_op) {
@@ -470,7 +474,7 @@ WGPURenderPipeline RenderingDeviceDriverWebGPU::_create_render_pipeline_variant(
 
 	wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
 	WGPURenderPipeline wgpu_pipe = wgpuDeviceCreateRenderPipeline(device, &desc);
-	const bool has_error = _pop_pipeline_error_scope(device, instance, "render pipeline '" + p_label + "'");
+	const bool has_error = webgpu_pop_error_scope(device, instance, "render pipeline '" + p_label + "'");
 	if (has_error || !wgpu_pipe) {
 		if (wgpu_pipe) {
 			wgpuRenderPipelineRelease(wgpu_pipe);
@@ -810,7 +814,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 
 	wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
 	WGPUComputePipeline wgpu_pipe = wgpuDeviceCreateComputePipeline(device, &desc);
-	const bool has_error = _pop_pipeline_error_scope(device, instance, "compute pipeline '" + shader->name + "'");
+	const bool has_error = webgpu_pop_error_scope(device, instance, "compute pipeline '" + shader->name + "'");
 	if (has_error || !wgpu_pipe) {
 		if (wgpu_pipe) {
 			wgpuComputePipelineRelease(wgpu_pipe);
@@ -1415,7 +1419,7 @@ void RenderingDeviceDriverWebGPU::_replay_clear_attachments(
 
 		wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
 		WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(device, &pipe_desc);
-		const bool err = _pop_pipeline_error_scope(device, instance, "internal clear_attachments pipeline");
+		const bool err = webgpu_pop_error_scope(device, instance, "internal clear_attachments pipeline");
 		wgpuShaderModuleRelease(mod);
 		if (err || !pipe) {
 			if (pipe) {

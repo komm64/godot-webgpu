@@ -39,6 +39,10 @@
 
 class RenderingContextDriverWebGPU;
 
+// Pops the innermost error scope and prints its error, if any. Returns true
+// only when the error is already known (the callback ran synchronously).
+bool webgpu_pop_error_scope(WGPUDevice p_device, WGPUInstance p_instance, const String &p_context_name);
+
 class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 public:
 	struct WorkDoneContext {
