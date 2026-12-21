@@ -137,6 +137,7 @@ private:
 		WGPUTexture tex = nullptr;
 		WGPUTextureView view = nullptr;
 		WGPUTextureView depth_view = nullptr; // Depth aspect of a depth-stencil view, for sampling.
+		LocalVector<WGPUTextureView> layer_views; // Single-layer attachment views for emulated multiview, made on first use.
 		Texture *owner = nullptr;
 		TextureFormat format;
 		WGPUTextureFormat wgpu_format = WGPUTextureFormat_Undefined;
@@ -257,6 +258,11 @@ private:
 		LocalVector<Binding> bindings;
 	};
 
+	// WebGPU has no multiview: the translator reads gl_ViewIndex from this override and
+	// the driver replays a multiview pass once per view.
+	static constexpr uint32_t VIEW_INDEX_CONSTANT_ID = 65535;
+	static constexpr uint32_t MAX_EMULATED_VIEWS = 4;
+
 	struct Pipeline {
 		bool is_compute = false;
 		bool is_strip = false;
@@ -292,6 +298,8 @@ private:
 			LocalVector<ShaderSpecializationConstant> shader_spec_constants;
 		};
 		StripVariantDesc *strip_desc = nullptr;
+		// Multiview emulation: the same pipeline with the view index override set to 1, 2, ...
+		Pipeline *next_view = nullptr;
 
 		uint64_t last_use_generation = 0;
 	};
@@ -355,6 +363,7 @@ private:
 		LocalVector<Subpass> subpasses;
 		LocalVector<uint32_t> first_use_subpass;
 		LocalVector<uint32_t> last_use_subpass;
+		uint32_t view_count = 1;
 	};
 
 	struct Framebuffer {
@@ -411,6 +420,7 @@ private:
 		const RenderPass *render_pass = nullptr;
 		const Framebuffer *framebuffer = nullptr;
 		uint32_t subpass_index = 0;
+		uint32_t view_index = 0;
 		Rect2i render_area;
 		Rect2i current_viewport;
 		Rect2i current_scissor;
@@ -542,6 +552,7 @@ private:
 	void _upload_dirty_persistent_buffers(WGPUQueue p_queue);
 	WGPUTextureView _acquire_swap_chain_view(SwapChain *p_swap_chain);
 	void _release_acquired_swap_chains();
+	WGPUTextureView _attachment_view(Texture *p_tex, const ReplayState &p_state);
 	void _begin_subpass(ReplayState &r_state, const AttachmentClear *p_clear_overrides, uint32_t p_clear_override_count, bool p_force_load = false, bool p_force_depth_read_only = false, bool p_force_stencil_read_only = false);
 	void _end_subpass(ReplayState &r_state);
 	void _end_compute_pass(ReplayState &r_state);

@@ -36,6 +36,7 @@
 #include <webgpu/webgpu.h>
 
 #include <cstdint>
+#include <string_view>
 
 namespace {
 
@@ -264,6 +265,23 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 		}
 
 		shader->modules[stage] = mod;
+
+		// The translator turns gl_ViewIndex into an override; declare it so pipelines can set it per view.
+		if (std::string_view(wgsl_ptr, wgsl_len).find("@id(65535)") != std::string_view::npos) {
+			ShaderSpecializationConstant *view_index = nullptr;
+			for (ShaderSpecializationConstant &sc : shader->specialization_constants) {
+				if (sc.constant_id == VIEW_INDEX_CONSTANT_ID) {
+					view_index = &sc;
+				}
+			}
+			if (!view_index) {
+				shader->specialization_constants.push_back(ShaderSpecializationConstant());
+				view_index = &shader->specialization_constants[shader->specialization_constants.size() - 1];
+				view_index->type = PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+				view_index->constant_id = VIEW_INDEX_CONSTANT_ID;
+			}
+			view_index->stages.set_flag(ShaderStage(1 << stage));
+		}
 	}
 
 	// 2. Build one WGPUBindGroupLayout per set (including empty sets in between).

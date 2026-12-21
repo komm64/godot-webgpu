@@ -3279,9 +3279,17 @@ void CompilerWGSL::emit_resources()
 			    if (builtin == BuiltInClipDistance)
 				    clip_distance_count =
 				        get_variable_data_type(var).array.empty() ? 1 : get_variable_data_type(var).array.back();
+			    string init;
+			    if (builtin == BuiltInPointCoord)
+				    init = " = vec2f(0.5)";
+			    else if (builtin == BuiltInViewIndex && var.storage == StorageClassInput)
+			    {
+				    // The driver renders a multiview pass once per view, with a pipeline that sets this.
+				    statement("@id(65535) override godot_view_index : u32 = 0u;");
+				    init = join(" = ", type_to_glsl(get_variable_data_type(var)), "(godot_view_index)");
+			    }
 			    statement("var<private> ", builtin_to_glsl(builtin, var.storage), " : ",
-			              type_to_glsl(get_variable_data_type(var)),
-			              builtin == BuiltInPointCoord ? " = vec2f(0.5)" : "", ";");
+			              type_to_glsl(get_variable_data_type(var)), init, ";");
 			    emitted = true;
 		    }
 		    else if (is_builtin_type(get_variable_data_type(var)))
@@ -3443,7 +3451,7 @@ void CompilerWGSL::add_stage_io_builtin(SmallVector<StageIOMember> &members, Bui
 		// Points are always one pixel in WGSL, so gl_PointCoord is the pixel center (see the private variable).
 		if (builtin == BuiltInPointCoord && storage == StorageClassInput)
 			return;
-		// WGSL has no multiview, so only view 0 is ever rendered (the private variable reads as zero).
+		// WGSL has no multiview; the private variable reads the godot_view_index override instead.
 		if (builtin == BuiltInViewIndex && storage == StorageClassInput)
 			return;
 		if (builtin == BuiltInClipDistance)
@@ -4911,50 +4919,43 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
 		break;
 
 	case OpDPdx:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "dpdx");
-		register_control_dependent_expression(ops[1]);
-		require_enable(uses_implicit_derivatives);
-		break;
 	case OpDPdy:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "dpdy");
-		register_control_dependent_expression(ops[1]);
-		require_enable(uses_implicit_derivatives);
-		break;
 	case OpFwidth:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "fwidth");
-		register_control_dependent_expression(ops[1]);
-		require_enable(uses_implicit_derivatives);
-		break;
 	case OpDPdxFine:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "dpdxFine");
-		register_control_dependent_expression(ops[1]);
-		require_enable(uses_implicit_derivatives);
-		break;
 	case OpDPdyFine:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "dpdyFine");
-		register_control_dependent_expression(ops[1]);
-		require_enable(uses_implicit_derivatives);
-		break;
 	case OpFwidthFine:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "fwidthFine");
-		register_control_dependent_expression(ops[1]);
-		require_enable(uses_implicit_derivatives);
-		break;
 	case OpDPdxCoarse:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "dpdxCoarse");
-		register_control_dependent_expression(ops[1]);
-		require_enable(uses_implicit_derivatives);
-		break;
 	case OpDPdyCoarse:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "dpdyCoarse");
-		register_control_dependent_expression(ops[1]);
-		require_enable(uses_implicit_derivatives);
-		break;
 	case OpFwidthCoarse:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "fwidthCoarse");
+	{
+		const char *func = opcode == OpDPdx       ? "dpdx" :
+		                   opcode == OpDPdy       ? "dpdy" :
+		                   opcode == OpFwidth     ? "fwidth" :
+		                   opcode == OpDPdxFine   ? "dpdxFine" :
+		                   opcode == OpDPdyFine   ? "dpdyFine" :
+		                   opcode == OpFwidthFine ? "fwidthFine" :
+		                   opcode == OpDPdxCoarse ? "dpdxCoarse" :
+		                   opcode == OpDPdyCoarse ? "dpdyCoarse" :
+		                                            "fwidthCoarse";
+		auto &type = get<SPIRType>(ops[0]);
+		if (type.basetype == SPIRType::Half)
+		{
+			// WGSL derivatives take only f32.
+			SPIRType f32_type = type;
+			f32_type.basetype = SPIRType::Float;
+			f32_type.width = 32;
+			bool forward = should_forward(ops[2]);
+			emit_op(ops[0], ops[1],
+			        join(type_to_glsl(type), "(", func, "(", type_to_glsl(f32_type), "(", to_unpacked_expression(ops[2]), ")))"),
+			        forward);
+			inherit_expression_dependencies(ops[1], ops[2]);
+		}
+		else
+			emit_unary_func_op(ops[0], ops[1], ops[2], func);
 		register_control_dependent_expression(ops[1]);
 		require_enable(uses_implicit_derivatives);
 		break;
+	}
 
 	case OpQuantizeToF16:
 		emit_unary_func_op(ops[0], ops[1], ops[2], "quantizeToF16");

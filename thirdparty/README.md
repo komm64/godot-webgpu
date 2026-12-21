@@ -1077,8 +1077,11 @@ Patches:
   filtering sampler shared with them stays valid. `is_depth_alias_used` reports whether it was emitted.
 - `0008-point-coord.patch` (Godot-specific): WGSL has no `gl_PointCoord`; read it as a private
   `vec2f(0.5)` instead of failing the shader (WebGPU points are always one pixel).
-- `0009-view-index.patch` (Godot-specific): WGSL has no multiview; read `gl_ViewIndex` as a
-  private zero, like the GLES3 driver, so projects with `xr/shaders/enabled` still compile.
+- `0009-view-index.patch` (Godot-specific): WGSL has no multiview; read `gl_ViewIndex` from the
+  `@id(65535) override godot_view_index` (default 0). The WebGPU driver renders a multiview pass
+  once per view with a pipeline that sets it.
+- `0010-half-derivatives.patch` (Godot-specific): WGSL derivatives (`dpdx`, `fwidth`, ...) take
+  only f32; take the derivative of an f16 value in f32 and convert the result back.
 
 
 ## spirv-headers

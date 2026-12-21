@@ -299,8 +299,12 @@ used: it changes results when an invocation reads what it wrote.
   read zero, as Metal does.
 - Pipeline cache: creation is declined, size zero, serialisation empty, as
   Metal does.
-- Ray tracing functions are implemented as guarded errors; ray tracing, VRS
-  and multiview report as unsupported.
+- Ray tracing functions are implemented as guarded errors; ray tracing and VRS
+  report as unsupported.
+- Multiview is emulated. A multiview pass is replayed once per view, drawing
+  into single-layer views of the attachments. `gl_ViewIndex` reads the override
+  `@id(65535)`; a pipeline for a multiview pass is built once per view with it
+  set.
 
 The surface is configured at the canvas size, not the project resolution. The
 current canvas texture is acquired each frame and never kept.

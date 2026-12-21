@@ -447,7 +447,8 @@ WGPURenderPipeline RenderingDeviceDriverWebGPU::_create_render_pipeline_variant(
 
 	desc.multisample.count = p_sample_count;
 	desc.multisample.mask = p_sample_mask;
-	desc.multisample.alphaToCoverageEnabled = p_alpha_to_coverage;
+	// Vulkan ignores alpha to coverage without multisampling; WebGPU rejects it.
+	desc.multisample.alphaToCoverageEnabled = p_alpha_to_coverage && p_sample_count > 1;
 
 	WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
 	if (p_frag_module) {
@@ -728,6 +729,39 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 		pipe->strip_desc = sv;
 	}
 
+	// Emulated multiview: one pipeline per view, each with the view index override set.
+	bool shader_reads_view_index = false;
+	for (const ShaderSpecializationConstant &sc : shader->specialization_constants) {
+		shader_reads_view_index = shader_reads_view_index || sc.constant_id == VIEW_INDEX_CONSTANT_ID;
+	}
+	bool view_index_given = false;
+	for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
+		view_index_given = view_index_given || p_specialization_constants[i].constant_id == VIEW_INDEX_CONSTANT_ID;
+	}
+	if (rp->view_count > 1 && shader_reads_view_index && !view_index_given) {
+		LocalVector<PipelineSpecializationConstant> view_constants;
+		for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
+			view_constants.push_back(p_specialization_constants[i]);
+		}
+		PipelineSpecializationConstant view_index;
+		view_index.type = PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+		view_index.constant_id = VIEW_INDEX_CONSTANT_ID;
+		view_constants.push_back(view_index);
+
+		Pipeline *tail = pipe;
+		for (uint32_t v = 1; v < rp->view_count; v++) {
+			view_constants[view_constants.size() - 1].int_value = v;
+			const PipelineID next = render_pipeline_create(p_shader, p_vertex_format, p_render_primitive, p_rasterization_state, p_multisample_state,
+					p_depth_stencil_state, p_blend_state, p_color_attachments, p_dynamic_state, p_render_pass, p_render_subpass, view_constants);
+			if (!next.id) {
+				pipeline_free(PipelineID(pipe));
+				return PipelineID();
+			}
+			tail->next_view = reinterpret_cast<Pipeline *>(uintptr_t(next.id));
+			tail = tail->next_view;
+		}
+	}
+
 	return PipelineID(pipe);
 }
 
@@ -825,6 +859,10 @@ void RenderingDeviceDriverWebGPU::pipeline_free(PipelineID p_pipeline) {
 	ERR_FAIL_COND(!p_pipeline.id);
 	Pipeline *pipe = reinterpret_cast<Pipeline *>(uintptr_t(p_pipeline.id));
 
+	if (pipe->next_view) {
+		pipeline_free(PipelineID(pipe->next_view));
+		pipe->next_view = nullptr;
+	}
 	if (pipe->compute_pipeline) {
 		_retire_resource(RetiredResource::KIND_COMPUTE_PIPELINE, pipe->compute_pipeline, pipe->last_use_generation);
 		pipe->compute_pipeline = nullptr;

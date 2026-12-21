@@ -264,8 +264,12 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 	capabilities.version_major = 1;
 	capabilities.version_minor = 0;
 
-	// Multiview, FSR and FDM are unsupported in WebGPU.
+	// WebGPU has no multiview; the driver emulates it by replaying the pass once per view.
 	multiview_capabilities = MultiviewCapabilities();
+	multiview_capabilities.is_supported = true;
+	multiview_capabilities.max_view_count = MAX_EMULATED_VIEWS;
+	multiview_capabilities.max_instance_count = UINT32_MAX;
+	// FSR and FDM are unsupported in WebGPU.
 	fsr_capabilities = FragmentShadingRateCapabilities();
 	fdm_capabilities = FragmentDensityMapCapabilities();
 
@@ -1548,6 +1552,9 @@ void RenderingDeviceDriverWebGPU::texture_free(TextureID p_texture) {
 	_free_depth_float_copy(tex);
 	_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, tex->view, tex->last_use_generation);
 	_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, tex->depth_view, tex->last_use_generation);
+	for (WGPUTextureView view : tex->layer_views) {
+		_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, view, tex->last_use_generation);
+	}
 	if (tex->owner == nullptr) {
 		if (total_memory_used >= tex->alloc_size) {
 			total_memory_used -= tex->alloc_size;
@@ -2376,6 +2383,34 @@ static void _clamp_rect_to_fb(const Rect2i &p_rect, uint32_t p_fb_width, uint32_
 	r_h = uint32_t(y1 - y0);
 }
 
+// An emulated multiview pass draws each view into its own layer of the attachments.
+WGPUTextureView RenderingDeviceDriverWebGPU::_attachment_view(Texture *p_tex, const ReplayState &p_state) {
+	const uint32_t view_count = p_state.render_pass->view_count;
+	if (view_count <= 1) {
+		return p_tex->view;
+	}
+	ERR_FAIL_COND_V(p_state.view_index >= p_tex->layer_count, p_tex->view);
+	if (p_tex->layer_views.is_empty()) {
+		p_tex->layer_views.resize(p_tex->layer_count);
+		for (WGPUTextureView &v : p_tex->layer_views) {
+			v = nullptr;
+		}
+	}
+	WGPUTextureView &view = p_tex->layer_views[p_state.view_index];
+	if (!view) {
+		WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+		vd.format = _format_to_wgpu(p_tex->view_format);
+		vd.dimension = WGPUTextureViewDimension_2D;
+		vd.baseMipLevel = p_tex->base_mip;
+		vd.mipLevelCount = 1;
+		vd.baseArrayLayer = p_tex->base_layer + p_state.view_index;
+		vd.arrayLayerCount = 1;
+		_view_usage_for_format(vd, p_tex->tex, p_tex->wgpu_format);
+		view = wgpuTextureCreateView(p_tex->tex, &vd);
+	}
+	return view;
+}
+
 void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const AttachmentClear *p_clear_overrides, uint32_t p_clear_override_count, bool p_force_load, bool p_force_depth_read_only, bool p_force_stencil_read_only) {
 	r_state.skip_render_pass = false;
 	r_state.subpass_depth_read_only = false;
@@ -2419,7 +2454,7 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 				return;
 			}
 		} else {
-			ca.view = tex->view;
+			ca.view = _attachment_view(tex, r_state);
 			if (tex->view_dim == WGPUTextureViewDimension_3D) {
 				ca.depthSlice = 0;
 			}
@@ -2462,7 +2497,7 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 							return;
 						}
 					} else {
-						ca.resolveTarget = res_tex->view;
+						ca.resolveTarget = _attachment_view(res_tex, r_state);
 						_mark_texture_used(res_tex);
 						_record_texture_used_in_batch(res_tex);
 					}
@@ -2489,7 +2524,7 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 			const bool is_first = !p_force_load && (rp->first_use_subpass[ds_ref.attachment] == r_state.subpass_index);
 			const bool is_last = (rp->last_use_subpass[ds_ref.attachment] == r_state.subpass_index);
 
-			dsa.view = ds_tex->view;
+			dsa.view = _attachment_view(ds_tex, r_state);
 			if (has_depth) {
 				r_state.subpass_depth_read_only = depth_ro;
 				if (depth_ro) {
@@ -2661,6 +2696,10 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 		return false;
 	}
 	Pipeline *pipe = r_state.render_pipeline;
+	// Emulated multiview: use the pipeline built for the view being replayed.
+	for (uint32_t v = 0; pipe && v < r_state.view_index; v++) {
+		pipe = pipe->next_view ? pipe->next_view : pipe;
+	}
 	if (!pipe || !pipe->shader) {
 		return false;
 	}
@@ -3079,6 +3118,7 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 }
 
 Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, const WebGPUCommandList &p_cmd_list) {
+	uint32_t multiview_pass_begin = 0;
 	for (uint32_t i = 0; i < p_cmd_list.cmds.size(); i++) {
 		const WebGPUCommandList::Cmd &cmd = p_cmd_list.cmds[i];
 		switch (cmd.type) {
@@ -3560,6 +3600,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				r_state.render_pass = reinterpret_cast<const RenderPass *>(uintptr_t(cmd.begin_render_pass.render_pass.id));
 				r_state.framebuffer = reinterpret_cast<const Framebuffer *>(uintptr_t(cmd.begin_render_pass.framebuffer.id));
 				r_state.subpass_index = 0;
+				multiview_pass_begin = i;
 				r_state.render_area = cmd.begin_render_pass.rect;
 				r_state.has_viewport = false;
 				r_state.has_scissor = false;
@@ -3595,6 +3636,14 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 
 			case WebGPUCommandList::CmdType::END_RENDER_PASS: {
 				_end_subpass(r_state);
+				if (r_state.render_pass && r_state.view_index + 1 < r_state.render_pass->view_count) {
+					// Emulated multiview: replay the pass for the next view.
+					r_state.view_index++;
+					r_state.skip_render_pass = false;
+					i = multiview_pass_begin - 1;
+					break;
+				}
+				r_state.view_index = 0;
 				r_state.render_pass = nullptr;
 				r_state.framebuffer = nullptr;
 				r_state.subpass_index = 0;
@@ -4491,7 +4540,9 @@ Vector<uint8_t> RenderingDeviceDriverWebGPU::pipeline_cache_serialize() {
 // ----- SUBPASS -----
 
 RDD::RenderPassID RenderingDeviceDriverWebGPU::render_pass_create(VectorView<Attachment> p_attachments, VectorView<Subpass> p_subpasses, VectorView<SubpassDependency> p_subpass_dependencies, uint32_t p_view_count, AttachmentReference p_fragment_density_map_attachment) {
+	ERR_FAIL_COND_V(p_view_count > MAX_EMULATED_VIEWS, RenderPassID());
 	RenderPass *rp = memnew(RenderPass);
+	rp->view_count = MAX(1U, p_view_count);
 	rp->attachments.resize(p_attachments.size());
 	for (uint32_t i = 0; i < p_attachments.size(); i++) {
 		rp->attachments[i] = p_attachments[i];
