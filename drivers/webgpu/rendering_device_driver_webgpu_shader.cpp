@@ -336,7 +336,8 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 			return;
 		}
 		group_entries[p_group].push_back(p_entry);
-		if (p_entry.texture.sampleType == WGPUTextureSampleType_Float || p_entry.texture.sampleType == WGPUTextureSampleType_UnfilterableFloat) {
+		// Depth binds directly to unfilterable-float slots (also multisampled ones, which a copy can't serve).
+		if (p_entry.texture.sampleType == WGPUTextureSampleType_Float) {
 			_bitset_set(shader->float_texture_bindings[p_group], p_entry.binding);
 		}
 	};

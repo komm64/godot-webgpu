@@ -253,6 +253,7 @@ where the shader samples it with a filtering sampler.
   binding after its group's last binding. Non-comparison samples read the alias,
   which is bound to the float copy; comparison samples keep the depth binding.
 - A texture only read with `textureLoad()` is declared `unfilterable-float`.
+  Depth textures bind to such slots directly, multisampled ones included.
 - Otherwise the translator builds the texture/sampler use graph across sets
   and stages, splits shared samplers so each pair has its own, and generates
   explicit layouts. Pairs that may meet an unfilterable texture get an

@@ -3443,6 +3443,9 @@ void CompilerWGSL::add_stage_io_builtin(SmallVector<StageIOMember> &members, Bui
 		// Points are always one pixel in WGSL, so gl_PointCoord is the pixel center (see the private variable).
 		if (builtin == BuiltInPointCoord && storage == StorageClassInput)
 			return;
+		// WGSL has no multiview, so only view 0 is ever rendered (the private variable reads as zero).
+		if (builtin == BuiltInViewIndex && storage == StorageClassInput)
+			return;
 		if (builtin == BuiltInClipDistance)
 		{
 			warn(WGSL_WARNING_IGNORED_BUILTIN,
