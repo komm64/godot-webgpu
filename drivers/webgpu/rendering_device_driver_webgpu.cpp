@@ -1547,6 +1547,7 @@ void RenderingDeviceDriverWebGPU::texture_free(TextureID p_texture) {
 	Texture *tex = reinterpret_cast<Texture *>(uintptr_t(p_texture.id));
 	_free_depth_float_copy(tex);
 	_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, tex->view, tex->last_use_generation);
+	_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, tex->depth_view, tex->last_use_generation);
 	if (tex->owner == nullptr) {
 		if (total_memory_used >= tex->alloc_size) {
 			total_memory_used -= tex->alloc_size;

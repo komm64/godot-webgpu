@@ -843,6 +843,20 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 		if (_wgpu_format_has_depth(p_tex->wgpu_format) && _bitset_test(float_slots, p_binding)) {
 			return _depth_float_copy_view(p_tex);
 		}
+		if (_wgpu_format_has_stencil(p_tex->wgpu_format) && _wgpu_format_has_depth(p_tex->wgpu_format)) {
+			// Sampling sees one aspect; attachments keep the all-aspect view.
+			if (!p_tex->depth_view) {
+				WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+				vd.dimension = p_tex->view_dim;
+				vd.aspect = WGPUTextureAspect_DepthOnly;
+				vd.baseMipLevel = p_tex->base_mip;
+				vd.mipLevelCount = p_tex->mip_count;
+				vd.baseArrayLayer = p_tex->base_layer;
+				vd.arrayLayerCount = p_tex->layer_count;
+				p_tex->depth_view = wgpuTextureCreateView(p_tex->tex, &vd);
+			}
+			return p_tex->depth_view;
+		}
 		return p_tex->view;
 	};
 

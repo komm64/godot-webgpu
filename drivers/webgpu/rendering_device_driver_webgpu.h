@@ -136,6 +136,7 @@ private:
 	struct Texture {
 		WGPUTexture tex = nullptr;
 		WGPUTextureView view = nullptr;
+		WGPUTextureView depth_view = nullptr; // Depth aspect of a depth-stencil view, for sampling.
 		Texture *owner = nullptr;
 		TextureFormat format;
 		WGPUTextureFormat wgpu_format = WGPUTextureFormat_Undefined;
