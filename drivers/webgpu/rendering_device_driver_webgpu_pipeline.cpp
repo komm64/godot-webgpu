@@ -1045,8 +1045,9 @@ WGPUTextureView RenderingDeviceDriverWebGPU::_depth_float_copy_view(Texture *p_t
 			return copy->view;
 		}
 	}
-	ERR_FAIL_COND_V_MSG(p_tex->view_dim != WGPUTextureViewDimension_2D && p_tex->view_dim != WGPUTextureViewDimension_2DArray, p_tex->view,
-			"WebGPU: only 2D depth textures can be bound to float texture slots.");
+	// Layers are copied one by one, so any layered 2D view (array, cube, cube array) works.
+	ERR_FAIL_COND_V_MSG(p_tex->view_dim == WGPUTextureViewDimension_3D || p_tex->view_dim == WGPUTextureViewDimension_1D, p_tex->view,
+			"WebGPU: 1D and 3D depth textures cannot be bound to float texture slots.");
 
 	const WGPUTextureFormat format = features.float32_filterable ? WGPUTextureFormat_R32Float : WGPUTextureFormat_R16Float;
 	if (!depth_copy_pipeline) {

@@ -241,7 +241,8 @@ where the shader samples it with a filtering sampler.
 - With `float32-filterable`, float formats are native. Depth never is.
 - A depth texture bound to a float slot is read through a float copy (R32F,
   or R16F without `float32-filterable`). A blit refreshes the copy before the
-  next pass that follows a depth write, copy or clear.
+  next pass that follows a depth write, copy or clear. Layers are blitted one
+  by one, so 2D, array and cube depth textures work; 1D and 3D ones do not.
 - A depth image sampled both with and without comparison gets a float alias
   binding after its group's last binding. Non-comparison samples read the alias,
   which is bound to the float copy; comparison samples keep the depth binding.
