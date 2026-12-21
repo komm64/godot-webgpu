@@ -50,9 +50,28 @@ const GodotWebGPU = {
 						&& typeof p_desc.format === 'string' && p_desc.format.endsWith('-srgb') && p_desc.format !== this.format) {
 					p_desc.usage = this.usage & ~STORAGE;
 				}
+				// emdawnwebgpu has no swizzle field either; the driver sets it
+				// right before the call (godot_js_webgpu_next_view_swizzle).
+				const swizzle = GodotWebGPU.nextSwizzle;
+				if (swizzle) {
+					GodotWebGPU.nextSwizzle = null;
+					p_desc = Object.assign({}, p_desc, { swizzle: swizzle, usage: GPUTextureUsage.TEXTURE_BINDING });
+				}
 				return createView.call(this, p_desc);
 			};
 		},
+		nextSwizzle: null,
+	},
+
+	godot_js_webgpu_has_feature__deps: ['$WebGPU'],
+	godot_js_webgpu_has_feature__sig: 'ipp',
+	godot_js_webgpu_has_feature: function (p_device, p_name) {
+		return WebGPU.getJsObject(p_device).features.has(GodotRuntime.parseString(p_name)) ? 1 : 0;
+	},
+
+	godot_js_webgpu_next_view_swizzle__sig: 'vp',
+	godot_js_webgpu_next_view_swizzle: function (p_code) {
+		GodotWebGPU.nextSwizzle = GodotRuntime.parseString(p_code);
 	},
 
 	// fence_wait() suspends here through JSPI until the queue has finished all

@@ -41,6 +41,8 @@
 
 extern "C" int godot_js_webgpu_queue_wait(WGPUQueue p_queue); // library_godot_webgpu.js, suspends via JSPI.
 extern "C" int godot_js_webgpu_buffers_read(uint32_t p_count, const WGPUBuffer *p_buffers, const uint32_t *p_ranges, uint8_t *const *p_dsts); // Same, maps and copies back.
+extern "C" int godot_js_webgpu_has_feature(WGPUDevice p_device, const char *p_name); // library_godot_webgpu.js.
+extern "C" void godot_js_webgpu_next_view_swizzle(const char *p_code); // Same, consumed by the next createView.
 
 static void _work_done_callback(WGPUQueueWorkDoneStatus p_status, void *p_userdata1, void *p_userdata2) {
 	RenderingDeviceDriverWebGPU::_on_work_done(p_status, static_cast<RenderingDeviceDriverWebGPU::WorkDoneContext *>(p_userdata1));
@@ -253,6 +255,9 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 	features.indirect_first_instance = wgpuDeviceHasFeature(device, WGPUFeatureName_IndirectFirstInstance) != 0;
 	features.depth_clip_control = wgpuDeviceHasFeature(device, WGPUFeatureName_DepthClipControl) != 0;
 	features.subgroups = wgpuDeviceHasFeature(device, WGPUFeatureName_Subgroups) != 0;
+	features.component_swizzle = godot_js_webgpu_has_feature(device, "texture-component-swizzle") != 0;
+	features.formats_tier1 = godot_js_webgpu_has_feature(device, "texture-formats-tier1") != 0;
+	features.rg11b10ufloat_renderable = features.rg11b10ufloat_renderable || features.formats_tier1;
 
 	// DeviceFamily does not have a DEVICE_WEBGPU enumerator; leave DEVICE_UNKNOWN.
 	capabilities.device_family = DEVICE_UNKNOWN;
@@ -1186,11 +1191,68 @@ bool RenderingDeviceDriverWebGPU::_resolve_swizzle(const TextureView &p_view, Te
 	return r_swizzle[0] != TEXTURE_SWIZZLE_R || r_swizzle[1] != TEXTURE_SWIZZLE_G || r_swizzle[2] != TEXTURE_SWIZZLE_B || r_swizzle[3] != TEXTURE_SWIZZLE_A;
 }
 
+static uint32_t _wgpu_format_channel_count(WGPUTextureFormat p_format) {
+	switch (p_format) {
+		case WGPUTextureFormat_R8Unorm:
+		case WGPUTextureFormat_R8Snorm:
+		case WGPUTextureFormat_R8Uint:
+		case WGPUTextureFormat_R8Sint:
+		case WGPUTextureFormat_R16Uint:
+		case WGPUTextureFormat_R16Sint:
+		case WGPUTextureFormat_R16Float:
+		case WGPUTextureFormat_R32Float:
+		case WGPUTextureFormat_R32Uint:
+		case WGPUTextureFormat_R32Sint:
+			return 1;
+		case WGPUTextureFormat_RG8Unorm:
+		case WGPUTextureFormat_RG8Snorm:
+		case WGPUTextureFormat_RG8Uint:
+		case WGPUTextureFormat_RG8Sint:
+		case WGPUTextureFormat_RG16Uint:
+		case WGPUTextureFormat_RG16Sint:
+		case WGPUTextureFormat_RG16Float:
+		case WGPUTextureFormat_RG32Float:
+		case WGPUTextureFormat_RG32Uint:
+		case WGPUTextureFormat_RG32Sint:
+			return 2;
+		default:
+			return 4;
+	}
+}
+
+// Gives the next wgpuTextureCreateView a "texture-component-swizzle" swizzle
+// (emdawnwebgpu has no field for it; library_godot_webgpu.js adds it). Skipped
+// when the swizzle restates the format's defaults (missing channels read 0, alpha
+// 1). A swizzled view is sampled only (the JS side narrows its usage to
+// TEXTURE_BINDING), so render targets still get one: an opaque viewport's
+// texture reads alpha as 1 through it.
+void RenderingDeviceDriverWebGPU::_prepare_view_swizzle(WGPUTexture p_tex, WGPUTextureFormat p_view_format, const TextureSwizzle p_swizzle[4]) {
+	if (!features.component_swizzle || !(wgpuTextureGetUsage(p_tex) & WGPUTextureUsage_TextureBinding)) {
+		return;
+	}
+	const uint32_t channels = _wgpu_format_channel_count(p_view_format);
+	static const char CHARS[] = { '?', '0', '1', 'r', 'g', 'b', 'a' }; // TextureSwizzle order.
+	char code[5] = {};
+	bool is_default = true;
+	for (uint32_t i = 0; i < 4; i++) {
+		TextureSwizzle s = p_swizzle[i];
+		if (s >= TEXTURE_SWIZZLE_R && uint32_t(s - TEXTURE_SWIZZLE_R) >= channels) {
+			s = (s == TEXTURE_SWIZZLE_A) ? TEXTURE_SWIZZLE_ONE : TEXTURE_SWIZZLE_ZERO;
+		}
+		const TextureSwizzle def = (i < channels) ? TextureSwizzle(TEXTURE_SWIZZLE_R + i) : ((i == 3) ? TEXTURE_SWIZZLE_ONE : TEXTURE_SWIZZLE_ZERO);
+		is_default = is_default && s == def;
+		code[i] = CHARS[s];
+	}
+	if (!is_default) {
+		godot_js_webgpu_next_view_swizzle(code);
+	}
+}
+
 uint64_t RenderingDeviceDriverWebGPU::_compute_texture_size(const TextureFormat &p_format) const {
 	const uint32_t layers = (p_format.texture_type == TEXTURE_TYPE_3D) ? 1U : MAX(1U, p_format.array_layers);
 	const uint32_t depth = (p_format.texture_type == TEXTURE_TYPE_3D) ? MAX(1U, p_format.depth) : 1U;
 	const uint64_t mip_chain_size = get_image_format_required_size(p_format.format, p_format.width, p_format.height, depth, MAX(1U, p_format.mipmaps));
-	const uint32_t sample_count = (p_format.samples == TEXTURE_SAMPLES_4) ? 4U : 1U;
+	const uint32_t sample_count = webgpu_sample_count(p_format.samples);
 	return mip_chain_size * layers * sample_count;
 }
 
@@ -1200,17 +1262,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 	WGPUTextureFormat wgpu_format = _format_to_wgpu(p_format.format);
 	ERR_FAIL_COND_V_MSG(wgpu_format == WGPUTextureFormat_Undefined, TextureID(), vformat("WebGPU: unsupported texture format %d.", int(p_format.format)));
 
-	uint32_t sample_count = 1;
-	switch (p_format.samples) {
-		case TEXTURE_SAMPLES_1:
-			sample_count = 1;
-			break;
-		case TEXTURE_SAMPLES_4:
-			sample_count = 4;
-			break;
-		default:
-			ERR_FAIL_V_MSG(TextureID(), vformat("WebGPU: unsupported sample count %d (only 1 and 4 are supported).", int(TEXTURE_SAMPLES_COUNT[p_format.samples])));
-	}
+	const uint32_t sample_count = webgpu_sample_count(p_format.samples);
 
 	WGPUTextureDimension dim = WGPUTextureDimension_2D;
 	WGPUTextureViewDimension view_dim = WGPUTextureViewDimension_2D;
@@ -1325,6 +1377,12 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 	view_desc.aspect = _default_aspect_for_format(view_rd_format);
 
 	_view_usage_for_format(view_desc, wgpu_tex, wgpu_format);
+	{
+		TextureSwizzle swizzle[4];
+		if (_resolve_swizzle(p_view, swizzle)) {
+			_prepare_view_swizzle(wgpu_tex, view_wgpu_format, swizzle);
+		}
+	}
 	WGPUTextureView wgpu_view = wgpuTextureCreateView(wgpu_tex, &view_desc);
 	if (!wgpu_view) {
 		wgpuTextureDestroy(wgpu_tex);
@@ -1379,6 +1437,12 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared(TextureID p_or
 	view_desc.aspect = _default_aspect_for_format(view_rd_format);
 
 	_view_usage_for_format(view_desc, owner->tex, wgpuTextureGetFormat(owner->tex));
+	{
+		TextureSwizzle swizzle[4];
+		if (_resolve_swizzle(p_view, swizzle)) {
+			_prepare_view_swizzle(owner->tex, view_wgpu_format, swizzle);
+		}
+	}
 	WGPUTextureView wgpu_view = wgpuTextureCreateView(owner->tex, &view_desc);
 	ERR_FAIL_NULL_V_MSG(wgpu_view, TextureID(), "WebGPU: failed to create shared texture view.");
 
@@ -1446,6 +1510,12 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared_from_slice(Tex
 	view_desc.aspect = _default_aspect_for_format(view_rd_format);
 
 	_view_usage_for_format(view_desc, owner->tex, wgpuTextureGetFormat(owner->tex));
+	{
+		TextureSwizzle swizzle[4];
+		if (_resolve_swizzle(p_view, swizzle)) {
+			_prepare_view_swizzle(owner->tex, view_wgpu_format, swizzle);
+		}
+	}
 	WGPUTextureView wgpu_view = wgpuTextureCreateView(owner->tex, &view_desc);
 	ERR_FAIL_NULL_V_MSG(wgpu_view, TextureID(), "WebGPU: failed to create shared texture slice view.");
 
@@ -1551,6 +1621,12 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 
 	switch (fmt) {
 		// Renderable color formats (WebGPU Texture Format Capabilities).
+		case WGPUTextureFormat_RGBA8UnormSrgb:
+		case WGPUTextureFormat_BGRA8UnormSrgb:
+			usage.set_flag(TEXTURE_USAGE_COLOR_ATTACHMENT_BIT);
+			break;
+
+		// Renderable; storage with "texture-formats-tier1".
 		case WGPUTextureFormat_R8Unorm:
 		case WGPUTextureFormat_R8Uint:
 		case WGPUTextureFormat_R8Sint:
@@ -1563,11 +1639,21 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 		case WGPUTextureFormat_RG16Uint:
 		case WGPUTextureFormat_RG16Sint:
 		case WGPUTextureFormat_RG16Float:
-		case WGPUTextureFormat_RGBA8UnormSrgb:
-		case WGPUTextureFormat_BGRA8UnormSrgb:
 		case WGPUTextureFormat_RGB10A2Uint:
 		case WGPUTextureFormat_RGB10A2Unorm:
 			usage.set_flag(TEXTURE_USAGE_COLOR_ATTACHMENT_BIT);
+			if (features.formats_tier1) {
+				usage.set_flag(TEXTURE_USAGE_STORAGE_BIT);
+			}
+			break;
+
+		// Storage with "texture-formats-tier1"; renderable too.
+		case WGPUTextureFormat_R8Snorm:
+		case WGPUTextureFormat_RG8Snorm:
+			if (features.formats_tier1) {
+				usage.set_flag(TEXTURE_USAGE_COLOR_ATTACHMENT_BIT);
+				usage.set_flag(TEXTURE_USAGE_STORAGE_BIT);
+			}
 			break;
 
 		// Renderable + storage color formats.
@@ -1592,6 +1678,9 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 
 		case WGPUTextureFormat_RGBA8Snorm:
 			usage.set_flag(TEXTURE_USAGE_STORAGE_BIT);
+			if (features.formats_tier1) {
+				usage.set_flag(TEXTURE_USAGE_COLOR_ATTACHMENT_BIT);
+			}
 			break;
 
 		case WGPUTextureFormat_BGRA8Unorm:
@@ -1604,6 +1693,9 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 		case WGPUTextureFormat_RG11B10Ufloat:
 			if (features.rg11b10ufloat_renderable) {
 				usage.set_flag(TEXTURE_USAGE_COLOR_ATTACHMENT_BIT);
+			}
+			if (features.formats_tier1) {
+				usage.set_flag(TEXTURE_USAGE_STORAGE_BIT);
 			}
 			break;
 

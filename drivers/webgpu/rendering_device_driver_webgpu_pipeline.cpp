@@ -260,16 +260,6 @@ static WGPUFrontFace _front_face_to_wgpu(RDD::PolygonFrontFace p_face) {
 	return (p_face == RDD::POLYGON_FRONT_FACE_COUNTER_CLOCKWISE) ? WGPUFrontFace_CCW : WGPUFrontFace_CW;
 }
 
-static uint32_t _sample_count_to_wgpu(RDD::TextureSamples p_samples) {
-	switch (p_samples) {
-		case RDD::TEXTURE_SAMPLES_4:
-			return 4;
-		case RDD::TEXTURE_SAMPLES_1:
-		default:
-			return 1;
-	}
-}
-
 static void _build_stage_constants(
 		const LocalVector<RDD::ShaderSpecializationConstant> &p_shader_specs,
 		const RDD::PipelineSpecializationConstant *p_values,
@@ -531,8 +521,10 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	const WGPUCullMode cull_mode = _cull_mode_to_wgpu(p_rasterization_state.cull_mode);
 	const bool unclipped_depth = p_rasterization_state.enable_depth_clamp && features.depth_clip_control;
 
-	const uint32_t sample_count = _sample_count_to_wgpu(p_multisample_state.sample_count);
-	const uint32_t sample_mask = p_multisample_state.sample_mask.is_empty() ? 0xFFFFFFFFU : p_multisample_state.sample_mask[0];
+	const uint32_t sample_count = webgpu_sample_count(p_multisample_state.sample_count);
+	// A mask written for a count WebGPU rounded up would leave samples unwritten.
+	const bool rounded = TEXTURE_SAMPLES_COUNT[p_multisample_state.sample_count] != sample_count;
+	const uint32_t sample_mask = (rounded || p_multisample_state.sample_mask.is_empty()) ? 0xFFFFFFFFU : p_multisample_state.sample_mask[0];
 	const bool alpha_to_coverage = p_multisample_state.enable_alpha_to_coverage;
 
 	// Vertex format bindings.
@@ -1294,7 +1286,7 @@ void RenderingDeviceDriverWebGPU::_replay_clear_attachments(
 		const AttachmentReference &ref = sp.color_references[i];
 		if (ref.attachment != AttachmentReference::UNUSED && ref.attachment < rp->attachments.size()) {
 			color_formats[i] = _format_to_wgpu(rp->attachments[ref.attachment].format);
-			sample_count = _sample_count_to_wgpu(rp->attachments[ref.attachment].samples);
+			sample_count = webgpu_sample_count(rp->attachments[ref.attachment].samples);
 		} else {
 			color_formats[i] = WGPUTextureFormat_Undefined;
 		}
@@ -1304,7 +1296,7 @@ void RenderingDeviceDriverWebGPU::_replay_clear_attachments(
 	if (sp.depth_stencil_reference.attachment != AttachmentReference::UNUSED && sp.depth_stencil_reference.attachment < rp->attachments.size()) {
 		ds_format = _format_to_wgpu(rp->attachments[sp.depth_stencil_reference.attachment].format);
 		if (color_count == 0) {
-			sample_count = _sample_count_to_wgpu(rp->attachments[sp.depth_stencil_reference.attachment].samples);
+			sample_count = webgpu_sample_count(rp->attachments[sp.depth_stencil_reference.attachment].samples);
 		}
 	}
 

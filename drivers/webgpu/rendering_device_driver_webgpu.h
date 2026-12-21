@@ -43,6 +43,13 @@ class RenderingContextDriverWebGPU;
 // only when the error is already known (the callback ran synchronously).
 bool webgpu_pop_error_scope(WGPUDevice p_device, WGPUInstance p_instance, const String &p_context_name);
 
+// WebGPU only has 1x and 4x multisampling. Every other MSAA count (2x, 8x, ...)
+// becomes 4x, so textures, render passes and pipelines always agree and RD's
+// resolve attachments stay valid.
+inline uint32_t webgpu_sample_count(RenderingDeviceCommons::TextureSamples p_samples) {
+	return p_samples == RenderingDeviceCommons::TEXTURE_SAMPLES_1 ? 1U : 4U;
+}
+
 class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
 public:
 	struct WorkDoneContext {
@@ -77,6 +84,8 @@ private:
 		bool indirect_first_instance = false;
 		bool depth_clip_control = false;
 		bool subgroups = false;
+		bool component_swizzle = false; // "texture-component-swizzle", applied through library_godot_webgpu.js.
+		bool formats_tier1 = false; // "texture-formats-tier1": storage for 8/16-bit one- and two-channel formats.
 	};
 
 	struct RetiredResource {
@@ -588,6 +597,7 @@ private:
 	static bool _are_formats_view_compatible(WGPUTextureFormat p_a, WGPUTextureFormat p_b);
 	static WGPUTextureAspect _default_aspect_for_format(DataFormat p_format);
 	static bool _resolve_swizzle(const TextureView &p_view, TextureSwizzle r_swizzle[4]);
+	void _prepare_view_swizzle(WGPUTexture p_tex, WGPUTextureFormat p_view_format, const TextureSwizzle p_swizzle[4]);
 	uint64_t _compute_texture_size(const TextureFormat &p_format) const;
 
 	RenderingShaderContainerFormatWebGPU shader_container_format;

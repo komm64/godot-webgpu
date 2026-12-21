@@ -109,9 +109,15 @@ unsupported.
   are checked as well; tests cover odd widths, small compressed mips, layers
   and 3D slices in both directions.
 - Swizzles that only restate the format's default are identity. Others use
-  `texture-component-swizzle`; without it, the swizzle is applied in WGSL by
-  an override constant.
-- `texture_get_usages_supported_by_format()` reports what the device can do.
+  `texture-component-swizzle` (Chrome/Edge 143+) on a sampled-only view, so a
+  render target's texture also gets one (an opaque viewport reads alpha 1).
+  Without the feature the swizzle is not applied yet; the WGSL fallback is
+  planned (`needs_shader_swizzle` records it). RD's L8 and LA8 images rely
+  on this (R8 as RRR1, RG8 as RRRG).
+- WebGPU has only 1x and 4x MSAA. Every other count becomes 4x in textures,
+  passes and pipelines alike, so RD's resolve attachments stay valid.
+- `texture_get_usages_supported_by_format()` reports what the device can do,
+  including the storage and render formats `texture-formats-tier1` adds.
 - `texture_create_from_extension()` accepts only textures from the same
   device, through a handle registry that tracks owner and view lifetime.
 - Clears of textures that are not attachments, depth resolves, and blits that
