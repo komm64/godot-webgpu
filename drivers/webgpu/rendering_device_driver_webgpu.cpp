@@ -40,6 +40,7 @@
 #include <cstdint>
 
 extern "C" int godot_js_webgpu_queue_wait(WGPUQueue p_queue); // library_godot_webgpu.js, suspends via JSPI.
+extern "C" int godot_js_webgpu_buffers_read(uint32_t p_count, const WGPUBuffer *p_buffers, const uint32_t *p_ranges, uint8_t *const *p_dsts); // Same, maps and copies back.
 
 static void _work_done_callback(WGPUQueueWorkDoneStatus p_status, void *p_userdata1, void *p_userdata2) {
 	RenderingDeviceDriverWebGPU::_on_work_done(p_status, static_cast<RenderingDeviceDriverWebGPU::WorkDoneContext *>(p_userdata1));
@@ -279,6 +280,9 @@ RDD::BufferID RenderingDeviceDriverWebGPU::buffer_create(uint64_t p_size, BitFie
 	const bool is_persistent = p_usage.has_flag(BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT);
 	const bool is_cpu_visible = (p_allocation_type == MEMORY_ALLOCATION_TYPE_CPU) || is_persistent;
 	const bool is_readback = (p_allocation_type == MEMORY_ALLOCATION_TYPE_CPU) && p_usage.has_flag(BUFFER_USAGE_TRANSFER_TO_BIT);
+	// A pure download target (RD's get_data / download staging) can be mapped
+	// for reading; WebGPU allows MapRead only together with CopyDst.
+	const bool is_download = is_readback && !is_persistent && (uint64_t(p_usage) & ~uint64_t(BUFFER_USAGE_TRANSFER_TO_BIT)) == 0;
 
 	uint64_t aligned_size = STEPIFY(p_size, 4ULL);
 	uint32_t slice_count = 1;
@@ -316,6 +320,10 @@ RDD::BufferID RenderingDeviceDriverWebGPU::buffer_create(uint64_t p_size, BitFie
 		wgpu_usage |= WGPUBufferUsage_Indirect;
 	}
 
+	if (is_download) {
+		wgpu_usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+	}
+
 	WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
 	desc.usage = wgpu_usage;
 	desc.size = total_size;
@@ -347,6 +355,7 @@ RDD::BufferID RenderingDeviceDriverWebGPU::buffer_create(uint64_t p_size, BitFie
 	buf->dirty_slice_mask = is_persistent ? 1U : 0U;
 	buf->texel_format = DATA_FORMAT_MAX;
 	buf->last_use_generation = 0;
+	buf->readback = is_download;
 
 	if (is_persistent) {
 		persistent_buffers.push_back(buf);
@@ -378,6 +387,14 @@ void RenderingDeviceDriverWebGPU::buffer_free(BufferID p_buffer) {
 		total_memory_used -= buf->alloc_size;
 	} else {
 		total_memory_used = 0;
+	}
+	if (buf->readback) {
+		for (uint32_t i = 0; i < pending_readbacks.size(); i++) {
+			if (pending_readbacks[i].buffer == buf) {
+				pending_readbacks.remove_at_unordered(i);
+				break;
+			}
+		}
 	}
 	if (buf->cpu) {
 		memfree(buf->cpu);
@@ -1941,7 +1958,7 @@ Error RenderingDeviceDriverWebGPU::fence_wait(FenceID p_fence) {
 		ERR_FAIL_V_MSG(FAILED, "WebGPU: fence_wait failed because the device was lost.");
 	}
 	if (completed_generation >= fence->generation) {
-		return OK;
+		return _resolve_readbacks();
 	}
 
 	WGPUQueue queue = context_driver ? context_driver->wgpu_queue() : nullptr;
@@ -1960,6 +1977,45 @@ Error RenderingDeviceDriverWebGPU::fence_wait(FenceID p_fence) {
 	if (completed_generation < fence->generation) {
 		ERR_FAIL_V_MSG(FAILED, "WebGPU: fence generation did not complete after wait.");
 	}
+	return _resolve_readbacks();
+}
+
+void RenderingDeviceDriverWebGPU::_queue_readback(Buffer *p_buffer, uint64_t p_offset, uint64_t p_size) {
+	// mapAsync wants an 8-aligned offset and a 4-aligned size.
+	const uint64_t begin = p_offset & ~7ULL;
+	const uint64_t end = MIN(STEPIFY(p_offset + p_size, 4ULL), p_buffer->alloc_size);
+	for (PendingReadback &pr : pending_readbacks) {
+		if (pr.buffer == p_buffer) {
+			pr.begin = MIN(pr.begin, begin);
+			pr.end = MAX(pr.end, end);
+			return;
+		}
+	}
+	pending_readbacks.push_back({ p_buffer, begin, end });
+}
+
+// RD reads a download buffer only after a fence_wait covering the copy, so
+// the copy-back lives here: one JSPI suspension maps every pending buffer.
+Error RenderingDeviceDriverWebGPU::_resolve_readbacks() {
+	const uint32_t count = pending_readbacks.size();
+	if (count == 0) {
+		return OK;
+	}
+	LocalVector<WGPUBuffer> handles;
+	LocalVector<uint32_t> ranges;
+	LocalVector<uint8_t *> dsts;
+	handles.resize(count);
+	ranges.resize(count * 2);
+	dsts.resize(count);
+	for (uint32_t i = 0; i < count; i++) {
+		const PendingReadback &pr = pending_readbacks[i];
+		handles[i] = pr.buffer->gpu;
+		ranges[i * 2 + 0] = uint32_t(pr.begin);
+		ranges[i * 2 + 1] = uint32_t(pr.end - pr.begin);
+		dsts[i] = pr.buffer->cpu + pr.begin;
+	}
+	pending_readbacks.clear();
+	ERR_FAIL_COND_V_MSG(!godot_js_webgpu_buffers_read(count, handles.ptr(), ranges.ptr(), dsts.ptr()), FAILED, "WebGPU: reading back download buffers failed.");
 	return OK;
 }
 
@@ -2977,6 +3033,9 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 						return err;
 					}
 					wgpuCommandEncoderCopyBufferToBuffer(r_state.encoder, src->gpu, src_off, dst->gpu, dst_off, copy_size);
+					if (dst->readback) {
+						_queue_readback(dst, dst_off, copy_size);
+					}
 				}
 			} break;
 
@@ -3114,9 +3173,11 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 						}
 						wgpuCommandEncoderCopyBufferToTexture(r_state.encoder, &buf_info, &tex_info, &copy_size);
 					} else {
-						// Note: if dst is a CPU-allocated readback buffer, data stays in its GPU twin;
-						// GPU-to-CPU readback (buffer_get_data/texture_get_data) is a later task.
 						wgpuCommandEncoderCopyTextureToBuffer(r_state.encoder, &tex_info, &buf_info, &copy_size);
+						if (buf->readback) {
+							const uint64_t written = uint64_t(bytes_per_row) * uint64_t(blocks_h) * uint64_t(reg_d);
+							_queue_readback(buf, reg.buffer_offset, written);
+						}
 					}
 				}
 			} break;

@@ -90,7 +90,9 @@ handled at replay (section 7).
   unchanged bytes is added later, measured, and only for slices the GPU never
   writes.
 - *Readback.* Each outstanding download has its own `MAP_READ | COPY_DST`
-  buffer (section 5).
+  buffer (section 5). Replay records the bytes a copy writes into it, and the
+  next `fence_wait()` maps all of them in one JSPI suspension and copies them
+  into the CPU shadow that `buffer_map()` returns.
 - *Texel buffers.* `buffer_set_texel_format()` is used by RD. The translator
   lowers typed texel fetch and store to a storage buffer with format
   conversion in WGSL.

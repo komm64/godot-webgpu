@@ -108,6 +108,9 @@ private:
 		uint32_t dirty_slice_mask = 0;
 		DataFormat texel_format = DATA_FORMAT_MAX;
 		uint64_t last_use_generation = 0;
+		// Download buffer: its GPU twin is MapRead|CopyDst, and fence_wait copies
+		// what the GPU wrote back into `cpu` (see _resolve_readbacks).
+		bool readback = false;
 #ifdef DEBUG_ENABLED
 		uint64_t last_frame_mapped = UINT64_MAX;
 #endif
@@ -453,6 +456,17 @@ private:
 	LocalVector<PendingSubmission> pending_submissions;
 	LocalVector<RetiredResource> retire_list;
 	LocalVector<Buffer *> persistent_buffers;
+
+	// GPU writes into download buffers, recorded at replay and copied back to
+	// their CPU shadows by the next fence_wait.
+	struct PendingReadback {
+		Buffer *buffer = nullptr;
+		uint64_t begin = 0;
+		uint64_t end = 0;
+	};
+	LocalVector<PendingReadback> pending_readbacks;
+	void _queue_readback(Buffer *p_buffer, uint64_t p_offset, uint64_t p_size);
+	Error _resolve_readbacks();
 
 	// Reusable per-submission scratch storage (no per-frame heap allocation beyond growth).
 	LocalVector<UploadedRange> replay_uploaded_ranges;

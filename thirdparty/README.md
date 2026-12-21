@@ -1075,6 +1075,8 @@ Patches:
 - `0007-depth-alias.patch` (Godot-specific): `set_depth_alias_binding` gives a depth image a float
   alias binding (`<name>_float`); non-comparison samples of the image read the alias, so a
   filtering sampler shared with them stays valid. `is_depth_alias_used` reports whether it was emitted.
+- `0008-point-coord.patch` (Godot-specific): WGSL has no `gl_PointCoord`; read it as a private
+  `vec2f(0.5)` instead of failing the shader (WebGPU points are always one pixel).
 
 
 ## spirv-headers

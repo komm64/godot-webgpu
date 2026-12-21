@@ -3280,7 +3280,8 @@ void CompilerWGSL::emit_resources()
 				    clip_distance_count =
 				        get_variable_data_type(var).array.empty() ? 1 : get_variable_data_type(var).array.back();
 			    statement("var<private> ", builtin_to_glsl(builtin, var.storage), " : ",
-			              type_to_glsl(get_variable_data_type(var)), ";");
+			              type_to_glsl(get_variable_data_type(var)),
+			              builtin == BuiltInPointCoord ? " = vec2f(0.5)" : "", ";");
 			    emitted = true;
 		    }
 		    else if (is_builtin_type(get_variable_data_type(var)))
@@ -3438,6 +3439,9 @@ void CompilerWGSL::add_stage_io_builtin(SmallVector<StageIOMember> &members, Bui
 			return;
 		}
 		if (builtin == BuiltInPosition && storage == StorageClassInput)
+			return;
+		// Points are always one pixel in WGSL, so gl_PointCoord is the pixel center (see the private variable).
+		if (builtin == BuiltInPointCoord && storage == StorageClassInput)
 			return;
 		if (builtin == BuiltInClipDistance)
 		{
