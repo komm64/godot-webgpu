@@ -203,6 +203,7 @@ private:
 			uint32_t binding_count = 0;
 			uint32_t depth_alias_binding = UINT32_MAX; // Float alias of a depth texture (see the README).
 			bool has_dynamic_offset = false;
+			bool writable = false;
 			Buffer *buffer = nullptr;
 			uint32_t texture_offset = 0;
 			uint32_t texture_count = 0;
@@ -226,6 +227,7 @@ private:
 		LocalVector<Texture *> textures;
 		LocalVector<Sampler *> samplers;
 		LocalVector<Buffer *> dynamic_buffers;
+		LocalVector<Buffer *> owned_buffers; // Stand-ins for a buffer bound to two writable slots.
 		LocalVector<CachedBindGroup> cached_groups;
 		uint64_t cache_lru_counter = 0;
 		uint64_t last_use_generation = 0;

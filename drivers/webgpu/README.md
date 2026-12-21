@@ -96,6 +96,9 @@ handled at replay (section 7).
 - *Texel buffers.* `buffer_set_texel_format()` is used by RD. The translator
   lowers typed texel fetch and store to a storage buffer with format
   conversion in WGSL.
+- *Aliased storage.* WebGPU rejects one buffer in two writable bindings of a
+  group, which RD does with placeholders (particles' unused emission buffer).
+  Every later such binding gets a stand-in buffer that the uniform set owns.
 
 **Textures.** A view or slice is a `GPUTextureView` on the owner. Only formats
 WebGPU calls view-compatible go in `viewFormats`; for other reinterpretations
@@ -116,6 +119,8 @@ unsupported.
   on this (R8 as RRR1, RG8 as RRRG).
 - WebGPU has only 1x and 4x MSAA. Every other count becomes 4x in textures,
   passes and pipelines alike, so RD's resolve attachments stay valid.
+  Single-sample 2D copy destinations in a renderable format also get
+  `RENDER_ATTACHMENT`, because RD may resolve into any of them.
 - `texture_get_usages_supported_by_format()` reports what the device can do,
   including the storage and render formats `texture-formats-tier1` adds.
 - `texture_create_from_extension()` accepts only textures from the same

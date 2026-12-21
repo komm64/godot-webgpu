@@ -1325,6 +1325,10 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 	WGPUTextureUsage wgpu_usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
 	if (p_format.usage_bits & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
 		wgpu_usage |= WGPUTextureUsage_RenderAttachment;
+	} else if ((p_format.usage_bits & TEXTURE_USAGE_CAN_COPY_TO_BIT) && p_format.samples == TEXTURE_SAMPLES_1 && dim == WGPUTextureDimension_2D &&
+			texture_get_usages_supported_by_format(p_format.format, false).has_flag(TEXTURE_USAGE_COLOR_ATTACHMENT_BIT)) {
+		// A multisample resolve may target any copy destination; WebGPU resolves in a render pass.
+		wgpu_usage |= WGPUTextureUsage_RenderAttachment;
 	}
 	if (p_format.usage_bits & TEXTURE_USAGE_STORAGE_BIT) {
 		wgpu_usage |= WGPUTextureUsage_StorageBinding;

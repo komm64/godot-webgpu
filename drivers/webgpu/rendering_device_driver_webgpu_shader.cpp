@@ -702,6 +702,18 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 					memdelete(uset);
 					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: persistent dynamic buffer bound to non-dynamic binding %d in set %d.", ud.rd_binding, p_set_index));
 				}
+				if (ud.writable && !is_dyn_uniform) {
+					// WebGPU forbids one buffer in two writable slots of a group (Godot does it with
+					// placeholders, e.g. particles' unused emission buffer), so later slots get a stand-in.
+					for (const UniformSet::Binding &prev : uset->bindings) {
+						if (prev.type == UNIFORM_TYPE_STORAGE_BUFFER && prev.writable && prev.buffer == buf) {
+							buf = reinterpret_cast<Buffer *>(buffer_create(buf->size, BUFFER_USAGE_STORAGE_BIT, MEMORY_ALLOCATION_TYPE_GPU, 0).id);
+							uset->owned_buffers.push_back(buf);
+							break;
+						}
+					}
+				}
+				b.writable = ud.writable;
 				b.buffer = buf;
 				if (is_dyn_uniform) {
 					uset->dynamic_buffers.push_back(buf);
@@ -1135,6 +1147,9 @@ void RenderingDeviceDriverWebGPU::uniform_set_free(UniformSetID p_uniform_set) {
 		}
 	}
 	uset->cached_groups.clear();
+	for (Buffer *buf : uset->owned_buffers) {
+		buffer_free(BufferID(buf));
+	}
 
 	memdelete(uset);
 }
