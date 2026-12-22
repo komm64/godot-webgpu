@@ -35,6 +35,8 @@
 #include "core/config/project_settings.h"
 #include "core/math/math_funcs.h"
 
+#include <emscripten/emscripten.h>
+#include <emscripten/eventloop.h>
 #include <webgpu/webgpu.h>
 
 #include <cstdint>
@@ -237,6 +239,10 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 	ERR_FAIL_NULL_V_MSG(queue, ERR_UNCONFIGURED, "WebGPU: queue is not initialized.");
 
 	frame_count = MAX(1U, p_frame_count);
+	// Half the logical cores, less one for the main thread: a full set of background
+	// compiles starves the pipelines a frame is waiting for. The browser is asked
+	// because OS::get_processor_count() is limited to the engine's thread pool on Web.
+	max_background_pipeline_jobs = MAX(EM_ASM_INT({ return navigator.hardwareConcurrency || 1; }) / 2 - 1, 1);
 
 	limits = WGPU_LIMITS_INIT;
 	WGPUStatus status = wgpuDeviceGetLimits(device, &limits);
@@ -5486,9 +5492,16 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		}
 	}
 	pending_submissions.clear();
+	if (pipeline_pump_timeout) {
+		emscripten_clear_timeout(pipeline_pump_timeout);
+	}
 	for (PipelineJob *job : pipeline_jobs) {
-		job->driver = nullptr;
-		job->pipeline = nullptr;
+		if (job->started) {
+			job->driver = nullptr;
+			job->pipeline = nullptr;
+		} else {
+			memdelete(job);
+		}
 	}
 	pipeline_jobs.clear();
 }

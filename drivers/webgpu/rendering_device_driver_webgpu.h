@@ -278,8 +278,9 @@ private:
 		bool u16_requested = false;
 		bool u32_requested = false;
 
-		// Retained immutable inputs for lazy strip-index-format variant creation.
-		struct StripVariantDesc {
+		// Immutable inputs, kept until the pipeline has been requested from the browser.
+		// Strips keep them for their index format variants, created on first use.
+		struct RenderDesc {
 			WGPUShaderModule vert_module = nullptr;
 			WGPUShaderModule frag_module = nullptr;
 			WGPUPipelineLayout pipeline_layout = nullptr;
@@ -299,20 +300,22 @@ private:
 			LocalVector<PipelineSpecializationConstant> spec_constants;
 			LocalVector<ShaderSpecializationConstant> shader_spec_constants;
 		};
-		StripVariantDesc *strip_desc = nullptr;
+		RenderDesc *render_desc = nullptr;
 		// Multiview emulation: the same pipeline with the view index override set to 1, 2, ...
 		Pipeline *next_view = nullptr;
 
 		uint64_t last_use_generation = 0;
 	};
 
-	// One create*PipelineAsync call in flight, owned by its callback. The callback
-	// publishes the handle into *slot unless the pipeline or the driver is gone.
+	// One create*PipelineAsync call, queued or in flight. Once started it is owned by
+	// its callback, which publishes the handle unless the pipeline or driver is gone.
 	struct PipelineJob {
 		RenderingDeviceDriverWebGPU *driver = nullptr;
 		Pipeline *pipeline = nullptr;
 		WGPURenderPipeline *render_slot = nullptr;
+		WGPUIndexFormat strip_index_format = WGPUIndexFormat_Undefined;
 		String label;
+		bool started = false;
 		bool awaited = false;
 	};
 
@@ -494,6 +497,9 @@ private:
 	LocalVector<PendingSubmission> pending_submissions;
 	LocalVector<PipelineJob *> pipeline_jobs;
 	uint32_t awaited_pipeline_jobs = 0;
+	uint32_t started_pipeline_jobs = 0;
+	uint32_t max_background_pipeline_jobs = 0;
+	int pipeline_pump_timeout = 0;
 	LocalVector<RetiredResource> retire_list;
 	LocalVector<Buffer *> persistent_buffers;
 
@@ -572,33 +578,13 @@ private:
 	void _end_compute_pass(ReplayState &r_state);
 	void _split_render_pass(ReplayState &r_state, bool p_force_depth_read_only, bool p_force_stencil_read_only);
 	static void _pipeline_job_finish(PipelineJob *p_job, WGPURenderPipeline p_render, WGPUComputePipeline p_compute, WGPUCreatePipelineAsyncStatus p_status, WGPUStringView p_message);
-	PipelineJob *_pipeline_job_start(Pipeline *p_pipeline, WGPURenderPipeline *p_render_slot, const String &p_label);
+	PipelineJob *_pipeline_job_create(Pipeline *p_pipeline, WGPURenderPipeline *p_render_slot, const String &p_label);
+	void _render_pipeline_job_queue(Pipeline *p_pipeline, WGPURenderPipeline *p_render_slot, WGPUIndexFormat p_strip_index_format, const String &p_label);
+	void _render_pipeline_job_start(PipelineJob *p_job);
+	void _pipeline_jobs_pump();
+	void _render_desc_free(Pipeline *p_pipeline);
 	void _pipeline_await(const Pipeline *p_pipeline);
 	void _wait_for_used_pipelines(VectorView<CommandBufferID> p_cmd_buffers);
-	void _create_render_pipeline_variant(
-			Pipeline *p_pipeline,
-			WGPURenderPipeline *r_slot,
-			const String &p_label,
-			WGPUShaderModule p_vert_module,
-			WGPUShaderModule p_frag_module,
-			WGPUPipelineLayout p_pipeline_layout,
-			WGPUPrimitiveTopology p_topology,
-			WGPUIndexFormat p_strip_index_format,
-			WGPUFrontFace p_front_face,
-			WGPUCullMode p_cull_mode,
-			bool p_unclipped_depth,
-			uint32_t p_sample_count,
-			uint32_t p_sample_mask,
-			bool p_alpha_to_coverage,
-			bool p_has_depth_stencil,
-			const WGPUDepthStencilState &p_depth_stencil,
-			const LocalVector<VertexFormat::Binding> &p_vertex_bindings,
-			const LocalVector<WGPUColorTargetState> &p_color_targets,
-			const LocalVector<WGPUBlendState> &p_blend_states,
-			const LocalVector<bool> &p_color_target_has_blend,
-			const LocalVector<ShaderSpecializationConstant> &p_shader_specs,
-			const PipelineSpecializationConstant *p_spec_values,
-			uint32_t p_spec_value_count);
 	WGPURenderPipeline _render_pipeline_get_variant(Pipeline *p_pipeline, WGPUIndexFormat p_strip_index_format);
 	void _push_ring_init();
 	void _push_ring_shutdown();

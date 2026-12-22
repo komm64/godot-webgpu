@@ -32,6 +32,7 @@
 
 #include "core/math/math_funcs.h"
 
+#include <emscripten/eventloop.h>
 #include <webgpu/webgpu.h>
 
 #include <cstdint>
@@ -357,7 +358,9 @@ static bool _wgpu_format_is_sint(WGPUTextureFormat p_fmt) {
 
 // Pipelines are created asynchronously and in parallel. Drawing with one that is
 // still compiling waits in _wait_for_used_pipelines(); nothing is ever skipped.
-RenderingDeviceDriverWebGPU::PipelineJob *RenderingDeviceDriverWebGPU::_pipeline_job_start(Pipeline *p_pipeline, WGPURenderPipeline *p_render_slot, const String &p_label) {
+// Compute pipelines start at once. Render pipelines start in order, a few at a time,
+// except that the ones a frame waits for never queue behind the others.
+RenderingDeviceDriverWebGPU::PipelineJob *RenderingDeviceDriverWebGPU::_pipeline_job_create(Pipeline *p_pipeline, WGPURenderPipeline *p_render_slot, const String &p_label) {
 	PipelineJob *job = memnew(PipelineJob);
 	job->driver = this;
 	job->pipeline = p_pipeline;
@@ -365,6 +368,28 @@ RenderingDeviceDriverWebGPU::PipelineJob *RenderingDeviceDriverWebGPU::_pipeline
 	job->label = p_label;
 	pipeline_jobs.push_back(job);
 	return job;
+}
+
+void RenderingDeviceDriverWebGPU::_render_pipeline_job_queue(Pipeline *p_pipeline, WGPURenderPipeline *p_render_slot, WGPUIndexFormat p_strip_index_format, const String &p_label) {
+	PipelineJob *job = _pipeline_job_create(p_pipeline, p_render_slot, p_label);
+	job->strip_index_format = p_strip_index_format;
+	if (!pipeline_pump_timeout) {
+		// After the current task, so that a frame submitted in it picks its own first.
+		pipeline_pump_timeout = emscripten_set_timeout([](void *p_driver) {
+			RenderingDeviceDriverWebGPU *driver = static_cast<RenderingDeviceDriverWebGPU *>(p_driver);
+			driver->pipeline_pump_timeout = 0;
+			driver->_pipeline_jobs_pump();
+		},
+				0, this);
+	}
+}
+
+void RenderingDeviceDriverWebGPU::_pipeline_jobs_pump() {
+	for (uint32_t i = 0; i < pipeline_jobs.size() && started_pipeline_jobs < max_background_pipeline_jobs; i++) {
+		if (!pipeline_jobs[i]->started) {
+			_render_pipeline_job_start(pipeline_jobs[i]);
+		}
+	}
 }
 
 void RenderingDeviceDriverWebGPU::_pipeline_job_finish(PipelineJob *p_job, WGPURenderPipeline p_render, WGPUComputePipeline p_compute, WGPUCreatePipelineAsyncStatus p_status, WGPUStringView p_message) {
@@ -388,11 +413,13 @@ void RenderingDeviceDriverWebGPU::_pipeline_job_finish(PipelineJob *p_job, WGPUR
 			if (p_message.data != nullptr) {
 				msg = p_message.length == WGPU_STRLEN ? String::utf8(p_message.data) : String::utf8(p_message.data, int(p_message.length));
 			}
-			ERR_PRINT(vformat("WebGPU: failed to create %s (status %d): %s", p_job->label, int(p_status), msg));
+			ERR_PRINT(vformat("WebGPU: failed to create %s pipeline '%s' (status %d): %s", p_job->render_slot ? "render" : "compute", p_job->label, int(p_status), msg));
 		}
 	}
 	if (driver) {
-		driver->pipeline_jobs.erase_unordered(p_job);
+		driver->pipeline_jobs.erase(p_job);
+		driver->started_pipeline_jobs--;
+		driver->_pipeline_jobs_pump();
 		if (p_job->awaited && --driver->awaited_pipeline_jobs == 0) {
 			godot_js_webgpu_pipelines_ready();
 		}
@@ -405,6 +432,9 @@ void RenderingDeviceDriverWebGPU::_pipeline_await(const Pipeline *p_pipeline) {
 		if (job->pipeline == p_pipeline && !job->awaited) {
 			job->awaited = true;
 			awaited_pipeline_jobs++;
+			if (!job->started) {
+				_render_pipeline_job_start(job);
+			}
 		}
 	}
 }
@@ -454,6 +484,7 @@ void RenderingDeviceDriverWebGPU::_wait_for_used_pipelines(VectorView<CommandBuf
 			}
 		}
 	}
+	_pipeline_jobs_pump();
 	if (awaited_pipeline_jobs > 0) {
 		godot_js_webgpu_pipelines_wait();
 	}
@@ -468,35 +499,16 @@ bool RenderingDeviceDriverWebGPU::render_pipeline_is_ready(PipelineID p_pipeline
 	return true;
 }
 
-void RenderingDeviceDriverWebGPU::_create_render_pipeline_variant(
-		Pipeline *p_pipeline,
-		WGPURenderPipeline *r_slot,
-		const String &p_label,
-		WGPUShaderModule p_vert_module,
-		WGPUShaderModule p_frag_module,
-		WGPUPipelineLayout p_pipeline_layout,
-		WGPUPrimitiveTopology p_topology,
-		WGPUIndexFormat p_strip_index_format,
-		WGPUFrontFace p_front_face,
-		WGPUCullMode p_cull_mode,
-		bool p_unclipped_depth,
-		uint32_t p_sample_count,
-		uint32_t p_sample_mask,
-		bool p_alpha_to_coverage,
-		bool p_has_depth_stencil,
-		const WGPUDepthStencilState &p_depth_stencil,
-		const LocalVector<VertexFormat::Binding> &p_vertex_bindings,
-		const LocalVector<WGPUColorTargetState> &p_color_targets,
-		const LocalVector<WGPUBlendState> &p_blend_states,
-		const LocalVector<bool> &p_color_target_has_blend,
-		const LocalVector<ShaderSpecializationConstant> &p_shader_specs,
-		const PipelineSpecializationConstant *p_spec_values,
-		uint32_t p_spec_value_count) {
+void RenderingDeviceDriverWebGPU::_render_pipeline_job_start(PipelineJob *p_job) {
+	p_job->started = true;
+	started_pipeline_jobs++;
+	const Pipeline::RenderDesc &rd = *p_job->pipeline->render_desc;
+
 	// Build contiguous vertex buffer layouts indexed by binding slot.
 	uint32_t max_vb_slot = 0;
-	for (uint32_t i = 0; i < p_vertex_bindings.size(); i++) {
-		if (p_vertex_bindings[i].binding + 1U > max_vb_slot) {
-			max_vb_slot = p_vertex_bindings[i].binding + 1U;
+	for (uint32_t i = 0; i < rd.vertex_bindings.size(); i++) {
+		if (rd.vertex_bindings[i].binding + 1U > max_vb_slot) {
+			max_vb_slot = rd.vertex_bindings[i].binding + 1U;
 		}
 	}
 
@@ -509,8 +521,8 @@ void RenderingDeviceDriverWebGPU::_create_render_pipeline_variant(
 		vb_layouts[i].attributeCount = 0;
 		vb_layouts[i].attributes = nullptr;
 	}
-	for (uint32_t i = 0; i < p_vertex_bindings.size(); i++) {
-		const RenderingDeviceDriverWebGPU::VertexFormat::Binding &b = p_vertex_bindings[i];
+	for (uint32_t i = 0; i < rd.vertex_bindings.size(); i++) {
+		const RenderingDeviceDriverWebGPU::VertexFormat::Binding &b = rd.vertex_bindings[i];
 		WGPUVertexBufferLayout &vbl = vb_layouts[b.binding];
 		vbl.stepMode = b.step_mode;
 		vbl.arrayStride = b.stride;
@@ -520,57 +532,57 @@ void RenderingDeviceDriverWebGPU::_create_render_pipeline_variant(
 
 	LocalVector<std::string> vert_const_keys;
 	LocalVector<WGPUConstantEntry> vert_consts;
-	_build_stage_constants(p_shader_specs, p_spec_values, p_spec_value_count, RDD::SHADER_STAGE_VERTEX_BIT, vert_const_keys, vert_consts);
+	_build_stage_constants(rd.shader_spec_constants, rd.spec_constants.ptr(), rd.spec_constants.size(), RDD::SHADER_STAGE_VERTEX_BIT, vert_const_keys, vert_consts);
 
 	LocalVector<std::string> frag_const_keys;
 	LocalVector<WGPUConstantEntry> frag_consts;
-	if (p_frag_module) {
-		_build_stage_constants(p_shader_specs, p_spec_values, p_spec_value_count, RDD::SHADER_STAGE_FRAGMENT_BIT, frag_const_keys, frag_consts);
+	if (rd.frag_module) {
+		_build_stage_constants(rd.shader_spec_constants, rd.spec_constants.ptr(), rd.spec_constants.size(), RDD::SHADER_STAGE_FRAGMENT_BIT, frag_const_keys, frag_consts);
 	}
 
 	// Rebind color target blend pointers into the local blend_states copy.
 	LocalVector<WGPUColorTargetState> targets;
-	targets.resize(p_color_targets.size());
-	for (uint32_t i = 0; i < p_color_targets.size(); i++) {
-		targets[i] = p_color_targets[i];
+	targets.resize(rd.color_targets.size());
+	for (uint32_t i = 0; i < rd.color_targets.size(); i++) {
+		targets[i] = rd.color_targets[i];
 	}
 	for (uint32_t i = 0; i < targets.size(); i++) {
-		if (i < p_color_target_has_blend.size() && p_color_target_has_blend[i] && i < p_blend_states.size()) {
-			targets[i].blend = &p_blend_states[i];
+		if (i < rd.color_target_has_blend.size() && rd.color_target_has_blend[i] && i < rd.blend_states.size()) {
+			targets[i].blend = &rd.blend_states[i];
 		} else {
 			targets[i].blend = nullptr;
 		}
 	}
 
-	CharString label_utf8 = p_label.utf8();
+	CharString label_utf8 = p_job->label.utf8();
 	WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
 	desc.label = WGPUStringView{ label_utf8.get_data(), size_t(label_utf8.length()) };
-	desc.layout = p_pipeline_layout;
+	desc.layout = rd.pipeline_layout;
 
-	desc.vertex.module = p_vert_module;
+	desc.vertex.module = rd.vert_module;
 	desc.vertex.entryPoint = WGPU_STRING_VIEW_INIT;
 	desc.vertex.constantCount = vert_consts.size();
 	desc.vertex.constants = vert_consts.is_empty() ? nullptr : vert_consts.ptr();
 	desc.vertex.bufferCount = vb_layouts.size();
 	desc.vertex.buffers = vb_layouts.is_empty() ? nullptr : vb_layouts.ptr();
 
-	desc.primitive.topology = p_topology;
-	desc.primitive.stripIndexFormat = p_strip_index_format;
-	desc.primitive.frontFace = p_front_face;
-	desc.primitive.cullMode = p_cull_mode;
-	desc.primitive.unclippedDepth = p_unclipped_depth;
+	desc.primitive.topology = rd.topology;
+	desc.primitive.stripIndexFormat = p_job->strip_index_format;
+	desc.primitive.frontFace = rd.front_face;
+	desc.primitive.cullMode = rd.cull_mode;
+	desc.primitive.unclippedDepth = rd.unclipped_depth;
 
-	WGPUDepthStencilState ds = p_depth_stencil;
-	desc.depthStencil = p_has_depth_stencil ? &ds : nullptr;
+	WGPUDepthStencilState ds = rd.depth_stencil;
+	desc.depthStencil = rd.has_depth_stencil ? &ds : nullptr;
 
-	desc.multisample.count = p_sample_count;
-	desc.multisample.mask = p_sample_mask;
+	desc.multisample.count = rd.sample_count;
+	desc.multisample.mask = rd.sample_mask;
 	// Vulkan ignores alpha to coverage without multisampling; WebGPU rejects it.
-	desc.multisample.alphaToCoverageEnabled = p_alpha_to_coverage && p_sample_count > 1;
+	desc.multisample.alphaToCoverageEnabled = rd.alpha_to_coverage && rd.sample_count > 1;
 
 	WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
-	if (p_frag_module) {
-		frag.module = p_frag_module;
+	if (rd.frag_module) {
+		frag.module = rd.frag_module;
 		frag.entryPoint = WGPU_STRING_VIEW_INIT;
 		frag.constantCount = frag_consts.size();
 		frag.constants = frag_consts.is_empty() ? nullptr : frag_consts.ptr();
@@ -586,8 +598,12 @@ void RenderingDeviceDriverWebGPU::_create_render_pipeline_variant(
 	cb.callback = [](WGPUCreatePipelineAsyncStatus p_status, WGPURenderPipeline p_handle, WGPUStringView p_message, void *p_job, void *) {
 		_pipeline_job_finish(static_cast<PipelineJob *>(p_job), p_handle, nullptr, p_status, p_message);
 	};
-	cb.userdata1 = _pipeline_job_start(p_pipeline, r_slot, "render pipeline '" + p_label + "'");
+	cb.userdata1 = p_job;
 	wgpuDeviceCreateRenderPipelineAsync(device, &desc, cb);
+
+	if (!p_job->pipeline->is_strip) {
+		_render_desc_free(p_job->pipeline);
+	}
 }
 
 RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
@@ -783,64 +799,38 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	pipe->blend_constant = p_blend_state.blend_constant;
 	pipe->shader = shader;
 
-	// Start the primary (non-strip or non-indexed strip) pipeline now.
-	_create_render_pipeline_variant(
-			pipe,
-			&pipe->render_pipeline_undefined,
-			shader->name,
-			shader->modules[SHADER_STAGE_VERTEX],
-			frag_module,
-			shader->pipeline_layout,
-			topology,
-			WGPUIndexFormat_Undefined,
-			front_face,
-			cull_mode,
-			unclipped_depth,
-			sample_count,
-			sample_mask,
-			alpha_to_coverage,
-			has_depth_stencil,
-			ds,
-			vertex_bindings,
-			color_targets,
-			blend_states,
-			color_target_has_blend,
-			shader->specialization_constants,
-			p_specialization_constants.ptr(),
-			p_specialization_constants.size());
-
-	if (is_strip) {
-		// Retain immutable inputs and refcount WebGPU handles so lazy strip variants
-		// remain valid even if shader_destroy_modules() is called later.
-		Pipeline::StripVariantDesc *sv = memnew(Pipeline::StripVariantDesc);
-		sv->vert_module = shader->modules[SHADER_STAGE_VERTEX];
-		wgpuShaderModuleAddRef(sv->vert_module);
-		sv->frag_module = frag_module;
-		if (sv->frag_module) {
-			wgpuShaderModuleAddRef(sv->frag_module);
-		}
-		sv->pipeline_layout = shader->pipeline_layout;
-		wgpuPipelineLayoutAddRef(sv->pipeline_layout);
-		sv->topology = topology;
-		sv->front_face = front_face;
-		sv->cull_mode = cull_mode;
-		sv->unclipped_depth = unclipped_depth;
-		sv->sample_count = sample_count;
-		sv->sample_mask = sample_mask;
-		sv->alpha_to_coverage = alpha_to_coverage;
-		sv->has_depth_stencil = has_depth_stencil;
-		sv->depth_stencil = ds;
-		sv->vertex_bindings = vertex_bindings;
-		sv->color_targets = color_targets;
-		sv->blend_states = blend_states;
-		sv->color_target_has_blend = color_target_has_blend;
-		sv->shader_spec_constants = shader->specialization_constants;
-		sv->spec_constants.resize(p_specialization_constants.size());
-		for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
-			sv->spec_constants[i] = p_specialization_constants[i];
-		}
-		pipe->strip_desc = sv;
+	// The job may start after shader_destroy_modules(), so keep references.
+	Pipeline::RenderDesc *rd = memnew(Pipeline::RenderDesc);
+	rd->vert_module = shader->modules[SHADER_STAGE_VERTEX];
+	wgpuShaderModuleAddRef(rd->vert_module);
+	rd->frag_module = frag_module;
+	if (rd->frag_module) {
+		wgpuShaderModuleAddRef(rd->frag_module);
 	}
+	rd->pipeline_layout = shader->pipeline_layout;
+	wgpuPipelineLayoutAddRef(rd->pipeline_layout);
+	rd->topology = topology;
+	rd->front_face = front_face;
+	rd->cull_mode = cull_mode;
+	rd->unclipped_depth = unclipped_depth;
+	rd->sample_count = sample_count;
+	rd->sample_mask = sample_mask;
+	rd->alpha_to_coverage = alpha_to_coverage;
+	rd->has_depth_stencil = has_depth_stencil;
+	rd->depth_stencil = ds;
+	rd->vertex_bindings = vertex_bindings;
+	rd->color_targets = color_targets;
+	rd->blend_states = blend_states;
+	rd->color_target_has_blend = color_target_has_blend;
+	rd->shader_spec_constants = shader->specialization_constants;
+	rd->spec_constants.resize(p_specialization_constants.size());
+	for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
+		rd->spec_constants[i] = p_specialization_constants[i];
+	}
+	pipe->render_desc = rd;
+
+	// The primary (non-strip or non-indexed strip) pipeline.
+	_render_pipeline_job_queue(pipe, &pipe->render_pipeline_undefined, WGPUIndexFormat_Undefined, shader->name);
 
 	// Emulated multiview: one pipeline per view, each with the view index override set.
 	bool shader_reads_view_index = false;
@@ -891,37 +881,12 @@ WGPURenderPipeline RenderingDeviceDriverWebGPU::_render_pipeline_get_variant(Pip
 	if (requested) {
 		return *slot; // Null while compiling or after a failure.
 	}
-	ERR_FAIL_NULL_V(p_pipeline->strip_desc, nullptr);
 	requested = true;
 
-	const Pipeline::StripVariantDesc &sv = *p_pipeline->strip_desc;
 	const String label = (p_pipeline->shader ? p_pipeline->shader->name : String("strip")) +
 			((p_strip_index_format == WGPUIndexFormat_Uint16) ? " [u16]" : " [u32]");
 
-	_create_render_pipeline_variant(
-			p_pipeline,
-			slot,
-			label,
-			sv.vert_module,
-			sv.frag_module,
-			sv.pipeline_layout,
-			sv.topology,
-			p_strip_index_format,
-			sv.front_face,
-			sv.cull_mode,
-			sv.unclipped_depth,
-			sv.sample_count,
-			sv.sample_mask,
-			sv.alpha_to_coverage,
-			sv.has_depth_stencil,
-			sv.depth_stencil,
-			sv.vertex_bindings,
-			sv.color_targets,
-			sv.blend_states,
-			sv.color_target_has_blend,
-			sv.shader_spec_constants,
-			sv.spec_constants.ptr(),
-			sv.spec_constants.size());
+	_render_pipeline_job_queue(p_pipeline, slot, p_strip_index_format, label);
 	return *slot;
 }
 
@@ -963,9 +928,27 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 	cb.callback = [](WGPUCreatePipelineAsyncStatus p_status, WGPUComputePipeline p_handle, WGPUStringView p_message, void *p_job, void *) {
 		_pipeline_job_finish(static_cast<PipelineJob *>(p_job), nullptr, p_handle, p_status, p_message);
 	};
-	cb.userdata1 = _pipeline_job_start(pipe, nullptr, "compute pipeline '" + shader->name + "'");
+	PipelineJob *job = _pipeline_job_create(pipe, nullptr, shader->name);
+	job->started = true;
+	started_pipeline_jobs++;
+	cb.userdata1 = job;
 	wgpuDeviceCreateComputePipelineAsync(device, &desc, cb);
 	return PipelineID(pipe);
+}
+
+void RenderingDeviceDriverWebGPU::_render_desc_free(Pipeline *p_pipeline) {
+	Pipeline::RenderDesc *rd = p_pipeline->render_desc;
+	if (!rd) {
+		return;
+	}
+	// The browser keeps what a pending creation needs.
+	wgpuShaderModuleRelease(rd->vert_module);
+	if (rd->frag_module) {
+		wgpuShaderModuleRelease(rd->frag_module);
+	}
+	wgpuPipelineLayoutRelease(rd->pipeline_layout);
+	memdelete(rd);
+	p_pipeline->render_desc = nullptr;
 }
 
 void RenderingDeviceDriverWebGPU::pipeline_free(PipelineID p_pipeline) {
@@ -976,9 +959,16 @@ void RenderingDeviceDriverWebGPU::pipeline_free(PipelineID p_pipeline) {
 		pipeline_free(PipelineID(pipe->next_view));
 		pipe->next_view = nullptr;
 	}
-	for (PipelineJob *job : pipeline_jobs) {
-		if (job->pipeline == pipe) {
+	for (uint32_t i = 0; i < pipeline_jobs.size(); i++) {
+		PipelineJob *job = pipeline_jobs[i];
+		if (job->pipeline != pipe) {
+			continue;
+		}
+		if (job->started) {
 			job->pipeline = nullptr; // Its callback releases the late handle.
+		} else {
+			memdelete(job);
+			pipeline_jobs.remove_at(i--);
 		}
 	}
 	if (pipe->compute_pipeline) {
@@ -997,19 +987,7 @@ void RenderingDeviceDriverWebGPU::pipeline_free(PipelineID p_pipeline) {
 		_retire_resource(RetiredResource::KIND_RENDER_PIPELINE, pipe->render_pipeline_u32, pipe->last_use_generation);
 		pipe->render_pipeline_u32 = nullptr;
 	}
-	if (pipe->strip_desc) {
-		if (pipe->strip_desc->vert_module) {
-			_retire_resource(RetiredResource::KIND_SHADER_MODULE, pipe->strip_desc->vert_module, pipe->last_use_generation);
-		}
-		if (pipe->strip_desc->frag_module) {
-			_retire_resource(RetiredResource::KIND_SHADER_MODULE, pipe->strip_desc->frag_module, pipe->last_use_generation);
-		}
-		if (pipe->strip_desc->pipeline_layout) {
-			_retire_resource(RetiredResource::KIND_PIPELINE_LAYOUT, pipe->strip_desc->pipeline_layout, pipe->last_use_generation);
-		}
-		memdelete(pipe->strip_desc);
-		pipe->strip_desc = nullptr;
-	}
+	_render_desc_free(pipe);
 
 	memdelete(pipe);
 }
