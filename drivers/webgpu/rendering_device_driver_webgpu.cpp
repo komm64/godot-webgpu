@@ -3339,21 +3339,22 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				Texture *dst = reinterpret_cast<Texture *>(uintptr_t(cmd.resolve_texture.dst_texture.id));
 				ERR_CONTINUE(!src || !src->tex || !dst || !dst->tex);
 
+				// As for clears, the levels and layers count from the original texture.
 				WGPUTextureViewDescriptor src_vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
 				src_vd.format = src->wgpu_format;
 				src_vd.dimension = WGPUTextureViewDimension_2D;
-				src_vd.baseMipLevel = src->base_mip + cmd.resolve_texture.src_mipmap;
+				src_vd.baseMipLevel = cmd.resolve_texture.src_mipmap;
 				src_vd.mipLevelCount = 1;
-				src_vd.baseArrayLayer = src->base_layer + cmd.resolve_texture.src_layer;
+				src_vd.baseArrayLayer = cmd.resolve_texture.src_layer;
 				src_vd.arrayLayerCount = 1;
 				src_vd.aspect = WGPUTextureAspect_All;
 
 				WGPUTextureViewDescriptor dst_vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
 				dst_vd.format = dst->wgpu_format;
 				dst_vd.dimension = WGPUTextureViewDimension_2D;
-				dst_vd.baseMipLevel = dst->base_mip + cmd.resolve_texture.dst_mipmap;
+				dst_vd.baseMipLevel = cmd.resolve_texture.dst_mipmap;
 				dst_vd.mipLevelCount = 1;
-				dst_vd.baseArrayLayer = dst->base_layer + cmd.resolve_texture.dst_layer;
+				dst_vd.baseArrayLayer = cmd.resolve_texture.dst_layer;
 				dst_vd.arrayLayerCount = 1;
 				dst_vd.aspect = WGPUTextureAspect_All;
 
@@ -3401,13 +3402,11 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				ERR_CONTINUE(!tex || !tex->tex);
 
 				const TextureSubresourceRange &sr = cmd.clear_color_texture.subresources;
-				const uint32_t base_mip = tex->base_mip + sr.base_mipmap;
-				const uint32_t mip_count = (sr.base_mipmap < tex->mip_count) ? MIN(sr.mipmap_count, tex->mip_count - sr.base_mipmap) : 0U;
-				const uint32_t base_layer = tex->base_layer + sr.base_layer;
-				const uint32_t layer_count = (sr.base_layer < tex->layer_count) ? MIN(sr.layer_count, tex->layer_count - sr.base_layer) : 0U;
-				if (mip_count == 0 || layer_count == 0) {
-					break;
-				}
+				// RenderingDevice has already added the slice's base level and layer.
+				const uint32_t base_mip = sr.base_mipmap;
+				const uint32_t mip_count = sr.mipmap_count;
+				const uint32_t base_layer = sr.base_layer;
+				const uint32_t layer_count = sr.layer_count;
 
 				const Color &color = cmd.clear_color_texture.color;
 				const bool is_render_attachment = (tex->format.usage_bits & TEXTURE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
@@ -3548,13 +3547,11 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				_mark_depth_float_copies_dirty(tex);
 
 				const TextureSubresourceRange &sr = cmd.clear_depth_stencil_texture.subresources;
-				const uint32_t base_mip = tex->base_mip + sr.base_mipmap;
-				const uint32_t mip_count = (sr.base_mipmap < tex->mip_count) ? MIN(sr.mipmap_count, tex->mip_count - sr.base_mipmap) : 0U;
-				const uint32_t base_layer = tex->base_layer + sr.base_layer;
-				const uint32_t layer_count = (sr.base_layer < tex->layer_count) ? MIN(sr.layer_count, tex->layer_count - sr.base_layer) : 0U;
-				if (mip_count == 0 || layer_count == 0) {
-					break;
-				}
+				// RenderingDevice has already added the slice's base level and layer.
+				const uint32_t base_mip = sr.base_mipmap;
+				const uint32_t mip_count = sr.mipmap_count;
+				const uint32_t base_layer = sr.base_layer;
+				const uint32_t layer_count = sr.layer_count;
 
 				const bool has_depth = _wgpu_format_has_depth(tex->wgpu_format);
 				const bool has_stencil = _wgpu_format_has_stencil(tex->wgpu_format);
