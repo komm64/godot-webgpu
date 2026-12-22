@@ -78,12 +78,6 @@ void cleanup_after_sync() {
 }
 
 void main_loop_callback() {
-#ifdef WEBGPU_ENABLED
-	DisplayServerWeb *ds = DisplayServerWeb::get_singleton();
-	if (ds && !ds->webgpu_frame_ready()) {
-		return;
-	}
-#endif
 #ifndef PROXY_TO_PTHREAD_ENABLED
 	uint64_t current_ticks = os->get_ticks_usec();
 #endif

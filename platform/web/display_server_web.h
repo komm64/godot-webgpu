@@ -182,9 +182,6 @@ public:
 
 	// utilities
 	bool check_size_force_redraw();
-#ifdef WEBGPU_ENABLED
-	bool webgpu_frame_ready() const;
-#endif
 
 	// from DisplayServer
 	virtual bool has_feature(DisplayServerEnums::Feature p_feature) const override;

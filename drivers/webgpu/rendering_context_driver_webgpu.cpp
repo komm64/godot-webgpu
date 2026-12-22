@@ -135,17 +135,10 @@ bool RenderingContextDriverWebGPU::device_supports_present(uint32_t p_device_ind
 }
 
 RenderingDeviceDriver *RenderingContextDriverWebGPU::driver_create() {
-	RenderingDeviceDriverWebGPU *driver = memnew(RenderingDeviceDriverWebGPU(this));
-	if (main_driver == nullptr) {
-		main_driver = driver;
-	}
-	return driver;
+	return memnew(RenderingDeviceDriverWebGPU(this));
 }
 
 void RenderingContextDriverWebGPU::driver_free(RenderingDeviceDriver *p_driver) {
-	if (main_driver == p_driver) {
-		main_driver = nullptr;
-	}
 	memdelete(p_driver);
 }
 

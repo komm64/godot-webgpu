@@ -39,8 +39,8 @@
 #include <cstring>
 #include <string>
 
-extern "C" void godot_js_webgpu_pipelines_wait(); // library_godot_webgpu.js, suspends via JSPI.
-extern "C" void godot_js_webgpu_pipelines_ready(); // Same, ends that wait.
+extern "C" void godot_js_webgpu_suspend(); // library_godot_webgpu.js, suspends via JSPI.
+extern "C" void godot_js_webgpu_resume(); // Same, ends that wait.
 
 namespace {
 
@@ -421,7 +421,7 @@ void RenderingDeviceDriverWebGPU::_pipeline_job_finish(PipelineJob *p_job, WGPUR
 		driver->started_pipeline_jobs--;
 		driver->_pipeline_jobs_pump();
 		if (p_job->awaited && --driver->awaited_pipeline_jobs == 0) {
-			godot_js_webgpu_pipelines_ready();
+			godot_js_webgpu_resume();
 		}
 	}
 	memdelete(p_job);
@@ -486,7 +486,7 @@ void RenderingDeviceDriverWebGPU::_wait_for_used_pipelines(VectorView<CommandBuf
 	}
 	_pipeline_jobs_pump();
 	if (awaited_pipeline_jobs > 0) {
-		godot_js_webgpu_pipelines_wait();
+		godot_js_webgpu_suspend();
 	}
 }
 

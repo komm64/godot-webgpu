@@ -493,6 +493,7 @@ private:
 
 	uint64_t submitted_generation = 0;
 	uint64_t completed_generation = 0;
+	uint64_t awaited_generation = 0; // The fence_wait() in progress, 0 if none.
 	bool device_lost = false;
 	LocalVector<PendingSubmission> pending_submissions;
 	LocalVector<PipelineJob *> pipeline_jobs;
@@ -523,8 +524,6 @@ private:
 	LocalVector<uint8_t> replay_clear_scratch;
 
 	uint32_t frame_queue_size = 2;
-	LocalVector<uint64_t> present_generations;
-	uint64_t present_count = 0;
 
 	// Push constant uniform rings (one per frame slot).
 	LocalVector<PushConstantRing> push_rings;
@@ -554,7 +553,7 @@ private:
 	WGPUBindGroupLayout depth_copy_bind_group_layout = nullptr;
 	WGPURenderPipeline depth_copy_pipeline = nullptr;
 
-	Error _submit_and_signal(Fence *p_fence, uint64_t *r_generation = nullptr, WGPUCommandBuffer p_cmd_buf = nullptr);
+	Error _submit_and_signal(Fence *p_fence, WGPUCommandBuffer p_cmd_buf = nullptr);
 	void _prune_completed_submissions(WorkDoneContext *p_fired_ctx);
 
 	template <typename T>
@@ -961,8 +960,6 @@ public:
 	virtual const RenderingShaderContainerFormat &get_shader_container_format() const override final;
 
 	/******************/
-
-	bool frame_ready() const;
 
 	RenderingDeviceDriverWebGPU(RenderingContextDriverWebGPU *p_context_driver);
 	virtual ~RenderingDeviceDriverWebGPU() override;

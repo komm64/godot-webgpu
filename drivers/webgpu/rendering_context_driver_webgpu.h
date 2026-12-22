@@ -34,8 +34,6 @@
 
 #include <webgpu/webgpu.h>
 
-class RenderingDeviceDriverWebGPU;
-
 class RenderingContextDriverWebGPU : public RenderingContextDriver {
 public:
 	struct WindowPlatformData {
@@ -58,7 +56,6 @@ private:
 	WGPUInstance instance = nullptr;
 	WGPUDevice device_handle = nullptr;
 	WGPUQueue queue = nullptr;
-	RenderingDeviceDriverWebGPU *main_driver = nullptr;
 
 public:
 	virtual Error initialize() override final;
@@ -91,7 +88,6 @@ public:
 	WGPUDevice wgpu_device() const { return device_handle; }
 	WGPUQueue wgpu_queue() const { return queue; }
 	WGPUSurface surface_get_wgpu(SurfaceID p_surface) const;
-	RenderingDeviceDriverWebGPU *get_driver() const { return main_driver; }
 
 	RenderingContextDriverWebGPU();
 	virtual ~RenderingContextDriverWebGPU() override;

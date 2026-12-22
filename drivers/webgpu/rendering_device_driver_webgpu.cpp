@@ -41,7 +41,8 @@
 
 #include <cstdint>
 
-extern "C" int godot_js_webgpu_queue_wait(WGPUQueue p_queue); // library_godot_webgpu.js, suspends via JSPI.
+extern "C" void godot_js_webgpu_suspend(); // library_godot_webgpu.js, suspends via JSPI.
+extern "C" void godot_js_webgpu_resume(); // Same, ends that wait.
 extern "C" int godot_js_webgpu_buffers_read(uint32_t p_count, const WGPUBuffer *p_buffers, const uint32_t *p_ranges, uint8_t *const *p_dsts); // Same, maps and copies back.
 extern "C" int godot_js_webgpu_has_feature(WGPUDevice p_device, const char *p_name); // library_godot_webgpu.js.
 extern "C" void godot_js_webgpu_next_view_swizzle(const char *p_code); // Same, consumed by the next createView.
@@ -72,6 +73,10 @@ void RenderingDeviceDriverWebGPU::_on_work_done(WGPUQueueWorkDoneStatus p_status
 
 	driver->_drain_retire_list(driver->device_lost);
 	driver->_prune_completed_submissions(p_ctx);
+	if (driver->awaited_generation != 0 && (driver->device_lost || driver->completed_generation >= driver->awaited_generation)) {
+		driver->awaited_generation = 0;
+		godot_js_webgpu_resume();
+	}
 	memdelete(p_ctx);
 }
 
@@ -171,7 +176,7 @@ void RenderingDeviceDriverWebGPU::_prune_completed_submissions(WorkDoneContext *
 	pending_submissions.resize(write_idx);
 }
 
-Error RenderingDeviceDriverWebGPU::_submit_and_signal(Fence *p_fence, uint64_t *r_generation, WGPUCommandBuffer p_cmd_buf) {
+Error RenderingDeviceDriverWebGPU::_submit_and_signal(Fence *p_fence, WGPUCommandBuffer p_cmd_buf) {
 	if (device_lost) {
 		if (p_cmd_buf) {
 			wgpuCommandBufferRelease(p_cmd_buf);
@@ -196,9 +201,6 @@ Error RenderingDeviceDriverWebGPU::_submit_and_signal(Fence *p_fence, uint64_t *
 	uint64_t gen = ++submitted_generation;
 	if (p_fence) {
 		p_fence->generation = gen;
-	}
-	if (r_generation) {
-		*r_generation = gen;
 	}
 
 	WorkDoneContext *ctx = memnew(WorkDoneContext);
@@ -2070,16 +2072,10 @@ Error RenderingDeviceDriverWebGPU::fence_wait(FenceID p_fence) {
 		return _resolve_readbacks();
 	}
 
-	WGPUQueue queue = context_driver ? context_driver->wgpu_queue() : nullptr;
-	ERR_FAIL_NULL_V_MSG(queue, FAILED, "WebGPU: fence_wait called without a queue.");
-
-	// Each wait covers all submitted work, so one normally suffices; the bound
-	// only guards against a callback that never arrives.
-	for (int attempt = 0; attempt < 4 && completed_generation < fence->generation && !device_lost; attempt++) {
-		if (!godot_js_webgpu_queue_wait(queue)) {
-			device_lost = true;
-		}
-	}
+	// Wait for this fence only, not for later submissions: RD waits for the frame
+	// before the one it just submitted, and the CPU and the GPU must overlap.
+	awaited_generation = fence->generation;
+	godot_js_webgpu_suspend();
 	if (device_lost) {
 		ERR_FAIL_V_MSG(FAILED, "WebGPU: device was lost while waiting on fence.");
 	}
@@ -4053,9 +4049,8 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 	}
 
 	Fence *fence = p_cmd_fence.id ? reinterpret_cast<Fence *>(uintptr_t(p_cmd_fence.id)) : nullptr;
-	uint64_t gen = 0;
 	if (final_cmd_buf || fence || p_swap_chains.size() != 0) {
-		Error err = _submit_and_signal(fence, &gen, final_cmd_buf);
+		Error err = _submit_and_signal(fence, final_cmd_buf);
 		_release_acquired_swap_chains();
 		if (err != OK) {
 			return err;
@@ -4064,13 +4059,8 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 		_release_acquired_swap_chains();
 	}
 
-	if (p_swap_chains.size() != 0) {
-		// emdawnwebgpu does not support wgpuSurfacePresent (it aborts); the browser
-		// composites the canvas texture automatically when the task returns to the event loop.
-		present_generations[present_count % frame_queue_size] = gen;
-		present_count++;
-	}
-
+	// emdawnwebgpu does not support wgpuSurfacePresent (it aborts); the browser
+	// composites the canvas texture automatically when the task returns to the event loop.
 	return OK;
 }
 
@@ -5443,29 +5433,9 @@ const RenderingShaderContainerFormat &RenderingDeviceDriverWebGPU::get_shader_co
 
 /******************/
 
-bool RenderingDeviceDriverWebGPU::frame_ready() const {
-	// RD's swap_buffers() submits the current frame slot and then immediately
-	// calls _begin_frame() on the next slot, which waits on that slot's fence.
-	// With Q frame slots, before iteration k runs there have been k presents;
-	// the upcoming iteration will submit slot (k % Q) and then _begin_frame()
-	// will wait on slot ((k + 1) % Q), which was submitted Q - 1 presents ago.
-	// While fewer than Q - 1 presents have occurred, that slot has never been
-	// submitted yet, so the gate is open.
-	const uint64_t slots_ahead = frame_queue_size - 1;
-	if (present_count < slots_ahead) {
-		return true;
-	}
-	const uint64_t required_gen = present_generations[(present_count - slots_ahead) % frame_queue_size];
-	return completed_generation >= required_gen;
-}
-
 RenderingDeviceDriverWebGPU::RenderingDeviceDriverWebGPU(RenderingContextDriverWebGPU *p_context_driver) :
 		context_driver(p_context_driver) {
 	frame_queue_size = MAX(2U, uint32_t(GLOBAL_GET("rendering/rendering_device/vsync/frame_queue_size")));
-	present_generations.resize(frame_queue_size);
-	for (uint32_t i = 0; i < frame_queue_size; i++) {
-		present_generations[i] = 0;
-	}
 }
 
 RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {

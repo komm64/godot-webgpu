@@ -61,7 +61,7 @@ const GodotWebGPU = {
 			};
 		},
 		nextSwizzle: null,
-		pipelinesReady: null,
+		resume: null,
 	},
 
 	godot_js_webgpu_has_feature__deps: ['$WebGPU'],
@@ -75,36 +75,21 @@ const GodotWebGPU = {
 		GodotWebGPU.nextSwizzle = GodotRuntime.parseString(p_code);
 	},
 
-	// fence_wait() suspends here through JSPI until the queue has finished all
-	// submitted work. The driver's own AllowSpontaneous work-done callbacks were
-	// registered earlier, so they have run by the time this resolves. Replaces
-	// wgpuInstanceWaitAny, whose i64 future id and C++ state did not survive the
-	// suspension (std::overflow_error from a corrupted local unordered_map).
-	godot_js_webgpu_queue_wait__deps: ['$WebGPU'],
-	godot_js_webgpu_queue_wait__sig: 'ip',
-	godot_js_webgpu_queue_wait__async: true,
-	godot_js_webgpu_queue_wait: (p_queue) => Asyncify.handleAsync(async () => {
-		try {
-			await WebGPU.getJsObject(p_queue).onSubmittedWorkDone();
-			return 1;
-		} catch (err) {
-			console.error(err); // eslint-disable-line no-console
-			return 0;
-		}
-	}),
-
-	// A submission that uses pipelines still compiling suspends here; the callback
-	// of the last one it needs calls godot_js_webgpu_pipelines_ready().
-	godot_js_webgpu_pipelines_wait__sig: 'v',
-	godot_js_webgpu_pipelines_wait__async: true,
-	godot_js_webgpu_pipelines_wait: () => Asyncify.handleAsync(() => new Promise((resolve) => {
-		GodotWebGPU.pipelinesReady = resolve;
+	// The frame suspends here through JSPI for a fence or for pipelines still
+	// compiling; the WebGPU callback that completes them calls
+	// godot_js_webgpu_resume(). Replaces wgpuInstanceWaitAny, whose i64 future id
+	// and C++ state did not survive the suspension (std::overflow_error from a
+	// corrupted local unordered_map).
+	godot_js_webgpu_suspend__sig: 'v',
+	godot_js_webgpu_suspend__async: true,
+	godot_js_webgpu_suspend: () => Asyncify.handleAsync(() => new Promise((resolve) => {
+		GodotWebGPU.resume = resolve;
 	})),
 
-	godot_js_webgpu_pipelines_ready__sig: 'v',
-	godot_js_webgpu_pipelines_ready: function () {
-		const resolve = GodotWebGPU.pipelinesReady;
-		GodotWebGPU.pipelinesReady = null;
+	godot_js_webgpu_resume__sig: 'v',
+	godot_js_webgpu_resume: function () {
+		const resolve = GodotWebGPU.resume;
+		GodotWebGPU.resume = null;
 		resolve();
 	},
 
