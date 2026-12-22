@@ -553,6 +553,7 @@ private:
 		bool dirty = true;
 	};
 	LocalVector<DepthFloatCopy *> depth_float_copies;
+	bool depth_float_copy_unfilled = false; // One was created after its pass had begun.
 	WGPUBindGroupLayout depth_copy_bind_group_layout = nullptr;
 	WGPURenderPipeline depth_copy_pipeline = nullptr;
 

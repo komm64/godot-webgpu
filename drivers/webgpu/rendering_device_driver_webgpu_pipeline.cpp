@@ -1274,6 +1274,7 @@ WGPUTextureView RenderingDeviceDriverWebGPU::_depth_float_copy_view(Texture *p_t
 	}
 
 	depth_float_copies.push_back(copy);
+	depth_float_copy_unfilled = true;
 	return copy->view;
 }
 

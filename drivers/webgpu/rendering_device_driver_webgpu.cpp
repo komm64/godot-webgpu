@@ -2950,6 +2950,13 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 		r_state.render_sets_dirty_mask &= ~(1U << g);
 	}
 
+	if (depth_float_copy_unfilled) {
+		// Binding a set made a new copy of a depth texture. Copies are filled between passes.
+		depth_float_copy_unfilled = false;
+		_split_render_pass(r_state, r_state.subpass_depth_read_only, r_state.subpass_stencil_read_only);
+		return _prepare_render_draw(r_state, p_indexed);
+	}
+
 	r_state.pass_has_draws = true;
 	return true;
 }
@@ -3125,6 +3132,12 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 			_retire_resource(RetiredResource::KIND_BIND_GROUP, bg, submitted_generation + 1);
 		}
 		r_state.compute_sets_dirty_mask &= ~(1U << g);
+	}
+
+	if (depth_float_copy_unfilled) {
+		depth_float_copy_unfilled = false;
+		_end_compute_pass(r_state);
+		return _prepare_compute_dispatch(r_state);
 	}
 
 	return true;
