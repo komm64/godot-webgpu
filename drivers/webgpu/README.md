@@ -293,6 +293,12 @@ used: it changes results when an invocation reads what it wrote.
   covers the whole view and all selected aspects before any draw; otherwise
   it draws a rectangle.
 - Empty passes still carry their load clears and resolves.
+- WebGPU has no render area. A pass that covers only part of its attachments
+  loads them, and a clear becomes a drawn rectangle of that area. Shadow
+  atlases depend on this: each pass clears its own tile.
+- A float copy of a depth texture (section 6) that is first needed in the
+  middle of a pass is filled by ending the pass, copying and resuming it.
+- A subpass without attachments gets an unused R8 target, since WebGPU needs one.
 - Colour resolves are native; depth resolves are a shader pass.
 - Pipelines are keyed by what WebGPU fixes at creation but RD sets later: the
   index format for strips.

@@ -524,6 +524,7 @@ private:
 	LocalVector<AcquiredSwapChain> replay_acquired_swap_chains;
 	LocalVector<RenderPassClearValue> replay_clear_values;
 	LocalVector<WGPURenderPassColorAttachment> replay_color_attachments;
+	LocalVector<AttachmentClear> replay_area_clears; // Clears of a pass whose render area is smaller than its attachments.
 	LocalVector<uint8_t> replay_clear_scratch;
 
 	uint32_t frame_queue_size = 2;
