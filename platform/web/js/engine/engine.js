@@ -122,6 +122,10 @@ const Engine = (function () {
 		if (me.config.renderingDriver !== 'webgpu' || me.config.preinitializedWebGPUDevice) {
 			return Promise.resolve();
 		}
+		// The driver waits for the GPU by suspending the engine (JSPI).
+		if (!('Suspending' in WebAssembly)) {
+			return Promise.reject(new Error('WebGPU rendering needs a newer browser (WebAssembly JSPI is missing).'));
+		}
 		if (!me.gpuPromise) {
 			me.gpuPromise = Engine.requestWebGPUDevice().then(function (result) {
 				me.config.preinitializedWebGPUDevice = result.device;
@@ -164,7 +168,7 @@ const Engine = (function () {
 					return new Promise(function (resolve, reject) {
 						promise.then(function (response) {
 							const cloned = new Response(response.clone().body, { 'headers': [['content-type', 'application/wasm']] });
-							Godot(me.config.getModuleConfig(loadPath, cloned)).then(function (module) {
+							Godot(me.config.getModuleConfig(loadPath, cloned, reject)).then(function (module) {
 								const paths = me.config.persistentPaths;
 								module['initFS'](paths).then(function (err) {
 									me.rtenv = module;
@@ -173,8 +177,8 @@ const Engine = (function () {
 									}
 									resolve();
 								});
-							});
-						});
+							}).catch(reject);
+						}).catch(reject);
 					});
 				}
 				preloader.setProgressFunc(this.config.onProgress);
