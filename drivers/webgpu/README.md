@@ -31,8 +31,9 @@ Base: `4.7.2-stable`.
   with exceptions on in a cloned environment, as `drivers/metal/SCsub` does.
 
 `webgpu=yes` enables it. On web it builds the whole driver with
-`--use-port=emdawnwebgpu` (compile and link). In editor builds it compiles
-only the container and translator, so the shader baker works without a device.
+`--use-port=emdawnwebgpu` (compile and link). Editors for other platforms
+always compile the container and translator, and only those, so that every
+editor can bake shaders for the web export.
 `opengl3=yes` may be built in too; a canvas only ever gets one context type.
 
 The C++ code uses `webgpu.h` from the port, not the older header in the
@@ -333,8 +334,8 @@ normal path and stops submitting. Recovery is not planned.
 |---|---|
 | `main/main.cpp` | `webgpu` in the driver list; `.web` defaults for the rendering method and driver, as other platforms have |
 | `modules/glslang/config.py` | build with `webgpu=yes` |
-| `editor/shader/shader_baker/`, `editor_node.cpp` | a baker platform beside Vulkan, D3D12 and Metal |
-| `platform/web/` | build option, context creation, device request |
+| `drivers/SCsub`, `editor/shader/shader_baker/`, `editor_node.cpp` | a baker platform beside Vulkan, D3D12 and Metal |
+| `platform/web/` | build option, context creation, device request, the "Shader Baker" export option of the PC platforms |
 
 Asynchronous pipelines add `render_pipeline_is_ready()` (default true) to the
 RDD, `RenderingDevice` and `PipelineHashMapRD` (section 5). `LightStorage`
@@ -386,10 +387,12 @@ were accepted; sections 3–10 above are the result. The main changes:
 From issue #142 and the binding audit of prototype 0. Each is settled by a
 measurement before the step that depends on it.
 
-- **Unbaked translation cost.** `_set_code_from_spirv()` translates at run
-  time when a project is not baked. Threads builds already compile variants
-  on worker threads; no-thread builds would block the main thread. Measure
-  start-up with and without baking on the same demos.
+- **Unbaked translation cost.** Settled: the web export bakes by default when
+  the editor runs the renderer that the web export uses. On the test tablet,
+  baking shows the 3D platformer's complete picture 4 to 7 s earlier on a
+  cold start (18 s before) and starts a small scene in 2 s, not 7 s. It adds
+  10 to 20 MB to the pack, 0.2 to 0.3 MB of that after Brotli. A project that
+  is not baked draws the same picture with the same shaders.
 - **Translator in the engine.** SPIRV-Cross needs exceptions. Building it into
   the template brings the exception ABI and size into the whole engine. The
   alternative is B's: a separate Wasm module, loaded only when a project is

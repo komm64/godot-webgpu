@@ -55,11 +55,11 @@ env.drivers_sources += translator_obj
 env.Depends(translator_obj, thirdparty_obj)
 
 # Driver source files (normal environment without exceptions).
-# On non-web platforms (editor shader baker), only the shader container and translator are built.
+# Without the driver (editor shader baker), only the shader container and translator are built.
 driver_sources = [
     "rendering_shader_container_webgpu.cpp",
 ]
-if env["platform"] == "web":
+if env["webgpu"]:
     driver_sources += [
         "rendering_context_driver_webgpu.cpp",
         "rendering_device_driver_webgpu.cpp",
