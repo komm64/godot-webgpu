@@ -105,11 +105,11 @@ void main_loop_callback() {
 
 	if (os->main_loop_iterate()) {
 #ifdef WEBGPU_ENABLED
-		godot_js_webgpu_loop_stop();
+		godot_js_webgpu_loop_start(exit_callback); // Cleanup waits for the GPU, so it needs this loop too.
 #else
 		emscripten_cancel_main_loop(); // Cancel current loop and set the cleanup one.
-#endif
 		emscripten_set_main_loop(exit_callback, -1, false);
+#endif
 		godot_js_os_finish_async(cleanup_after_sync);
 	}
 }

@@ -33,7 +33,7 @@ const GodotWebGPU = {
 	$GodotWebGPU__postset: 'GodotWebGPU.patchViewUsage();',
 	$GodotWebGPU: {
 		running: false,
-		rafId: 0,
+		iterate: null,
 
 		// emdawnwebgpu drops WGPUTextureViewDescriptor.usage. An sRGB view of a
 		// storage-capable texture needs it: sRGB formats can't be storage-bound,
@@ -125,23 +125,22 @@ const GodotWebGPU = {
 	godot_js_webgpu_loop_start__deps: ['$runtimeKeepalivePush'],
 	godot_js_webgpu_loop_start__sig: 'vi',
 	godot_js_webgpu_loop_start: function (p_fn) {
-		if (GodotWebGPU.running) {
-			return;
-		}
 		const raw = GodotRuntime.get_func(p_fn);
-		const iterate = (typeof WebAssembly !== 'undefined' && typeof WebAssembly.promising === 'function')
+		GodotWebGPU.iterate = (typeof WebAssembly !== 'undefined' && typeof WebAssembly.promising === 'function')
 			? WebAssembly.promising(raw)
 			: raw;
+		if (GodotWebGPU.running) {
+			return; // The running loop goes on with the new function.
+		}
 		GodotWebGPU.running = true;
 		runtimeKeepalivePush();
 		function frame() {
 			if (!GodotWebGPU.running) {
 				return;
 			}
-			GodotWebGPU.rafId = 0;
 			let res;
 			try {
-				res = iterate();
+				res = GodotWebGPU.iterate();
 			} catch (err) {
 				GodotWebGPU.running = false;
 				console.error(err); // eslint-disable-line no-console
@@ -149,28 +148,16 @@ const GodotWebGPU = {
 			}
 			Promise.resolve(res).then(function () {
 				if (GodotWebGPU.running) {
-					GodotWebGPU.rafId = requestAnimationFrame(frame);
+					requestAnimationFrame(frame);
 				}
 			}, function (err) {
 				GodotWebGPU.running = false;
-				console.error(err); // eslint-disable-line no-console
+				if (err.name !== 'ExitStatus') { // Thrown by emscripten_force_exit().
+					console.error(err); // eslint-disable-line no-console
+				}
 			});
 		}
-		GodotWebGPU.rafId = requestAnimationFrame(frame);
-	},
-
-	godot_js_webgpu_loop_stop__deps: ['$runtimeKeepalivePop'],
-	godot_js_webgpu_loop_stop__sig: 'v',
-	godot_js_webgpu_loop_stop: function () {
-		if (!GodotWebGPU.running) {
-			return;
-		}
-		GodotWebGPU.running = false;
-		runtimeKeepalivePop();
-		if (GodotWebGPU.rafId) {
-			cancelAnimationFrame(GodotWebGPU.rafId);
-			GodotWebGPU.rafId = 0;
-		}
+		requestAnimationFrame(frame);
 	},
 };
 
