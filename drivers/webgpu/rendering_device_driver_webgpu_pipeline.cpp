@@ -444,6 +444,8 @@ void RenderingDeviceDriverWebGPU::_pipeline_await(const Pipeline *p_pipeline) {
 // pipeline used by these command buffers is ready.
 void RenderingDeviceDriverWebGPU::_wait_for_used_pipelines(VectorView<CommandBufferID> p_cmd_buffers) {
 	using CmdType = WebGPUCommandList::CmdType;
+	Pipeline *compute_pipeline = nullptr;
+	ReplayState::BoundUniformSetSlot compute_sets[ReplayState::MAX_BIND_GROUPS];
 	for (uint32_t i = 0; i < p_cmd_buffers.size(); i++) {
 		if (!p_cmd_buffers[i].id) {
 			continue;
@@ -464,8 +466,22 @@ void RenderingDeviceDriverWebGPU::_wait_for_used_pipelines(VectorView<CommandBuf
 					}
 				} break;
 				case CmdType::BIND_COMPUTE_PIPELINE: {
-					if (cmd.bind_pipeline.pipeline.id && !pipeline_jobs.is_empty()) {
-						_pipeline_await(reinterpret_cast<const Pipeline *>(uintptr_t(cmd.bind_pipeline.pipeline.id)));
+					compute_pipeline = reinterpret_cast<Pipeline *>(uintptr_t(cmd.bind_pipeline.pipeline.id));
+				} break;
+				case CmdType::BIND_COMPUTE_UNIFORM_SETS: {
+					const UniformSetID *sets = cmd_list->get_array<UniformSetID>(cmd.data_offset);
+					for (uint32_t s = 0; s < cmd.bind_uniform_sets.set_count; s++) {
+						const uint32_t group = cmd.bind_uniform_sets.first_set_index + s;
+						if (group < ReplayState::MAX_BIND_GROUPS) {
+							compute_sets[group].set = s < cmd.data_count ? reinterpret_cast<UniformSet *>(uintptr_t(sets[s].id)) : nullptr;
+						}
+					}
+				} break;
+				case CmdType::DISPATCH:
+				case CmdType::DISPATCH_INDIRECT: {
+					const Pipeline *used = _compute_pipeline_for_sets(compute_pipeline, compute_sets);
+					if (used && !used->compute_pipeline) {
+						_pipeline_await(used);
 					}
 				} break;
 				case CmdType::DRAW_INDEXED:
@@ -726,7 +742,8 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	LocalVector<bool> color_target_has_blend;
 
 	if (frag_module) {
-		const uint32_t target_count = sp.color_references.size();
+		const bool has_attachments = _subpass_has_attachments(*rp, sp);
+		const uint32_t target_count = has_attachments ? sp.color_references.size() : 1;
 		color_targets.resize(target_count);
 		blend_states.resize(target_count);
 		color_target_has_blend.resize(target_count);
@@ -735,6 +752,12 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 			color_targets[i] = WGPU_COLOR_TARGET_STATE_INIT;
 			blend_states[i] = WGPU_BLEND_STATE_INIT;
 			color_target_has_blend[i] = false;
+
+			if (!has_attachments) {
+				color_targets[i].format = UNUSED_TARGET_FORMAT;
+				color_targets[i].writeMask = WGPUColorWriteMask_None;
+				continue;
+			}
 
 			const AttachmentReference &ref = sp.color_references[i];
 			if (ref.attachment == AttachmentReference::UNUSED || ref.attachment >= rp->attachments.size()) {
@@ -783,7 +806,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 
 		// Slot i is color target i; p_color_attachments[i] is the framebuffer
 		// attachment index behind it (UNUSED leaves the slot masked off).
-		for (uint32_t i = 0; i < target_count && i < uint32_t(p_blend_state.attachments.size()); i++) {
+		for (uint32_t i = 0; has_attachments && i < target_count && i < uint32_t(p_blend_state.attachments.size()); i++) {
 			if (i < p_color_attachments.size() && p_color_attachments[i] == ATTACHMENT_UNUSED) {
 				continue;
 			}
@@ -796,6 +819,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	pipe->is_strip = is_strip;
 	pipe->enable_stencil = has_depth_stencil && _wgpu_format_has_stencil(ds.format) && p_depth_stencil_state.enable_stencil;
 	pipe->stencil_reference = p_depth_stencil_state.front_op.reference;
+	pipe->sample_count = sample_count;
 	pipe->has_static_blend_constant = !p_dynamic_state.has_flag(DYNAMIC_STATE_BLEND_CONSTANTS);
 	pipe->blend_constant = p_blend_state.blend_constant;
 	pipe->shader = shader;
@@ -923,6 +947,11 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 	Pipeline *pipe = memnew(Pipeline);
 	pipe->is_compute = true;
 	pipe->shader = shader;
+	if (shader->source.is_valid()) {
+		for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
+			pipe->specialization_constants.push_back(p_specialization_constants[i]);
+		}
+	}
 
 	WGPUCreateComputePipelineAsyncCallbackInfo cb = WGPU_CREATE_COMPUTE_PIPELINE_ASYNC_CALLBACK_INFO_INIT;
 	cb.mode = WGPUCallbackMode_AllowSpontaneous;
@@ -936,6 +965,63 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 	wgpuDeviceCreateComputePipelineAsync(device, &desc, cb);
 	_pipeline_requests_flush();
 	return PipelineID(pipe);
+}
+
+// Returns the variant of a compute pipeline that declares the formats of the bound storage images,
+// which is nearly always the pipeline itself. The first use of a variant creates it.
+RenderingDeviceDriverWebGPU::Pipeline *RenderingDeviceDriverWebGPU::_compute_pipeline_for_sets(Pipeline *p_pipeline, const ReplayState::BoundUniformSetSlot *p_sets) {
+	if (!p_pipeline || !p_pipeline->shader || p_pipeline->shader->source.is_null()) {
+		return p_pipeline;
+	}
+	const Shader *shader = p_pipeline->shader;
+	const uint32_t count = shader->storage_textures.size();
+	DataFormat *formats = ALLOCA_ARRAY(DataFormat, count);
+	bool is_declared = true;
+	for (uint32_t i = 0; i < count; i++) {
+		const Shader::StorageTexture &st = shader->storage_textures[i];
+		formats[i] = st.format;
+		const UniformSet *set = p_sets[st.group].set;
+		if (!set) {
+			continue;
+		}
+		for (const UniformSet::Binding &binding : set->bindings) {
+			if (binding.wgpu_binding != st.binding || binding.texture_count == 0) {
+				continue;
+			}
+			const DataFormat bound = set->textures[binding.texture_offset]->view_format;
+			for (uint32_t j = 1; j < binding.texture_count; j++) {
+				ERR_FAIL_COND_V_MSG(set->textures[binding.texture_offset + j]->view_format != bound, nullptr, vformat("WebGPU: shader '%s' set %d binding %d is an array of storage images of different formats.", shader->name, st.group, st.binding));
+			}
+			if (_format_to_wgpu(bound) != _format_to_wgpu(st.format)) {
+				formats[i] = bound;
+				is_declared = false;
+			}
+			break;
+		}
+	}
+	if (is_declared) {
+		return p_pipeline;
+	}
+
+	for (const Pipeline::StorageVariant &variant : p_pipeline->storage_variants) {
+		if (memcmp(variant.formats.ptr(), formats, count * sizeof(DataFormat)) == 0) {
+			return variant.pipeline;
+		}
+	}
+	Pipeline::StorageVariant variant;
+	variant.formats.resize(count);
+	memcpy(variant.formats.ptr(), formats, count * sizeof(DataFormat));
+	Shader *variant_shader = _shader_create_storage_variant(shader, VectorView<DataFormat>(formats, count));
+	if (variant_shader) {
+		variant.pipeline = reinterpret_cast<Pipeline *>(uintptr_t(compute_pipeline_create(ShaderID(variant_shader), p_pipeline->specialization_constants).id));
+		if (variant.pipeline) {
+			shader_destroy_modules(ShaderID(variant_shader));
+		} else {
+			shader_free(ShaderID(variant_shader));
+		}
+	}
+	p_pipeline->storage_variants.push_back(variant);
+	return variant.pipeline;
 }
 
 void RenderingDeviceDriverWebGPU::_render_desc_free(Pipeline *p_pipeline) {
@@ -961,6 +1047,14 @@ void RenderingDeviceDriverWebGPU::pipeline_free(PipelineID p_pipeline) {
 		pipeline_free(PipelineID(pipe->next_view));
 		pipe->next_view = nullptr;
 	}
+	for (const Pipeline::StorageVariant &variant : pipe->storage_variants) {
+		if (variant.pipeline) {
+			const ShaderID variant_shader = ShaderID(variant.pipeline->shader);
+			pipeline_free(PipelineID(variant.pipeline));
+			shader_free(variant_shader);
+		}
+	}
+	pipe->storage_variants.clear();
 	for (uint32_t i = 0; i < pipeline_jobs.size(); i++) {
 		PipelineJob *job = pipeline_jobs[i];
 		if (job->pipeline != pipe) {
@@ -1161,6 +1255,107 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_shader_get_push_bind_group(
 	ERR_FAIL_NULL_V_MSG(bg, nullptr, "WebGPU: failed to create static push-constant bind group.");
 	r_retire_after_submit = true;
 	return bg;
+}
+
+/**************************/
+/**** UNPACKED UPLOADS ****/
+/**************************/
+
+void RenderingDeviceDriverWebGPU::_unpack_buffer_to_texture(WGPUCommandEncoder p_encoder, const WGPUTexelCopyBufferInfo &p_src, const Texture *p_dst, const WGPUTexelCopyTextureInfo &p_dst_info, const WGPUExtent3D &p_size) {
+	ERR_FAIL_COND_MSG(p_dst->view_dim == WGPUTextureViewDimension_1D, "WebGPU: 1D textures cannot be updated in a format that WebGPU lacks.");
+	const UnpackedFormat *unpacked = _get_unpacked_format(p_dst->format.format);
+	const bool is_3d = p_dst->format.texture_type == TEXTURE_TYPE_3D;
+
+	WGPUComputePipeline pipeline = nullptr;
+	for (const UnpackPipeline &candidate : unpack_pipelines) {
+		if (candidate.format == unpacked->format && candidate.is_3d == is_3d) {
+			pipeline = candidate.pipeline;
+		}
+	}
+	if (!pipeline) {
+		String texel;
+		for (uint32_t i = 0; i < 4; i++) {
+			texel += i ? ", " : "";
+			if (!unpacked->bits[i]) {
+				texel += i == 3 ? "1.0" : "0.0";
+				continue;
+			}
+			const String field = vformat("(bit + %du) / 32u], (bit + %du) %% 32u, %du)", unpacked->shift[i], unpacked->shift[i], unpacked->bits[i]);
+			const uint32_t max_value = (1U << (unpacked->bits[i] - (unpacked->is_signed ? 1 : 0))) - 1U;
+			texel += unpacked->is_signed ? vformat("max(-1.0, f32(extractBits(bitcast<i32>(src[%s) / %d.0)", field.replace("], ", "]), "), max_value)
+										 : vformat("f32(extractBits(src[%s) / %d.0", field, max_value);
+		}
+		const CharString wgsl = vformat(
+				"struct Copy { origin: vec3u, offset: u32, size: vec3u, bytes_per_row: u32, rows_per_image: u32 }\n"
+				"@group(0) @binding(0) var<storage, read> src: array<u32>;\n"
+				"@group(0) @binding(1) var dst: texture_storage_%s<%s, write>;\n"
+				"@group(0) @binding(2) var<uniform> copy: Copy;\n"
+				"@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {\n"
+				"  if (any(id >= copy.size)) { return; }\n"
+				"  let bit = (copy.offset + (id.z * copy.rows_per_image + id.y) * copy.bytes_per_row + id.x * %du) * 8u;\n"
+				"  let texel = vec4f(%s);\n"
+				"  let pos = copy.origin + id;\n"
+				"  textureStore(dst, %s, texel);\n}\n",
+				is_3d ? "3d" : "2d_array", p_dst->wgpu_format == WGPUTextureFormat_RGBA16Float ? "rgba16float" : "rgba8unorm",
+				get_image_format_pixel_size(unpacked->format), texel, is_3d ? "pos" : "pos.xy, pos.z")
+										 .utf8();
+		WGPUShaderSourceWGSL wgsl_src = WGPU_SHADER_SOURCE_WGSL_INIT;
+		wgsl_src.code = WGPUStringView{ wgsl.get_data(), size_t(wgsl.length()) };
+		WGPUShaderModuleDescriptor mod_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+		mod_desc.nextInChain = &wgsl_src.chain;
+		WGPUShaderModule mod = wgpuDeviceCreateShaderModule(device, &mod_desc);
+		WGPUComputePipelineDescriptor pipe_desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+		pipe_desc.compute.module = mod;
+		pipeline = wgpuDeviceCreateComputePipeline(device, &pipe_desc);
+		wgpuShaderModuleRelease(mod);
+		ERR_FAIL_NULL(pipeline);
+		unpack_pipelines.push_back({ unpacked->format, is_3d, pipeline });
+	}
+
+	// Storage bindings must start at a multiple of 256; the shader adds the rest.
+	const uint64_t src_base = p_src.layout.offset & ~uint64_t(255);
+	const uint32_t copy[12] = {
+		p_dst_info.origin.x, p_dst_info.origin.y, p_dst_info.origin.z, uint32_t(p_src.layout.offset - src_base),
+		p_size.width, p_size.height, p_size.depthOrArrayLayers, p_src.layout.bytesPerRow, p_src.layout.rowsPerImage
+	};
+	WGPUBufferDescriptor copy_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+	copy_desc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+	copy_desc.size = sizeof(copy);
+	WGPUBuffer copy_buffer = wgpuDeviceCreateBuffer(device, &copy_desc);
+	wgpuQueueWriteBuffer(context_driver->wgpu_queue(), copy_buffer, 0, copy, sizeof(copy));
+
+	WGPUTextureViewDescriptor view_desc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+	view_desc.dimension = is_3d ? WGPUTextureViewDimension_3D : WGPUTextureViewDimension_2DArray;
+	view_desc.baseMipLevel = p_dst_info.mipLevel;
+	view_desc.mipLevelCount = 1;
+	WGPUTextureView view = wgpuTextureCreateView(p_dst->tex, &view_desc);
+
+	WGPUBindGroupEntry entries[3] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
+	entries[0].binding = 0;
+	entries[0].buffer = p_src.buffer;
+	entries[0].offset = src_base;
+	entries[0].size = MIN(wgpuBufferGetSize(p_src.buffer) - src_base, STEPIFY(copy[3] + uint64_t(copy[7]) * copy[8] * copy[6], uint64_t(4)));
+	entries[1].binding = 1;
+	entries[1].textureView = view;
+	entries[2].binding = 2;
+	entries[2].buffer = copy_buffer;
+	WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+	bg_desc.layout = wgpuComputePipelineGetBindGroupLayout(pipeline, 0);
+	bg_desc.entryCount = 3;
+	bg_desc.entries = entries;
+	WGPUBindGroup bind_group = wgpuDeviceCreateBindGroup(device, &bg_desc);
+
+	WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(p_encoder, nullptr);
+	wgpuComputePassEncoderSetPipeline(pass, pipeline);
+	wgpuComputePassEncoderSetBindGroup(pass, 0, bind_group, 0, nullptr);
+	wgpuComputePassEncoderDispatchWorkgroups(pass, (copy[4] + 7) / 8, (copy[5] + 7) / 8, copy[6]);
+	wgpuComputePassEncoderEnd(pass);
+	wgpuComputePassEncoderRelease(pass);
+
+	wgpuBindGroupLayoutRelease(bg_desc.layout);
+	_retire_resource(RetiredResource::KIND_BIND_GROUP, bind_group, submitted_generation + 1);
+	_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, view, submitted_generation + 1);
+	_retire_resource(RetiredResource::KIND_BUFFER, copy_buffer, submitted_generation + 1);
 }
 
 /****************************/
@@ -1374,6 +1569,11 @@ void RenderingDeviceDriverWebGPU::_clear_pipelines_shutdown() {
 		_retire_resource(RetiredResource::KIND_BIND_GROUP_LAYOUT, clear_bind_group_layout, submitted_generation);
 		clear_bind_group_layout = nullptr;
 	}
+
+	for (const UnpackPipeline &unpack : unpack_pipelines) {
+		_retire_resource(RetiredResource::KIND_COMPUTE_PIPELINE, unpack.pipeline, submitted_generation);
+	}
+	unpack_pipelines.clear();
 }
 
 void RenderingDeviceDriverWebGPU::_replay_clear_attachments(

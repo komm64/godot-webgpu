@@ -1,0 +1,126 @@
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+index 2b61f18..7d1841d 100644
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -1620,6 +1620,13 @@ void CompilerWGSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
+ 		else
+ 			arglist.push_back(join(name, " : ", type_to_glsl(type, arg.id)));
+ 
++		if (depth_aliases_used.count(arg.id))
++		{
++			string alias_name = join(name, "_float");
++			local_variable_names.insert(alias_name);
++			arglist.push_back(join(alias_name, " : ", depth_alias_type(type)));
++		}
++
+ 		// Hold a pointer to the parameter so we can invalidate the readonly field if needed.
+ 		auto *var = maybe_get<SPIRVariable>(arg.id);
+ 		if (var)
+@@ -1649,16 +1656,26 @@ string CompilerWGSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32
+ 	if (backing_var && is_buffer_image(backing_var->self))
+ 		SPIRV_CROSS_THROW("An image used with atomic operations cannot be passed to a function.");
+ 
++	// A function which samples a depth image parameter without a comparison also takes its float alias.
++	string alias;
++	if (depth_aliases_used.count(arg.id))
++	{
++		uint32_t alias_var = depth_alias_variable(id);
++		if (!alias_var)
++			SPIRV_CROSS_THROW("A depth image without a float alias is passed to a function which samples it without a comparison.");
++		alias = join(", ", use_depth_alias(alias_var));
++	}
++
+ 	auto override_itr = active_resource_override.find(id);
+ 	if (override_itr != active_resource_override.end())
+-		return override_itr->second;
++		return override_itr->second + alias;
+ 
+ 	// Make sure that we use the name of the original variable, and not the parameter alias.
+ 	uint32_t name_id = id;
+ 	auto *var = maybe_get<SPIRVariable>(id);
+ 	if (var && var->basevariable)
+ 		name_id = var->basevariable;
+-	return to_unpacked_expression(name_id);
++	return to_unpacked_expression(name_id) + alias;
+ }
+ 
+ string CompilerWGSL::to_image_expression(uint32_t id)
+@@ -3106,11 +3123,24 @@ uint32_t CompilerWGSL::depth_alias_variable(uint32_t img)
+ 	auto *combined = maybe_get<SPIRCombinedImageSampler>(img);
+ 	uint32_t id = combined ? uint32_t(combined->image) : img;
+ 	auto *var = maybe_get_backing_variable(id);
+-	if (!var || depth_alias_bindings.count(var->self) == 0)
++	// The callers of a function pass the alias along with a depth image, see to_func_call_arg().
++	if (!var || (!var->parameter && depth_alias_bindings.count(var->self) == 0))
+ 		return 0;
+ 	return var->self;
+ }
+ 
++string CompilerWGSL::use_depth_alias(uint32_t var)
++{
++	if (depth_aliases_used.insert(var).second)
++		force_recompile();
++	return join(to_name(var), "_float");
++}
++
++string CompilerWGSL::depth_alias_type(const SPIRType &type) const
++{
++	return join("texture_", type.image.dim == DimCube ? "cube" : "2d", type.image.arrayed ? "_array" : "", "<f32>");
++}
++
+ bool CompilerWGSL::is_resource_active(VariableID id) const
+ {
+ 	if (ir.is_library_module)
+@@ -3580,11 +3610,8 @@ void CompilerWGSL::emit_uniform(const SPIRVariable &var)
+ 		{
+ 			string alias_name = join(name, "_float");
+ 			resource_names.insert(alias_name);
+-			string dim = type.image.dim == DimCube ? "cube" : "2d";
+-			if (type.image.arrayed)
+-				dim += "_array";
+ 			statement("@group(", get_decoration(var.self, DecorationDescriptorSet), ") @binding(",
+-			          depth_alias_bindings[var.self], ") var ", alias_name, " : texture_", dim, "<f32>;");
++			          depth_alias_bindings[var.self], ") var ", alias_name, " : ", depth_alias_type(type), ";");
+ 		}
+ 		break;
+ 
+@@ -4207,11 +4234,7 @@ string CompilerWGSL::to_function_args(const TextureFunctionArguments &args, bool
+ 	{
+ 		depth_alias_var = depth_alias_variable(img);
+ 		if (depth_alias_var)
+-		{
+-			if (depth_aliases_used.insert(depth_alias_var).second)
+-				force_recompile();
+ 			depth = false;
+-		}
+ 	}
+ 
+ 	uint32_t dims = 2;
+@@ -4274,7 +4297,7 @@ string CompilerWGSL::to_function_args(const TextureFunctionArguments &args, bool
+ 			arglist.push_back("0");
+ 	}
+ 
+-	arglist.push_back(depth_alias_var ? join(to_name(depth_alias_var), "_float") : to_image_expression(img));
++	arglist.push_back(depth_alias_var ? use_depth_alias(depth_alias_var) : to_image_expression(img));
+ 	arglist.push_back(to_sampler_expression(img));
+ 
+ 	// Coordinates.
+diff --git a/spirv_wgsl.hpp b/spirv_wgsl.hpp
+index 716e555..d18cdb7 100644
+--- a/spirv_wgsl.hpp
++++ b/spirv_wgsl.hpp
+@@ -385,10 +385,13 @@ private:
+ 	// Explicit bindings for the sampler part of combined image samplers, set by set_sampler_part_binding().
+ 	std::unordered_map<uint32_t, uint32_t> sampler_part_bindings;
+ 
+-	// Float alias bindings of depth images (set_depth_alias_binding()) and the images whose alias is used.
++	// Float alias bindings of depth images (set_depth_alias_binding()), and the images and image
++	// parameters whose alias is used.
+ 	std::unordered_map<uint32_t, uint32_t> depth_alias_bindings;
+ 	std::unordered_set<uint32_t> depth_aliases_used;
+ 	uint32_t depth_alias_variable(uint32_t img);
++	std::string use_depth_alias(uint32_t var);
++	std::string depth_alias_type(const SPIRType &type) const;
+ 
+ 	// Active resources and expanded resource-array elements reachable from the entry point.
+ 	std::unordered_set<VariableID> active_resource_vars;

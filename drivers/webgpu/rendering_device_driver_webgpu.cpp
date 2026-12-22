@@ -324,7 +324,8 @@ RDD::BufferID RenderingDeviceDriverWebGPU::buffer_create(uint64_t p_size, BitFie
 	if (p_usage.has_flag(BUFFER_USAGE_UNIFORM_BIT)) {
 		wgpu_usage |= WGPUBufferUsage_Uniform;
 	}
-	if ((p_usage.has_flag(BUFFER_USAGE_STORAGE_BIT) || p_usage.has_flag(BUFFER_USAGE_TEXEL_BIT)) && !is_readback) {
+	// Copies to a texture may have to read the buffer in a shader (_unpack_buffer_to_texture).
+	if ((p_usage.has_flag(BUFFER_USAGE_STORAGE_BIT) || p_usage.has_flag(BUFFER_USAGE_TEXEL_BIT) || p_usage.has_flag(BUFFER_USAGE_TRANSFER_FROM_BIT)) && !is_readback) {
 		wgpu_usage |= WGPUBufferUsage_Storage;
 	}
 	if (p_usage.has_flag(BUFFER_USAGE_INDEX_BIT)) {
@@ -498,10 +499,10 @@ uint64_t RenderingDeviceDriverWebGPU::buffer_get_device_address(BufferID p_buffe
 
 static const WGPUTextureFormat RD_TO_WGPU_TEXTURE_FORMAT[RDD::DATA_FORMAT_MAX] = {
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R4G4_UNORM_PACK8
-	WGPUTextureFormat_Undefined, // DATA_FORMAT_R4G4B4A4_UNORM_PACK16
-	WGPUTextureFormat_Undefined, // DATA_FORMAT_B4G4R4A4_UNORM_PACK16
+	WGPUTextureFormat_RGBA8Unorm, // DATA_FORMAT_R4G4B4A4_UNORM_PACK16 (see _get_unpacked_format)
+	WGPUTextureFormat_RGBA8Unorm, // DATA_FORMAT_B4G4R4A4_UNORM_PACK16 (see _get_unpacked_format)
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R5G6B5_UNORM_PACK16
-	WGPUTextureFormat_Undefined, // DATA_FORMAT_B5G6R5_UNORM_PACK16
+	WGPUTextureFormat_RGBA8Unorm, // DATA_FORMAT_B5G6R5_UNORM_PACK16 (see _get_unpacked_format)
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R5G5B5A1_UNORM_PACK16
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_B5G5R5A1_UNORM_PACK16
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_A1R5G5B5_UNORM_PACK16
@@ -566,15 +567,15 @@ static const WGPUTextureFormat RD_TO_WGPU_TEXTURE_FORMAT[RDD::DATA_FORMAT_MAX] =
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_A2B10G10R10_SSCALED_PACK32
 	WGPUTextureFormat_RGB10A2Uint, // DATA_FORMAT_A2B10G10R10_UINT_PACK32
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_A2B10G10R10_SINT_PACK32
-	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16_UNORM (GPU-only stand-in, see _is_norm16_stand_in)
-	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16_SNORM (GPU-only stand-in, see _is_norm16_stand_in)
+	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16_UNORM (see _get_unpacked_format)
+	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16_SNORM (see _get_unpacked_format)
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16_USCALED
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16_SSCALED
 	WGPUTextureFormat_R16Uint, // DATA_FORMAT_R16_UINT
 	WGPUTextureFormat_R16Sint, // DATA_FORMAT_R16_SINT
 	WGPUTextureFormat_R16Float, // DATA_FORMAT_R16_SFLOAT
-	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16G16_UNORM (GPU-only stand-in, see _is_norm16_stand_in)
-	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16G16_SNORM (GPU-only stand-in, see _is_norm16_stand_in)
+	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16G16_UNORM (see _get_unpacked_format)
+	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16G16_SNORM (see _get_unpacked_format)
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16_USCALED
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16_SSCALED
 	WGPUTextureFormat_RG16Uint, // DATA_FORMAT_R16G16_UINT
@@ -587,8 +588,8 @@ static const WGPUTextureFormat RD_TO_WGPU_TEXTURE_FORMAT[RDD::DATA_FORMAT_MAX] =
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16B16_UINT
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16B16_SINT
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16B16_SFLOAT
-	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16G16B16A16_UNORM (GPU-only stand-in, see _is_norm16_stand_in)
-	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16G16B16A16_SNORM (GPU-only stand-in, see _is_norm16_stand_in)
+	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16G16B16A16_UNORM (see _get_unpacked_format)
+	WGPUTextureFormat_RGBA16Float, // DATA_FORMAT_R16G16B16A16_SNORM (see _get_unpacked_format)
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16B16A16_USCALED
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_R16G16B16A16_SSCALED
 	WGPUTextureFormat_RGBA16Uint, // DATA_FORMAT_R16G16B16A16_UINT
@@ -1109,24 +1110,28 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 	}
 }
 
-// WebGPU has no 16-bit normalized formats. Textures that only the GPU reads and
-// writes (the canvas SDF) use rgba16float instead: it is filterable and
-// storage-capable in core WebGPU, and the translator declares such storage
-// images as rgba16float to match. CPU uploads, copies and readback would need a
-// format conversion, so those usages are not offered and Godot falls back to
-// other formats for imported images.
-bool RenderingDeviceDriverWebGPU::_is_norm16_stand_in(DataFormat p_format) {
-	switch (p_format) {
-		case DATA_FORMAT_R16_UNORM:
-		case DATA_FORMAT_R16_SNORM:
-		case DATA_FORMAT_R16G16_UNORM:
-		case DATA_FORMAT_R16G16_SNORM:
-		case DATA_FORMAT_R16G16B16A16_UNORM:
-		case DATA_FORMAT_R16G16B16A16_SNORM:
-			return true;
-		default:
-			return false;
+// WebGPU has no 16-bit normalized and no packed 16-bit formats. Their textures use
+// rgba16float (filterable and storage-capable in core WebGPU; the translator declares
+// such storage images as rgba16float to match) or rgba8unorm, and uploads are
+// converted on the GPU: see _unpack_buffer_to_texture.
+const RenderingDeviceDriverWebGPU::UnpackedFormat *RenderingDeviceDriverWebGPU::_get_unpacked_format(DataFormat p_format) {
+	static const UnpackedFormat formats[] = {
+		{ DATA_FORMAT_R16_UNORM, { 16, 0, 0, 0 }, { 0, 0, 0, 0 }, false },
+		{ DATA_FORMAT_R16_SNORM, { 16, 0, 0, 0 }, { 0, 0, 0, 0 }, true },
+		{ DATA_FORMAT_R16G16_UNORM, { 16, 16, 0, 0 }, { 0, 16, 0, 0 }, false },
+		{ DATA_FORMAT_R16G16_SNORM, { 16, 16, 0, 0 }, { 0, 16, 0, 0 }, true },
+		{ DATA_FORMAT_R16G16B16A16_UNORM, { 16, 16, 16, 16 }, { 0, 16, 32, 48 }, false },
+		{ DATA_FORMAT_R16G16B16A16_SNORM, { 16, 16, 16, 16 }, { 0, 16, 32, 48 }, true },
+		{ DATA_FORMAT_R4G4B4A4_UNORM_PACK16, { 4, 4, 4, 4 }, { 12, 8, 4, 0 }, false },
+		{ DATA_FORMAT_B4G4R4A4_UNORM_PACK16, { 4, 4, 4, 4 }, { 4, 8, 12, 0 }, false },
+		{ DATA_FORMAT_B5G6R5_UNORM_PACK16, { 5, 6, 5, 0 }, { 0, 5, 11, 0 }, false },
+	};
+	for (const UnpackedFormat &format : formats) {
+		if (format.format == p_format) {
+			return &format;
+		}
 	}
+	return nullptr;
 }
 
 bool RenderingDeviceDriverWebGPU::_is_format_supported(DataFormat p_format) const {
@@ -1355,7 +1360,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 		// A multisample resolve may target any copy destination; WebGPU resolves in a render pass.
 		wgpu_usage |= WGPUTextureUsage_RenderAttachment;
 	}
-	if (p_format.usage_bits & TEXTURE_USAGE_STORAGE_BIT) {
+	if ((p_format.usage_bits & TEXTURE_USAGE_STORAGE_BIT) || (_get_unpacked_format(p_format.format) && p_format.samples == TEXTURE_SAMPLES_1)) {
 		wgpu_usage |= WGPUTextureUsage_StorageBinding;
 	}
 
@@ -1571,8 +1576,10 @@ void RenderingDeviceDriverWebGPU::texture_free(TextureID p_texture) {
 	ERR_FAIL_COND(!p_texture);
 	Texture *tex = reinterpret_cast<Texture *>(uintptr_t(p_texture.id));
 	_free_depth_float_copy(tex);
+	_free_buffer_image(tex);
 	_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, tex->view, tex->last_use_generation);
 	_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, tex->depth_view, tex->last_use_generation);
+	_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, tex->flat_view, tex->last_use_generation);
 	for (WGPUTextureView view : tex->layer_views) {
 		_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, view, tex->last_use_generation);
 	}
@@ -1644,7 +1651,12 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 	usage.set_flag(TEXTURE_USAGE_CPU_READ_BIT);
 	usage.set_flag(TEXTURE_USAGE_INPUT_ATTACHMENT_BIT);
 	usage.set_flag(TEXTURE_USAGE_TRANSIENT_BIT);
-	if (_is_norm16_stand_in(p_format)) {
+	if (const UnpackedFormat *unpacked = _get_unpacked_format(p_format)) {
+		if (unpacked->bits[0] != 16) {
+			return TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_CAN_UPDATE_BIT | TEXTURE_USAGE_CAN_COPY_FROM_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		}
+		// Half floats can't hold every 16-bit value. Godot imports such images as 32-bit
+		// floats when updates are not offered.
 		usage.clear_flag(TEXTURE_USAGE_CAN_UPDATE_BIT);
 		usage.clear_flag(TEXTURE_USAGE_CAN_COPY_FROM_BIT);
 		usage.clear_flag(TEXTURE_USAGE_CAN_COPY_TO_BIT);
@@ -1767,6 +1779,8 @@ bool RenderingDeviceDriverWebGPU::texture_can_make_shared_with_format(TextureID 
 			return true;
 		}
 	}
+	// RD then keeps a second texture in p_format and copies the texels over through a buffer.
+	r_raw_reinterpretation = true;
 	return false;
 }
 
@@ -2398,6 +2412,55 @@ static void _clamp_rect_to_fb(const Rect2i &p_rect, uint32_t p_fb_width, uint32_
 }
 
 // An emulated multiview pass draws each view into its own layer of the attachments.
+bool RenderingDeviceDriverWebGPU::_subpass_has_attachments(const RenderPass &p_render_pass, const Subpass &p_subpass) {
+	const uint32_t attachment_count = p_render_pass.attachments.size();
+	for (const AttachmentReference &ref : p_subpass.color_references) {
+		if (ref.attachment < attachment_count) {
+			return true;
+		}
+	}
+	return p_subpass.depth_stencil_reference.attachment < attachment_count;
+}
+
+WGPUTextureView RenderingDeviceDriverWebGPU::_framebuffer_get_unused_target(Framebuffer *p_framebuffer) {
+	if (p_framebuffer->unused_target && wgpuTextureGetSampleCount(p_framebuffer->unused_target) != p_framebuffer->unused_target_samples) {
+		_framebuffer_free_unused_target(p_framebuffer);
+	}
+	if (!p_framebuffer->unused_target) {
+		WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+		desc.usage = WGPUTextureUsage_RenderAttachment;
+		desc.dimension = WGPUTextureDimension_2D;
+		desc.size = { MAX(1U, p_framebuffer->width), MAX(1U, p_framebuffer->height), 1 };
+		desc.format = UNUSED_TARGET_FORMAT;
+		desc.sampleCount = p_framebuffer->unused_target_samples;
+		p_framebuffer->unused_target = wgpuDeviceCreateTexture(device, &desc);
+		ERR_FAIL_NULL_V(p_framebuffer->unused_target, nullptr);
+		p_framebuffer->unused_target_view = wgpuTextureCreateView(p_framebuffer->unused_target, nullptr);
+	}
+	p_framebuffer->unused_target_last_use_generation = submitted_generation + 1;
+	return p_framebuffer->unused_target_view;
+}
+
+void RenderingDeviceDriverWebGPU::_framebuffer_free_unused_target(Framebuffer *p_framebuffer) {
+	_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, p_framebuffer->unused_target_view, p_framebuffer->unused_target_last_use_generation);
+	_retire_resource(RetiredResource::KIND_TEXTURE, p_framebuffer->unused_target, p_framebuffer->unused_target_last_use_generation);
+	p_framebuffer->unused_target_view = nullptr;
+	p_framebuffer->unused_target = nullptr;
+}
+
+// A 2D view of one layer of an array view.
+WGPUTextureView RenderingDeviceDriverWebGPU::_create_layer_view(const Texture *p_tex, uint32_t p_layer, uint32_t p_mip_count) const {
+	WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+	vd.format = _format_to_wgpu(p_tex->view_format);
+	vd.dimension = WGPUTextureViewDimension_2D;
+	vd.baseMipLevel = p_tex->base_mip;
+	vd.mipLevelCount = p_mip_count;
+	vd.baseArrayLayer = p_tex->base_layer + p_layer;
+	vd.arrayLayerCount = 1;
+	_view_usage_for_format(vd, p_tex->tex, p_tex->wgpu_format);
+	return wgpuTextureCreateView(p_tex->tex, &vd);
+}
+
 WGPUTextureView RenderingDeviceDriverWebGPU::_attachment_view(Texture *p_tex, const ReplayState &p_state) {
 	const uint32_t view_count = p_state.render_pass->view_count;
 	if (view_count <= 1) {
@@ -2412,15 +2475,7 @@ WGPUTextureView RenderingDeviceDriverWebGPU::_attachment_view(Texture *p_tex, co
 	}
 	WGPUTextureView &view = p_tex->layer_views[p_state.view_index];
 	if (!view) {
-		WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-		vd.format = _format_to_wgpu(p_tex->view_format);
-		vd.dimension = WGPUTextureViewDimension_2D;
-		vd.baseMipLevel = p_tex->base_mip;
-		vd.mipLevelCount = 1;
-		vd.baseArrayLayer = p_tex->base_layer + p_state.view_index;
-		vd.arrayLayerCount = 1;
-		_view_usage_for_format(vd, p_tex->tex, p_tex->wgpu_format);
-		view = wgpuTextureCreateView(p_tex->tex, &vd);
+		view = _create_layer_view(p_tex, p_state.view_index, 1);
 	}
 	return view;
 }
@@ -2440,7 +2495,7 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 	ERR_FAIL_COND(r_state.subpass_index >= r_state.render_pass->subpasses.size());
 
 	const RenderPass *rp = r_state.render_pass;
-	const Framebuffer *fb = r_state.framebuffer;
+	Framebuffer *fb = r_state.framebuffer;
 	const Subpass &sp = rp->subpasses[r_state.subpass_index];
 
 	uint32_t rx = 0, ry = 0, rw = 0, rh = 0;
@@ -2616,6 +2671,16 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 		}
 	}
 
+	if (!_subpass_has_attachments(*rp, sp)) {
+		WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+		ca.view = _framebuffer_get_unused_target(fb);
+		ERR_FAIL_NULL(ca.view);
+		ca.loadOp = WGPULoadOp_Clear;
+		ca.storeOp = WGPUStoreOp_Discard;
+		replay_color_attachments.clear();
+		replay_color_attachments.push_back(ca);
+	}
+
 	WGPURenderPassDescriptor rp_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
 	rp_desc.colorAttachmentCount = replay_color_attachments.size();
 	rp_desc.colorAttachments = replay_color_attachments.is_empty() ? nullptr : replay_color_attachments.ptr();
@@ -2627,6 +2692,10 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 			_mark_depth_float_copies_dirty(depth_written);
 		}
 	}
+	if (!p_force_load) {
+		r_state.buffer_images.clear();
+	}
+	_buffer_images_copy(r_state, true);
 	r_state.pass_encoder = wgpuCommandEncoderBeginRenderPass(r_state.encoder, &rp_desc);
 	ERR_FAIL_NULL_MSG(r_state.pass_encoder, "WebGPU: wgpuCommandEncoderBeginRenderPass failed.");
 
@@ -2648,6 +2717,7 @@ void RenderingDeviceDriverWebGPU::_end_subpass(ReplayState &r_state) {
 		wgpuRenderPassEncoderEnd(r_state.pass_encoder);
 		wgpuRenderPassEncoderRelease(r_state.pass_encoder);
 		r_state.pass_encoder = nullptr;
+		_buffer_images_copy(r_state, false);
 	}
 	r_state.active_wgpu_render_pipeline = nullptr;
 	r_state.render_pipeline_dirty = true;
@@ -2660,6 +2730,7 @@ void RenderingDeviceDriverWebGPU::_end_compute_pass(ReplayState &r_state) {
 		wgpuComputePassEncoderEnd(r_state.compute_encoder);
 		wgpuComputePassEncoderRelease(r_state.compute_encoder);
 		r_state.compute_encoder = nullptr;
+		_buffer_images_copy(r_state, false);
 	}
 	r_state.active_wgpu_compute_pipeline = nullptr;
 	r_state.compute_pipeline_dirty = true;
@@ -2769,7 +2840,7 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 	// Detect sampled use of a texture that the current render pass writes.
 	if (r_state.render_pass && r_state.framebuffer && r_state.subpass_index < r_state.render_pass->subpasses.size()) {
 		const Subpass &sp = r_state.render_pass->subpasses[r_state.subpass_index];
-		const Framebuffer *fb = r_state.framebuffer;
+		Framebuffer *fb = r_state.framebuffer;
 
 		bool depth_conflict = false;
 		bool color_conflict = false;
@@ -2810,6 +2881,17 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 		if (depth_conflict) {
 			_split_render_pass(r_state, true, r_state.subpass_stencil_read_only);
 		} else if (color_conflict && r_state.pass_has_draws) {
+			_split_render_pass(r_state, r_state.subpass_depth_read_only, r_state.subpass_stencil_read_only);
+		}
+		bool restart_pass = false;
+		if (fb->unused_target_samples != pipe->sample_count && !_subpass_has_attachments(*r_state.render_pass, sp)) {
+			fb->unused_target_samples = pipe->sample_count;
+			restart_pass = true;
+		}
+		if (_buffer_images_collect(r_state, shader, r_state.render_sets)) {
+			restart_pass = true; // Their contents move to buffers between passes.
+		}
+		if (restart_pass) {
 			_split_render_pass(r_state, r_state.subpass_depth_read_only, r_state.subpass_stencil_read_only);
 		}
 		if (!r_state.pass_encoder || r_state.skip_render_pass) {
@@ -2989,7 +3071,7 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 
 bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state) {
 	ERR_FAIL_COND_V_MSG(r_state.pass_encoder != nullptr, false, "WebGPU: compute dispatch replayed inside an open render pass.");
-	Pipeline *pipe = r_state.compute_pipeline;
+	Pipeline *pipe = _compute_pipeline_for_sets(r_state.compute_pipeline, r_state.compute_sets);
 	if (!pipe || !pipe->shader || !pipe->compute_pipeline) {
 		return false;
 	}
@@ -3004,10 +3086,17 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 		}
 	}
 
+	if (!r_state.buffer_images.is_empty() || shader->buffer_image_group_mask != 0) {
+		// The dispatch may read what an earlier one wrote to a buffer, so each gets its own pass.
+		_end_compute_pass(r_state);
+		r_state.buffer_images.clear();
+		_buffer_images_collect(r_state, shader, r_state.compute_sets);
+	}
 	if (!r_state.compute_encoder) {
 		if (!depth_float_copies.is_empty()) {
 			_refresh_depth_float_copies(r_state);
 		}
+		_buffer_images_copy(r_state, true);
 		r_state.compute_encoder = wgpuCommandEncoderBeginComputePass(r_state.encoder, nullptr);
 		ERR_FAIL_NULL_V_MSG(r_state.compute_encoder, false, "WebGPU: wgpuCommandEncoderBeginComputePass failed.");
 		r_state.active_wgpu_compute_pipeline = nullptr;
@@ -3018,6 +3107,9 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 
 	if (r_state.compute_pipeline_dirty || r_state.active_wgpu_compute_pipeline != pipe->compute_pipeline) {
 		wgpuComputePassEncoderSetPipeline(r_state.compute_encoder, pipe->compute_pipeline);
+		if (r_state.active_wgpu_compute_pipeline != pipe->compute_pipeline) {
+			r_state.compute_sets_dirty_mask = 0xFFFFFFFFU; // A storage format variant has its own layouts.
+		}
 		r_state.active_wgpu_compute_pipeline = pipe->compute_pipeline;
 		r_state.compute_pipeline_dirty = false;
 	}
@@ -3360,8 +3452,13 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 						if (err != OK) {
 							return err;
 						}
-						wgpuCommandEncoderCopyBufferToTexture(r_state.encoder, &buf_info, &tex_info, &copy_size);
+						if (_get_unpacked_format(tex->format.format)) {
+							_unpack_buffer_to_texture(r_state.encoder, buf_info, tex, tex_info, copy_size);
+						} else {
+							wgpuCommandEncoderCopyBufferToTexture(r_state.encoder, &buf_info, &tex_info, &copy_size);
+						}
 					} else {
+						ERR_CONTINUE_MSG(_get_unpacked_format(tex->format.format), vformat("WebGPU: textures in format %d cannot be read back.", tex->format.format));
 						wgpuCommandEncoderCopyTextureToBuffer(r_state.encoder, &tex_info, &buf_info, &copy_size);
 						if (buf->readback) {
 							const uint64_t written = uint64_t(bytes_per_row) * uint64_t(blocks_h) * uint64_t(reg_d);
@@ -3647,7 +3744,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				_end_compute_pass(r_state);
 				ERR_FAIL_COND_V_MSG(r_state.pass_encoder != nullptr, ERR_INVALID_DATA, "WebGPU: nested command_begin_render_pass.");
 				r_state.render_pass = reinterpret_cast<const RenderPass *>(uintptr_t(cmd.begin_render_pass.render_pass.id));
-				r_state.framebuffer = reinterpret_cast<const Framebuffer *>(uintptr_t(cmd.begin_render_pass.framebuffer.id));
+				r_state.framebuffer = reinterpret_cast<Framebuffer *>(uintptr_t(cmd.begin_render_pass.framebuffer.id));
 				r_state.subpass_index = 0;
 				multiview_pass_begin = i;
 				r_state.render_area = cmd.begin_render_pass.rect;
@@ -4395,6 +4492,7 @@ RDD::FramebufferID RenderingDeviceDriverWebGPU::framebuffer_create(RenderPassID 
 void RenderingDeviceDriverWebGPU::framebuffer_free(FramebufferID p_framebuffer) {
 	ERR_FAIL_COND(!p_framebuffer.id);
 	Framebuffer *fb = reinterpret_cast<Framebuffer *>(uintptr_t(p_framebuffer.id));
+	_framebuffer_free_unused_target(fb);
 	memdelete(fb);
 }
 
@@ -5494,6 +5592,9 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 	}
 	_clear_pipelines_shutdown();
 	_depth_float_copies_shutdown();
+	while (!buffer_images.is_empty()) {
+		_free_buffer_image(buffer_images[0]->source);
+	}
 	_push_ring_shutdown();
 	if (empty_bind_group) {
 		_retire_resource(RetiredResource::KIND_BIND_GROUP, empty_bind_group, submitted_generation);

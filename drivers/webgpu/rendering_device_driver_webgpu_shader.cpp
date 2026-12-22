@@ -30,12 +30,14 @@
 
 #include "rendering_device_driver_webgpu.h"
 
+#include "rendering_context_driver_webgpu.h"
 #include "rendering_shader_container_webgpu.h"
 #include "spirv_to_wgsl.h"
 
 #include <webgpu/webgpu.h>
 
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace {
@@ -146,10 +148,86 @@ static bool _resource_keys_equal(const LocalVector<uint64_t> &p_a, const LocalVe
 /**** SHADER ****/
 /****************/
 
+// The storage texture formats of WGSL, with the channel type (f32, u32 or i32) of their texels.
+struct WGSLStorageFormat {
+	WGPUTextureFormat format;
+	const char *name;
+	char channel_type;
+};
+
+static constexpr WGSLStorageFormat WGSL_STORAGE_FORMATS[] = {
+	{ WGPUTextureFormat_R8Unorm, "r8unorm", 'f' },
+	{ WGPUTextureFormat_R8Snorm, "r8snorm", 'f' },
+	{ WGPUTextureFormat_R8Uint, "r8uint", 'u' },
+	{ WGPUTextureFormat_R8Sint, "r8sint", 'i' },
+	{ WGPUTextureFormat_RG8Unorm, "rg8unorm", 'f' },
+	{ WGPUTextureFormat_RG8Snorm, "rg8snorm", 'f' },
+	{ WGPUTextureFormat_RG8Uint, "rg8uint", 'u' },
+	{ WGPUTextureFormat_RG8Sint, "rg8sint", 'i' },
+	{ WGPUTextureFormat_RGBA8Unorm, "rgba8unorm", 'f' },
+	{ WGPUTextureFormat_RGBA8Snorm, "rgba8snorm", 'f' },
+	{ WGPUTextureFormat_RGBA8Uint, "rgba8uint", 'u' },
+	{ WGPUTextureFormat_RGBA8Sint, "rgba8sint", 'i' },
+	{ WGPUTextureFormat_BGRA8Unorm, "bgra8unorm", 'f' },
+	{ WGPUTextureFormat_R16Uint, "r16uint", 'u' },
+	{ WGPUTextureFormat_R16Sint, "r16sint", 'i' },
+	{ WGPUTextureFormat_R16Float, "r16float", 'f' },
+	{ WGPUTextureFormat_RG16Uint, "rg16uint", 'u' },
+	{ WGPUTextureFormat_RG16Sint, "rg16sint", 'i' },
+	{ WGPUTextureFormat_RG16Float, "rg16float", 'f' },
+	{ WGPUTextureFormat_RGBA16Uint, "rgba16uint", 'u' },
+	{ WGPUTextureFormat_RGBA16Sint, "rgba16sint", 'i' },
+	{ WGPUTextureFormat_RGBA16Float, "rgba16float", 'f' },
+	{ WGPUTextureFormat_R32Uint, "r32uint", 'u' },
+	{ WGPUTextureFormat_R32Sint, "r32sint", 'i' },
+	{ WGPUTextureFormat_R32Float, "r32float", 'f' },
+	{ WGPUTextureFormat_RG32Uint, "rg32uint", 'u' },
+	{ WGPUTextureFormat_RG32Sint, "rg32sint", 'i' },
+	{ WGPUTextureFormat_RG32Float, "rg32float", 'f' },
+	{ WGPUTextureFormat_RGBA32Uint, "rgba32uint", 'u' },
+	{ WGPUTextureFormat_RGBA32Sint, "rgba32sint", 'i' },
+	{ WGPUTextureFormat_RGBA32Float, "rgba32float", 'f' },
+	{ WGPUTextureFormat_RGB10A2Unorm, "rgb10a2unorm", 'f' },
+	{ WGPUTextureFormat_RGB10A2Uint, "rgb10a2uint", 'u' },
+	{ WGPUTextureFormat_RG11B10Ufloat, "rg11b10ufloat", 'f' },
+};
+
+static const WGSLStorageFormat *_wgsl_storage_format(WGPUTextureFormat p_format) {
+	for (const WGSLStorageFormat &format : WGSL_STORAGE_FORMATS) {
+		if (format.format == p_format) {
+			return &format;
+		}
+	}
+	return nullptr;
+}
+
+// Changes the format in "@group(G) @binding(B) var name : texture_storage_2d<format, access>;".
+static void _wgsl_set_storage_format(std::string &r_wgsl, uint32_t p_group, uint32_t p_binding, const char *p_format) {
+	const size_t declaration = r_wgsl.find("@group(" + std::to_string(p_group) + ") @binding(" + std::to_string(p_binding) + ") ");
+	if (declaration == std::string::npos) {
+		return; // The shader doesn't use the binding.
+	}
+	const size_t begin = r_wgsl.find('<', declaration) + 1;
+	r_wgsl.replace(begin, r_wgsl.find(',', begin) - begin, p_format);
+}
+
+// Points r_wgsl at the code of a stage, which is decompressed to r_buffer if needed.
+static bool _container_get_wgsl(const Ref<RenderingShaderContainerWebGPU> &p_container, int64_t p_index, Vector<uint8_t> &r_buffer, std::string_view &r_wgsl) {
+	const RenderingShaderContainer::Shader &shader = p_container->shaders[p_index];
+	r_buffer = shader.code_compressed_bytes;
+	if (shader.code_compression_flags != 0) {
+		r_buffer.resize(shader.code_decompressed_size);
+		if (!p_container->decompress_code(shader.code_compressed_bytes.ptr(), shader.code_compressed_bytes.size(), shader.code_compression_flags, r_buffer.ptrw(), shader.code_decompressed_size)) {
+			return false;
+		}
+	}
+	r_wgsl = std::string_view(reinterpret_cast<const char *>(r_buffer.ptr()), r_buffer.size());
+	return !r_wgsl.empty();
+}
+
 RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) {
 	ERR_FAIL_NULL_V_MSG(device, ShaderID(), "WebGPU: device is not initialized.");
 	ERR_FAIL_COND_V_MSG(p_shader_container.is_null(), ShaderID(), "WebGPU: shader container is null.");
-
 
 	Ref<RenderingShaderContainerWebGPU> wgpu_container = p_shader_container;
 	ERR_FAIL_COND_V_MSG(wgpu_container.is_null(), ShaderID(), "WebGPU: shader container is not a RenderingShaderContainerWebGPU.");
@@ -177,128 +255,91 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 		shader->specialization_constants[uint32_t(i)] = refl.specialization_constants[i];
 	}
 
-	auto cleanup_on_error = [&]() {
-		if (shader->pipeline_layout) {
-			wgpuPipelineLayoutRelease(shader->pipeline_layout);
-		}
-		for (uint32_t i = 0; i < shader->bind_group_layouts.size(); i++) {
-			if (shader->bind_group_layouts[i]) {
-				wgpuBindGroupLayoutRelease(shader->bind_group_layouts[i]);
-			}
-		}
-		for (uint32_t i = 0; i < SHADER_STAGE_MAX; i++) {
-			if (shader->modules[i]) {
-				wgpuShaderModuleRelease(shader->modules[i]);
-			}
-		}
-		for (uint32_t i = 0; i < shader->push_bind_groups.size(); i++) {
-		const Shader::PushBindGroupEntry &entry = shader->push_bind_groups[i];
-		if (entry.bind_group) {
-			_retire_resource(RetiredResource::KIND_BIND_GROUP, entry.bind_group, MAX(shader->last_use_generation, entry.last_use_generation));
-		}
-	}
-	shader->push_bind_groups.clear();
-
-	memdelete(shader);
-	};
-
-	// 1. Create a WGPUShaderModule per stage from WGSL.
 	for (int64_t i = 0; i < wgpu_container->shaders.size(); i++) {
-		const RenderingShaderContainer::Shader &stage_shader = wgpu_container->shaders[i];
-		const ShaderStage stage = stage_shader.shader_stage;
+		const ShaderStage stage = wgpu_container->shaders[i].shader_stage;
 		if (stage >= SHADER_STAGE_MAX) {
-			cleanup_on_error();
+			shader_free(ShaderID(shader));
 			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: invalid shader stage %d in shader '%s'.", int(stage), shader_name));
 		}
-
-		Vector<uint8_t> decompressed;
-		const char *wgsl_ptr = nullptr;
-		size_t wgsl_len = 0;
-
-		if (stage_shader.code_compression_flags != 0) {
-			decompressed.resize(stage_shader.code_decompressed_size);
-			if (!wgpu_container->decompress_code(
-						stage_shader.code_compressed_bytes.ptr(),
-						stage_shader.code_compressed_bytes.size(),
-						stage_shader.code_compression_flags,
-						decompressed.ptrw(),
-						stage_shader.code_decompressed_size)) {
-				cleanup_on_error();
-				ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: failed to decompress WGSL for shader '%s' stage %s.", shader_name, SHADER_STAGE_NAMES[stage]));
-			}
-			wgsl_ptr = reinterpret_cast<const char *>(decompressed.ptr());
-			wgsl_len = decompressed.size();
-		} else {
-			wgsl_ptr = reinterpret_cast<const char *>(stage_shader.code_compressed_bytes.ptr());
-			wgsl_len = stage_shader.code_compressed_bytes.size();
+		Vector<uint8_t> buffer;
+		std::string_view wgsl;
+		if (!_container_get_wgsl(wgpu_container, i, buffer, wgsl)) {
+			shader_free(ShaderID(shader));
+			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: no usable WGSL for shader '%s' stage %s.", shader_name, SHADER_STAGE_NAMES[stage]));
 		}
-
-		if (wgsl_ptr == nullptr || wgsl_len == 0) {
-			cleanup_on_error();
-			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: empty WGSL source for shader '%s' stage %s.", shader_name, SHADER_STAGE_NAMES[stage]));
-		}
-
-		const String stage_label = shader_name + " (" + String(SHADER_STAGE_NAMES[stage]) + ")";
-		const CharString label_utf8 = stage_label.utf8();
-
-		WGPUShaderSourceWGSL wgsl_source = WGPU_SHADER_SOURCE_WGSL_INIT;
-		wgsl_source.code = WGPUStringView{ wgsl_ptr, wgsl_len };
-
-		WGPUShaderModuleDescriptor mod_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-		mod_desc.nextInChain = &wgsl_source.chain;
-		mod_desc.label = WGPUStringView{ label_utf8.get_data(), size_t(label_utf8.length()) };
-
-		// Compile errors come from a validation error scope, not from
-		// wgpuShaderModuleGetCompilationInfo: emdawnwebgpu (Emscripten 4.0.10) frees
-		// a garbage pointer when the info has no messages, corrupting the heap.
-		wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
-		WGPUShaderModule mod = wgpuDeviceCreateShaderModule(device, &mod_desc);
-		const bool has_compile_error = webgpu_pop_error_scope(device, instance, vformat("shader '%s' (%s)", shader_name, SHADER_STAGE_NAMES[stage]));
-		if (!mod) {
-			cleanup_on_error();
-			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: wgpuDeviceCreateShaderModule failed for shader '%s' stage %s.", shader_name, SHADER_STAGE_NAMES[stage]));
-		}
-		if (has_compile_error) {
-			wgpuShaderModuleRelease(mod);
-			cleanup_on_error();
+		if (!_shader_create_module(shader, stage, wgsl)) {
+			shader_free(ShaderID(shader));
 			return ShaderID();
 		}
+	}
+	if (!_shader_create_layouts(shader)) {
+		shader_free(ShaderID(shader));
+		return ShaderID();
+	}
+	if (!shader->storage_textures.is_empty()) {
+		shader->source = wgpu_container;
+	}
+	return ShaderID(shader);
+}
 
-		shader->modules[stage] = mod;
+bool RenderingDeviceDriverWebGPU::_shader_create_module(Shader *p_shader, ShaderStage p_stage, std::string_view p_wgsl) {
+	const CharString label_utf8 = (p_shader->name + " (" + String(SHADER_STAGE_NAMES[p_stage]) + ")").utf8();
 
-		// The translator turns gl_ViewIndex into an override; declare it so pipelines can set it per view.
-		if (std::string_view(wgsl_ptr, wgsl_len).find("@id(65535)") != std::string_view::npos) {
-			ShaderSpecializationConstant *view_index = nullptr;
-			for (ShaderSpecializationConstant &sc : shader->specialization_constants) {
-				if (sc.constant_id == VIEW_INDEX_CONSTANT_ID) {
-					view_index = &sc;
-				}
-			}
-			if (!view_index) {
-				shader->specialization_constants.push_back(ShaderSpecializationConstant());
-				view_index = &shader->specialization_constants[shader->specialization_constants.size() - 1];
-				view_index->type = PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
-				view_index->constant_id = VIEW_INDEX_CONSTANT_ID;
-			}
-			view_index->stages.set_flag(ShaderStage(1 << stage));
-		}
+	WGPUShaderSourceWGSL wgsl_source = WGPU_SHADER_SOURCE_WGSL_INIT;
+	wgsl_source.code = WGPUStringView{ p_wgsl.data(), p_wgsl.size() };
+
+	WGPUShaderModuleDescriptor mod_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+	mod_desc.nextInChain = &wgsl_source.chain;
+	mod_desc.label = WGPUStringView{ label_utf8.get_data(), size_t(label_utf8.length()) };
+
+	// Compile errors come from a validation error scope, not from
+	// wgpuShaderModuleGetCompilationInfo: emdawnwebgpu (Emscripten 4.0.10) frees
+	// a garbage pointer when the info has no messages, corrupting the heap.
+	wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
+	WGPUShaderModule mod = wgpuDeviceCreateShaderModule(device, &mod_desc);
+	const bool has_compile_error = webgpu_pop_error_scope(device, instance, vformat("shader '%s' (%s)", p_shader->name, SHADER_STAGE_NAMES[p_stage]));
+	ERR_FAIL_NULL_V_MSG(mod, false, vformat("WebGPU: wgpuDeviceCreateShaderModule failed for shader '%s' stage %s.", p_shader->name, SHADER_STAGE_NAMES[p_stage]));
+	p_shader->modules[p_stage] = mod;
+	if (has_compile_error) {
+		return false;
 	}
 
-	// 2. Build one WGPUBindGroupLayout per set (including empty sets in between).
+	// The translator turns gl_ViewIndex into an override; declare it so pipelines can set it per view.
+	if (p_wgsl.find("@id(65535)") != std::string_view::npos) {
+		ShaderSpecializationConstant *view_index = nullptr;
+		for (ShaderSpecializationConstant &sc : p_shader->specialization_constants) {
+			if (sc.constant_id == VIEW_INDEX_CONSTANT_ID) {
+				view_index = &sc;
+			}
+		}
+		if (!view_index) {
+			p_shader->specialization_constants.push_back(ShaderSpecializationConstant());
+			view_index = &p_shader->specialization_constants[p_shader->specialization_constants.size() - 1];
+			view_index->type = PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+			view_index->constant_id = VIEW_INDEX_CONSTANT_ID;
+		}
+		view_index->stages.set_flag(ShaderStage(1 << p_stage));
+	}
+	return true;
+}
+
+bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
+	const RenderingShaderContainerWebGPU::WebGPUShaderManifest &manifest = p_shader->manifest;
+	const String &shader_name = p_shader->name;
+
+	// Build one WGPUBindGroupLayout per set (including empty sets in between).
 	//    When push constants are used, they live in group 3: appended to set 3 if
 	//    the shader has set 3, or in a synthesised group 3 with empty layouts for gaps.
 	const bool has_push_constants = manifest.header.push_constant_size > 0 && manifest.header.push_constant_group != UINT32_MAX;
 	const uint32_t set_count = uint32_t(manifest.uniform_sets.size());
 	if (set_count > 4U) {
-		cleanup_on_error();
-		ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' uses %d uniform sets, exceeding the maximum of 4.", shader_name, set_count));
+		ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' uses %d uniform sets, exceeding the maximum of 4.", shader_name, set_count));
 	}
 	const bool push_shared_with_set = has_push_constants && (manifest.header.push_constant_group < set_count);
 	const uint32_t total_groups = has_push_constants ? MAX(set_count, manifest.header.push_constant_group + 1U) : set_count;
 
 	if (limits.maxBindGroups != WGPU_LIMIT_U32_UNDEFINED && total_groups > limits.maxBindGroups) {
-		cleanup_on_error();
-		ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' requires %d bind groups, exceeding maxBindGroups (%d).", shader_name, total_groups, limits.maxBindGroups));
+		ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' requires %d bind groups, exceeding maxBindGroups (%d).", shader_name, total_groups, limits.maxBindGroups));
 	}
 
 	const uint32_t max_dyn_ubo = (limits.maxDynamicUniformBuffersPerPipelineLayout != WGPU_LIMIT_U32_UNDEFINED)
@@ -309,10 +350,10 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 			: 4U;
 
 	// Reserve one dynamic UBO slot for push constants when present.
-	shader->push_constant_dynamic_offset = has_push_constants && (max_dyn_ubo >= 1U);
-	shader->push_constant_shared_with_set = push_shared_with_set;
-	shader->empty_bind_group_mask = 0;
-	const uint32_t dyn_ubo_budget = shader->push_constant_dynamic_offset ? (max_dyn_ubo - 1U) : max_dyn_ubo;
+	p_shader->push_constant_dynamic_offset = has_push_constants && (max_dyn_ubo >= 1U);
+	p_shader->push_constant_shared_with_set = push_shared_with_set;
+	p_shader->empty_bind_group_mask = 0;
+	const uint32_t dyn_ubo_budget = p_shader->push_constant_dynamic_offset ? (max_dyn_ubo - 1U) : max_dyn_ubo;
 	uint32_t dyn_ubo_used = 0;
 	uint32_t dyn_ssbo_used = 0;
 
@@ -321,7 +362,7 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 		pc_entry.binding = manifest.header.push_constant_binding;
 		pc_entry.visibility = _rd_stages_to_wgpu(manifest.header.push_constant_stages);
 		pc_entry.buffer.type = WGPUBufferBindingType_Uniform;
-		pc_entry.buffer.hasDynamicOffset = shader->push_constant_dynamic_offset;
+		pc_entry.buffer.hasDynamicOffset = p_shader->push_constant_dynamic_offset;
 		pc_entry.buffer.minBindingSize = manifest.header.push_constant_size;
 		return pc_entry;
 	};
@@ -334,41 +375,46 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 		return _rd_stages_to_wgpu(p_ud.stages);
 	};
 
-	shader->binding_has_dynamic_offset.resize(set_count);
-	shader->bind_group_layouts.resize(total_groups);
+	p_shader->binding_has_dynamic_offset.resize(set_count);
+	p_shader->bind_group_layouts.resize(total_groups);
 	for (uint32_t g = 0; g < total_groups; g++) {
-		shader->bind_group_layouts[g] = nullptr;
+		p_shader->bind_group_layouts[g] = nullptr;
 	}
 
 	LocalVector<LocalVector<WGPUBindGroupLayoutEntry>> group_entries;
 	group_entries.resize(total_groups);
-	shader->omitted_bindings.resize(total_groups);
-	shader->float_texture_bindings.resize(total_groups);
+	p_shader->omitted_bindings.resize(total_groups);
+	p_shader->float_texture_bindings.resize(total_groups);
+	p_shader->flat_texture_bindings.resize(total_groups);
+	p_shader->buffer_image_bindings.resize(total_groups);
 
 	// Textures and samplers that no stage uses stay out of the layout: their declared type
 	// can't match every resource the engine binds there (depth textures, comparison samplers).
 	// Kept float texture slots are recorded so a depth texture bound there reads its float copy.
 	auto push_or_omit = [&](uint32_t p_group, const WGPUBindGroupLayoutEntry &p_entry) {
 		if (p_entry.visibility == WGPUShaderStage_None) {
-			_bitset_set(shader->omitted_bindings[p_group], p_entry.binding);
+			_bitset_set(p_shader->omitted_bindings[p_group], p_entry.binding);
 			return;
 		}
 		group_entries[p_group].push_back(p_entry);
 		// Depth binds directly to unfilterable-float slots (also multisampled ones, which a copy can't serve).
 		if (p_entry.texture.sampleType == WGPUTextureSampleType_Float) {
-			_bitset_set(shader->float_texture_bindings[p_group], p_entry.binding);
+			_bitset_set(p_shader->float_texture_bindings[p_group], p_entry.binding);
+		}
+		if (p_entry.texture.viewDimension == WGPUTextureViewDimension_2D) {
+			_bitset_set(p_shader->flat_texture_bindings[p_group], p_entry.binding);
 		}
 	};
 
 	for (uint32_t set_idx = 0; set_idx < set_count; set_idx++) {
 		const Vector<RenderingShaderContainerWebGPU::UniformData> &set_uniforms = manifest.uniform_sets[set_idx];
-		shader->binding_has_dynamic_offset[set_idx].resize(set_uniforms.size());
+		p_shader->binding_has_dynamic_offset[set_idx].resize(set_uniforms.size());
 
 		LocalVector<WGPUBindGroupLayoutEntry> &entries = group_entries[set_idx];
 		for (int64_t u_idx = 0; u_idx < set_uniforms.size(); u_idx++) {
 			const RenderingShaderContainerWebGPU::UniformData &ud = set_uniforms[u_idx];
 			const UniformType rtype = UniformType(ud.rd_type);
-			shader->binding_has_dynamic_offset[set_idx][uint32_t(u_idx)] = false;
+			p_shader->binding_has_dynamic_offset[set_idx][uint32_t(u_idx)] = false;
 
 			switch (rtype) {
 				case UNIFORM_TYPE_UNIFORM_BUFFER:
@@ -378,7 +424,7 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 						use_dyn = true;
 						dyn_ubo_used++;
 					}
-					shader->binding_has_dynamic_offset[set_idx][uint32_t(u_idx)] = use_dyn;
+					p_shader->binding_has_dynamic_offset[set_idx][uint32_t(u_idx)] = use_dyn;
 
 					WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 					entry.binding = ud.wgpu_binding;
@@ -396,7 +442,7 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 						use_dyn = true;
 						dyn_ssbo_used++;
 					}
-					shader->binding_has_dynamic_offset[set_idx][uint32_t(u_idx)] = use_dyn;
+					p_shader->binding_has_dynamic_offset[set_idx][uint32_t(u_idx)] = use_dyn;
 
 					WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 					entry.binding = ud.wgpu_binding;
@@ -464,26 +510,42 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 				} break;
 
 				case UNIFORM_TYPE_IMAGE: {
+					const bool as_sampled = WebGPUStorageAccess(ud.storage_access) == WEBGPU_STORAGE_ACCESS_NONE;
+					const bool as_buffer = WebGPUStorageAccess(ud.storage_access) == WEBGPU_STORAGE_ACCESS_BUFFER;
 					const WGPUTextureFormat storage_fmt = _format_to_wgpu(DataFormat(ud.storage_format));
-					if (storage_fmt == WGPUTextureFormat_Undefined) {
-						cleanup_on_error();
-						ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' set %d binding %d uses unsupported storage image format %d.", shader_name, set_idx, ud.rd_binding, ud.storage_format));
+					if (!as_sampled && !as_buffer && storage_fmt == WGPUTextureFormat_Undefined) {
+						ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' set %d binding %d uses unsupported storage image format %d.", shader_name, set_idx, ud.rd_binding, ud.storage_format));
 					}
 					const uint32_t count = MAX(1U, ud.binding_count);
+					bool is_used = false;
 					for (uint32_t j = 0; j < count; j++) {
 						WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 						entry.binding = ud.wgpu_binding + j;
 						entry.visibility = get_binding_vis(ud, j);
-						entry.storageTexture.access = _storage_access_to_wgpu(WebGPUStorageAccess(ud.storage_access));
-						entry.storageTexture.format = storage_fmt;
-						entry.storageTexture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
+						is_used = is_used || entry.visibility != WGPUShaderStage_None;
+						if (as_sampled) {
+							entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind), features.float32_filterable);
+							entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
+						} else if (as_buffer) {
+							entry.buffer.type = WGPUBufferBindingType_Storage;
+							if (entry.visibility != WGPUShaderStage_None) {
+								_bitset_set(p_shader->buffer_image_bindings[set_idx], entry.binding);
+								p_shader->buffer_image_group_mask |= 1U << set_idx;
+							}
+						} else {
+							entry.storageTexture.access = _storage_access_to_wgpu(WebGPUStorageAccess(ud.storage_access));
+							entry.storageTexture.format = storage_fmt;
+							entry.storageTexture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
+						}
 						push_or_omit(set_idx, entry);
+					}
+					if (p_shader->is_compute && is_used && !as_sampled && !as_buffer) {
+						p_shader->storage_textures.push_back({ set_idx, uint32_t(u_idx), ud.wgpu_binding, count, DataFormat(ud.storage_format) });
 					}
 				} break;
 
 				default: {
-					cleanup_on_error();
-					ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' set %d binding %d has unsupported uniform type %d.", shader_name, set_idx, ud.rd_binding, int(rtype)));
+					ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' set %d binding %d has unsupported uniform type %d.", shader_name, set_idx, ud.rd_binding, int(rtype)));
 				}
 			}
 		}
@@ -545,31 +607,26 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 	for (uint32_t s = 0; s < 3; s++) {
 		const StageCounts &sc = stage_counts[s];
 		if (limits.maxSamplersPerShaderStage != WGPU_LIMIT_U32_UNDEFINED && sc.samplers > limits.maxSamplersPerShaderStage) {
-			cleanup_on_error();
-			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' uses %d samplers in the %s stage, exceeding maxSamplersPerShaderStage (%d).", shader_name, sc.samplers, sc.name, limits.maxSamplersPerShaderStage));
+			ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' uses %d samplers in the %s stage, exceeding maxSamplersPerShaderStage (%d).", shader_name, sc.samplers, sc.name, limits.maxSamplersPerShaderStage));
 		}
 		if (limits.maxSampledTexturesPerShaderStage != WGPU_LIMIT_U32_UNDEFINED && sc.sampled_textures > limits.maxSampledTexturesPerShaderStage) {
-			cleanup_on_error();
-			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' uses %d sampled textures in the %s stage, exceeding maxSampledTexturesPerShaderStage (%d).", shader_name, sc.sampled_textures, sc.name, limits.maxSampledTexturesPerShaderStage));
+			ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' uses %d sampled textures in the %s stage, exceeding maxSampledTexturesPerShaderStage (%d).", shader_name, sc.sampled_textures, sc.name, limits.maxSampledTexturesPerShaderStage));
 		}
 		if (limits.maxStorageBuffersPerShaderStage != WGPU_LIMIT_U32_UNDEFINED && sc.storage_buffers > limits.maxStorageBuffersPerShaderStage) {
-			cleanup_on_error();
-			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' uses %d storage buffers in the %s stage, exceeding maxStorageBuffersPerShaderStage (%d).", shader_name, sc.storage_buffers, sc.name, limits.maxStorageBuffersPerShaderStage));
+			ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' uses %d storage buffers in the %s stage, exceeding maxStorageBuffersPerShaderStage (%d).", shader_name, sc.storage_buffers, sc.name, limits.maxStorageBuffersPerShaderStage));
 		}
 		if (limits.maxStorageTexturesPerShaderStage != WGPU_LIMIT_U32_UNDEFINED && sc.storage_textures > limits.maxStorageTexturesPerShaderStage) {
-			cleanup_on_error();
-			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' uses %d storage textures in the %s stage, exceeding maxStorageTexturesPerShaderStage (%d).", shader_name, sc.storage_textures, sc.name, limits.maxStorageTexturesPerShaderStage));
+			ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' uses %d storage textures in the %s stage, exceeding maxStorageTexturesPerShaderStage (%d).", shader_name, sc.storage_textures, sc.name, limits.maxStorageTexturesPerShaderStage));
 		}
 		if (limits.maxUniformBuffersPerShaderStage != WGPU_LIMIT_U32_UNDEFINED && sc.uniform_buffers > limits.maxUniformBuffersPerShaderStage) {
-			cleanup_on_error();
-			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: shader '%s' uses %d uniform buffers in the %s stage, exceeding maxUniformBuffersPerShaderStage (%d).", shader_name, sc.uniform_buffers, sc.name, limits.maxUniformBuffersPerShaderStage));
+			ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' uses %d uniform buffers in the %s stage, exceeding maxUniformBuffersPerShaderStage (%d).", shader_name, sc.uniform_buffers, sc.name, limits.maxUniformBuffersPerShaderStage));
 		}
 	}
 
 	for (uint32_t g = 0; g < total_groups; g++) {
 		const LocalVector<WGPUBindGroupLayoutEntry> &entries = group_entries[g];
 		if (entries.is_empty() && g < 32U) {
-			shader->empty_bind_group_mask |= (1U << g);
+			p_shader->empty_bind_group_mask |= (1U << g);
 		}
 
 		WGPUBindGroupLayoutDescriptor bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
@@ -578,24 +635,71 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 
 		WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(device, &bgl_desc);
 		if (!bgl) {
-			cleanup_on_error();
-			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: failed to create bind group layout for shader '%s' group %d.", shader_name, g));
+			ERR_FAIL_V_MSG(false, vformat("WebGPU: failed to create bind group layout for shader '%s' group %d.", shader_name, g));
 		}
-		shader->bind_group_layouts[g] = bgl;
+		p_shader->bind_group_layouts[g] = bgl;
 	}
 
 	// 3. Create the WGPUPipelineLayout.
 	WGPUPipelineLayoutDescriptor pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-	pl_desc.bindGroupLayoutCount = shader->bind_group_layouts.size();
-	pl_desc.bindGroupLayouts = shader->bind_group_layouts.is_empty() ? nullptr : shader->bind_group_layouts.ptr();
+	pl_desc.bindGroupLayoutCount = p_shader->bind_group_layouts.size();
+	pl_desc.bindGroupLayouts = p_shader->bind_group_layouts.is_empty() ? nullptr : p_shader->bind_group_layouts.ptr();
 
-	shader->pipeline_layout = wgpuDeviceCreatePipelineLayout(device, &pl_desc);
-	if (!shader->pipeline_layout) {
-		cleanup_on_error();
-		ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: failed to create pipeline layout for shader '%s'.", shader_name));
+	p_shader->pipeline_layout = wgpuDeviceCreatePipelineLayout(device, &pl_desc);
+	if (!p_shader->pipeline_layout) {
+		ERR_FAIL_V_MSG(false, vformat("WebGPU: failed to create pipeline layout for shader '%s'.", shader_name));
 	}
 
-	return ShaderID(shader);
+	return true;
+}
+
+// Makes a copy of a compute shader that declares its storage images with other formats.
+RenderingDeviceDriverWebGPU::Shader *RenderingDeviceDriverWebGPU::_shader_create_storage_variant(const Shader *p_shader, VectorView<DataFormat> p_formats) {
+	std::string wgsl;
+	for (int64_t i = 0; i < p_shader->source->shaders.size(); i++) {
+		if (p_shader->source->shaders[i].shader_stage == SHADER_STAGE_COMPUTE) {
+			Vector<uint8_t> buffer;
+			std::string_view code;
+			ERR_FAIL_COND_V(!_container_get_wgsl(p_shader->source, i, buffer, code), nullptr);
+			wgsl = code;
+		}
+	}
+
+	Shader *variant = memnew(Shader);
+	variant->name = p_shader->name;
+	variant->manifest = p_shader->manifest;
+	variant->push_constant_size = p_shader->push_constant_size;
+	variant->push_constant_group = p_shader->push_constant_group;
+	for (uint32_t i = 0; i < 3; i++) {
+		variant->compute_local_size[i] = p_shader->compute_local_size[i];
+	}
+	variant->stages_bits = p_shader->stages_bits;
+	variant->is_compute = true;
+	variant->specialization_constants = p_shader->specialization_constants;
+	variant->immutable_samplers = p_shader->immutable_samplers;
+
+	for (uint32_t i = 0; i < p_shader->storage_textures.size(); i++) {
+		const Shader::StorageTexture &st = p_shader->storage_textures[i];
+		if (p_formats[i] == st.format) {
+			continue;
+		}
+		const WGSLStorageFormat *declared = _wgsl_storage_format(_format_to_wgpu(st.format));
+		const WGSLStorageFormat *bound = _wgsl_storage_format(_format_to_wgpu(p_formats[i]));
+		if (!declared || !bound || declared->channel_type != bound->channel_type) {
+			shader_free(ShaderID(variant));
+			ERR_FAIL_V_MSG(nullptr, vformat("WebGPU: shader '%s' declares the storage image at set %d binding %d as %s, which cannot access a texture of format %s.", p_shader->name, st.group, st.binding, FORMAT_NAMES[st.format], FORMAT_NAMES[p_formats[i]]));
+		}
+		variant->manifest.uniform_sets.write[st.group].write[st.uniform].storage_format = p_formats[i];
+		for (uint32_t j = 0; j < st.count; j++) {
+			_wgsl_set_storage_format(wgsl, st.group, st.binding + j, bound->name);
+		}
+	}
+
+	if (!_shader_create_module(variant, SHADER_STAGE_COMPUTE, wgsl) || !_shader_create_layouts(variant)) {
+		shader_free(ShaderID(variant));
+		return nullptr;
+	}
+	return variant;
 }
 
 void RenderingDeviceDriverWebGPU::shader_free(ShaderID p_shader) {
@@ -840,6 +944,125 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_get_empty_bind_group() {
 	return empty_bind_group;
 }
 
+/***********************/
+/**** BUFFER IMAGES ****/
+/***********************/
+
+// WebGPU has no atomic operations on textures, and reads and writes in one shader only in some
+// formats. The translator emits the other storage images as storage buffers, so the contents move
+// there for the pass and back after it.
+
+RenderingDeviceDriverWebGPU::BufferImage *RenderingDeviceDriverWebGPU::_buffer_image_get(Texture *p_tex) {
+	for (BufferImage *image : buffer_images) {
+		if (image->source == p_tex) {
+			return image;
+		}
+	}
+	uint32_t texel_size = 0;
+	switch (p_tex->format.format) {
+		case DATA_FORMAT_R32_UINT:
+		case DATA_FORMAT_R32_SINT:
+		case DATA_FORMAT_R32_SFLOAT:
+		case DATA_FORMAT_R16G16_SFLOAT: {
+			texel_size = 4;
+		} break;
+		case DATA_FORMAT_R32G32_UINT:
+		case DATA_FORMAT_R32G32_SINT:
+		case DATA_FORMAT_R32G32_SFLOAT: {
+			texel_size = 8;
+		} break;
+		default: {
+			ERR_FAIL_V_MSG(nullptr, vformat("WebGPU: a texture of format %d cannot be used as a storage image with atomics or with reads and writes.", p_tex->format.format));
+		}
+	}
+
+	const bool is_3d = p_tex->view_dim == WGPUTextureViewDimension_3D;
+	BufferImage *image = memnew(BufferImage);
+	image->source = p_tex;
+	image->extent.width = MAX(1U, wgpuTextureGetWidth(p_tex->tex) >> p_tex->base_mip);
+	image->extent.height = MAX(1U, wgpuTextureGetHeight(p_tex->tex) >> p_tex->base_mip);
+	image->extent.depthOrArrayLayers = is_3d ? MAX(1U, wgpuTextureGetDepthOrArrayLayers(p_tex->tex) >> p_tex->base_mip) : p_tex->layer_count;
+	image->bytes_per_row = STEPIFY(image->extent.width * texel_size, 256U);
+	image->size = WEBGPU_BUFFER_IMAGE_TEXEL_OFFSET + uint64_t(image->bytes_per_row) * image->extent.height * image->extent.depthOrArrayLayers;
+
+	WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+	desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+	desc.size = image->size;
+	image->buffer = wgpuDeviceCreateBuffer(device, &desc);
+	if (!image->buffer) {
+		memdelete(image);
+		ERR_FAIL_V_MSG(nullptr, "WebGPU: could not create the buffer for a storage image.");
+	}
+	const uint32_t header[4] = { image->extent.width, image->extent.height, image->extent.depthOrArrayLayers, image->bytes_per_row / texel_size };
+	wgpuQueueWriteBuffer(context_driver->wgpu_queue(), image->buffer, 0, header, sizeof(header));
+	buffer_images.push_back(image);
+	return image;
+}
+
+// Adds the images that the shader uses as buffers to the pass. Returns true if any was not part of it.
+bool RenderingDeviceDriverWebGPU::_buffer_images_collect(ReplayState &r_state, const Shader *p_shader, const ReplayState::BoundUniformSetSlot *p_sets) {
+	bool added = false;
+	for (uint32_t g = 0; (p_shader->buffer_image_group_mask >> g) != 0; g++) {
+		const UniformSet *uset = p_sets[g].set;
+		if ((p_shader->buffer_image_group_mask & (1U << g)) == 0 || !uset) {
+			continue;
+		}
+		for (const UniformSet::Binding &b : uset->bindings) {
+			for (uint32_t i = 0; b.type == UNIFORM_TYPE_IMAGE && i < b.texture_count; i++) {
+				if (!_bitset_test(p_shader->buffer_image_bindings[g], b.wgpu_binding + i)) {
+					continue;
+				}
+				BufferImage *image = _buffer_image_get(uset->textures[b.texture_offset + i]);
+				if (image && !r_state.buffer_images.has(image)) {
+					r_state.buffer_images.push_back(image);
+					added = true;
+				}
+			}
+		}
+	}
+	return added;
+}
+
+void RenderingDeviceDriverWebGPU::_buffer_images_copy(ReplayState &r_state, bool p_to_buffer) {
+	for (BufferImage *image : r_state.buffer_images) {
+		if (image->in_buffer == p_to_buffer) {
+			continue;
+		}
+		image->in_buffer = p_to_buffer;
+		Texture *source = image->source;
+		_mark_texture_used(source);
+
+		WGPUTexelCopyBufferInfo buf_info = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+		buf_info.buffer = image->buffer;
+		buf_info.layout.offset = WEBGPU_BUFFER_IMAGE_TEXEL_OFFSET;
+		buf_info.layout.bytesPerRow = image->bytes_per_row;
+		buf_info.layout.rowsPerImage = image->extent.height;
+		WGPUTexelCopyTextureInfo tex_info = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+		tex_info.texture = source->tex;
+		tex_info.mipLevel = source->base_mip;
+		tex_info.origin.z = source->view_dim == WGPUTextureViewDimension_3D ? 0 : source->base_layer;
+		if (p_to_buffer) {
+			wgpuCommandEncoderCopyTextureToBuffer(r_state.encoder, &tex_info, &buf_info, &image->extent);
+		} else {
+			wgpuCommandEncoderCopyBufferToTexture(r_state.encoder, &buf_info, &tex_info, &image->extent);
+		}
+	}
+}
+
+void RenderingDeviceDriverWebGPU::_free_buffer_image(Texture *p_tex) {
+	// Freeing an owner also frees the buffers of its views.
+	for (uint32_t i = 0; i < buffer_images.size();) {
+		BufferImage *image = buffer_images[i];
+		if (image->source != p_tex && (p_tex->owner || image->source->tex != p_tex->tex)) {
+			i++;
+			continue;
+		}
+		_retire_resource(RetiredResource::KIND_BUFFER, image->buffer, MAX(p_tex->last_use_generation, image->source->last_use_generation));
+		memdelete(image);
+		buffer_images.remove_at_unordered(i);
+	}
+}
+
 WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSet *p_set, const Shader *p_shader, uint32_t p_group, uint32_t p_frame, const PushBindingInfo *p_push, bool *r_retire_after_submit) {
 	if (r_retire_after_submit) {
 		*r_retire_after_submit = false;
@@ -857,6 +1080,7 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 	};
 	// A depth texture in a float slot is read through its float copy (see the README).
 	const LocalVector<uint64_t> &float_slots = p_shader->float_texture_bindings[p_group];
+	const LocalVector<uint64_t> &flat_slots = p_shader->flat_texture_bindings[p_group];
 	auto texture_view_for = [&](Texture *p_tex, uint32_t p_binding) {
 		if (_wgpu_format_has_depth(p_tex->wgpu_format) && _bitset_test(float_slots, p_binding)) {
 			return _depth_float_copy_view(p_tex);
@@ -874,6 +1098,12 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 				p_tex->depth_view = wgpuTextureCreateView(p_tex->tex, &vd);
 			}
 			return p_tex->depth_view;
+		}
+		if (p_tex->view_dim == WGPUTextureViewDimension_2DArray && _bitset_test(flat_slots, p_binding)) {
+			if (!p_tex->flat_view) {
+				p_tex->flat_view = _create_layer_view(p_tex, 0, p_tex->mip_count);
+			}
+			return p_tex->flat_view;
 		}
 		return p_tex->view;
 	};
@@ -1062,7 +1292,14 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 				for (uint32_t j = 0; j < b.texture_count; j++) {
 					WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
 					e.binding = b.wgpu_binding + j;
-					e.textureView = texture_view_for(p_set->textures[b.texture_offset + j], e.binding);
+					if (_bitset_test(p_shader->buffer_image_bindings[p_group], e.binding)) {
+						const BufferImage *image = _buffer_image_get(p_set->textures[b.texture_offset + j]);
+						ERR_FAIL_NULL_V(image, nullptr);
+						e.buffer = image->buffer;
+						e.size = image->size;
+					} else {
+						e.textureView = texture_view_for(p_set->textures[b.texture_offset + j], e.binding);
+					}
 					if (in_layout(e.binding)) {
 						bg_entries.push_back(e);
 					}
@@ -1147,6 +1384,8 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 		}
 		UniformSet::CachedBindGroup &entry = p_set->cached_groups[lru_idx];
 		_retire_resource(RetiredResource::KIND_BIND_GROUP, entry.bind_group, entry.last_use_generation);
+		wgpuBindGroupLayoutAddRef(layout);
+		wgpuBindGroupLayoutRelease(entry.layout);
 		entry.bind_group = bg;
 		entry.layout = layout;
 		entry.frame_slice = cache_slice;
@@ -1156,6 +1395,7 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 	} else {
 		UniformSet::CachedBindGroup entry;
 		entry.bind_group = bg;
+		wgpuBindGroupLayoutAddRef(layout);
 		entry.layout = layout;
 		entry.frame_slice = cache_slice;
 		entry.resource_key = key;
@@ -1177,6 +1417,7 @@ void RenderingDeviceDriverWebGPU::uniform_set_free(UniformSetID p_uniform_set) {
 		if (entry.bind_group) {
 			_retire_resource(RetiredResource::KIND_BIND_GROUP, entry.bind_group, MAX(uset->last_use_generation, entry.last_use_generation));
 		}
+		wgpuBindGroupLayoutRelease(entry.layout);
 	}
 	uset->cached_groups.clear();
 	for (Buffer *buf : uset->owned_buffers) {

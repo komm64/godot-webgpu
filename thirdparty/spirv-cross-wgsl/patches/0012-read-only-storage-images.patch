@@ -1,0 +1,74 @@
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+index 582a557..d5c4c2f 100644
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -1109,6 +1109,13 @@ string CompilerWGSL::image_access_to_wgsl(const SPIRType &, uint32_t id)
+ 		return "read_write";
+ }
+ 
++bool CompilerWGSL::is_storage_image_type(const SPIRType &type, uint32_t id)
++{
++	if (type.image.sampled != 2 || type.image.dim == DimSubpassData)
++		return false;
++	return !wgsl_options.read_only_storage_images_as_sampled || image_access_to_wgsl(type, id) != "read";
++}
++
+ string CompilerWGSL::image_type_glsl(const SPIRType &type, uint32_t id, bool)
+ {
+ 	auto &imagetype = get<SPIRType>(type.image.type);
+@@ -1141,14 +1148,17 @@ string CompilerWGSL::image_type_glsl(const SPIRType &type, uint32_t id, bool)
+ 		dim += "_array";
+ 	}
+ 
+-	if (type.image.sampled == 2 && type.image.dim != DimSubpassData)
++	if (is_storage_image_type(type, id))
+ 	{
+ 		if (type.image.ms)
+ 			SPIRV_CROSS_THROW("Multisampled storage textures are not supported in WGSL.");
+ 		if (type.image.dim == DimCube)
+ 			SPIRV_CROSS_THROW("Cube storage textures are not supported in WGSL.");
+-		return join("texture_storage_", dim, "<", image_format_to_wgsl(type.image.format), ", ",
+-		            image_access_to_wgsl(type, id), ">");
++		ImageFormat format = type.image.format;
++		if (format == ImageFormatUnknown && imagetype.basetype == SPIRType::Float)
++			format = wgsl_options.default_float_storage_image_format;
++		return join("texture_storage_", dim, "<", image_format_to_wgsl(format), ", ", image_access_to_wgsl(type, id),
++		            ">");
+ 	}
+ 
+ 	bool depth = is_depth_image(id);
+@@ -5317,7 +5327,7 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 				            component_expression(coord_expr, coord_type.vecsize, 0, dims));
+ 				if (type.image.arrayed)
+ 					expr += join(", ", component_expression(coord_expr, coord_type.vecsize, dims, 1));
+-				if (type.image.sampled != 2)
++				if (!is_storage_image_type(type, img))
+ 					expr += ", 0";
+ 				expr += ")";
+ 			}
+diff --git a/spirv_wgsl.hpp b/spirv_wgsl.hpp
+index 92cf333..1e75260 100644
+--- a/spirv_wgsl.hpp
++++ b/spirv_wgsl.hpp
+@@ -113,6 +113,13 @@ public:
+ 		// always a valid subgroup size. The "subgroups" feature, and the uniform control flow WGSL requires
+ 		// for subgroup operations, are then not needed.
+ 		bool emulate_subgroups = false;
++
++		// If enabled, storage images that are only read are emitted as sampled textures and read with
++		// textureLoad() at level 0. That needs neither a storage format nor a storage texture slot.
++		bool read_only_storage_images_as_sampled = false;
++
++		// Format of floating-point storage images declared without one, which SPIR-V allows and WGSL does not.
++		ImageFormat default_float_storage_image_format = ImageFormatUnknown;
+ 	};
+ 
+ 	explicit CompilerWGSL(std::vector<uint32_t> spirv_)
+@@ -295,6 +302,7 @@ private:
+ 	std::string wrap_atomic(const SPIRType &type, const std::string &base, uint64_t key);
+ 	std::string image_format_to_wgsl(ImageFormat fmt) const;
+ 	std::string image_access_to_wgsl(const SPIRType &type, uint32_t id);
++	bool is_storage_image_type(const SPIRType &type, uint32_t id);
+ 
+ 	void emit_image_query(const Instruction &instruction);
+ 	void emit_atomic_op(const Instruction &instruction);

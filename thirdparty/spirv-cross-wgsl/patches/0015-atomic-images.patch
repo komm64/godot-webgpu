@@ -1,0 +1,251 @@
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+index 2a35fdf..2b61f18 100644
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -330,6 +330,37 @@ void CompilerWGSL::emit_helper_functions()
+ 	if (!bitcast_16bit_functions.empty())
+ 		statement("");
+ 
++	bool requires_atomic_image[2] = {};
++	for (auto &id : atomic_images)
++		if (is_resource_active(id))
++			requires_atomic_image[get<SPIRType>(get_variable_data_type(get<SPIRVariable>(id)).image.type).basetype ==
++			                      SPIRType::Int] = true;
++	for (uint32_t i = 0; i < 2; i++)
++	{
++		if (!requires_atomic_image[i])
++			continue;
++		statement("struct ", i ? "spvAtomicImageI32" : "spvAtomicImageU32");
++		begin_scope();
++		statement("size : vec4u,");
++		statement("texels : array<atomic<", i ? "i32" : "u32", ">>,");
++		end_scope();
++		statement("");
++	}
++	if (requires_atomic_image[0] || requires_atomic_image[1])
++	{
++		// Out of bounds writes are discarded, and reads return zero.
++		uint32_t first_texel = (buffer_image_texel_offset - 16) / 4;
++		statement("fn spvAtomicImageTexel(size : vec4u, coord : vec3u, read_only : bool) -> u32");
++		begin_scope();
++		statement("if (any(coord >= size.xyz))");
++		begin_scope();
++		statement("return select(0u, 1u, read_only);");
++		end_scope();
++		statement("return ", first_texel, "u + (coord.z * size.y + coord.y) * size.w + coord.x;");
++		end_scope();
++		statement("");
++	}
++
+ 	if (requires_non_finite_helper)
+ 	{
+ 		// WGSL rejects infinity and NaN in constant expressions, but function calls are evaluated at runtime.
+@@ -1614,6 +1645,10 @@ string CompilerWGSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32
+ 	if (type.basetype == SPIRType::SampledImage)
+ 		return join(to_image_expression(id), ", ", to_sampler_expression(id));
+ 
++	auto *backing_var = maybe_get_backing_variable(id);
++	if (backing_var && is_buffer_image(backing_var->self))
++		SPIRV_CROSS_THROW("An image used with atomic operations cannot be passed to a function.");
++
+ 	auto override_itr = active_resource_override.find(id);
+ 	if (override_itr != active_resource_override.end())
+ 		return override_itr->second;
+@@ -2222,6 +2257,7 @@ void CompilerWGSL::analyze_atomics()
+ {
+ 	atomic_members.clear();
+ 	atomic_variables.clear();
++	atomic_images.clear();
+ 
+ 	for (auto &id : ir.ids)
+ 	{
+@@ -2258,6 +2294,14 @@ void CompilerWGSL::analyze_atomics()
+ 					mark_atomic_pointer(ops[2], static_cast<Op>(i.op));
+ 					break;
+ 
++				case OpImageTexelPointer:
++				{
++					auto *var = maybe_get<SPIRVariable>(ops[2]);
++					if (wgsl_options.unsupported_images_as_buffers && var && var->storage == StorageClassUniformConstant)
++						atomic_images.insert(ops[2]);
++					break;
++				}
++
+ 				default:
+ 					break;
+ 				}
+@@ -2266,6 +2310,40 @@ void CompilerWGSL::analyze_atomics()
+ 	}
+ }
+ 
++bool CompilerWGSL::is_buffer_image(VariableID id) const
++{
++	return atomic_images.count(id) != 0;
++}
++
++string CompilerWGSL::buffer_image_type(uint32_t var_id) const
++{
++	auto &type = get_variable_data_type(get<SPIRVariable>(var_id));
++	auto basetype = get<SPIRType>(type.image.type).basetype;
++	if (!type.array.empty() || type.image.ms || (basetype != SPIRType::Int && basetype != SPIRType::UInt))
++		SPIRV_CROSS_THROW("Image atomics are only supported in WGSL on single-sampled 32-bit integer images "
++		                  "which are not in an array.");
++	return basetype == SPIRType::Int ? "spvAtomicImageI32" : "spvAtomicImageU32";
++}
++
++// Returns the element of the storage buffer which holds a texel of an atomic image.
++string CompilerWGSL::buffer_image_texel(uint32_t image_id, uint32_t coord_id, bool read_only)
++{
++	string image = to_image_expression(image_id);
++	auto coord_type = expression_type(coord_id);
++	string coord = to_unpacked_expression(coord_id);
++	// Negative coordinates become large, which is out of bounds as well.
++	if (coord_type.basetype != SPIRType::UInt)
++	{
++		auto unsigned_type = coord_type;
++		unsigned_type.basetype = SPIRType::UInt;
++		coord = bitcast_expression(unsigned_type, coord_type.basetype, coord);
++	}
++	if (coord_type.vecsize < 3)
++		coord = join("vec3u(", coord, coord_type.vecsize == 1 ? ", 0u, 0u)" : ", 0u)");
++	return join(image, ".texels[spvAtomicImageTexel(", image, ".size, ", coord, ", ", read_only ? "true" : "false",
++	            ")]");
++}
++
+ // Walks an access chain and returns the innermost struct member which contains the accessed element,
+ // or the base variable if the chain does not go through a struct.
+ bool CompilerWGSL::resolve_atomic_target(uint32_t ptr_id, uint32_t &type_id, uint32_t &member, uint32_t &var_id)
+@@ -3491,6 +3569,12 @@ void CompilerWGSL::emit_uniform(const SPIRVariable &var)
+ 
+ 	case SPIRType::Image:
+ 	case SPIRType::Sampler:
++		if (is_buffer_image(var.self))
++		{
++			statement(binding_attributes(var.self), "var<storage, read_write> ", name, " : ",
++			          buffer_image_type(var.self), ";");
++			break;
++		}
+ 		statement(binding_attributes(var.self), "var ", name, " : ", type_to_glsl(type, var.self), ";");
+ 		if (depth_aliases_used.count(var.self))
+ 		{
+@@ -4291,6 +4375,15 @@ void CompilerWGSL::emit_image_query(const Instruction &instruction)
+ 	auto build_query_expr = [&]() -> string
+ 	{
+ 		string img_expr = to_image_expression(img);
++		auto *var = maybe_get_backing_variable(img);
++		if (var && is_buffer_image(var->self))
++		{
++			if (opcode != OpImageQuerySize)
++				SPIRV_CROSS_THROW("Unsupported image query.");
++			return join(type_to_glsl(result_type), "(", img_expr, ".size",
++			            result_type.vecsize == 3 ? ".xyz" : result_type.vecsize == 2 ? ".xy" : ".x", ")");
++		}
++
+ 		switch (opcode)
+ 		{
+ 		case OpImageQuerySizeLod:
+@@ -5623,6 +5716,22 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 		if (type.image.dim == DimSubpassData)
+ 			require_enable(uses_subpass_input);
+ 
++		auto *image_var = maybe_get_backing_variable(img);
++		if (image_var && is_buffer_image(image_var->self))
++		{
++			string expr = join("atomicLoad(&", buffer_image_texel(img, coord, true), ")");
++			if (out_type.vecsize > 1)
++			{
++				expr = join(type_to_glsl(out_type), "(", expr);
++				for (uint32_t i = 1; i < out_type.vecsize; i++)
++					expr += i == 3 ? ", 1" : ", 0";
++				expr += ")";
++			}
++			emit_op(result_type, id, expr, false);
++			inherit_expression_dependencies(id, coord);
++			break;
++		}
++
+ 		auto build_read_expr = [&]() -> string
+ 		{
+ 			string expr;
+@@ -5680,6 +5789,15 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 		auto &type = expression_type(img);
+ 		auto &coord_type = expression_type(coord);
+ 		auto &value_type = expression_type(value);
++		auto *image_var = maybe_get_backing_variable(img);
++		if (image_var && is_buffer_image(image_var->self))
++		{
++			statement("atomicStore(&", buffer_image_texel(img, coord, false), ", ",
++			          component_expression(to_enclosed_unpacked_expression(value), value_type.vecsize, 0, 1), ");");
++			register_write(img);
++			break;
++		}
++
+ 		uint32_t dims = type.image.dim == Dim1D ? 1 : (type.image.dim == Dim3D ? 3 : 2);
+ 		string coord_expr = to_enclosed_unpacked_expression(coord);
+ 		string coords = component_expression(coord_expr, coord_type.vecsize, 0, dims);
+@@ -5718,7 +5836,14 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 		SPIRV_CROSS_THROW("textureQueryLod is not supported in WGSL.");
+ 
+ 	case OpImageTexelPointer:
+-		SPIRV_CROSS_THROW("Image atomics are not supported in WGSL.");
++	{
++		if (!is_buffer_image(ops[2]))
++			SPIRV_CROSS_THROW("Image atomics are not supported in WGSL.");
++		auto &e = set<SPIRExpression>(ops[1], buffer_image_texel(ops[2], ops[3], false), ops[0], true);
++		e.loaded_from = ops[2];
++		inherit_expression_dependencies(ops[1], ops[3]);
++		break;
++	}
+ 
+ 	case OpUMulExtended:
+ 	case OpSMulExtended:
+diff --git a/spirv_wgsl.hpp b/spirv_wgsl.hpp
+index e393113..716e555 100644
+--- a/spirv_wgsl.hpp
++++ b/spirv_wgsl.hpp
+@@ -121,6 +121,10 @@ public:
+ 
+ 		// Format of floating-point storage images declared without one, which SPIR-V allows and WGSL does not.
+ 		ImageFormat default_float_storage_image_format = ImageFormatUnknown;
++
++		// WGSL has no atomic operations on images. If enabled, images used with them are emitted as storage
++		// buffers instead, see is_buffer_image().
++		bool unsupported_images_as_buffers = false;
+ 	};
+ 
+ 	explicit CompilerWGSL(std::vector<uint32_t> spirv_)
+@@ -161,6 +165,15 @@ public:
+ 	void set_depth_alias_binding(VariableID id, uint32_t binding);
+ 	bool is_depth_alias_used(VariableID id) const;
+ 
++	// Whether the image is emitted as a storage buffer, because of Options::unsupported_images_as_buffers.
++	// The caller binds a buffer of 32-bit words which holds the texels, and copies it from and to the image:
++	// - words 0 to 3 are the width, the height, the depth or the number of layers (or 1), and the distance
++	//   between rows in texels;
++	// - the texels start at buffer_image_texel_offset, tightly packed except for the distance between rows;
++	// - the other words are reserved, and must be zero.
++	bool is_buffer_image(VariableID id) const;
++	static constexpr uint32_t buffer_image_texel_offset = 512; // In bytes.
++
+ 	bool is_resource_active(VariableID id) const;
+ 	bool is_resource_array_element_active(VariableID id, uint32_t element) const;
+ 
+@@ -295,6 +308,8 @@ private:
+ 	SPIRType::BaseType atomic_basetype(uint32_t ptr_id);
+ 	SPIRType::BaseType atomic_target_basetype(uint64_t key, SPIRType::BaseType basetype) const;
+ 	void analyze_atomics();
++	std::string buffer_image_type(uint32_t var_id) const;
++	std::string buffer_image_texel(uint32_t image_id, uint32_t coord_id, bool read_only);
+ 	void analyze_mutable_temporaries();
+ 	void analyze_single_store_variables();
+ 	void analyze_16bit_integers();
+@@ -328,6 +343,9 @@ private:
+ 	// Struct members and variables accessed with atomic operations.
+ 	std::unordered_set<uint64_t> atomic_members;
+ 	std::unordered_set<uint32_t> atomic_variables;
++	// Images accessed with atomic operations.
++	std::unordered_set<uint32_t> atomic_images;
++
+ 	// Results of loads from workgroup variables which decide whether a barrier is reached. They are emitted as
+ 	// workgroupUniformLoad(), because WGSL considers a plain load to be different in every invocation.
+ 	std::unordered_set<uint32_t> workgroup_uniform_loads;

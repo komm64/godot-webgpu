@@ -26,6 +26,7 @@
 
 #include "spirv_glsl.hpp"
 #include <functional>
+#include <map>
 #include <unordered_set>
 
 namespace SPIRV_CROSS_NAMESPACE
@@ -108,6 +109,22 @@ public:
 		// If enabled, omit declarations for resources (and expanded resource array elements)
 		// that are not statically reachable from the entry point.
 		bool omit_unused_resources = false;
+
+		// If enabled, subgroup operations are lowered as if every subgroup had a single invocation, which is
+		// always a valid subgroup size. The "subgroups" feature, and the uniform control flow WGSL requires
+		// for subgroup operations, are then not needed.
+		bool emulate_subgroups = false;
+
+		// If enabled, storage images that are only read are emitted as sampled textures and read with
+		// textureLoad() at level 0. That needs neither a storage format nor a storage texture slot.
+		bool read_only_storage_images_as_sampled = false;
+
+		// Format of floating-point storage images declared without one, which SPIR-V allows and WGSL does not.
+		ImageFormat default_float_storage_image_format = ImageFormatUnknown;
+
+		// WGSL has no atomic operations on images, and only few formats support read_write access. If enabled,
+		// images that need either are emitted as storage buffers instead, see is_buffer_image().
+		bool unsupported_images_as_buffers = false;
 	};
 
 	explicit CompilerWGSL(std::vector<uint32_t> spirv_)
@@ -147,6 +164,15 @@ public:
 	// at this binding instead; the caller binds a float copy of the depth texture there.
 	void set_depth_alias_binding(VariableID id, uint32_t binding);
 	bool is_depth_alias_used(VariableID id) const;
+
+	// Whether the image is emitted as a storage buffer, because of Options::unsupported_images_as_buffers.
+	// The caller binds a buffer of 32-bit words which holds the texels, and copies it from and to the image:
+	// - words 0 to 3 are the width, the height, the depth or the number of layers (or 1), and the distance
+	//   between rows in texels;
+	// - the texels start at buffer_image_texel_offset, tightly packed except for the distance between rows;
+	// - the other words are reserved, and must be zero.
+	bool is_buffer_image(VariableID id) const;
+	static constexpr uint32_t buffer_image_texel_offset = 512; // In bytes.
 
 	bool is_resource_active(VariableID id) const;
 	bool is_resource_array_element_active(VariableID id, uint32_t element) const;
@@ -209,6 +235,7 @@ protected:
 	std::string constant_expression_vector(const SPIRConstant &c, uint32_t vector) override;
 	std::string non_finite_float_expression(uint32_t bits);
 	void emit_subgroup_op(const Instruction &i) override;
+	void emit_single_invocation_subgroup_op(const Instruction &i);
 	void cast_from_variable_load(uint32_t source_id, std::string &expr, const SPIRType &expr_type) override;
 	void cast_to_variable_store(uint32_t target_id, std::string &expr, const SPIRType &expr_type) override;
 	bool skip_argument(uint32_t id) const override;
@@ -281,14 +308,22 @@ private:
 	SPIRType::BaseType atomic_basetype(uint32_t ptr_id);
 	SPIRType::BaseType atomic_target_basetype(uint64_t key, SPIRType::BaseType basetype) const;
 	void analyze_atomics();
+	void analyze_unread_images();
+	void analyze_read_write_images();
+	uint32_t buffer_image_layout(uint32_t var_id) const;
+	std::string buffer_image_texel(uint32_t image_id, uint32_t coord_id, bool read_only);
 	void analyze_mutable_temporaries();
 	void analyze_single_store_variables();
-	void analyze_transient_16bit_integers();
+	void analyze_16bit_integers();
+	static bool leaves_16bit_range(Op opcode);
+	void analyze_workgroup_uniform_loads();
+	std::string bitcast_16bit_function(const SPIRType &out_type, const SPIRType &in_type);
 	bool is_16bit_integer_type(uint32_t type_id) const;
 	void mark_atomic_pointer(uint32_t ptr_id, Op opcode);
 	std::string wrap_atomic(const SPIRType &type, const std::string &base, uint64_t key);
 	std::string image_format_to_wgsl(ImageFormat fmt) const;
 	std::string image_access_to_wgsl(const SPIRType &type, uint32_t id);
+	bool is_storage_image_type(const SPIRType &type, uint32_t id);
 
 	void emit_image_query(const Instruction &instruction);
 	void emit_atomic_op(const Instruction &instruction);
@@ -310,6 +345,15 @@ private:
 	// Struct members and variables accessed with atomic operations.
 	std::unordered_set<uint64_t> atomic_members;
 	std::unordered_set<uint32_t> atomic_variables;
+	// Images accessed with atomic operations.
+	std::unordered_set<uint32_t> atomic_images;
+	// Images that are read and written in a format without read_write access.
+	std::unordered_set<uint32_t> read_write_images;
+	std::unordered_set<uint32_t> unread_images;
+
+	// Results of loads from workgroup variables which decide whether a barrier is reached. They are emitted as
+	// workgroupUniformLoad(), because WGSL considers a plain load to be different in every invocation.
+	std::unordered_set<uint32_t> workgroup_uniform_loads;
 	// Signedness of the atomic min / max operations on each struct member or variable, as a mask of
 	// ATOMIC_MIN_MAX_SIGNED and ATOMIC_MIN_MAX_UNSIGNED.
 	std::unordered_map<uint64_t, uint32_t> atomic_min_max_signedness;
@@ -346,10 +390,13 @@ private:
 	// Explicit bindings for the sampler part of combined image samplers, set by set_sampler_part_binding().
 	std::unordered_map<uint32_t, uint32_t> sampler_part_bindings;
 
-	// Float alias bindings of depth images (set_depth_alias_binding()) and the images whose alias is used.
+	// Float alias bindings of depth images (set_depth_alias_binding()), and the images and image
+	// parameters whose alias is used.
 	std::unordered_map<uint32_t, uint32_t> depth_alias_bindings;
 	std::unordered_set<uint32_t> depth_aliases_used;
 	uint32_t depth_alias_variable(uint32_t img);
+	std::string use_depth_alias(uint32_t var);
+	std::string depth_alias_type(const SPIRType &type) const;
 
 	// Active resources and expanded resource-array elements reachable from the entry point.
 	std::unordered_set<VariableID> active_resource_vars;
@@ -367,9 +414,10 @@ private:
 	// Active per-case global name overrides while emitting a dynamic resource array switch.
 	std::unordered_map<uint32_t, std::string> active_resource_override;
 
-	// WGSL has no 16-bit integers. If they are only used as truncated intermediates of int to float conversions,
-	// they are carried in 32-bit integers.
-	bool lower_transient_16bit_integers = false;
+	// WGSL has no 16-bit integers. They are carried in 32-bit integers.
+	bool lower_16bit_integers = false;
+	// Helper functions for bitcasts from or to 16-bit integers, by name.
+	std::map<std::string, std::string> bitcast_16bit_functions;
 
 	uint32_t clip_distance_count = 0;
 };

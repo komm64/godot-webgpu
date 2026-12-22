@@ -68,7 +68,12 @@ enum WebGPUStorageAccess : uint32_t {
 	WEBGPU_STORAGE_ACCESS_WRITE_ONLY = 1,
 	WEBGPU_STORAGE_ACCESS_READ_ONLY = 2,
 	WEBGPU_STORAGE_ACCESS_READ_WRITE = 3,
+	WEBGPU_STORAGE_ACCESS_BUFFER = 4, // Atomic, or read-write in a format without it; emitted as a storage buffer.
 };
+
+// Such an image is a storage buffer: width, height, depth or layer count
+// and row pitch in texels, as u32, then the texels from this offset in bytes.
+static constexpr uint32_t WEBGPU_BUFFER_IMAGE_TEXEL_OFFSET = 512;
 
 struct WebGPUBindingRemap {
 	uint32_t rd_set = 0;
@@ -79,6 +84,7 @@ struct WebGPUBindingRemap {
 	// Binding for the float alias of a separate depth image that is also sampled without a comparison.
 	uint32_t wgpu_depth_alias_binding = UINT32_MAX;
 	uint32_t array_length = 1;
+	bool read_only = false; // Storage buffers only: declare the buffer read-only.
 };
 
 struct WebGPUSpirvToWgslOptions {

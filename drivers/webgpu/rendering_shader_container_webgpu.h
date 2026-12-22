@@ -38,7 +38,7 @@ class RenderingShaderContainerWebGPU : public RenderingShaderContainer {
 
 public:
 	static constexpr uint32_t FORMAT_MAGIC = 0x57475055; // 'WGPU'
-	static constexpr uint32_t FORMAT_VERSION = 4;
+	static constexpr uint32_t FORMAT_VERSION = 7;
 
 	struct HeaderData {
 		uint32_t push_constant_group = UINT32_MAX;

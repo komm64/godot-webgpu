@@ -37,6 +37,8 @@
 
 #include <webgpu/webgpu.h>
 
+#include <string_view>
+
 class RenderingContextDriverWebGPU;
 
 // Pops the innermost error scope and prints its error, if any. Returns true
@@ -141,6 +143,7 @@ private:
 		WGPUTexture tex = nullptr;
 		WGPUTextureView view = nullptr;
 		WGPUTextureView depth_view = nullptr; // Depth aspect of a depth-stencil view, for sampling.
+		WGPUTextureView flat_view = nullptr; // First layer of a 2D array view, for shaders that declare a 2D texture.
 		LocalVector<WGPUTextureView> layer_views; // Single-layer attachment views for emulated multiview, made on first use.
 		Texture *owner = nullptr;
 		TextureFormat format;
@@ -178,6 +181,25 @@ private:
 		// Per group, a bitset of texture bindings whose layout entry is (unfilterable) float.
 		// A depth texture bound there is replaced by its float copy.
 		LocalVector<LocalVector<uint64_t>> float_texture_bindings;
+		// Per group, a bitset of texture bindings declared 2D. Other APIs read the first layer of a
+		// 2D array view bound there; WebGPU rejects it, so the driver binds a view of that layer.
+		LocalVector<LocalVector<uint64_t>> flat_texture_bindings;
+		// Per group, a bitset of storage images that are buffers in the shader, and a mask of the
+		// groups that have any. Their layout entry is a storage buffer (see BufferImage).
+		LocalVector<LocalVector<uint64_t>> buffer_image_bindings;
+		uint32_t buffer_image_group_mask = 0;
+		// Storage images of a compute shader. Other APIs write them with the format of the bound
+		// view; WebGPU wants the declared format, so a pipeline has a variant per set of formats
+		// (see Pipeline::StorageVariant). The container is kept to make the variants from.
+		struct StorageTexture {
+			uint32_t group = 0;
+			uint32_t uniform = 0; // Index in the group's list in the manifest.
+			uint32_t binding = 0;
+			uint32_t count = 0;
+			DataFormat format = DATA_FORMAT_MAX;
+		};
+		LocalVector<StorageTexture> storage_textures;
+		Ref<RenderingShaderContainerWebGPU> source;
 		bool push_constant_dynamic_offset = false;
 		bool push_constant_shared_with_set = false;
 		uint32_t push_constant_size = 0;
@@ -219,7 +241,7 @@ private:
 
 		struct CachedBindGroup {
 			WGPUBindGroup bind_group = nullptr;
-			WGPUBindGroupLayout layout = nullptr;
+			WGPUBindGroupLayout layout = nullptr; // Referenced: its address must not be reused while it is the key.
 			uint32_t frame_slice = 0;
 			LocalVector<uint64_t> resource_key;
 			uint64_t last_use_generation = 0;
@@ -273,6 +295,7 @@ private:
 		bool enable_stencil = false;
 		bool has_static_blend_constant = false;
 		uint32_t stencil_reference = 0;
+		uint32_t sample_count = 1;
 		Color blend_constant;
 		Shader *shader = nullptr;
 		WGPUComputePipeline compute_pipeline = nullptr;
@@ -307,6 +330,15 @@ private:
 		RenderDesc *render_desc = nullptr;
 		// Multiview emulation: the same pipeline with the view index override set to 1, 2, ...
 		Pipeline *next_view = nullptr;
+
+		// Compute only: the same pipeline for bound storage image formats other than the declared
+		// ones, one per Shader::StorageTexture. A failed variant is kept without a pipeline.
+		struct StorageVariant {
+			LocalVector<DataFormat> formats;
+			Pipeline *pipeline = nullptr;
+		};
+		LocalVector<StorageVariant> storage_variants;
+		LocalVector<PipelineSpecializationConstant> specialization_constants;
 
 		uint64_t last_use_generation = 0;
 	};
@@ -390,7 +422,14 @@ private:
 		uint32_t width = 0;
 		uint32_t height = 0;
 		uint32_t layers = 1;
+		// WebGPU requires an attachment. A subpass without any draws into this target,
+		// which nothing writes. Its sample count has to match the pipelines used.
+		WGPUTexture unused_target = nullptr;
+		WGPUTextureView unused_target_view = nullptr;
+		uint32_t unused_target_samples = 1;
+		uint64_t unused_target_last_use_generation = 0;
 	};
+	static constexpr WGPUTextureFormat UNUSED_TARGET_FORMAT = WGPUTextureFormat_R8Unorm;
 
 	struct SwapChain {
 		RenderingContextDriver::SurfaceID surface_id = 0;
@@ -417,6 +456,16 @@ private:
 		WGPUTextureView view = nullptr;
 	};
 
+	// The buffer that stands in for a storage image (see README, section 6).
+	struct BufferImage {
+		Texture *source = nullptr;
+		WGPUBuffer buffer = nullptr;
+		uint64_t size = 0;
+		uint32_t bytes_per_row = 0;
+		WGPUExtent3D extent = {};
+		bool in_buffer = false; // The buffer holds the current contents, not the texture.
+	};
+
 	struct ReplayState {
 		static constexpr uint32_t MAX_VERTEX_BINDINGS = 16;
 		static constexpr uint32_t MAX_BIND_GROUPS = 8;
@@ -437,7 +486,7 @@ private:
 		WGPURenderPassEncoder pass_encoder = nullptr;
 		WGPUComputePassEncoder compute_encoder = nullptr;
 		const RenderPass *render_pass = nullptr;
-		const Framebuffer *framebuffer = nullptr;
+		Framebuffer *framebuffer = nullptr;
 		uint32_t subpass_index = 0;
 		uint32_t view_index = 0;
 		Rect2i render_area;
@@ -475,6 +524,8 @@ private:
 
 		BoundUniformSetSlot compute_sets[MAX_BIND_GROUPS];
 		uint32_t compute_sets_dirty_mask = 0xFFFFFFFFU;
+
+		LocalVector<BufferImage *> buffer_images; // In use by the current render or compute pass.
 
 		LocalVector<uint8_t> push_constants_data;
 		bool push_constants_dirty = false;
@@ -555,8 +606,15 @@ private:
 	};
 	LocalVector<DepthFloatCopy *> depth_float_copies;
 	bool depth_float_copy_unfilled = false; // One was created after its pass had begun.
+	LocalVector<BufferImage *> buffer_images;
 	WGPUBindGroupLayout depth_copy_bind_group_layout = nullptr;
 	WGPURenderPipeline depth_copy_pipeline = nullptr;
+	struct UnpackPipeline {
+		DataFormat format;
+		bool is_3d;
+		WGPUComputePipeline pipeline;
+	};
+	LocalVector<UnpackPipeline> unpack_pipelines;
 
 	Error _submit_and_signal(Fence *p_fence, WGPUCommandBuffer p_cmd_buf = nullptr);
 	void _prune_completed_submissions(WorkDoneContext *p_fired_ctx);
@@ -576,7 +634,11 @@ private:
 	void _upload_dirty_persistent_buffers(WGPUQueue p_queue);
 	WGPUTextureView _acquire_swap_chain_view(SwapChain *p_swap_chain);
 	void _release_acquired_swap_chains();
+	WGPUTextureView _create_layer_view(const Texture *p_tex, uint32_t p_layer, uint32_t p_mip_count) const;
 	WGPUTextureView _attachment_view(Texture *p_tex, const ReplayState &p_state);
+	static bool _subpass_has_attachments(const RenderPass &p_render_pass, const Subpass &p_subpass);
+	WGPUTextureView _framebuffer_get_unused_target(Framebuffer *p_framebuffer);
+	void _framebuffer_free_unused_target(Framebuffer *p_framebuffer);
 	void _begin_subpass(ReplayState &r_state, const AttachmentClear *p_clear_overrides, uint32_t p_clear_override_count, bool p_force_load = false, bool p_force_depth_read_only = false, bool p_force_stencil_read_only = false);
 	void _end_subpass(ReplayState &r_state);
 	void _end_compute_pass(ReplayState &r_state);
@@ -588,6 +650,10 @@ private:
 	void _pipeline_jobs_pump();
 	void _pipeline_requests_flush();
 	void _render_desc_free(Pipeline *p_pipeline);
+	bool _shader_create_module(Shader *p_shader, ShaderStage p_stage, std::string_view p_wgsl);
+	bool _shader_create_layouts(Shader *p_shader);
+	Shader *_shader_create_storage_variant(const Shader *p_shader, VectorView<DataFormat> p_formats);
+	Pipeline *_compute_pipeline_for_sets(Pipeline *p_pipeline, const ReplayState::BoundUniformSetSlot *p_sets);
 	void _pipeline_await(const Pipeline *p_pipeline);
 	void _wait_for_used_pipelines(VectorView<CommandBufferID> p_cmd_buffers);
 	WGPURenderPipeline _render_pipeline_get_variant(Pipeline *p_pipeline, WGPUIndexFormat p_strip_index_format);
@@ -602,10 +668,15 @@ private:
 	void _replay_clear_attachments(ReplayState &r_state, const AttachmentClear *p_clears, uint32_t p_clear_count, const Rect2i *p_rects, uint32_t p_rect_count);
 	void _clear_pipelines_shutdown();
 	WGPUTextureView _depth_float_copy_view(Texture *p_tex);
+	void _unpack_buffer_to_texture(WGPUCommandEncoder p_encoder, const WGPUTexelCopyBufferInfo &p_src, const Texture *p_dst, const WGPUTexelCopyTextureInfo &p_dst_info, const WGPUExtent3D &p_size);
 	void _mark_depth_float_copies_dirty(const Texture *p_tex);
 	void _refresh_depth_float_copies(ReplayState &r_state, const Texture *p_skip = nullptr);
 	void _free_depth_float_copy(Texture *p_tex);
 	void _depth_float_copies_shutdown();
+	BufferImage *_buffer_image_get(Texture *p_tex);
+	bool _buffer_images_collect(ReplayState &r_state, const Shader *p_shader, const ReplayState::BoundUniformSetSlot *p_sets);
+	void _buffer_images_copy(ReplayState &r_state, bool p_to_buffer);
+	void _free_buffer_image(Texture *p_tex);
 	Error _replay_command_buffer(ReplayState &r_state, const WebGPUCommandList &p_cmd_list);
 
 	static void _destroy_and_release(RetiredResource::Kind p_kind, void *p_handle);
@@ -617,7 +688,14 @@ private:
 	static bool _wgpu_format_has_depth(WGPUTextureFormat p_format);
 	static bool _wgpu_format_has_stencil(WGPUTextureFormat p_format);
 	static bool _encode_clear_color_pixel(DataFormat p_format, const Color &p_color, uint8_t r_pixel[16], uint32_t &r_pixel_size);
-	static bool _is_norm16_stand_in(DataFormat p_format);
+	// Channel layout of a texel whose RD format has no WebGPU equivalent.
+	struct UnpackedFormat {
+		DataFormat format;
+		uint32_t bits[4];
+		uint32_t shift[4];
+		bool is_signed;
+	};
+	static const UnpackedFormat *_get_unpacked_format(DataFormat p_format);
 	bool _is_format_supported(DataFormat p_format) const;
 	static bool _are_formats_view_compatible(WGPUTextureFormat p_a, WGPUTextureFormat p_b);
 	static WGPUTextureAspect _default_aspect_for_format(DataFormat p_format);

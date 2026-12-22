@@ -40,6 +40,8 @@
 #include <string>
 #include <unordered_map>
 
+static_assert(WEBGPU_BUFFER_IMAGE_TEXEL_OFFSET == SPIRV_CROSS_NAMESPACE::CompilerWGSL::buffer_image_texel_offset);
+
 namespace {
 
 static bool _is_ident_char(char p_c) {
@@ -272,6 +274,10 @@ Error webgpu_spirv_to_wgsl(
 		SPIRV_CROSS_NAMESPACE::CompilerWGSL::Options wgsl_opts = compiler.get_wgsl_options();
 		wgsl_opts.resolve_binding_conflicts = false;
 		wgsl_opts.omit_unused_resources = true;
+		wgsl_opts.emulate_subgroups = true; // The output must not depend on the device.
+		wgsl_opts.default_float_storage_image_format = spv::ImageFormatRgba16f; // As in the shader container.
+		wgsl_opts.read_only_storage_images_as_sampled = true;
+		wgsl_opts.unsupported_images_as_buffers = true;
 		wgsl_opts.push_constant_group = p_options.push_constant_group;
 		wgsl_opts.push_constant_binding = p_options.push_constant_binding;
 		compiler.set_wgsl_options(wgsl_opts);
@@ -321,6 +327,9 @@ Error webgpu_spirv_to_wgsl(
 					}
 					if (rm.wgpu_depth_alias_binding != UINT32_MAX) {
 						compiler.set_depth_alias_binding(res.id, rm.wgpu_depth_alias_binding);
+					}
+					if (rm.read_only) {
+						compiler.set_decoration(res.id, spv::DecorationNonWritable);
 					}
 					TrackedResource tr;
 					tr.var_id = res.id;
@@ -384,7 +393,11 @@ Error webgpu_spirv_to_wgsl(
 				}
 			}
 
-			if (tr.has_texture && !usage.used_elements.is_empty()) {
+			if (tr.is_storage_image && compiler.is_buffer_image(tr.var_id)) {
+				if (!usage.used_elements.is_empty()) {
+					usage.storage_access = WEBGPU_STORAGE_ACCESS_BUFFER;
+				}
+			} else if (tr.has_texture && !usage.used_elements.is_empty()) {
 				bool parsed_type = false;
 				for (uint32_t u_i = 0; u_i < usage.used_elements.size(); u_i++) {
 					const uint32_t elem = usage.used_elements[u_i];

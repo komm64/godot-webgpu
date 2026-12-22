@@ -96,6 +96,7 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 		WebGPUTextureSampleKind sample_kind = WEBGPU_SAMPLE_KIND_NONE;
 		WebGPUStorageAccess storage_access = WEBGPU_STORAGE_ACCESS_NONE;
 		bool multisampled = false;
+		bool any_stage = false; // Set for storage images only.
 	};
 	LocalVector<UniformAccum> accums;
 	accums.resize(reflection_binding_set_uniforms_data.size());
@@ -164,26 +165,27 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 			ud.binding_count = binding_count;
 			ud.binding_stages_offset = total_binding_stages;
 			ud.stages = uint32_t(u.stages);
-			ud.writable = u.writable ? 1U : 0U;
-			ud.storage_format = uint32_t(u.image.format);
+			// WebGPU has no writable storage buffers in the vertex stage.
+			const bool is_storage_buffer = u.type == RDC::UNIFORM_TYPE_STORAGE_BUFFER || u.type == RDC::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC;
+			const bool vertex_storage_buffer = is_storage_buffer && u.stages.has_flag(RDC::SHADER_STAGE_VERTEX_BIT);
+			ud.writable = (u.writable && !vertex_storage_buffer) ? 1U : 0U;
+			// WebGPU needs the format of storage images in the layout. The renderer leaves it out only for the output
+			// of effects that write to a colour buffer.
+			const RDC::DataFormat image_format = u.image.format == RDC::DATA_FORMAT_MAX ? RDC::DATA_FORMAT_R16G16B16A16_SFLOAT : u.image.format;
+			ud.storage_format = uint32_t(image_format);
 
 			// Seed fallback image traits from SPIRV-Reflect in case a binding is not referenced in WGSL.
 			if (u.type == RDC::UNIFORM_TYPE_TEXTURE || u.type == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE ||
 					u.type == RDC::UNIFORM_TYPE_IMAGE || u.type == RDC::UNIFORM_TYPE_INPUT_ATTACHMENT) {
 				ud.view_dimension = uint32_t(_spv_reflect_view_dim(spv_b.image));
 				ud.multisampled = spv_b.image.ms ? 1U : 0U;
-				if (u.type != RDC::UNIFORM_TYPE_IMAGE) {
+				const bool non_readable = (spv_b.decoration_flags & SPV_REFLECT_DECORATION_NON_READABLE) != 0;
+				const bool non_writable = (spv_b.decoration_flags & SPV_REFLECT_DECORATION_NON_WRITABLE) != 0;
+				if (u.type != RDC::UNIFORM_TYPE_IMAGE || (non_writable && !non_readable)) {
+					// The translator emits storage images that are only read as sampled textures.
 					ud.sample_kind = uint32_t(_spv_reflect_sample_kind(spv_b));
 				} else {
-					const bool non_readable = (spv_b.decoration_flags & SPV_REFLECT_DECORATION_NON_READABLE) != 0;
-					const bool non_writable = (spv_b.decoration_flags & SPV_REFLECT_DECORATION_NON_WRITABLE) != 0;
-					if (non_readable && !non_writable) {
-						ud.storage_access = uint32_t(WEBGPU_STORAGE_ACCESS_WRITE_ONLY);
-					} else if (non_writable && !non_readable) {
-						ud.storage_access = uint32_t(WEBGPU_STORAGE_ACCESS_READ_ONLY);
-					} else {
-						ud.storage_access = uint32_t(WEBGPU_STORAGE_ACCESS_READ_WRITE);
-					}
+					ud.storage_access = uint32_t(non_readable && !non_writable ? WEBGPU_STORAGE_ACCESS_WRITE_ONLY : WEBGPU_STORAGE_ACCESS_READ_WRITE);
 				}
 			}
 			if (u.type == RDC::UNIFORM_TYPE_SAMPLER || u.type == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE) {
@@ -197,6 +199,7 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 			rm.wgpu_binding = next_wgpu_binding;
 			rm.wgpu_sampler_binding = (u.type == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE) ? (next_wgpu_binding + array_length) : UINT32_MAX;
 			rm.array_length = array_length;
+			rm.read_only = vertex_storage_buffer;
 			options.remaps.push_back(rm);
 
 			key_to_flat_index[_set_binding_key(set_idx, u.binding)] = flat_idx;
@@ -312,6 +315,15 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 			if (usage.sample_kind != WEBGPU_SAMPLE_KIND_NONE) {
 				acc.sample_kind = usage.sample_kind;
 			}
+			if (rtype == RDC::UNIFORM_TYPE_IMAGE && !usage.used_elements.is_empty()) {
+				// A binding is either a buffer or a texture, for all stages.
+				const bool as_buffer = usage.storage_access == WEBGPU_STORAGE_ACCESS_BUFFER;
+				if (acc.any_stage && as_buffer != (acc.storage_access == WEBGPU_STORAGE_ACCESS_BUFFER)) {
+					ERR_PRINT(vformat("WebGPU: shader '%s' uses the storage image at set %d binding %d as a buffer (for atomics or reads and writes) in only some of its stages, which is not supported.", name_str, usage.rd_set, usage.rd_binding));
+					return false;
+				}
+				acc.any_stage = true;
+			}
 			if (usage.storage_access != WEBGPU_STORAGE_ACCESS_NONE) {
 				acc.storage_access = usage.storage_access;
 			}
@@ -373,8 +385,12 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 					: uint32_t(WEBGPU_SAMPLER_KIND_FILTERING);
 		}
 
-		if (rtype == RDC::UNIFORM_TYPE_IMAGE && acc.storage_access != WEBGPU_STORAGE_ACCESS_NONE) {
-			ud.storage_access = uint32_t(acc.storage_access);
+		if (rtype == RDC::UNIFORM_TYPE_IMAGE) {
+			if (acc.storage_access != WEBGPU_STORAGE_ACCESS_NONE) {
+				ud.storage_access = uint32_t(acc.storage_access);
+			} else if (ud.storage_access == uint32_t(WEBGPU_STORAGE_ACCESS_NONE) && ud.sample_kind != uint32_t(WEBGPU_SAMPLE_KIND_SINT) && ud.sample_kind != uint32_t(WEBGPU_SAMPLE_KIND_UINT)) {
+				ud.sample_kind = uint32_t(WEBGPU_SAMPLE_KIND_UNFILTERABLE_FLOAT); // Only ever loaded.
+			}
 		}
 	}
 

@@ -1082,6 +1082,24 @@ Patches:
   once per view with a pipeline that sets it.
 - `0010-half-derivatives.patch` (Godot-specific): WGSL derivatives (`dpdx`, `fwidth`, ...) take
   only f32; take the derivative of an f16 value in f32 and convert the result back.
+- `0011-single-invocation-subgroups.patch` (Godot-specific): `emulate_subgroups` lowers subgroup operations as if
+  every subgroup had one invocation, which is always valid; WGSL requires uniform control flow for the
+  native ones. Helper invocations read as false, since WGSL already discards their side effects.
+- `0012-read-only-storage-images.patch` (Godot-specific): `read_only_storage_images_as_sampled` emits storage
+  images that are only read as sampled textures, which need no storage format or slot, and
+  `default_float_storage_image_format` gives a format to those declared without one.
+- `0013-16bit-integers.patch` (Godot-specific): carry 16-bit integers in 32-bit ones, wrapping the results
+  that can leave the 16-bit range, and emit helper functions for bitcasts from and to them.
+- `0014-workgroup-uniform-load.patch` (Godot-specific): emit `workgroupUniformLoad` for loads of workgroup
+  variables that decide whether a barrier is reached, which WGSL requires to be uniform.
+- `0015-atomic-images.patch` (Godot-specific): `unsupported_images_as_buffers` emits images used with atomic operations
+  as storage buffers that the caller fills from and copies back to the image (see `is_buffer_image`).
+- `0016-depth-alias-parameters.patch` (Godot-specific): pass the float alias of a depth image along to functions
+  that sample it without a comparison.
+- `0017-unread-images.patch` (Godot-specific): declare storage images that the shader never reads as `write`,
+  since only few formats support `read_write`.
+- `0018-read-write-images.patch` (Godot-specific): extend `unsupported_images_as_buffers` to images that are read and
+  written in a format without `read_write` access, such as `rg16float` and `rg32float`.
 
 
 ## spirv-headers

@@ -1,0 +1,327 @@
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+index d5c4c2f..d09e2ac 100644
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -140,7 +140,7 @@ string CompilerWGSL::compile()
+ 		resolve_binding_conflicts();
+ 	analyze_mutable_temporaries();
+ 	analyze_single_store_variables();
+-	analyze_transient_16bit_integers();
++	analyze_16bit_integers();
+ 	prepare_buffer_layouts();
+ 	analyze_active_resources();
+ 
+@@ -324,6 +324,11 @@ void CompilerWGSL::emit_header()
+ 
+ void CompilerWGSL::emit_helper_functions()
+ {
++	for (auto &function : bitcast_16bit_functions)
++		statement(function.second);
++	if (!bitcast_16bit_functions.empty())
++		statement("");
++
+ 	if (requires_non_finite_helper)
+ 	{
+ 		// WGSL rejects infinity and NaN in constant expressions, but function calls are evaluated at runtime.
+@@ -932,7 +937,7 @@ string CompilerWGSL::type_to_glsl(const SPIRType &type, uint32_t id)
+ 
+ 	case SPIRType::Short:
+ 	case SPIRType::UShort:
+-		if (lower_transient_16bit_integers)
++		if (lower_16bit_integers)
+ 		{
+ 			auto wide_type = type;
+ 			wide_type.basetype = type.basetype == SPIRType::Short ? SPIRType::Int : SPIRType::UInt;
+@@ -1438,6 +1443,9 @@ string CompilerWGSL::bitcast_glsl_op(const SPIRType &out_type, const SPIRType &i
+ {
+ 	if (out_type.basetype == in_type.basetype && out_type.width == in_type.width)
+ 		return "";
++	if (out_type.basetype == SPIRType::Short || out_type.basetype == SPIRType::UShort ||
++	    in_type.basetype == SPIRType::Short || in_type.basetype == SPIRType::UShort)
++		return bitcast_16bit_function(out_type, in_type);
+ 	return join("bitcast<", type_to_glsl(out_type), ">");
+ }
+ 
+@@ -1823,24 +1831,20 @@ bool CompilerWGSL::is_16bit_integer_type(uint32_t type_id) const
+ 	return type->basetype == SPIRType::Short || type->basetype == SPIRType::UShort;
+ }
+ 
+-void CompilerWGSL::analyze_transient_16bit_integers()
++void CompilerWGSL::analyze_16bit_integers()
+ {
+-	// WGSL has no 16-bit integers. Code which computes with them is rejected here, rather than when a 16-bit
+-	// type name is emitted, since some expressions never emit their type and would silently be evaluated
+-	// with 32 bits, without wrapping.
++	// WGSL has no 16-bit integers. They are carried in 32-bit integers which always hold the zero- or
++	// sign-extended value: operations which can leave the 16-bit range are followed by an extension, see
++	// emit_instruction(), and bitcasts go through helper functions, see bitcast_16bit_function().
+ 	//
+-	// The exception is dxc's lowering of e.g. half(uint_value) to OpUConvert to a 16-bit integer, followed by
+-	// OpConvertUToF. If every 16-bit integer value is produced by a conversion from a 32-bit integer and only
+-	// consumed by int to float conversions, the 16-bit values can be represented exactly with 32-bit integers.
+-	//
+-	// Declaring the Int16 capability or 16-bit types without computing with them is fine.
+-	lower_transient_16bit_integers = false;
+-	unordered_set<uint32_t> values;
+-
+-	auto reject = [&](const SPIRFunction &func, const string &what) {
+-		SPIRV_CROSS_THROW(join("16-bit integers are not supported in WGSL: function '", to_name(func.self), "' ", what,
+-		                       ". Only truncations to 16 bits which are converted to floating point are supported."));
+-	};
++	// Memory which is visible outside the shader has a fixed layout, so 16-bit integers are rejected there.
++	lower_16bit_integers = false;
++	ir.for_each_typed_id<SPIRType>([&](uint32_t, SPIRType &type) {
++		if (type.basetype == SPIRType::Short || type.basetype == SPIRType::UShort)
++			lower_16bit_integers = true;
++	});
++	if (!lower_16bit_integers)
++		return;
+ 
+ 	ir.for_each_typed_id<SPIRConstantOp>([&](uint32_t id, SPIRConstantOp &cop) {
+ 		if (is_16bit_integer_type(cop.basetype))
+@@ -1848,67 +1852,116 @@ void CompilerWGSL::analyze_transient_16bit_integers()
+ 			                       " has a 16-bit integer type."));
+ 	});
+ 
+-	for (auto &id : ir.ids)
+-	{
+-		if (id.get_type() != TypeFunction)
+-			continue;
+-		auto &func = id.get<SPIRFunction>();
+-		for (auto &arg : func.arguments)
+-			if (is_16bit_integer_type(arg.type))
+-				reject(func, join("has 16-bit integer parameter %", arg.id));
+-		if (is_16bit_integer_type(func.return_type))
+-			reject(func, "returns a 16-bit integer");
+-
+-		for (auto block_id : func.blocks)
+-		{
+-			for (auto &i : get<SPIRBlock>(block_id).ops)
+-			{
+-				auto *ops = stream(i);
+-				auto op = static_cast<Op>(i.op);
+-				if (i.length < 2 || !is_16bit_integer_type(ops[0]))
+-					continue;
++	function<bool(const SPIRType &)> contains_16bit_integer = [&](const SPIRType &type) {
++		if (type.basetype == SPIRType::Short || type.basetype == SPIRType::UShort)
++			return true;
++		for (auto &member : type.member_types)
++			if (contains_16bit_integer(this->get<SPIRType>(member)))
++				return true;
++		return false;
++	};
++	ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable &var) {
++		if (var.storage != StorageClassFunction && var.storage != StorageClassPrivate &&
++		    var.storage != StorageClassWorkgroup && contains_16bit_integer(get_variable_data_type(var)))
++			SPIRV_CROSS_THROW(join("16-bit integers are not supported in WGSL: buffer or interface variable '",
++			                       to_name(id), "' contains them."));
++	});
++}
+ 
+-				if (op != OpUConvert && op != OpSConvert)
+-					reject(func, join("computes 16-bit integer value %", ops[1], " (opcode ", uint32_t(op), ")"));
+-				values.insert(ops[1]);
+-			}
+-		}
++bool CompilerWGSL::leaves_16bit_range(Op opcode)
++{
++	switch (opcode)
++	{
++	case OpIAdd:
++	case OpISub:
++	case OpIMul:
++	case OpSNegate:
++	case OpNot:
++	case OpShiftLeftLogical:
++		return true;
++	default:
++		return false;
+ 	}
++}
+ 
+-	if (values.empty())
+-		return;
++string CompilerWGSL::bitcast_16bit_function(const SPIRType &out_type, const SPIRType &in_type)
++{
++	bool in_16bit = in_type.basetype == SPIRType::Short || in_type.basetype == SPIRType::UShort;
++	bool out_16bit = out_type.basetype == SPIRType::Short || out_type.basetype == SPIRType::UShort;
++	uint32_t in_bits = (in_16bit ? 16 : in_type.width) * in_type.vecsize;
++	uint32_t out_bits = (out_16bit ? 16 : out_type.width) * out_type.vecsize;
++
++	// The callers also cast between integers of different widths, which converts the value.
++	if (in_bits != out_bits)
++	{
++		if (in_type.vecsize != out_type.vecsize || in_type.basetype == SPIRType::Half ||
++		    out_type.basetype == SPIRType::Half || out_16bit)
++			SPIRV_CROSS_THROW("Unsupported bitcast of 16-bit integers in WGSL.");
++		return type_to_glsl(out_type);
++	}
++	if (in_type.width == 64 || out_type.width == 64)
++		SPIRV_CROSS_THROW("Bitcasts between 16-bit and 64-bit types are not supported in WGSL.");
++
++	static const char components[] = "xyzw";
++	uint32_t words = (in_bits + 31) / 32;
++	string words_type = words == 1 ? "u32" : "vec2<u32>";
++	auto word = [&](uint32_t index) { return words == 1 ? string("w") : join("w.", components[index]); };
++	auto component = [&](const SPIRType &type, uint32_t index) {
++		return type.vecsize == 1 ? string("v") : join("v.", components[index]);
++	};
+ 
+-	for (auto &id : ir.ids)
++	// Pack the input into 32-bit words.
++	string pack;
++	if (in_16bit)
+ 	{
+-		if (id.get_type() != TypeFunction)
+-			continue;
+-		auto &func = id.get<SPIRFunction>();
+-		for (auto block_id : func.blocks)
++		for (uint32_t i = 0; i < in_type.vecsize; i++)
+ 		{
+-			auto &block = get<SPIRBlock>(block_id);
+-			for (auto &i : block.ops)
+-			{
+-				auto *ops = stream(i);
+-				auto op = static_cast<Op>(i.op);
+-				bool allowed_use = op == OpConvertUToF || op == OpConvertSToF;
+-				bool produces_16bit = i.length >= 2 && is_16bit_integer_type(ops[0]);
+-				for (uint32_t j = 0; j < i.length; j++)
+-				{
+-					// Skip the result ID of the conversions which produce the 16-bit values.
+-					if (j == 1 && produces_16bit)
+-						continue;
+-					if (values.count(ops[j]) && !(allowed_use && j == 2))
+-						reject(func, join("uses 16-bit integer value %", ops[j], " (opcode ", uint32_t(op), ")"));
+-				}
+-			}
+-
+-			// Values used as branch conditions, return values, etc.
+-			if (values.count(block.condition) || values.count(block.return_value))
+-				reject(func, "branches on or returns a 16-bit integer value");
++			if (i > 0)
++				pack += i == 2 ? ", " : " | ";
++			string value = join("(bitcast<u32>(", component(in_type, i), ") & 0xffffu)");
++			pack += i & 1 ? join("(", value, " << 16u)") : value;
+ 		}
++		if (words == 2)
++			pack = join("vec2<u32>(", pack, ")");
+ 	}
++	else if (in_type.basetype == SPIRType::Half && (in_type.vecsize & 1))
++		pack = join("bitcast<", words_type, ">(vec", in_type.vecsize + 1, "<f16>(v, 0h))");
++	else
++		pack = join("bitcast<", words_type, ">(v)");
+ 
+-	lower_transient_16bit_integers = true;
++	// Unpack the words into the output.
++	string unpack;
++	if (out_16bit)
++	{
++		const char *scalar = out_type.basetype == SPIRType::Short ? "bitcast<i32>(" : "(";
++		for (uint32_t i = 0; i < out_type.vecsize; i++)
++			unpack += join(i ? ", " : "", "extractBits(", scalar, word(i / 2), "), ", (i & 1) * 16, "u, 16u)");
++		if (out_type.vecsize > 1)
++			unpack = join(type_to_glsl(out_type), "(", unpack, ")");
++	}
++	else if (out_type.basetype == SPIRType::Half && (out_type.vecsize & 1))
++		unpack = join("bitcast<vec", out_type.vecsize + 1, "<f16>>(w)", out_type.vecsize == 1 ? ".x" : ".xyz");
++	else
++		unpack = join("bitcast<", type_to_glsl(out_type), ">(w)");
++
++	auto type_name = [&](const SPIRType &type) {
++		string name = type.basetype == SPIRType::Short  ? "I16" :
++		              type.basetype == SPIRType::UShort ? "U16" :
++		              type.basetype == SPIRType::Half   ? "F16" :
++		              type.basetype == SPIRType::Int    ? "I32" :
++		              type.basetype == SPIRType::UInt   ? "U32" :
++		                                                  "F32";
++		return type.vecsize == 1 ? name : join(name, "x", type.vecsize);
++	};
++	string name = join("spv", type_name(out_type), "From", type_name(in_type));
++	string &body = bitcast_16bit_functions[name];
++	if (body.empty())
++	{
++		body = join("fn ", name, "(v : ", type_to_glsl(in_type), ") -> ", type_to_glsl(out_type), " { let w = ", pack,
++		            "; return ", unpack, "; }");
++		force_recompile();
++	}
++	return name;
+ }
+ 
+ void CompilerWGSL::analyze_atomics()
+@@ -4593,6 +4646,8 @@ void CompilerWGSL::emit_bitfield_op(const Instruction &instruction)
+ 	case OpBitReverse:
+ 	{
+ 		auto &in_type = expression_type(ops[2]);
++		if (is_16bit_integer_type(in_type.self))
++			SPIRV_CROSS_THROW("Counting or reversing the bits of 16-bit integers is not supported in WGSL.");
+ 		expr = join(opcode == OpBitCount ? "countOneBits(" : "reverseBits(", to_unpacked_expression(ops[2]), ")");
+ 		if (out_type.basetype != in_type.basetype)
+ 			expr = bitcast_expression(out_type, in_type.basetype, expr);
+@@ -4664,7 +4719,7 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 	{
+ 		// WGSL has no unary minus for unsigned integers, so negate by subtracting from zero, which wraps.
+ 		auto &input_type = expression_type(ops[2]);
+-		if (input_type.basetype != SPIRType::UInt)
++		if (input_type.basetype != SPIRType::UInt && input_type.basetype != SPIRType::UShort)
+ 		{
+ 			CompilerGLSL::emit_instruction(instruction);
+ 			break;
+@@ -4927,7 +4982,7 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 	case OpSConvert:
+ 	{
+ 		auto &out_type = get<SPIRType>(ops[0]);
+-		if (lower_transient_16bit_integers && out_type.width == 16)
++		if (is_16bit_integer_type(ops[0]))
+ 		{
+ 			// Truncate to 16 bits (sign-extending for SConvert), but keep the value in a 32-bit integer.
+ 			auto &in_type = expression_type(ops[2]);
+@@ -5446,6 +5501,12 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 		CompilerGLSL::emit_instruction(instruction);
+ 		break;
+ 	}
++
++	if (lower_16bit_integers && leaves_16bit_range(opcode) && is_16bit_integer_type(ops[0]))
++	{
++		auto &e = get<SPIRExpression>(ops[1]);
++		e.expression = join("extractBits(", e.expression, ", 0u, 16u)");
++	}
+ }
+ 
+ void CompilerWGSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop, const uint32_t *args, uint32_t count)
+diff --git a/spirv_wgsl.hpp b/spirv_wgsl.hpp
+index 1e75260..5f3e799 100644
+--- a/spirv_wgsl.hpp
++++ b/spirv_wgsl.hpp
+@@ -26,6 +26,7 @@
+ 
+ #include "spirv_glsl.hpp"
+ #include <functional>
++#include <map>
+ #include <unordered_set>
+ 
+ namespace SPIRV_CROSS_NAMESPACE
+@@ -296,7 +297,9 @@ private:
+ 	void analyze_atomics();
+ 	void analyze_mutable_temporaries();
+ 	void analyze_single_store_variables();
+-	void analyze_transient_16bit_integers();
++	void analyze_16bit_integers();
++	static bool leaves_16bit_range(Op opcode);
++	std::string bitcast_16bit_function(const SPIRType &out_type, const SPIRType &in_type);
+ 	bool is_16bit_integer_type(uint32_t type_id) const;
+ 	void mark_atomic_pointer(uint32_t ptr_id, Op opcode);
+ 	std::string wrap_atomic(const SPIRType &type, const std::string &base, uint64_t key);
+@@ -381,9 +384,10 @@ private:
+ 	// Active per-case global name overrides while emitting a dynamic resource array switch.
+ 	std::unordered_map<uint32_t, std::string> active_resource_override;
+ 
+-	// WGSL has no 16-bit integers. If they are only used as truncated intermediates of int to float conversions,
+-	// they are carried in 32-bit integers.
+-	bool lower_transient_16bit_integers = false;
++	// WGSL has no 16-bit integers. They are carried in 32-bit integers.
++	bool lower_16bit_integers = false;
++	// Helper functions for bitcasts from or to 16-bit integers, by name.
++	std::map<std::string, std::string> bitcast_16bit_functions;
+ 
+ 	uint32_t clip_distance_count = 0;
+ };

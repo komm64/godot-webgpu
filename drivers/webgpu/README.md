@@ -36,6 +36,11 @@ always compile the container and translator, and only those, so that every
 editor can bake shaders for the web export.
 `opengl3=yes` may be built in too; a canvas only ever gets one context type.
 
+The loader makes a WebGPU device only when the page's configuration has
+`renderingDriver: "webgpu"`. This branch's editor writes it for Forward+ and
+Mobile. An official 4.7.2 editor exports with this template too, but does not
+write it (or bake): add it to `GODOT_CONFIG` in the exported page by hand.
+
 The C++ code uses `webgpu.h` from the port, not the older header in the
 Emscripten sysroot. Features newer than the port's header are requested from
 JavaScript when the device is made, and used through one small JS library.
@@ -104,9 +109,11 @@ handled at replay (section 7).
 **Textures.** A view or slice is a `GPUTextureView` on the owner. Only formats
 WebGPU calls view-compatible go in `viewFormats`; for other reinterpretations
 the driver reports the shared format as unsupported and RD's existing
-fallback (a separate texture and copies) is used. A base format the device
-lacks gets a named physical substitute and conversion, or is reported as
-unsupported.
+fallback (a separate texture and copies) is used. D3D12 does the same. A base
+format the device lacks gets a named physical substitute and conversion, or is
+reported as unsupported. The packed 16-bit colour formats and the 16-bit
+normalised ones are stored in a wider format; uploads to them run a small
+compute pass that expands the texels.
 
 - Buffer/texture copies need 256-byte rows. The driver reports this through
   the pitch traits. Block alignment, depth/stencil aspects and sample counts
@@ -126,6 +133,9 @@ unsupported.
   including the storage and render formats `texture-formats-tier1` adds.
 - `texture_create_from_extension()` accepts only textures from the same
   device, through a handle registry that tracks owner and view lifetime.
+- WebGPU fixes a binding's view dimension in the layout. Where a shader
+  declares a 2D texture and gets a view of a one-layer array, as SDFGI's sky
+  radiance does, the bind group takes a 2D view of that layer.
 - Clears of textures that are not attachments, depth resolves, and blits that
   copies cannot express use a few internal pipelines.
 
@@ -263,6 +273,7 @@ where the shader samples it with a filtering sampler.
 - A depth image sampled both with and without comparison gets a float alias
   binding after its group's last binding. Non-comparison samples read the alias,
   which is bound to the float copy; comparison samples keep the depth binding.
+  A function that takes such an image as a parameter takes the alias too.
 - A texture only read with `textureLoad()` is declared `unfilterable-float`.
   Depth textures bind to such slots directly, multisampled ones included. A depth-stencil texture is sampled through a second, depth-only view, since WebGPU binds one aspect at a time.
 - Otherwise the translator builds the texture/sampler use graph across sets
@@ -275,10 +286,22 @@ where the shader samples it with a filtering sampler.
   not approximated. Test: one shared sampler on a mipmapped checkerboard and
   an R32F texture together.
 
-**Storage images.** Native read-write is used where the format and features
-allow it. Otherwise the image is lowered to a storage buffer with format
-conversion and copied back to the texture. A pre-dispatch snapshot is not
-used: it changes results when an invocation reads what it wrote.
+**Subgroups.** The compiler may place invocations in any subgroup, and WGSL
+only allows subgroup operations in uniform control flow. Every invocation is
+treated as its own subgroup of one, which SPIR-V permits.
+
+**Storage images.** An image that is only read is bound as a sampled texture.
+One that is never read is declared write-only, since few formats allow both.
+Native read-write is used in the formats that WebGPU allows it for. An image
+used with atomics, or read and written in another format (`rg16f`, `rg32f`),
+becomes a storage buffer of texels with its size in front; the driver copies
+it from the texture before the pass and back after it. A pre-dispatch snapshot
+is not used: it changes results when an invocation reads what it wrote.
+
+Vulkan ignores the declared format of a storage image where it differs from
+the texture's; WebGPU rejects it. When a dispatch binds a texture of another
+format, the driver compiles a variant of the module and pipeline with that
+format. The first such dispatch waits for it like for any other pipeline.
 
 ## 7. Render passes and drawing
 
@@ -341,6 +364,9 @@ normal path and stops submitting. Recovery is not planned.
 | `main/main.cpp` | `webgpu` in the driver list; `.web` defaults for the rendering method and driver, as other platforms have |
 | `modules/glslang/config.py` | build with `webgpu=yes` |
 | `drivers/SCsub`, `editor/shader/shader_baker/`, `editor_node.cpp` | a baker platform beside Vulkan, D3D12 and Metal |
+| `renderer_rd/effects/fsr2.cpp` | the luminance pyramid uses the path without quad operations where the device has none, as FSR2 provides for |
+| `rendering_device.cpp` | the buffer of the shared-texture fallback holds every layer and slice, not only the first |
+| `renderer_rd/renderer_canvas_render_rd.h` | initialize `shadow_occluder_buffer_size`, read before it is first written |
 | `platform/web/` | build option, context creation, device request, the "Shader Baker" export option of the PC platforms |
 
 Asynchronous pipelines add `render_pipeline_is_ready()` (default true) to the
@@ -348,10 +374,10 @@ RDD, `RenderingDevice` and `PipelineHashMapRD` (section 5). `LightStorage`
 reports that reflection probes exist, as it does for shadow types, so their
 pipelines compile at load. Whatever prototype 0 chooses may add to `platform/web/`.
 
-No `#ifdef WEBGPU_ENABLED` goes into shared rendering code. No project setting
 `buffer_flush()` takes the size written since the map, by default the whole
 buffer. Vulkan ignores it.
 
+No `#ifdef WEBGPU_ENABLED` goes into shared rendering code. No project setting
 is added that upstream has no equivalent of.
 
 ## 10. Order of work and acceptance
@@ -414,7 +440,8 @@ measurement before the step that depends on it.
   up to 32 sampled textures, every binding visible to both stages. Bindings
   are therefore given only the stages whose WGSL uses them, and unused ones
   are dropped from the layout; the counts after that are checked in step 2.
-  Forward+ and SDFGI exceed 48 textures (up to 51) and are left to step 5.
+  With unused bindings dropped, Forward+ fits as well: its scene shader needs
+  39/10/9/3/7 and SDFGI's integration 33/2/0/5/2 (order as below).
   `misc/scripts/webgpu/adapter_report` recorded, per stage (sampled
   textures / samplers / storage buffers / storage textures / uniform
   buffers, bind groups): Chrome 158 on Turing and Edge 159 on Intel Gen 11:
