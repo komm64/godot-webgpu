@@ -500,7 +500,6 @@ private:
 	uint32_t awaited_pipeline_jobs = 0;
 	uint32_t started_pipeline_jobs = 0;
 	uint32_t max_background_pipeline_jobs = 0;
-	int pipeline_pump_timeout = 0;
 	LocalVector<RetiredResource> retire_list;
 	LocalVector<Buffer *> persistent_buffers;
 
@@ -581,6 +580,7 @@ private:
 	void _render_pipeline_job_queue(Pipeline *p_pipeline, WGPURenderPipeline *p_render_slot, WGPUIndexFormat p_strip_index_format, const String &p_label);
 	void _render_pipeline_job_start(PipelineJob *p_job);
 	void _pipeline_jobs_pump();
+	void _pipeline_requests_flush();
 	void _render_desc_free(Pipeline *p_pipeline);
 	void _pipeline_await(const Pipeline *p_pipeline);
 	void _wait_for_used_pipelines(VectorView<CommandBufferID> p_cmd_buffers);

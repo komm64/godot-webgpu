@@ -200,7 +200,9 @@ A lost device or a rejected promise ends every wait with an error.
 browser compiles in parallel. Render pipelines queue in the driver and start in
 order, at most half the logical cores less one at a time, because background
 compiles compete with the pipelines a frame waits for. Those a submission uses
-start at once, whatever the limit. One callback per variant publishes the
+start at once, whatever the limit. An empty submission follows each request,
+because the browser may otherwise hold it back until the current task ends, and
+loading can block for seconds. One callback per variant publishes the
 handle, or releases it when the pipeline was freed meanwhile. While a specialized
 pipeline compiles, `render_pipeline_is_ready()` makes the renderer draw with
 the ubershader. A submission scans its recorded commands and, before it opens

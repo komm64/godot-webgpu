@@ -31,8 +31,8 @@
 #include "rendering_device_driver_webgpu.h"
 
 #include "core/math/math_funcs.h"
+#include "drivers/webgpu/rendering_context_driver_webgpu.h"
 
-#include <emscripten/eventloop.h>
 #include <webgpu/webgpu.h>
 
 #include <cstdint>
@@ -373,15 +373,16 @@ RenderingDeviceDriverWebGPU::PipelineJob *RenderingDeviceDriverWebGPU::_pipeline
 void RenderingDeviceDriverWebGPU::_render_pipeline_job_queue(Pipeline *p_pipeline, WGPURenderPipeline *p_render_slot, WGPUIndexFormat p_strip_index_format, const String &p_label) {
 	PipelineJob *job = _pipeline_job_create(p_pipeline, p_render_slot, p_label);
 	job->strip_index_format = p_strip_index_format;
-	if (!pipeline_pump_timeout) {
-		// After the current task, so that a frame submitted in it picks its own first.
-		pipeline_pump_timeout = emscripten_set_timeout([](void *p_driver) {
-			RenderingDeviceDriverWebGPU *driver = static_cast<RenderingDeviceDriverWebGPU *>(p_driver);
-			driver->pipeline_pump_timeout = 0;
-			driver->_pipeline_jobs_pump();
-		},
-				0, this);
+	_pipeline_jobs_pump();
+	if (job->started) {
+		_pipeline_requests_flush();
 	}
+}
+
+// The browser may hold requests back until the current task ends, and loading can keep
+// one running for seconds. A submission sends them now, so that they compile meanwhile.
+void RenderingDeviceDriverWebGPU::_pipeline_requests_flush() {
+	wgpuQueueSubmit(context_driver->wgpu_queue(), 0, nullptr);
 }
 
 void RenderingDeviceDriverWebGPU::_pipeline_jobs_pump() {
@@ -933,6 +934,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 	started_pipeline_jobs++;
 	cb.userdata1 = job;
 	wgpuDeviceCreateComputePipelineAsync(device, &desc, cb);
+	_pipeline_requests_flush();
 	return PipelineID(pipe);
 }
 

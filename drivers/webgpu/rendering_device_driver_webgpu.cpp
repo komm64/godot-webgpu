@@ -5462,9 +5462,6 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		}
 	}
 	pending_submissions.clear();
-	if (pipeline_pump_timeout) {
-		emscripten_clear_timeout(pipeline_pump_timeout);
-	}
 	for (PipelineJob *job : pipeline_jobs) {
 		if (job->started) {
 			job->driver = nullptr;
