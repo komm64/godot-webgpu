@@ -76,8 +76,8 @@ with a message. No thread ever waits for work that only the main thread can
 do while the main thread is waiting for it.
 
 Barriers are no-ops: `API_TRAIT_HONORS_PIPELINE_BARRIERS` is false. WebGPU
-orders passes and dispatches itself. Usage conflicts inside one pass are
-handled at replay (section 7).
+orders passes and dispatches itself. RenderingDevice already forbids using a
+resource in conflicting ways inside one pass, so replay does not handle it.
 
 ## 4. Buffers and textures
 
@@ -93,8 +93,9 @@ handled at replay (section 7).
 - *Persistent (`BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT`).* RD picks the slice;
   each command records the slice and offset it used when recorded, never a
   global frame index. Mapped slices are sent before the submission, up to the
-  size given to `buffer_flush()`. The instance buffers of the 2D and Mobile
-  renderers give it, because they are far larger than what a frame writes.
+  size given to `buffer_flush()`. The instance buffers of the 2D, Mobile and
+  Forward+ renderers give it, because they are far larger than what a frame
+  writes.
 - *Readback.* Each outstanding download has its own `MAP_READ | COPY_DST`
   buffer (section 5). Replay records the bytes a copy writes into it, and the
   next `fence_wait()` maps all of them in one JSPI suspension and copies them
@@ -267,13 +268,19 @@ where the shader samples it with a filtering sampler.
 
 - With `float32-filterable`, float formats are native. Depth never is.
 - A depth texture bound to a float slot is read through a float copy (R32F,
-  or R16F without `float32-filterable`). A blit refreshes the copy before the
-  next pass that follows a depth write, copy or clear. Layers are blitted one
-  by one, so 2D, array and cube depth textures work; 1D and 3D ones do not.
+  or R16F without `float32-filterable`). The copy is made and filled by a blit
+  only before a pass in which a draw or dispatch reads it, and again only after
+  a depth write, copy or clear. Layers are blitted one by one, so 2D, array and
+  cube depth textures work; 1D and 3D ones do not.
 - A depth image sampled both with and without comparison gets a float alias
   binding after its group's last binding. Non-comparison samples read the alias,
   which is bound to the float copy; comparison samples keep the depth binding.
   A function that takes such an image as a parameter takes the alias too.
+- The translator records when all reads of an alias lie behind a test of bits
+  of one specialization constant or push constant word, as the soft shadow
+  reads of the scene shaders do. With those bits clear nothing reads the alias,
+  so no copy is made and a 1x1 placeholder is bound. Any other shape of
+  condition counts as always read.
 - A texture only read with `textureLoad()` is declared `unfilterable-float`.
   Depth textures bind to such slots directly, multisampled ones included. A depth-stencil texture is sampled through a second, depth-only view, since WebGPU binds one aspect at a time.
 - Otherwise the translator builds the texture/sampler use graph across sets
@@ -307,11 +314,14 @@ format. The first such dispatch waits for it like for any other pipeline.
 
 - One RD subpass is one WebGPU pass. Attachments that continue are stored and
   loaded. An attachment used as subpass input is bound as a texture.
-- Replay tracks usage per subresource inside a pass. A sampled use of a
-  resource the pass writes, even through a set bound earlier and later
-  replaced, ends the pass (store) and starts a new one (load), restoring
-  state. Bindings are made only when a draw needs them. Compute passes end
-  before copies.
+- A render pass is never split. Its store operations are fixed when it begins,
+  so the first half of a split pass would lose attachments that RD discards at
+  the end, such as multisampled ones. Beginning a subpass therefore looks ahead
+  at its recorded draws for all work that must happen before the pass: the
+  float copies of depth textures they read (section 6), the images they use as
+  buffers, and the sample count of a pass without attachments.
+- Bindings are made only when a draw needs them. Compute passes end before
+  copies.
 - `command_render_clear_attachments()` becomes a load clear only when it
   covers the whole view and all selected aspects before any draw; otherwise
   it draws a rectangle.
@@ -319,16 +329,14 @@ format. The first such dispatch waits for it like for any other pipeline.
 - WebGPU has no render area. A pass that covers only part of its attachments
   loads them, and a clear becomes a drawn rectangle of that area. Shadow
   atlases depend on this: each pass clears its own tile.
-- A float copy of a depth texture (section 6) that is first needed in the
-  middle of a pass is filled by ending the pass, copying and resuming it.
 - A subpass without attachments gets an unused R8 target, since WebGPU needs one.
 - Colour resolves are native; depth resolves are a shader pass.
 - Pipelines are keyed by what WebGPU fixes at creation but RD sets later: the
   index format for strips.
-- Indirect draws: arguments are copied into a private packed buffer after the
-  last producer, respecting offset, stride and maximum count, splitting the
-  pass if needed. Without `indirect-first-instance`, base instance moves into
-  shader data. Count buffers never modify the user's buffer.
+- Indirect draws read RD's buffer directly, one WebGPU call per draw. WebGPU
+  has no count buffer: the count is taken from the CPU copy of the buffer, and
+  without one the maximum count is drawn and a warning is printed. The engine
+  itself does not use count buffers.
 - Line width other than 1 is reported as unsupported, as D3D12 does.
 - Timestamps are written at pass boundaries; without timestamp queries they
   read zero, as Metal does.
@@ -410,7 +418,6 @@ were accepted; sections 3–10 above are the result. The main changes:
 - Unfilterable sampling is emulated exactly or listed as a blocker, not
   approximated with four taps.
 - Read-write storage images are not emulated by snapshots.
-- Indirect arguments go through private buffers.
 - Synchronous pipelines compiled one by one, 0.65 to 1.2 s each on the test
   tablet, and left the ubershader unused; hence the readiness hook.
 

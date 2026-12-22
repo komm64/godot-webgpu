@@ -1100,6 +1100,8 @@ Patches:
   since only few formats support `read_write`.
 - `0018-read-write-images.patch` (Godot-specific): extend `unsupported_images_as_buffers` to images that are read and
   written in a format without `read_write` access, such as `rg16float` and `rg32float`.
+- `0019-depth-alias-condition.patch` (Godot-specific): `get_depth_alias_condition` tells which bits of a
+  specialization constant or push constant guard every read of the float alias of a depth image.
 
 
 ## spirv-headers

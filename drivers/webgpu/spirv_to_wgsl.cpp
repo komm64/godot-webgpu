@@ -380,6 +380,17 @@ Error webgpu_spirv_to_wgsl(
 			usage.rd_set = tr.rd_set;
 			usage.rd_binding = tr.rd_binding;
 			usage.depth_alias_used = compiler.is_depth_alias_used(tr.var_id);
+			const SPIRV_CROSS_NAMESPACE::CompilerWGSL::DepthAliasCondition condition = compiler.get_depth_alias_condition(tr.var_id);
+			switch (condition.source) {
+				case SPIRV_CROSS_NAMESPACE::CompilerWGSL::DepthAliasCondition::Always:
+					break;
+				case SPIRV_CROSS_NAMESPACE::CompilerWGSL::DepthAliasCondition::SpecConstant:
+					usage.depth_alias_condition = { WEBGPU_CONDITION_SPECIALIZATION_CONSTANT, condition.index, condition.mask };
+					break;
+				case SPIRV_CROSS_NAMESPACE::CompilerWGSL::DepthAliasCondition::PushConstant:
+					usage.depth_alias_condition = { WEBGPU_CONDITION_PUSH_CONSTANT, condition.index, condition.mask };
+					break;
+			}
 
 			if (tr.array_length <= 1U) {
 				if (compiler.is_resource_active(tr.var_id)) {

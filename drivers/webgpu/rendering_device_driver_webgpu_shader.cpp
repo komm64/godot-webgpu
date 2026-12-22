@@ -485,6 +485,9 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 						entry.texture.sampleType = WGPUTextureSampleType_Float;
 						entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
 						push_or_omit(set_idx, entry);
+						if (ud.depth_alias_condition.source != WEBGPU_CONDITION_ALWAYS && p_shader->conditional_aliases.size() < 32) {
+							p_shader->conditional_aliases.push_back({ set_idx, ud.depth_alias_binding, ud.depth_alias_condition });
+						}
 					}
 				} break;
 
@@ -917,6 +920,15 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 			}
 		}
 
+		for (uint32_t j = 0; j < b.texture_count; j++) {
+			Texture *tex = uset->textures[b.texture_offset + j];
+			if (_wgpu_format_has_depth(tex->wgpu_format)) {
+				uset->depth_bindings.push_back({ b.wgpu_binding + j, tex });
+				if (b.depth_alias_binding != UINT32_MAX) {
+					uset->depth_bindings.push_back({ b.depth_alias_binding, tex });
+				}
+			}
+		}
 		uset->bindings.push_back(b);
 	}
 
@@ -999,11 +1011,10 @@ RenderingDeviceDriverWebGPU::BufferImage *RenderingDeviceDriverWebGPU::_buffer_i
 	return image;
 }
 
-// Adds the images that the shader uses as buffers to the pass. Returns true if any was not part of it.
-bool RenderingDeviceDriverWebGPU::_buffer_images_collect(ReplayState &r_state, const Shader *p_shader, const ReplayState::BoundUniformSetSlot *p_sets) {
-	bool added = false;
+// Adds the images that the shader uses as buffers to the pass.
+void RenderingDeviceDriverWebGPU::_buffer_images_collect(ReplayState &r_state, const Shader *p_shader, const UniformSet *const *p_sets) {
 	for (uint32_t g = 0; (p_shader->buffer_image_group_mask >> g) != 0; g++) {
-		const UniformSet *uset = p_sets[g].set;
+		const UniformSet *uset = p_sets[g];
 		if ((p_shader->buffer_image_group_mask & (1U << g)) == 0 || !uset) {
 			continue;
 		}
@@ -1015,12 +1026,50 @@ bool RenderingDeviceDriverWebGPU::_buffer_images_collect(ReplayState &r_state, c
 				BufferImage *image = _buffer_image_get(uset->textures[b.texture_offset + i]);
 				if (image && !r_state.buffer_images.has(image)) {
 					r_state.buffer_images.push_back(image);
-					added = true;
 				}
 			}
 		}
 	}
-	return added;
+}
+
+// Collects the outdated float copies that a draw or dispatch with this state can read.
+void RenderingDeviceDriverWebGPU::_request_depth_float_copies(const Pipeline *p_pipeline, const UniformSet *const *p_sets, const LocalVector<uint8_t> &p_push_constants) {
+	const Shader *shader = p_pipeline->shader;
+	auto is_read = [&](uint32_t p_group, uint32_t p_binding) {
+		if (!_bitset_test(shader->float_texture_bindings[p_group], p_binding)) {
+			return false;
+		}
+		for (uint32_t i = 0; i < shader->conditional_aliases.size(); i++) {
+			const Shader::ConditionalAlias &alias = shader->conditional_aliases[i];
+			if (alias.group != p_group || alias.binding != p_binding) {
+				continue;
+			}
+			if (alias.condition.source == WEBGPU_CONDITION_PUSH_CONSTANT && alias.condition.index + sizeof(uint32_t) <= p_push_constants.size()) {
+				uint32_t word;
+				memcpy(&word, p_push_constants.ptr() + alias.condition.index, sizeof(uint32_t));
+				return (word & alias.condition.mask) != 0;
+			}
+			return (p_pipeline->unread_alias_mask & (1U << i)) == 0;
+		}
+		return true;
+	};
+
+	const uint32_t set_count = MIN(uint32_t(shader->manifest.uniform_sets.size()), ReplayState::MAX_BIND_GROUPS);
+	for (uint32_t g = 0; g < set_count; g++) {
+		if (!p_sets[g]) {
+			continue;
+		}
+		for (const UniformSet::DepthBinding &depth : p_sets[g]->depth_bindings) {
+			if (!is_read(g, depth.binding)) {
+				continue;
+			}
+			DepthFloatCopy *copy = _depth_float_copy_get(depth.texture);
+			if (copy && copy->dirty) {
+				copy->dirty = false;
+				pending_depth_float_copies.push_back(copy);
+			}
+		}
+	}
 }
 
 void RenderingDeviceDriverWebGPU::_buffer_images_copy(ReplayState &r_state, bool p_to_buffer) {
@@ -1083,7 +1132,9 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 	const LocalVector<uint64_t> &flat_slots = p_shader->flat_texture_bindings[p_group];
 	auto texture_view_for = [&](Texture *p_tex, uint32_t p_binding) {
 		if (_wgpu_format_has_depth(p_tex->wgpu_format) && _bitset_test(float_slots, p_binding)) {
-			return _depth_float_copy_view(p_tex);
+			// Without a copy, no draw or dispatch has read it.
+			const DepthFloatCopy *copy = _depth_float_copy_find(p_tex);
+			return copy ? copy->view : _depth_placeholder_view(p_tex->view_dim);
 		}
 		if (_wgpu_format_has_stencil(p_tex->wgpu_format) && _wgpu_format_has_depth(p_tex->wgpu_format)) {
 			// Sampling sees one aspect; attachments keep the all-aspect view.
@@ -1186,6 +1237,13 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 
 			default:
 				ERR_FAIL_V(nullptr);
+		}
+	}
+
+	for (const UniformSet::DepthBinding &depth : p_set->depth_bindings) {
+		if (_bitset_test(float_slots, depth.binding)) {
+			const DepthFloatCopy *copy = _depth_float_copy_find(depth.texture);
+			key.push_back(uint64_t(uintptr_t(copy ? copy->view : nullptr)));
 		}
 	}
 

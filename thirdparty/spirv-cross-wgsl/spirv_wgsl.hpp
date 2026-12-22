@@ -165,6 +165,22 @@ public:
 	void set_depth_alias_binding(VariableID id, uint32_t binding);
 	bool is_depth_alias_used(VariableID id) const;
 
+	// The alias is only read when (value & mask) != 0 for a 32-bit integer the caller knows: a specialization
+	// constant, or a push constant. Without such a condition (Always) it may be read by any invocation.
+	struct DepthAliasCondition
+	{
+		enum Source
+		{
+			Always,
+			SpecConstant,
+			PushConstant
+		};
+		Source source = Always;
+		uint32_t index = 0; // The constant ID, or the byte offset in the push constant block.
+		uint32_t mask = 0;
+	};
+	DepthAliasCondition get_depth_alias_condition(VariableID id) const;
+
 	// Whether the image is emitted as a storage buffer, because of Options::unsupported_images_as_buffers.
 	// The caller binds a buffer of 32-bit words which holds the texels, and copies it from and to the image:
 	// - words 0 to 3 are the width, the height, the depth or the number of layers (or 1), and the distance
@@ -395,7 +411,25 @@ private:
 	std::unordered_map<uint32_t, uint32_t> depth_alias_bindings;
 	std::unordered_set<uint32_t> depth_aliases_used;
 	uint32_t depth_alias_variable(uint32_t img);
-	std::string use_depth_alias(uint32_t var);
+	// Maps values to a mask of bits of which at least one is set.
+	using NonZeroBits = std::map<std::pair<DepthAliasCondition::Source, uint32_t>, uint32_t>;
+	struct SourceBits
+	{
+		std::pair<DepthAliasCondition::Source, uint32_t> source;
+		uint32_t mask;
+		uint32_t shift;
+	};
+	std::unordered_map<uint32_t, NonZeroBits> depth_alias_conditions;
+	std::unordered_map<uint32_t, const Instruction *> definitions;
+	std::unordered_map<uint32_t, uint32_t> phi_blocks;
+	void analyze_definitions();
+	static NonZeroBits conditions_of_both(NonZeroBits a, const NonZeroBits &b);
+	static NonZeroBits conditions_of_either(const NonZeroBits &a, const NonZeroBits &b);
+	uint32_t single_return_value(uint32_t func) const;
+	bool find_source_bits(uint32_t id, SourceBits &bits, uint32_t depth) const;
+	NonZeroBits conditions_of_true(const CFG &cfg, uint32_t id, uint32_t depth) const;
+	NonZeroBits conditions_of_block(const CFG &cfg, uint32_t block, uint32_t from, uint32_t depth) const;
+	std::string use_depth_alias(uint32_t var, const NonZeroBits &conditions);
 	std::string depth_alias_type(const SPIRType &type) const;
 
 	// Active resources and expanded resource-array elements reachable from the entry point.

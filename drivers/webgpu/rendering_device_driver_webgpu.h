@@ -181,6 +181,13 @@ private:
 		// Per group, a bitset of texture bindings whose layout entry is (unfilterable) float.
 		// A depth texture bound there is replaced by its float copy.
 		LocalVector<LocalVector<uint64_t>> float_texture_bindings;
+		// Float aliases of depth textures that are only read under a condition.
+		struct ConditionalAlias {
+			uint32_t group = 0;
+			uint32_t binding = 0;
+			WebGPUCondition condition;
+		};
+		LocalVector<ConditionalAlias> conditional_aliases; // At most 32. Others count as always read.
 		// Per group, a bitset of texture bindings declared 2D. Other APIs read the first layer of a
 		// 2D array view bound there; WebGPU rejects it, so the driver binds a view of that layer.
 		LocalVector<LocalVector<uint64_t>> flat_texture_bindings;
@@ -248,10 +255,17 @@ private:
 			uint64_t lru_stamp = 0;
 		};
 
+		// A binding that holds a depth texture, float aliases included.
+		struct DepthBinding {
+			uint32_t binding = 0;
+			Texture *texture = nullptr;
+		};
+
 		Shader *shader = nullptr;
 		uint32_t set_index = 0;
 		WGPUBindGroupLayout layout = nullptr;
 		LocalVector<Binding> bindings;
+		LocalVector<DepthBinding> depth_bindings;
 		LocalVector<Texture *> textures;
 		LocalVector<Sampler *> samplers;
 		LocalVector<Buffer *> dynamic_buffers;
@@ -298,6 +312,7 @@ private:
 		uint32_t sample_count = 1;
 		Color blend_constant;
 		Shader *shader = nullptr;
+		uint32_t unread_alias_mask = 0; // Shader::conditional_aliases that the specialization constants turn off.
 		WGPUComputePipeline compute_pipeline = nullptr;
 		WGPURenderPipeline render_pipeline_undefined = nullptr;
 		WGPURenderPipeline render_pipeline_u16 = nullptr;
@@ -467,20 +482,15 @@ private:
 	};
 
 	struct ReplayState {
-		static constexpr uint32_t MAX_VERTEX_BINDINGS = 16;
 		static constexpr uint32_t MAX_BIND_GROUPS = 8;
-
-		struct BoundVertexBuffer {
-			Buffer *buffer = nullptr;
-			uint64_t offset = 0;
-			bool bound = false;
-		};
 
 		struct BoundUniformSetSlot {
 			UniformSet *set = nullptr;
 			LocalVector<uint32_t> dynamic_slices;
 		};
 
+		const WebGPUCommandList *cmd_list = nullptr;
+		uint32_t cmd_index = 0; // The command being replayed.
 		WGPUQueue queue = nullptr;
 		WGPUCommandEncoder encoder = nullptr;
 		WGPURenderPassEncoder pass_encoder = nullptr;
@@ -494,14 +504,12 @@ private:
 		Rect2i current_scissor;
 		bool has_viewport = false;
 		bool has_scissor = false;
-		Color blend_constants;
 		bool has_blend_constants = false;
 		uint32_t stencil_reference = 0;
 		bool has_stencil_reference = false;
 		bool skip_render_pass = false;
 		bool subpass_depth_read_only = false;
 		bool subpass_stencil_read_only = false;
-		bool pass_has_draws = false;
 
 		Pipeline *render_pipeline = nullptr;
 		WGPURenderPipeline active_wgpu_render_pipeline = nullptr;
@@ -511,13 +519,7 @@ private:
 		WGPUComputePipeline active_wgpu_compute_pipeline = nullptr;
 		bool compute_pipeline_dirty = false;
 
-		BoundVertexBuffer vertex_buffers[MAX_VERTEX_BINDINGS];
-		uint32_t vertex_buffer_count = 0;
-
-		Buffer *index_buffer = nullptr;
 		WGPUIndexFormat index_format = WGPUIndexFormat_Undefined;
-		uint64_t index_offset = 0;
-		bool has_index_buffer = false;
 
 		BoundUniformSetSlot render_sets[MAX_BIND_GROUPS];
 		uint32_t render_sets_dirty_mask = 0xFFFFFFFFU;
@@ -605,7 +607,14 @@ private:
 		bool dirty = true;
 	};
 	LocalVector<DepthFloatCopy *> depth_float_copies;
-	bool depth_float_copy_unfilled = false; // One was created after its pass had begun.
+	LocalVector<DepthFloatCopy *> pending_depth_float_copies; // To fill before the next pass.
+	LocalVector<uint8_t> replay_scan_push_constants;
+	struct DepthPlaceholderView {
+		WGPUTextureViewDimension dimension;
+		WGPUTextureView view;
+	};
+	WGPUTexture depth_placeholder = nullptr; // Bound where the shader doesn't read the float copy.
+	LocalVector<DepthPlaceholderView> depth_placeholder_views;
 	LocalVector<BufferImage *> buffer_images;
 	WGPUBindGroupLayout depth_copy_bind_group_layout = nullptr;
 	WGPURenderPipeline depth_copy_pipeline = nullptr;
@@ -639,10 +648,9 @@ private:
 	static bool _subpass_has_attachments(const RenderPass &p_render_pass, const Subpass &p_subpass);
 	WGPUTextureView _framebuffer_get_unused_target(Framebuffer *p_framebuffer);
 	void _framebuffer_free_unused_target(Framebuffer *p_framebuffer);
-	void _begin_subpass(ReplayState &r_state, const AttachmentClear *p_clear_overrides, uint32_t p_clear_override_count, bool p_force_load = false, bool p_force_depth_read_only = false, bool p_force_stencil_read_only = false);
+	void _begin_subpass(ReplayState &r_state, const AttachmentClear *p_clear_overrides, uint32_t p_clear_override_count);
 	void _end_subpass(ReplayState &r_state);
 	void _end_compute_pass(ReplayState &r_state);
-	void _split_render_pass(ReplayState &r_state, bool p_force_depth_read_only, bool p_force_stencil_read_only);
 	static void _pipeline_job_finish(PipelineJob *p_job, WGPURenderPipeline p_render, WGPUComputePipeline p_compute, WGPUCreatePipelineAsyncStatus p_status, WGPUStringView p_message);
 	PipelineJob *_pipeline_job_create(Pipeline *p_pipeline, WGPURenderPipeline *p_render_slot, const String &p_label);
 	void _render_pipeline_job_queue(Pipeline *p_pipeline, WGPURenderPipeline *p_render_slot, WGPUIndexFormat p_strip_index_format, const String &p_label);
@@ -667,14 +675,19 @@ private:
 	bool _prepare_compute_dispatch(ReplayState &r_state);
 	void _replay_clear_attachments(ReplayState &r_state, const AttachmentClear *p_clears, uint32_t p_clear_count, const Rect2i *p_rects, uint32_t p_rect_count);
 	void _clear_pipelines_shutdown();
-	WGPUTextureView _depth_float_copy_view(Texture *p_tex);
+	DepthFloatCopy *_depth_float_copy_find(const Texture *p_tex) const;
+	DepthFloatCopy *_depth_float_copy_get(Texture *p_tex);
+	WGPUTextureView _depth_placeholder_view(WGPUTextureViewDimension p_dimension);
+	static uint32_t _unread_alias_mask(const Shader *p_shader, VectorView<PipelineSpecializationConstant> p_constants);
+	void _request_depth_float_copies(const Pipeline *p_pipeline, const UniformSet *const *p_sets, const LocalVector<uint8_t> &p_push_constants);
 	void _unpack_buffer_to_texture(WGPUCommandEncoder p_encoder, const WGPUTexelCopyBufferInfo &p_src, const Texture *p_dst, const WGPUTexelCopyTextureInfo &p_dst_info, const WGPUExtent3D &p_size);
 	void _mark_depth_float_copies_dirty(const Texture *p_tex);
-	void _refresh_depth_float_copies(ReplayState &r_state, const Texture *p_skip = nullptr);
+	void _fill_depth_float_copies(ReplayState &r_state);
+	void _scan_subpass(ReplayState &r_state);
 	void _free_depth_float_copy(Texture *p_tex);
 	void _depth_float_copies_shutdown();
 	BufferImage *_buffer_image_get(Texture *p_tex);
-	bool _buffer_images_collect(ReplayState &r_state, const Shader *p_shader, const ReplayState::BoundUniformSetSlot *p_sets);
+	void _buffer_images_collect(ReplayState &r_state, const Shader *p_shader, const UniformSet *const *p_sets);
 	void _buffer_images_copy(ReplayState &r_state, bool p_to_buffer);
 	void _free_buffer_image(Texture *p_tex);
 	Error _replay_command_buffer(ReplayState &r_state, const WebGPUCommandList &p_cmd_list);

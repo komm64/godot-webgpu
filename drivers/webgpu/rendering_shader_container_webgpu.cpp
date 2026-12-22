@@ -301,7 +301,16 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 			}
 
 			if (usage.depth_alias_used) {
-				wgpu_uniforms_data.ptrw()[u_flat_idx].depth_alias_stages |= stage_bit;
+				UniformData &ud_w = wgpu_uniforms_data.ptrw()[u_flat_idx];
+				WebGPUCondition &condition = ud_w.depth_alias_condition;
+				if (ud_w.depth_alias_stages == 0) {
+					condition = usage.depth_alias_condition;
+				} else if (condition.source == usage.depth_alias_condition.source && condition.index == usage.depth_alias_condition.index) {
+					condition.mask |= usage.depth_alias_condition.mask;
+				} else {
+					condition = WebGPUCondition();
+				}
+				ud_w.depth_alias_stages |= stage_bit;
 			}
 
 			UniformAccum &acc = accums[u_flat_idx];

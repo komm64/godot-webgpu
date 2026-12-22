@@ -75,6 +75,20 @@ enum WebGPUStorageAccess : uint32_t {
 // and row pitch in texels, as u32, then the texels from this offset in bytes.
 static constexpr uint32_t WEBGPU_BUFFER_IMAGE_TEXEL_OFFSET = 512;
 
+// A depth alias is only read if (value & mask) != 0. The value is a specialization constant (index is its
+// ID) or a word of the push constants (index is its offset in bytes).
+enum WebGPUConditionSource : uint32_t {
+	WEBGPU_CONDITION_ALWAYS = 0,
+	WEBGPU_CONDITION_SPECIALIZATION_CONSTANT = 1,
+	WEBGPU_CONDITION_PUSH_CONSTANT = 2,
+};
+
+struct WebGPUCondition {
+	uint32_t source = WEBGPU_CONDITION_ALWAYS;
+	uint32_t index = 0;
+	uint32_t mask = 0;
+};
+
 struct WebGPUBindingRemap {
 	uint32_t rd_set = 0;
 	uint32_t rd_binding = 0;
@@ -106,6 +120,7 @@ struct WebGPUResourceUsage {
 	bool is_depth = false;
 	bool is_comparison_sampler = false;
 	bool depth_alias_used = false; // Non-comparison samples read the float alias binding.
+	WebGPUCondition depth_alias_condition;
 	// Array element indices [0 .. array_length - 1] referenced by this stage's entry point.
 	// For non-array resources, contains {0} if referenced and is empty if unused.
 	LocalVector<uint32_t> used_elements;

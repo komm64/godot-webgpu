@@ -38,7 +38,7 @@ class RenderingShaderContainerWebGPU : public RenderingShaderContainer {
 
 public:
 	static constexpr uint32_t FORMAT_MAGIC = 0x57475055; // 'WGPU'
-	static constexpr uint32_t FORMAT_VERSION = 7;
+	static constexpr uint32_t FORMAT_VERSION = 8;
 
 	struct HeaderData {
 		uint32_t push_constant_group = UINT32_MAX;
@@ -74,6 +74,7 @@ public:
 		// (UINT32_MAX if none), and the stages that read it. The driver binds a float copy there.
 		uint32_t depth_alias_binding = UINT32_MAX;
 		uint32_t depth_alias_stages = 0;
+		WebGPUCondition depth_alias_condition;
 	};
 
 	struct WebGPUShaderManifest {
