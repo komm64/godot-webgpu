@@ -86,9 +86,9 @@ handled at replay (section 7).
   survive. `MAP_READ` buffers are never bound as storage.
 - *Persistent (`BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT`).* RD picks the slice;
   each command records the slice and offset it used when recorded, never a
-  global frame index. Used slices are sent before the submission. Skipping
-  unchanged bytes is added later, measured, and only for slices the GPU never
-  writes.
+  global frame index. Mapped slices are sent before the submission, up to the
+  size given to `buffer_flush()`. The instance buffers of the 2D and Mobile
+  renderers give it, because they are far larger than what a frame writes.
 - *Readback.* Each outstanding download has its own `MAP_READ | COPY_DST`
   buffer (section 5). Replay records the bytes a copy writes into it, and the
   next `fence_wait()` maps all of them in one JSPI suspension and copies them
@@ -139,15 +139,15 @@ with. A download is complete only when its `mapAsync()` has resolved, the
 bytes are copied into CPU memory and the buffer is unmapped; these are
 tracked separately from the fence.
 
-**Frame gate.** RD ends a frame, submits and begins the next one inside one
+**Frame start.** RD ends a frame, submits and begins the next one inside one
 `main_loop_callback()` iteration, and beginning a frame waits on the slot it
-reuses, resets its pools, reads its timestamps and maps its downloads. So the
-gate runs before the iteration: `main_loop_callback()` in `platform/web` asks
-the driver whether the slot the coming iteration will reuse is fully
-complete (fence generation, downloads and timestamps), and returns to the
-event loop if not. It never spins.
+reuses, resets its pools, reads its timestamps and maps its downloads. That
+wait is an ordinary `fence_wait()`, which suspends only when the GPU is still
+busy with that slot. An earlier version checked the slot before the iteration
+and skipped the display frame when it was busy; that kept the CPU and the GPU
+from overlapping, so it was removed.
 
-**Waits the gate cannot cover.** RD also waits in the middle of a frame:
+**Other waits.** RD also waits in the middle of a frame:
 `_flush_and_stall_for_all_frames()`, synchronous `buffer_get_data()` and
 `texture_get_data()` (including the direct path for `TEXTURE_USAGE_CPU_READ_BIT`
 textures, which skips the graph flush), transfer worker waits, local
@@ -334,7 +334,7 @@ normal path and stops submitting. Recovery is not planned.
 | `main/main.cpp` | `webgpu` in the driver list; `.web` defaults for the rendering method and driver, as other platforms have |
 | `modules/glslang/config.py` | build with `webgpu=yes` |
 | `editor/shader/shader_baker/`, `editor_node.cpp` | a baker platform beside Vulkan, D3D12 and Metal |
-| `platform/web/` | build option, context creation, device request, frame gate |
+| `platform/web/` | build option, context creation, device request |
 
 Asynchronous pipelines add `render_pipeline_is_ready()` (default true) to the
 RDD, `RenderingDevice` and `PipelineHashMapRD` (section 5). `LightStorage`
@@ -342,6 +342,9 @@ reports that reflection probes exist, as it does for shadow types, so their
 pipelines compile at load. Whatever prototype 0 chooses may add to `platform/web/`.
 
 No `#ifdef WEBGPU_ENABLED` goes into shared rendering code. No project setting
+`buffer_flush()` takes the size written since the map, by default the whole
+buffer. Vulkan ignores it.
+
 is added that upstream has no equivalent of.
 
 ## 10. Order of work and acceptance

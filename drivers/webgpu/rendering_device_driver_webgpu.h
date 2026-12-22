@@ -109,6 +109,8 @@ private:
 
 	struct SwapChain;
 
+	static constexpr uint32_t MAX_BUFFER_SLICES = 4; // buffer_get_dynamic_offsets() has 2 bits per buffer.
+
 	struct Buffer {
 		WGPUBuffer gpu = nullptr;
 		uint64_t size = 0;
@@ -118,7 +120,9 @@ private:
 		uint32_t slice_count = 1;
 		uint32_t slice = 0;
 		uint64_t slice_stride = 0;
-		uint32_t dirty_slice_mask = 0; // WebGPU buffers start zeroed. Only mapped slices need an upload.
+		// Bytes to upload from the start of each slice. WebGPU buffers start zeroed, so only mapped slices need it.
+		uint64_t dirty_size[MAX_BUFFER_SLICES] = {};
+		bool slice_flushed = false; // The current slice was flushed since it was mapped.
 		DataFormat texel_format = DATA_FORMAT_MAX;
 		uint64_t last_use_generation = 0;
 		// Download buffer: its GPU twin is MapRead|CopyDst, and fence_wait copies
@@ -645,6 +649,7 @@ public:
 	virtual void buffer_unmap(BufferID p_buffer) override final;
 	virtual uint8_t *buffer_persistent_map_advance(BufferID p_buffer, uint64_t p_frames_drawn) override final;
 	virtual uint64_t buffer_get_dynamic_offsets(Span<BufferID> p_buffers) override final;
+	virtual void buffer_flush(BufferID p_buffer, uint32_t p_used_size) override final;
 	virtual uint64_t buffer_get_device_address(BufferID p_buffer) override final;
 
 	/*****************/

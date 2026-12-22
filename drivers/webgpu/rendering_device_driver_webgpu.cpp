@@ -240,7 +240,7 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 	ERR_FAIL_NULL_V_MSG(device, ERR_UNCONFIGURED, "WebGPU: device is not initialized.");
 	ERR_FAIL_NULL_V_MSG(queue, ERR_UNCONFIGURED, "WebGPU: queue is not initialized.");
 
-	frame_count = MAX(1U, p_frame_count);
+	frame_count = CLAMP(p_frame_count, 1U, MAX_BUFFER_SLICES);
 	// Half the logical cores, less one for the main thread: a full set of background
 	// compiles starves the pipelines a frame is waiting for. The browser is asked
 	// because OS::get_processor_count() is limited to the engine's thread pool on Web.
@@ -451,7 +451,8 @@ uint8_t *RenderingDeviceDriverWebGPU::buffer_persistent_map_advance(BufferID p_b
 	// Each recorded command must capture the slice index it used at record time
 	// (README section 4), never read buf->slice at replay time.
 	buf->slice = (buf->slice + 1U) % buf->slice_count;
-	buf->dirty_slice_mask |= (1U << buf->slice);
+	buf->dirty_size[buf->slice] = buf->size; // Until a flush says how much was written.
+	buf->slice_flushed = false;
 	return buf->cpu + buf->slice * buf->slice_stride;
 }
 
@@ -466,12 +467,25 @@ uint64_t RenderingDeviceDriverWebGPU::buffer_get_dynamic_offsets(Span<BufferID> 
 		if (!buf->is_dynamic()) {
 			continue;
 		}
-		// Encodes 2 bits per dynamic buffer (frame_count <= 4). Recorded commands
+		// Encodes 2 bits per dynamic buffer (MAX_BUFFER_SLICES). Recorded commands
 		// capture this mask at record time so replay uses the exact slice written.
 		mask |= uint64_t(buf->slice & 0x3U) << shift;
 		shift += 2ULL;
 	}
 	return mask;
+}
+
+void RenderingDeviceDriverWebGPU::buffer_flush(BufferID p_buffer, uint32_t p_used_size) {
+	ERR_FAIL_COND(!p_buffer);
+	Buffer *buf = reinterpret_cast<Buffer *>(uintptr_t(p_buffer.id));
+	if (!buf->is_dynamic()) {
+		return;
+	}
+	const uint64_t used_size = MIN(uint64_t(p_used_size), buf->size);
+	// A slice can be flushed again after more data was appended to it.
+	uint64_t &dirty_size = buf->dirty_size[buf->slice];
+	dirty_size = buf->slice_flushed ? MAX(dirty_size, used_size) : used_size;
+	buf->slice_flushed = true;
 }
 
 uint64_t RenderingDeviceDriverWebGPU::buffer_get_device_address(BufferID p_buffer) {
@@ -2276,20 +2290,18 @@ Error RenderingDeviceDriverWebGPU::_upload_cpu_buffer_range(ReplayState &r_state
 void RenderingDeviceDriverWebGPU::_upload_dirty_persistent_buffers(WGPUQueue p_queue) {
 	for (uint32_t i = 0; i < persistent_buffers.size(); i++) {
 		Buffer *buf = persistent_buffers[i];
-		if (!buf || !buf->cpu || buf->dirty_slice_mask == 0) {
+		if (!buf || !buf->cpu) {
 			continue;
 		}
-		const uint64_t upload_size = STEPIFY(buf->size, 4ULL);
 		for (uint32_t s = 0; s < buf->slice_count; s++) {
-			if (buf->dirty_slice_mask & (1U << s)) {
-				const uint64_t slice_off = uint64_t(s) * buf->slice_stride;
-				if (slice_off + upload_size <= buf->alloc_size) {
-					wgpuQueueWriteBuffer(p_queue, buf->gpu, slice_off, buf->cpu + slice_off, size_t(upload_size));
-				}
+			if (buf->dirty_size[s] == 0) {
+				continue;
 			}
+			const uint64_t slice_off = uint64_t(s) * buf->slice_stride;
+			wgpuQueueWriteBuffer(p_queue, buf->gpu, slice_off, buf->cpu + slice_off, size_t(STEPIFY(buf->dirty_size[s], 4ULL)));
+			buf->dirty_size[s] = 0;
+			_mark_used(buf);
 		}
-		buf->dirty_slice_mask = 0;
-		_mark_used(buf);
 	}
 }
 
