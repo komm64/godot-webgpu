@@ -61,6 +61,7 @@ const GodotWebGPU = {
 			};
 		},
 		nextSwizzle: null,
+		pipelinesReady: null,
 	},
 
 	godot_js_webgpu_has_feature__deps: ['$WebGPU'],
@@ -91,6 +92,21 @@ const GodotWebGPU = {
 			return 0;
 		}
 	}),
+
+	// A submission that uses pipelines still compiling suspends here; the callback
+	// of the last one it needs calls godot_js_webgpu_pipelines_ready().
+	godot_js_webgpu_pipelines_wait__sig: 'v',
+	godot_js_webgpu_pipelines_wait__async: true,
+	godot_js_webgpu_pipelines_wait: () => Asyncify.handleAsync(() => new Promise((resolve) => {
+		GodotWebGPU.pipelinesReady = resolve;
+	})),
+
+	godot_js_webgpu_pipelines_ready__sig: 'v',
+	godot_js_webgpu_pipelines_ready: function () {
+		const resolve = GodotWebGPU.pipelinesReady;
+		GodotWebGPU.pipelinesReady = null;
+		resolve();
+	},
 
 	// fence_wait() copies what the GPU wrote into download buffers back to their
 	// CPU shadows: map every range at once, copy, unmap. p_ranges holds

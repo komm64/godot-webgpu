@@ -275,6 +275,8 @@ private:
 		WGPURenderPipeline render_pipeline_undefined = nullptr;
 		WGPURenderPipeline render_pipeline_u16 = nullptr;
 		WGPURenderPipeline render_pipeline_u32 = nullptr;
+		bool u16_requested = false;
+		bool u32_requested = false;
 
 		// Retained immutable inputs for lazy strip-index-format variant creation.
 		struct StripVariantDesc {
@@ -302,6 +304,16 @@ private:
 		Pipeline *next_view = nullptr;
 
 		uint64_t last_use_generation = 0;
+	};
+
+	// One create*PipelineAsync call in flight, owned by its callback. The callback
+	// publishes the handle into *slot unless the pipeline or the driver is gone.
+	struct PipelineJob {
+		RenderingDeviceDriverWebGPU *driver = nullptr;
+		Pipeline *pipeline = nullptr;
+		WGPURenderPipeline *render_slot = nullptr;
+		String label;
+		bool awaited = false;
 	};
 
 	struct PushConstantRing {
@@ -480,6 +492,8 @@ private:
 	uint64_t completed_generation = 0;
 	bool device_lost = false;
 	LocalVector<PendingSubmission> pending_submissions;
+	LocalVector<PipelineJob *> pipeline_jobs;
+	uint32_t awaited_pipeline_jobs = 0;
 	LocalVector<RetiredResource> retire_list;
 	LocalVector<Buffer *> persistent_buffers;
 
@@ -557,7 +571,13 @@ private:
 	void _end_subpass(ReplayState &r_state);
 	void _end_compute_pass(ReplayState &r_state);
 	void _split_render_pass(ReplayState &r_state, bool p_force_depth_read_only, bool p_force_stencil_read_only);
-	WGPURenderPipeline _create_render_pipeline_variant(
+	static void _pipeline_job_finish(PipelineJob *p_job, WGPURenderPipeline p_render, WGPUComputePipeline p_compute, WGPUCreatePipelineAsyncStatus p_status, WGPUStringView p_message);
+	PipelineJob *_pipeline_job_start(Pipeline *p_pipeline, WGPURenderPipeline *p_render_slot, const String &p_label);
+	void _pipeline_await(const Pipeline *p_pipeline);
+	void _wait_for_used_pipelines(VectorView<CommandBufferID> p_cmd_buffers);
+	void _create_render_pipeline_variant(
+			Pipeline *p_pipeline,
+			WGPURenderPipeline *r_slot,
 			const String &p_label,
 			WGPUShaderModule p_vert_module,
 			WGPUShaderModule p_frag_module,
@@ -578,7 +598,7 @@ private:
 			const LocalVector<bool> &p_color_target_has_blend,
 			const LocalVector<ShaderSpecializationConstant> &p_shader_specs,
 			const PipelineSpecializationConstant *p_spec_values,
-			uint32_t p_spec_value_count) const;
+			uint32_t p_spec_value_count);
 	WGPURenderPipeline _render_pipeline_get_variant(Pipeline *p_pipeline, WGPUIndexFormat p_strip_index_format);
 	void _push_ring_init();
 	void _push_ring_shutdown();
@@ -852,6 +872,7 @@ public:
 			RenderPassID p_render_pass,
 			uint32_t p_render_subpass,
 			VectorView<PipelineSpecializationConstant> p_specialization_constants) override final;
+	virtual bool render_pipeline_is_ready(PipelineID p_pipeline) override final;
 
 	/*****************/
 	/**** COMPUTE ****/

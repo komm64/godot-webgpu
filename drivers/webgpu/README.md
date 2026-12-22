@@ -196,13 +196,13 @@ bytes.
 
 A lost device or a rejected promise ends every wait with an error.
 
-**Pipelines.** Creation is synchronous at first: `createRenderPipeline()` on
-the device thread, with the immutable inputs of each variant kept in the
-driver. Asynchronous creation, with the ubershader shown meanwhile, is a
-later step, added only with measurements, and must handle cache hits,
-mandatory waits, failures, late callbacks and cancellation with one
-publication per variant. It never skips a draw and never blocks a worker on
-a main-thread promise.
+**Pipelines.** Creation is asynchronous (`create*PipelineAsync()`), so the
+browser compiles in parallel. One callback per variant publishes the handle,
+or releases it when the pipeline was freed meanwhile. While a specialized
+pipeline compiles, `render_pipeline_is_ready()` makes the renderer draw with
+the ubershader. A submission scans its recorded commands and, before it opens
+an encoder, suspends once until every pipeline it uses is ready. It never
+skips a draw because a pipeline is late.
 
 ## 6. Shaders and binding
 
@@ -331,9 +331,10 @@ normal path and stops submitting. Recovery is not planned.
 | `editor/shader/shader_baker/`, `editor_node.cpp` | a baker platform beside Vulkan, D3D12 and Metal |
 | `platform/web/` | build option, context creation, device request, frame gate |
 
-Asynchronous pipelines would add `render_pipeline_is_ready()` (default true)
-to the RDD and `PipelineHashMapRD`; that waits until it is measured
-(section 5). Whatever prototype 0 chooses may add to `platform/web/`.
+Asynchronous pipelines add `render_pipeline_is_ready()` (default true) to the
+RDD, `RenderingDevice` and `PipelineHashMapRD` (section 5). `LightStorage`
+reports that reflection probes exist, as it does for shadow types, so their
+pipelines compile at load. Whatever prototype 0 chooses may add to `platform/web/`.
 
 No `#ifdef WEBGPU_ENABLED` goes into shared rendering code. No project setting
 is added that upstream has no equivalent of.
@@ -369,8 +370,8 @@ were accepted; sections 3–10 above are the result. The main changes:
   approximated with four taps.
 - Read-write storage images are not emulated by snapshots.
 - Indirect arguments go through private buffers.
-- Pipelines start synchronous; the shared readiness hook waits for
-  measurements.
+- Synchronous pipelines compiled one by one, 0.65 to 1.2 s each on the test
+  tablet, and left the ubershader unused; hence the readiness hook.
 
 ## 12. Open concerns
 

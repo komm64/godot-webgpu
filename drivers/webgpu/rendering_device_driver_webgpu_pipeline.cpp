@@ -38,6 +38,9 @@
 #include <cstring>
 #include <string>
 
+extern "C" void godot_js_webgpu_pipelines_wait(); // library_godot_webgpu.js, suspends via JSPI.
+extern "C" void godot_js_webgpu_pipelines_ready(); // Same, ends that wait.
+
 namespace {
 
 struct ErrorScopeContext {
@@ -352,7 +355,122 @@ static bool _wgpu_format_is_sint(WGPUTextureFormat p_fmt) {
 /**** PIPELINE ****/
 /******************/
 
-WGPURenderPipeline RenderingDeviceDriverWebGPU::_create_render_pipeline_variant(
+// Pipelines are created asynchronously and in parallel. Drawing with one that is
+// still compiling waits in _wait_for_used_pipelines(); nothing is ever skipped.
+RenderingDeviceDriverWebGPU::PipelineJob *RenderingDeviceDriverWebGPU::_pipeline_job_start(Pipeline *p_pipeline, WGPURenderPipeline *p_render_slot, const String &p_label) {
+	PipelineJob *job = memnew(PipelineJob);
+	job->driver = this;
+	job->pipeline = p_pipeline;
+	job->render_slot = p_render_slot;
+	job->label = p_label;
+	pipeline_jobs.push_back(job);
+	return job;
+}
+
+void RenderingDeviceDriverWebGPU::_pipeline_job_finish(PipelineJob *p_job, WGPURenderPipeline p_render, WGPUComputePipeline p_compute, WGPUCreatePipelineAsyncStatus p_status, WGPUStringView p_message) {
+	const bool success = p_status == WGPUCreatePipelineAsyncStatus_Success;
+	RenderingDeviceDriverWebGPU *driver = p_job->driver;
+	if (success && p_job->pipeline) {
+		if (p_job->render_slot) {
+			*p_job->render_slot = p_render;
+		} else {
+			p_job->pipeline->compute_pipeline = p_compute;
+		}
+	} else {
+		if (p_render) {
+			wgpuRenderPipelineRelease(p_render);
+		}
+		if (p_compute) {
+			wgpuComputePipelineRelease(p_compute);
+		}
+		if (!success && p_job->pipeline) {
+			String msg;
+			if (p_message.data != nullptr) {
+				msg = p_message.length == WGPU_STRLEN ? String::utf8(p_message.data) : String::utf8(p_message.data, int(p_message.length));
+			}
+			ERR_PRINT(vformat("WebGPU: failed to create %s (status %d): %s", p_job->label, int(p_status), msg));
+		}
+	}
+	if (driver) {
+		driver->pipeline_jobs.erase_unordered(p_job);
+		if (p_job->awaited && --driver->awaited_pipeline_jobs == 0) {
+			godot_js_webgpu_pipelines_ready();
+		}
+	}
+	memdelete(p_job);
+}
+
+void RenderingDeviceDriverWebGPU::_pipeline_await(const Pipeline *p_pipeline) {
+	for (PipelineJob *job : pipeline_jobs) {
+		if (job->pipeline == p_pipeline && !job->awaited) {
+			job->awaited = true;
+			awaited_pipeline_jobs++;
+		}
+	}
+}
+
+// Suspends once, before the encoder and the canvas texture exist, until every
+// pipeline used by these command buffers is ready.
+void RenderingDeviceDriverWebGPU::_wait_for_used_pipelines(VectorView<CommandBufferID> p_cmd_buffers) {
+	using CmdType = WebGPUCommandList::CmdType;
+	for (uint32_t i = 0; i < p_cmd_buffers.size(); i++) {
+		if (!p_cmd_buffers[i].id) {
+			continue;
+		}
+		const WebGPUCommandList *cmd_list = reinterpret_cast<const WebGPUCommandList *>(uintptr_t(p_cmd_buffers[i].id));
+		Pipeline *render_pipeline = nullptr;
+		WGPUIndexFormat index_format = WGPUIndexFormat_Undefined;
+		for (uint32_t c = 0; c < cmd_list->cmds.size(); c++) {
+			const auto &cmd = cmd_list->cmds[c];
+			switch (cmd.type) {
+				case CmdType::BIND_INDEX_BUFFER: {
+					index_format = cmd.bind_index_buffer.format == INDEX_BUFFER_FORMAT_UINT16 ? WGPUIndexFormat_Uint16 : WGPUIndexFormat_Uint32;
+				} break;
+				case CmdType::BIND_RENDER_PIPELINE: {
+					render_pipeline = reinterpret_cast<Pipeline *>(uintptr_t(cmd.bind_pipeline.pipeline.id));
+					for (const Pipeline *p = render_pipeline; p && !pipeline_jobs.is_empty(); p = p->next_view) {
+						_pipeline_await(p);
+					}
+				} break;
+				case CmdType::BIND_COMPUTE_PIPELINE: {
+					if (cmd.bind_pipeline.pipeline.id && !pipeline_jobs.is_empty()) {
+						_pipeline_await(reinterpret_cast<const Pipeline *>(uintptr_t(cmd.bind_pipeline.pipeline.id)));
+					}
+				} break;
+				case CmdType::DRAW_INDEXED:
+				case CmdType::DRAW_INDEXED_INDIRECT:
+				case CmdType::DRAW_INDEXED_INDIRECT_COUNT: {
+					// Indexed strips need a variant per index format, requested on first use.
+					if (render_pipeline && render_pipeline->is_strip) {
+						for (Pipeline *p = render_pipeline; p; p = p->next_view) {
+							if (!_render_pipeline_get_variant(p, index_format)) {
+								_pipeline_await(p);
+							}
+						}
+					}
+				} break;
+				default:
+					break;
+			}
+		}
+	}
+	if (awaited_pipeline_jobs > 0) {
+		godot_js_webgpu_pipelines_wait();
+	}
+}
+
+bool RenderingDeviceDriverWebGPU::render_pipeline_is_ready(PipelineID p_pipeline) {
+	for (const Pipeline *p = reinterpret_cast<const Pipeline *>(uintptr_t(p_pipeline.id)); p; p = p->next_view) {
+		if (!p->render_pipeline_undefined) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void RenderingDeviceDriverWebGPU::_create_render_pipeline_variant(
+		Pipeline *p_pipeline,
+		WGPURenderPipeline *r_slot,
 		const String &p_label,
 		WGPUShaderModule p_vert_module,
 		WGPUShaderModule p_frag_module,
@@ -373,7 +491,7 @@ WGPURenderPipeline RenderingDeviceDriverWebGPU::_create_render_pipeline_variant(
 		const LocalVector<bool> &p_color_target_has_blend,
 		const LocalVector<ShaderSpecializationConstant> &p_shader_specs,
 		const PipelineSpecializationConstant *p_spec_values,
-		uint32_t p_spec_value_count) const {
+		uint32_t p_spec_value_count) {
 	// Build contiguous vertex buffer layouts indexed by binding slot.
 	uint32_t max_vb_slot = 0;
 	for (uint32_t i = 0; i < p_vertex_bindings.size(); i++) {
@@ -463,16 +581,13 @@ WGPURenderPipeline RenderingDeviceDriverWebGPU::_create_render_pipeline_variant(
 		desc.fragment = nullptr;
 	}
 
-	wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
-	WGPURenderPipeline wgpu_pipe = wgpuDeviceCreateRenderPipeline(device, &desc);
-	const bool has_error = webgpu_pop_error_scope(device, instance, "render pipeline '" + p_label + "'");
-	if (has_error || !wgpu_pipe) {
-		if (wgpu_pipe) {
-			wgpuRenderPipelineRelease(wgpu_pipe);
-		}
-		return nullptr;
-	}
-	return wgpu_pipe;
+	WGPUCreateRenderPipelineAsyncCallbackInfo cb = WGPU_CREATE_RENDER_PIPELINE_ASYNC_CALLBACK_INFO_INIT;
+	cb.mode = WGPUCallbackMode_AllowSpontaneous;
+	cb.callback = [](WGPUCreatePipelineAsyncStatus p_status, WGPURenderPipeline p_handle, WGPUStringView p_message, void *p_job, void *) {
+		_pipeline_job_finish(static_cast<PipelineJob *>(p_job), p_handle, nullptr, p_status, p_message);
+	};
+	cb.userdata1 = _pipeline_job_start(p_pipeline, r_slot, "render pipeline '" + p_label + "'");
+	wgpuDeviceCreateRenderPipelineAsync(device, &desc, cb);
 }
 
 RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
@@ -659,8 +774,19 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 		}
 	}
 
-	// Create the primary (non-strip or non-indexed strip) pipeline now.
-	WGPURenderPipeline base_pipe = _create_render_pipeline_variant(
+	Pipeline *pipe = memnew(Pipeline);
+	pipe->is_compute = false;
+	pipe->is_strip = is_strip;
+	pipe->enable_stencil = has_depth_stencil && _wgpu_format_has_stencil(ds.format) && p_depth_stencil_state.enable_stencil;
+	pipe->stencil_reference = p_depth_stencil_state.front_op.reference;
+	pipe->has_static_blend_constant = !p_dynamic_state.has_flag(DYNAMIC_STATE_BLEND_CONSTANTS);
+	pipe->blend_constant = p_blend_state.blend_constant;
+	pipe->shader = shader;
+
+	// Start the primary (non-strip or non-indexed strip) pipeline now.
+	_create_render_pipeline_variant(
+			pipe,
+			&pipe->render_pipeline_undefined,
 			shader->name,
 			shader->modules[SHADER_STAGE_VERTEX],
 			frag_module,
@@ -682,19 +808,6 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 			shader->specialization_constants,
 			p_specialization_constants.ptr(),
 			p_specialization_constants.size());
-	if (!base_pipe) {
-		return PipelineID();
-	}
-
-	Pipeline *pipe = memnew(Pipeline);
-	pipe->is_compute = false;
-	pipe->is_strip = is_strip;
-	pipe->enable_stencil = has_depth_stencil && _wgpu_format_has_stencil(ds.format) && p_depth_stencil_state.enable_stencil;
-	pipe->stencil_reference = p_depth_stencil_state.front_op.reference;
-	pipe->has_static_blend_constant = !p_dynamic_state.has_flag(DYNAMIC_STATE_BLEND_CONSTANTS);
-	pipe->blend_constant = p_blend_state.blend_constant;
-	pipe->shader = shader;
-	pipe->render_pipeline_undefined = base_pipe;
 
 	if (is_strip) {
 		// Retain immutable inputs and refcount WebGPU handles so lazy strip variants
@@ -774,16 +887,20 @@ WGPURenderPipeline RenderingDeviceDriverWebGPU::_render_pipeline_get_variant(Pip
 	WGPURenderPipeline *slot = (p_strip_index_format == WGPUIndexFormat_Uint16)
 			? &p_pipeline->render_pipeline_u16
 			: &p_pipeline->render_pipeline_u32;
-	if (*slot) {
-		return *slot;
+	bool &requested = (p_strip_index_format == WGPUIndexFormat_Uint16) ? p_pipeline->u16_requested : p_pipeline->u32_requested;
+	if (requested) {
+		return *slot; // Null while compiling or after a failure.
 	}
 	ERR_FAIL_NULL_V(p_pipeline->strip_desc, nullptr);
+	requested = true;
 
 	const Pipeline::StripVariantDesc &sv = *p_pipeline->strip_desc;
 	const String label = (p_pipeline->shader ? p_pipeline->shader->name : String("strip")) +
 			((p_strip_index_format == WGPUIndexFormat_Uint16) ? " [u16]" : " [u32]");
 
-	WGPURenderPipeline variant = _create_render_pipeline_variant(
+	_create_render_pipeline_variant(
+			p_pipeline,
+			slot,
 			label,
 			sv.vert_module,
 			sv.frag_module,
@@ -805,8 +922,7 @@ WGPURenderPipeline RenderingDeviceDriverWebGPU::_render_pipeline_get_variant(Pip
 			sv.shader_spec_constants,
 			sv.spec_constants.ptr(),
 			sv.spec_constants.size());
-	*slot = variant;
-	return variant;
+	return *slot;
 }
 
 RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_specialization_constants) {
@@ -838,20 +954,17 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 	desc.compute.constantCount = consts.size();
 	desc.compute.constants = consts.is_empty() ? nullptr : consts.ptr();
 
-	wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
-	WGPUComputePipeline wgpu_pipe = wgpuDeviceCreateComputePipeline(device, &desc);
-	const bool has_error = webgpu_pop_error_scope(device, instance, "compute pipeline '" + shader->name + "'");
-	if (has_error || !wgpu_pipe) {
-		if (wgpu_pipe) {
-			wgpuComputePipelineRelease(wgpu_pipe);
-		}
-		return PipelineID();
-	}
-
 	Pipeline *pipe = memnew(Pipeline);
 	pipe->is_compute = true;
 	pipe->shader = shader;
-	pipe->compute_pipeline = wgpu_pipe;
+
+	WGPUCreateComputePipelineAsyncCallbackInfo cb = WGPU_CREATE_COMPUTE_PIPELINE_ASYNC_CALLBACK_INFO_INIT;
+	cb.mode = WGPUCallbackMode_AllowSpontaneous;
+	cb.callback = [](WGPUCreatePipelineAsyncStatus p_status, WGPUComputePipeline p_handle, WGPUStringView p_message, void *p_job, void *) {
+		_pipeline_job_finish(static_cast<PipelineJob *>(p_job), nullptr, p_handle, p_status, p_message);
+	};
+	cb.userdata1 = _pipeline_job_start(pipe, nullptr, "compute pipeline '" + shader->name + "'");
+	wgpuDeviceCreateComputePipelineAsync(device, &desc, cb);
 	return PipelineID(pipe);
 }
 
@@ -862,6 +975,11 @@ void RenderingDeviceDriverWebGPU::pipeline_free(PipelineID p_pipeline) {
 	if (pipe->next_view) {
 		pipeline_free(PipelineID(pipe->next_view));
 		pipe->next_view = nullptr;
+	}
+	for (PipelineJob *job : pipeline_jobs) {
+		if (job->pipeline == pipe) {
+			job->pipeline = nullptr; // Its callback releases the late handle.
+		}
 	}
 	if (pipe->compute_pipeline) {
 		_retire_resource(RetiredResource::KIND_COMPUTE_PIPELINE, pipe->compute_pipeline, pipe->last_use_generation);

@@ -3991,6 +3991,10 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 	replay_used_textures.clear();
 	replay_acquired_swap_chains.clear();
 
+	_wait_for_used_pipelines(p_cmd_buffers);
+	if (device_lost) {
+		ERR_FAIL_V_MSG(FAILED, "WebGPU: device was lost while waiting for pipelines.");
+	}
 	_upload_dirty_persistent_buffers(queue);
 
 	WGPUCommandBuffer final_cmd_buf = nullptr;
@@ -5482,4 +5486,9 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		}
 	}
 	pending_submissions.clear();
+	for (PipelineJob *job : pipeline_jobs) {
+		job->driver = nullptr;
+		job->pipeline = nullptr;
+	}
+	pipeline_jobs.clear();
 }

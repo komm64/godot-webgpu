@@ -463,6 +463,7 @@ private:
 	/* PIPELINE HINTS */
 
 	bool shadow_cubemaps_used = false;
+	bool reflection_probes_used = false;
 	bool shadow_dual_paraboloid_used = false;
 
 public:
@@ -1198,6 +1199,7 @@ public:
 	/* PIPELINE HINTS */
 
 	bool get_shadow_cubemaps_used() const;
+	bool get_reflection_probes_used() const;
 	bool get_shadow_dual_paraboloid_used() const;
 };
 

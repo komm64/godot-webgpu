@@ -720,6 +720,8 @@ public:
 			RenderPassID p_render_pass,
 			uint32_t p_render_subpass,
 			VectorView<PipelineSpecializationConstant> p_specialization_constants) = 0;
+	// False while a driver that creates pipelines asynchronously is still compiling this one.
+	virtual bool render_pipeline_is_ready(PipelineID p_pipeline) { return true; }
 
 	/*****************/
 	/**** COMPUTE ****/
