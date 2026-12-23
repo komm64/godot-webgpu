@@ -31,5 +31,8 @@
 extern int godot_web_main(int argc, char *argv[]);
 
 int main(int argc, char *argv[]) {
-	return godot_web_main(argc, argv);
+	// With dynamic linking, a direct call to the side module goes through a JavaScript stub, and
+	// the engine cannot suspend (JSPI) below a JavaScript frame. A call through a pointer can.
+	int (*volatile web_main)(int, char **) = godot_web_main;
+	return web_main(argc, argv);
 }
