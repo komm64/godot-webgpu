@@ -161,6 +161,7 @@ private:
 		LocalVector<WGPUTextureFormat> view_formats;
 		uint64_t alloc_size = 0;
 		uint64_t last_use_generation = 0;
+		uint64_t replay_batch = 0; // See _record_texture_used_in_batch().
 	};
 
 	struct Sampler {
@@ -579,7 +580,9 @@ private:
 
 	// Reusable per-submission scratch storage (no per-frame heap allocation beyond growth).
 	LocalVector<UploadedRange> replay_uploaded_ranges;
-	LocalVector<Texture *> replay_used_textures;
+	// Commands of the current encoder that touched a texture set its replay_batch to this; a new
+	// encoder starts a new batch.
+	uint64_t replay_batch = 1;
 	LocalVector<AcquiredSwapChain> replay_acquired_swap_chains;
 	LocalVector<RenderPassClearValue> replay_clear_values;
 	LocalVector<WGPURenderPassColorAttachment> replay_color_attachments;

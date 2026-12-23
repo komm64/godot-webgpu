@@ -1327,6 +1327,9 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 				if (tex->owner) {
 					_mark_used(tex->owner);
 				}
+				// A queue write that clears this texture later in the submission must not run
+				// before this draw or dispatch.
+				_record_texture_used_in_batch(tex);
 			}
 		}
 		for (uint32_t i = 0; i < p_set->samplers.size(); i++) {

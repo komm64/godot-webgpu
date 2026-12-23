@@ -2205,25 +2205,15 @@ void RenderingDeviceDriverWebGPU::_record_texture_used_in_batch(Texture *p_tex) 
 		return;
 	}
 	Texture *owner = p_tex->owner ? p_tex->owner : p_tex;
-	for (uint32_t i = 0; i < replay_used_textures.size(); i++) {
-		if (replay_used_textures[i] == owner) {
-			return;
-		}
-	}
-	replay_used_textures.push_back(owner);
+	owner->replay_batch = replay_batch;
 }
 
 bool RenderingDeviceDriverWebGPU::_is_texture_used_in_batch(Texture *p_tex) const {
 	if (!p_tex) {
 		return false;
 	}
-	Texture *owner = p_tex->owner ? p_tex->owner : p_tex;
-	for (uint32_t i = 0; i < replay_used_textures.size(); i++) {
-		if (replay_used_textures[i] == owner) {
-			return true;
-		}
-	}
-	return false;
+	const Texture *owner = p_tex->owner ? p_tex->owner : p_tex;
+	return owner->replay_batch == replay_batch;
 }
 
 Error RenderingDeviceDriverWebGPU::_flush_and_reopen_encoder(ReplayState &r_state) {
@@ -2238,7 +2228,7 @@ Error RenderingDeviceDriverWebGPU::_flush_and_reopen_encoder(ReplayState &r_stat
 		wgpuCommandBufferRelease(cmd_buf);
 	}
 	replay_uploaded_ranges.clear();
-	replay_used_textures.clear();
+	replay_batch++;
 
 	r_state.encoder = wgpuDeviceCreateCommandEncoder(device, nullptr);
 	ERR_FAIL_NULL_V_MSG(r_state.encoder, FAILED, "WebGPU: failed to reopen command encoder after submission split.");
@@ -4055,7 +4045,7 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 	ERR_FAIL_NULL_V_MSG(queue, FAILED, "WebGPU: cannot execute commands without a valid queue.");
 
 	replay_uploaded_ranges.clear();
-	replay_used_textures.clear();
+	replay_batch++;
 	replay_acquired_swap_chains.clear();
 
 	_wait_for_used_pipelines(p_cmd_buffers);
