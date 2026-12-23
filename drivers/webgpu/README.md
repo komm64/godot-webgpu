@@ -242,7 +242,9 @@ gives each RD binding its WebGPU binding(s), texture type, dimension, access
 and the samplers it is used with. Baked output must not depend on the device
 that will run it; anything that does is an override constant, or the module
 is specialised structurally from its reflection, keeping offsets, strides and
-stage interfaces.
+stage interfaces. Translation targets portable WGSL. If a uniform or push
+constant block needs relaxed uniform layout rules, the shader reads it as
+an array of `vec4<u32>` and reconstructs the private struct at entry.
 
 Repairs in the translator, all general rather than by shader name:
 

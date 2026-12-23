@@ -233,6 +233,10 @@ protected:
 	                  uint32_t count) override;
 	void emit_sampled_image_op(uint32_t result_type, uint32_t result_id, uint32_t image_id, uint32_t samp_id) override;
 	void emit_buffer_block(const SPIRVariable &var) override;
+	bool valid_uniform_layout(uint32_t type_id);
+	std::string uniform_value(const std::string &raw, uint32_t type_id, uint32_t offset, bool transpose);
+	void emit_uniform_block(const SPIRVariable &var, const std::string &attributes);
+	SmallVector<std::string> uniform_initializers;
 	void emit_push_constant_block(const SPIRVariable &var) override;
 	void emit_uniform(const SPIRVariable &var) override;
 	void replace_illegal_names() override;

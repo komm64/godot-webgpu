@@ -1495,7 +1495,9 @@ string CompilerWGSL::bitcast_glsl_op(const SPIRType &out_type, const SPIRType &i
 	if (out_type.basetype == in_type.basetype && out_type.width == in_type.width)
 		return "";
 	if (out_type.basetype == SPIRType::Short || out_type.basetype == SPIRType::UShort ||
-	    in_type.basetype == SPIRType::Short || in_type.basetype == SPIRType::UShort)
+	    in_type.basetype == SPIRType::Short || in_type.basetype == SPIRType::UShort ||
+	    (out_type.vecsize != in_type.vecsize &&
+	     (out_type.basetype == SPIRType::Half || in_type.basetype == SPIRType::Half)))
 		return bitcast_16bit_function(out_type, in_type);
 	return join("bitcast<", type_to_glsl(out_type), ">");
 }
@@ -2249,8 +2251,16 @@ string CompilerWGSL::bitcast_16bit_function(const SPIRType &out_type, const SPIR
 		if (words == 2)
 			pack = join("vec2<u32>(", pack, ")");
 	}
-	else if (in_type.basetype == SPIRType::Half && (in_type.vecsize & 1))
-		pack = join("bitcast<", words_type, ">(vec", in_type.vecsize + 1, "<f16>(v, 0h))");
+	else if (in_type.basetype == SPIRType::Half)
+	{
+		for (uint32_t i = 0; i < in_type.vecsize; i += 2)
+		{
+			string pair = i + 1 < in_type.vecsize ? (i ? "v.zw" : "v.xy") : join(component(in_type, i), ", 0h");
+			pack += join(i ? ", " : "", "pack2x16float(vec2<f32>(vec2<f16>(", pair, ")))");
+		}
+		if (words == 2)
+			pack = join("vec2<u32>(", pack, ")");
+	}
 	else
 		pack = join("bitcast<", words_type, ">(v)");
 
@@ -2264,8 +2274,13 @@ string CompilerWGSL::bitcast_16bit_function(const SPIRType &out_type, const SPIR
 		if (out_type.vecsize > 1)
 			unpack = join(type_to_glsl(out_type), "(", unpack, ")");
 	}
-	else if (out_type.basetype == SPIRType::Half && (out_type.vecsize & 1))
-		unpack = join("bitcast<vec", out_type.vecsize + 1, "<f16>>(w)", out_type.vecsize == 1 ? ".x" : ".xyz");
+	else if (out_type.basetype == SPIRType::Half)
+	{
+		unpack = words == 1 ? "unpack2x16float(w)" : "vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y))";
+		if (out_type.vecsize & 1)
+			unpack += out_type.vecsize == 1 ? ".x" : ".xyz";
+		unpack = join(type_to_glsl(out_type), "(", unpack, ")");
+	}
 	else
 		unpack = join("bitcast<", type_to_glsl(out_type), ">(w)");
 
@@ -3834,6 +3849,110 @@ void CompilerWGSL::resolve_binding_conflicts()
 		(res.sampler_part ? resolved_sampler_bindings : resolved_bindings)[res.var_id] = res.binding;
 }
 
+bool CompilerWGSL::valid_uniform_layout(uint32_t type_id)
+{
+	auto &type = get<SPIRType>(type_id);
+	if (!type.array.empty())
+	{
+		if (!type.array_size_literal.back() || !type.array.back())
+			SPIRV_CROSS_THROW("WGSL uniform arrays require a fixed literal size.");
+		return get_decoration(type_id, DecorationArrayStride) % 16 == 0 && valid_uniform_layout(type.parent_type);
+	}
+
+	for (uint32_t i = 0; i < type.member_types.size(); i++)
+	{
+		uint32_t id = type.member_types[i];
+		auto &member = get<SPIRType>(id);
+		if (member.array.empty() && member.basetype != SPIRType::Struct)
+			continue;
+		uint32_t offset = get_member_decoration(type.self, i, DecorationOffset);
+		if (offset % 16 || !valid_uniform_layout(id))
+			return false;
+		if (member.array.empty() && i + 1 < type.member_types.size())
+		{
+			uint32_t align, size;
+			wgsl_layout(id, false, align, size);
+			if (get_member_decoration(type.self, i + 1, DecorationOffset) < offset + round_up(size, 16))
+				return false;
+		}
+	}
+	return true;
+}
+
+string CompilerWGSL::uniform_value(const string &raw, uint32_t type_id, uint32_t offset, bool transpose)
+{
+	auto &type = get<SPIRType>(type_id);
+	string args;
+	if (!type.array.empty())
+	{
+		if (!type.array_size_literal.back() || !type.array.back())
+			SPIRV_CROSS_THROW("Cannot reconstruct a WGSL uniform array without a fixed literal size.");
+		uint32_t align, size;
+		wgsl_layout(type.parent_type, transpose, align, size);
+		uint32_t stride = round_up(size, align);
+		for (uint32_t i = 0; i < type.array.back(); i++)
+			args += join(i ? ", " : "", uniform_value(raw, type.parent_type, offset + i * stride, transpose));
+	}
+	else if (type.basetype == SPIRType::Struct)
+	{
+		for (uint32_t i = 0; i < type.member_types.size(); i++)
+		{
+			uint32_t physical = get_extended_member_decoration(type.self, i, SPIRVCrossDecorationPhysicalTypeID);
+			uint32_t start = offset + get_member_decoration(type.self, i, DecorationOffset);
+			bool row_major = !physical && has_member_decoration(type.self, i, DecorationRowMajor);
+			args += join(i ? ", " : "",
+			             uniform_value(raw, physical ? physical : uint32_t(type.member_types[i]), start, row_major));
+		}
+	}
+	else
+	{
+		if (type.width != 32 || (type.basetype != SPIRType::Float && type.basetype != SPIRType::Int &&
+		                         type.basetype != SPIRType::UInt))
+			SPIRV_CROSS_THROW("Raw WGSL uniforms require f32, i32 or u32 components.");
+
+		auto column = type;
+		if (transpose && column.columns > 1)
+			swap(column.columns, column.vecsize);
+		uint32_t count = column.columns;
+		column.columns = 1;
+		uint32_t stride = column.vecsize == 3 ? 16 : column.vecsize * 4;
+		for (uint32_t i = 0; i < count; i++, offset += stride)
+		{
+			string value = join(raw, "[", offset / 16, "]");
+			if (column.vecsize < 4)
+				value += "." + string("xyzw").substr(offset % 16 / 4, column.vecsize);
+			if (column.basetype != SPIRType::UInt)
+				value = join("bitcast<", type_to_glsl(column), ">(", value, ")");
+			if (count == 1)
+				return value;
+			args += join(i ? ", " : "", value);
+		}
+	}
+	return join(declared_type_to_wgsl(type_id, transpose), "(", args, ")");
+}
+
+void CompilerWGSL::emit_uniform_block(const SPIRVariable &var, const string &attributes)
+{
+	auto &type = get<SPIRType>(var.basetype);
+	string name = to_name(var.self);
+	string decl = type_to_glsl(type, var.self);
+	if (valid_uniform_layout(type.self))
+	{
+		statement(attributes, "var<uniform> ", name, " : ", decl, ";");
+		return;
+	}
+
+	// Preserve the host layout without requiring uniform_buffer_standard_layout.
+	uint32_t align, size;
+	wgsl_layout(type.self, false, align, size);
+	string raw = name + "_raw";
+	ParsedIR::sanitize_underscores(raw);
+	update_name_cache(resource_names, block_names, raw);
+	statement(attributes, "var<uniform> ", raw, " : array<vec4<u32>, ", round_up(size, 16) / 16, ">;");
+	statement("var<private> ", name, " : ", decl, ";");
+	uniform_initializers.push_back(join(name, " = ", uniform_value(raw, type.self, 0, false), ";"));
+}
+
 void CompilerWGSL::emit_buffer_block(const SPIRVariable &var)
 {
 	auto &type = get<SPIRType>(var.basetype);
@@ -3853,7 +3972,10 @@ void CompilerWGSL::emit_buffer_block(const SPIRVariable &var)
 		space = readonly ? "storage, read" : "storage, read_write";
 	}
 	else
-		space = "uniform";
+	{
+		emit_uniform_block(var, binding_attributes(var.self));
+		return;
+	}
 
 	statement(binding_attributes(var.self), "var<", space, "> ", to_name(var.self), " : ",
 	          type_to_glsl(type, var.self), ";");
@@ -3861,7 +3983,6 @@ void CompilerWGSL::emit_buffer_block(const SPIRVariable &var)
 
 void CompilerWGSL::emit_push_constant_block(const SPIRVariable &var)
 {
-	auto &type = get<SPIRType>(var.basetype);
 	add_resource_name(var.self);
 
 	uint32_t group = wgsl_options.push_constant_group;
@@ -3871,8 +3992,7 @@ void CompilerWGSL::emit_push_constant_block(const SPIRVariable &var)
 	if (has_decoration(var.self, DecorationBinding))
 		binding = get_decoration(var.self, DecorationBinding);
 
-	statement("@group(", group, ") @binding(", binding, ") var<uniform> ", to_name(var.self), " : ",
-	          type_to_glsl(type, var.self), ";");
+	emit_uniform_block(var, join("@group(", group, ") @binding(", binding, ") "));
 }
 
 void CompilerWGSL::emit_uniform(const SPIRVariable &var)
@@ -3951,6 +4071,7 @@ void CompilerWGSL::emit_uniform(const SPIRVariable &var)
 
 void CompilerWGSL::emit_resources()
 {
+	uniform_initializers.clear();
 	auto &execution = get_entry_point();
 
 	replace_illegal_names();
@@ -4435,6 +4556,9 @@ void CompilerWGSL::emit_entry_point_wrapper()
 		decl += " -> SPIRV_Cross_Output";
 	statement(decl);
 	begin_scope();
+
+	for (auto &init : uniform_initializers)
+		statement(init);
 
 	for (auto &m : inputs)
 	{
@@ -5397,7 +5521,7 @@ string CompilerWGSL::constant_op_expression(const SPIRConstantOp &cop)
 
 bool CompilerWGSL::emit_complex_bitcast(uint32_t, uint32_t, uint32_t)
 {
-	// WGSL bitcast<T>() handles all bitcasts between types of the same size, e.g. u32 <-> vec2<f16>.
+	// Let bitcast_glsl_op select the portable helper for component count changes.
 	return false;
 }
 

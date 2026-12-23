@@ -1104,6 +1104,8 @@ Patches:
   specialization constant or push constant guard every read of the float alias of a depth image.
 - `0020-bounded-loops.patch` (Godot-specific): write loops as `for` loops that count up to a literal, the only form
   which Tint can prove finite.
+- `0021-portable-uniforms-and-half-bitcasts.patch` (Godot-specific): reconstruct tightly packed uniform
+  blocks from aligned vectors and use WGSL packing functions for half-float bitcasts.
 
 
 ## spirv-headers
