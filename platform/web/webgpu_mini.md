@@ -28,8 +28,10 @@ sha256sum "$ZIP" bin/godot.web.template_release.wasm32.nothreads.wasm
 ```
 
 The script enables `webgpu_mini=yes` with the stock glslang module and
-turns off threading, WebGL and dynamic linking. It uses an **unoptimized**
-template to reduce build time. To check whether a future stock change
+turns off threading, WebGL and dynamic linking. It optimizes for size and
+links with thin LTO, as the release templates do (`production=yes`), so that
+speed comparisons with them are fair. `LTO=none` links much sooner while
+iterating; do not measure such a build against a release. To check whether a future stock change
 breaks it, build again after integrating that change. A clean textual
 merge is not a compile or runtime test.
 
@@ -168,6 +170,12 @@ starve the main thread and finish no sooner. No draw is skipped. If a
 pipeline is still missing when it is drawn, and for Canvas, sky radiance and
 copy passes, the draw compiles it synchronously. All pipelines of one shader
 share its translated stages.
+
+The WebGPU device and the optional translator need nothing from the
+engine, so they are requested when the page loads the translator and when the
+engine module is created, while the engine's Wasm still downloads and
+compiles. The page compiles the translator once for both translated paths;
+its Worker compiles its own copy.
 
 Every buffer that the CPU writes keeps one GPU copy, and only the ranges that
 changed are sent again. Godot can write to a mapped buffer without telling

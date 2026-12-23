@@ -1,8 +1,22 @@
 
 // SPDX-License-Identifier: MIT
 // Loaded before engine startup, separately from the ordinary Mobile renderer.
+
+// The page needs one compiler for this path and the Mobile path, and they
+// need nothing from the engine. Start compiling them now, while the engine
+// still downloads, rather than one after the other once it has started.
+// A Worker that loads this file makes its own (see spatial.js).
+if (typeof importScripts !== 'function') {
+	let cross = null, lowerer;
+	globalThis['miniCross'] = () => (cross ??= createMiniCross());
+	globalThis['miniParticleLowerer'] = () => (lowerer ??=
+		typeof globalThis.createMiniParticleLowerer === 'function' ? globalThis.createMiniParticleLowerer() : null);
+	// The engine reports a failure when it awaits these.
+	globalThis['miniCross']().catch(() => {});
+	globalThis['miniParticleLowerer']()?.catch(() => {});
+}
 globalThis['createMiniTranslator'] = async function (device, image, upload, submit = commands => device.queue.submit(commands)) {
-	const cross = await createMiniCross();
+	const cross = await (globalThis['miniCross']?.() ?? createMiniCross());
 	const programs = new Map();
 	let next = 1;
 

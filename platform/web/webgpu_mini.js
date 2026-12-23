@@ -165,13 +165,21 @@ fn byte(i: u32) -> f32 { return f32((words[i / 4u] >> (i % 4u * 8u)) & 255u) / 2
 	return exact ? read : () => null;
 }
 
-Module['initWebGPUMini'] = async function () {
+// This runs when the module is created, as the engine's Wasm starts to
+// download and compile. The device needs neither, so ask for it now instead
+// of after the engine has started.
+const miniDevice = (async () => {
 	const adapter = await navigator.gpu?.requestAdapter();
 	if (!adapter) {
 		throw new Error('WebGPU adapter unavailable');
 	}
 	const optional = ['float32-filterable', 'texture-component-swizzle', 'texture-compression-bc'];
-	const device = await adapter.requestDevice({requiredFeatures: optional.filter(feature => adapter.features.has(feature))});
+	return adapter.requestDevice({requiredFeatures: optional.filter(feature => adapter.features.has(feature))});
+})();
+miniDevice.catch(() => {}); // initWebGPUMini() reports it.
+
+Module['initWebGPUMini'] = async function () {
+	const device = await miniDevice;
 	// Any immediate operation on the device queue must come after the
 	// translated draws already recorded, including lazy compressed views.
 	const rasterBatch = createMiniRasterBatch(device);

@@ -43,9 +43,10 @@ if (typeof importScripts === 'function') {
 	globalThis.miniTranslatorURL = globalThis.document?.currentScript?.src;
 }
 globalThis.createMiniSpatial = async (device, image, _upload, _render, sceneDepth, images, samplers, depthLinearSamplers, depthOnly, sampleView = (texture, options) => texture.createView(options), batch, geometry) => {
-	const compiler = await createMiniCross();
-	const particleLowerer = typeof globalThis.createMiniParticleLowerer === 'function' ?
-		await globalThis.createMiniParticleLowerer() : null;
+	// The same compiler as the anonymous RD path, compiled while the engine loaded.
+	const compiler = await (globalThis['miniCross']?.() ?? createMiniCross());
+	const particleLowerer = globalThis['miniParticleLowerer'] ? await globalThis['miniParticleLowerer']() :
+		typeof globalThis.createMiniParticleLowerer === 'function' ? await globalThis.createMiniParticleLowerer() : null;
 	const programs = new Map();
 	const layoutWarnings = new Set();
 	const warnOnce = message => {
