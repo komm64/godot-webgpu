@@ -406,10 +406,10 @@ void RenderingDeviceDriverWebGPU::buffer_free(BufferID p_buffer) {
 		total_memory_used = 0;
 	}
 	if (buf->readback) {
-		for (uint32_t i = 0; i < pending_readbacks.size(); i++) {
+		// One entry per submission that reads into the buffer.
+		for (int64_t i = int64_t(pending_readbacks.size()) - 1; i >= 0; i--) {
 			if (pending_readbacks[i].buffer == buf) {
-				pending_readbacks.remove_at_unordered(i);
-				break;
+				pending_readbacks.remove_at_unordered(uint32_t(i));
 			}
 		}
 	}
@@ -2097,7 +2097,7 @@ Error RenderingDeviceDriverWebGPU::fence_wait(FenceID p_fence) {
 		ERR_FAIL_V_MSG(FAILED, "WebGPU: fence_wait failed because the device was lost.");
 	}
 	if (completed_generation >= fence->generation) {
-		return _resolve_readbacks();
+		return _resolve_readbacks(fence->generation);
 	}
 
 	// Wait for this fence only, not for later submissions: RD waits for the frame
@@ -2110,27 +2110,58 @@ Error RenderingDeviceDriverWebGPU::fence_wait(FenceID p_fence) {
 	if (completed_generation < fence->generation) {
 		ERR_FAIL_V_MSG(FAILED, "WebGPU: fence generation did not complete after wait.");
 	}
-	return _resolve_readbacks();
+	return _resolve_readbacks(fence->generation);
 }
 
 void RenderingDeviceDriverWebGPU::_queue_readback(Buffer *p_buffer, uint64_t p_offset, uint64_t p_size) {
 	// mapAsync wants an 8-aligned offset and a 4-aligned size.
 	const uint64_t begin = p_offset & ~7ULL;
 	const uint64_t end = MIN(STEPIFY(p_offset + p_size, 4ULL), p_buffer->alloc_size);
+	// Copies are replayed during submission, so this range belongs to the next generation.
+	const uint64_t generation = submitted_generation + 1;
 	for (PendingReadback &pr : pending_readbacks) {
-		if (pr.buffer == p_buffer) {
+		if (pr.buffer == p_buffer && pr.generation == generation) {
 			pr.begin = MIN(pr.begin, begin);
 			pr.end = MAX(pr.end, end);
 			return;
 		}
 	}
-	pending_readbacks.push_back({ p_buffer, begin, end });
+	pending_readbacks.push_back({ p_buffer, begin, end, generation });
 }
 
 // RD reads a download buffer only after a fence_wait covering the copy, so
-// the copy-back lives here: one JSPI suspension maps every pending buffer.
-Error RenderingDeviceDriverWebGPU::_resolve_readbacks() {
-	const uint32_t count = pending_readbacks.size();
+// the copy-back lives here: one JSPI suspension maps every pending buffer of
+// the awaited submissions. Later submissions keep theirs: mapping waits for
+// all GPU work that uses the buffer, and the CPU and the GPU must overlap.
+Error RenderingDeviceDriverWebGPU::_resolve_readbacks(uint64_t p_generation) {
+	if (pending_readbacks.is_empty()) {
+		return OK;
+	}
+	// One range per buffer: a buffer can only be mapped once at a time.
+	LocalVector<PendingReadback> ready;
+	uint32_t kept = 0;
+	for (uint32_t i = 0; i < pending_readbacks.size(); i++) {
+		const PendingReadback &pr = pending_readbacks[i];
+		if (pr.generation > p_generation) {
+			pending_readbacks[kept++] = pr;
+			continue;
+		}
+		bool merged = false;
+		for (PendingReadback &r : ready) {
+			if (r.buffer == pr.buffer) {
+				r.begin = MIN(r.begin, pr.begin);
+				r.end = MAX(r.end, pr.end);
+				merged = true;
+				break;
+			}
+		}
+		if (!merged) {
+			ready.push_back(pr);
+		}
+	}
+	pending_readbacks.resize(kept);
+
+	const uint32_t count = ready.size();
 	if (count == 0) {
 		return OK;
 	}
@@ -2141,13 +2172,12 @@ Error RenderingDeviceDriverWebGPU::_resolve_readbacks() {
 	ranges.resize(count * 2);
 	dsts.resize(count);
 	for (uint32_t i = 0; i < count; i++) {
-		const PendingReadback &pr = pending_readbacks[i];
+		const PendingReadback &pr = ready[i];
 		handles[i] = pr.buffer->gpu;
 		ranges[i * 2 + 0] = uint32_t(pr.begin);
 		ranges[i * 2 + 1] = uint32_t(pr.end - pr.begin);
 		dsts[i] = pr.buffer->cpu + pr.begin;
 	}
-	pending_readbacks.clear();
 	ERR_FAIL_COND_V_MSG(!godot_js_webgpu_buffers_read(count, handles.ptr(), ranges.ptr(), dsts.ptr()), FAILED, "WebGPU: reading back download buffers failed.");
 	return OK;
 }
@@ -5181,6 +5211,8 @@ void RenderingDeviceDriverWebGPU::begin_segment(uint32_t p_frame_index, uint32_t
 		current_frame_slot = p_frame_index % push_rings.size();
 		push_rings[current_frame_slot].cursor = 0;
 		push_rings[current_frame_slot].submit_start = 0;
+		// Bytes left by a failed replay would shift this frame's data off its offsets.
+		push_rings[current_frame_slot].staging.clear();
 	}
 }
 

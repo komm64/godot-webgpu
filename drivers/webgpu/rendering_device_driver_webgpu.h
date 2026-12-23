@@ -573,10 +573,11 @@ private:
 		Buffer *buffer = nullptr;
 		uint64_t begin = 0;
 		uint64_t end = 0;
+		uint64_t generation = 0; // Of the submission that writes the range.
 	};
 	LocalVector<PendingReadback> pending_readbacks;
 	void _queue_readback(Buffer *p_buffer, uint64_t p_offset, uint64_t p_size);
-	Error _resolve_readbacks();
+	Error _resolve_readbacks(uint64_t p_generation);
 
 	// Reusable per-submission scratch storage (no per-frame heap allocation beyond growth).
 	LocalVector<UploadedRange> replay_uploaded_ranges;
