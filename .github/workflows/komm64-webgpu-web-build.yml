@@ -1,0 +1,115 @@
+name: komm64 WebGPU Web Build
+
+# Builds the WebGPU web export template (manual dispatch, or called by the release).
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to build. Empty builds the branch chosen above.
+        required: false
+        default: ''
+      target:
+        description: Web export template target.
+        required: true
+        type: choice
+        default: template_release
+        options: [template_release, template_debug]
+      threads:
+        description: Build with threads (the page then needs COOP/COEP headers).
+        required: false
+        type: choice
+        default: 'no'
+        options: ['no', 'yes']
+      dlink:
+        description: Build with dlink_enabled=yes (GDExtension support). Without it the wasm is smaller and starts faster.
+        required: false
+        type: choice
+        default: 'no'
+        options: ['no', 'yes']
+      extra_scons:
+        description: Extra SCons arguments, e.g. linkflags=--profiling-funcs to keep wasm function names, or disable_3d=yes.
+        required: false
+        default: ''
+  workflow_call:
+    inputs:
+      threads:
+        type: string
+        default: 'no'
+      dlink:
+        type: string
+        default: 'no'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}|web|${{ github.event_name }}|${{ inputs.ref || github.ref }}|${{ inputs.target }}|${{ inputs.threads }}|${{ inputs.dlink }}
+  cancel-in-progress: true
+
+env:
+  EM_VERSION: 4.0.11
+  BUILD_PLATFORM: web
+  BUILD_TARGET: ${{ inputs.target || 'template_release' }}
+  VARIANT: web-${{ inputs.threads }}-${{ inputs.dlink }}
+  SCONS_FLAGS: >-
+    tests=no
+    debug_symbols=no
+    webgpu=yes
+    opengl3=no
+    ${{ inputs.target == 'template_debug' && 'dev_mode=yes' || 'production=yes' }}
+    threads=${{ inputs.threads }} dlink_enabled=${{ inputs.dlink }}
+    ${{ inputs.extra_scons }}
+
+jobs:
+  webgpu-web-template:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    name: WebGPU web template (threads=${{ inputs.threads }}, dlink=${{ inputs.dlink }})
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          submodules: recursive
+
+      - name: Set up Emscripten
+        uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: ${{ env.EM_VERSION }}
+          no-cache: true
+
+      - name: Verify Emscripten setup
+        run: emcc -v
+
+      - name: Restore build cache
+        uses: ./.github/actions/godot-cache-restore
+        with:
+          cache-name: komm64-webgpu-${{ env.VARIANT }}
+        continue-on-error: true
+
+      - name: Setup Python and SCons
+        uses: ./.github/actions/godot-deps
+
+      - name: Compilation
+        uses: ./.github/actions/godot-build
+        with:
+          scons-flags: ${{ env.SCONS_FLAGS }}
+          platform: ${{ env.BUILD_PLATFORM }}
+          target: ${{ env.BUILD_TARGET }}
+
+      - name: Save build cache
+        uses: ./.github/actions/godot-cache-save
+        with:
+          cache-name: komm64-webgpu-${{ env.VARIANT }}
+        continue-on-error: true
+
+      - name: Stage the archive with its build metadata
+        run: python .github/scripts/webgpu_release.py stage "$VARIANT"
+
+      - name: Upload artifact
+        uses: ./.github/actions/upload-artifact
+        with:
+          name: webgpu-${{ env.VARIANT }}${{ inputs.target == 'template_debug' && '-debug' || '' }}
+          path: candidate/
