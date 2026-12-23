@@ -347,7 +347,7 @@ private:
 		bool dynamic_offset = true;
 	};
 
-	WGPUBindGroup _uniform_set_get_bind_group(UniformSet *p_set, const Shader *p_shader, uint32_t p_group, uint32_t p_frame, const PushBindingInfo *p_push = nullptr, bool *r_retire_after_submit = nullptr);
+	WGPUBindGroup _uniform_set_get_bind_group(UniformSet *p_set, const Shader *p_shader, uint32_t p_group, const LocalVector<uint32_t> &p_dynamic_slices, const PushBindingInfo *p_push = nullptr, bool *r_retire_after_submit = nullptr);
 	WGPUBindGroup _get_empty_bind_group();
 
 	struct VertexFormat {

@@ -1688,10 +1688,15 @@ void RenderingDeviceDriverWebGPU::texture_get_copyable_layout(TextureID p_textur
 }
 
 Vector<uint8_t> RenderingDeviceDriverWebGPU::texture_get_data(TextureID p_texture, uint32_t p_layer) {
-	ERR_FAIL_V_MSG(Vector<uint8_t>(), "WebGPU: texture_get_data is not implemented yet.");
+	ERR_FAIL_V_MSG(Vector<uint8_t>(), "Cannot get texture data. CPU readable textures are unsupported on WebGPU.");
 }
 
 BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_supported_by_format(DataFormat p_format, bool p_cpu_readable) {
+	if (p_cpu_readable) {
+		// WebGPU can't map textures, so CPU readable textures are unsupported, as on D3D12.
+		return 0;
+	}
+
 	WGPUTextureFormat fmt = _format_to_wgpu(p_format);
 	if (fmt == WGPUTextureFormat_Undefined) {
 		return 0;
@@ -1702,7 +1707,6 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 	usage.set_flag(TEXTURE_USAGE_CAN_UPDATE_BIT);
 	usage.set_flag(TEXTURE_USAGE_CAN_COPY_FROM_BIT);
 	usage.set_flag(TEXTURE_USAGE_CAN_COPY_TO_BIT);
-	usage.set_flag(TEXTURE_USAGE_CPU_READ_BIT);
 	usage.set_flag(TEXTURE_USAGE_INPUT_ATTACHMENT_BIT);
 	usage.set_flag(TEXTURE_USAGE_TRANSIENT_BIT);
 	if (const UnpackedFormat *unpacked = _get_unpacked_format(p_format)) {
@@ -1714,7 +1718,6 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 		usage.clear_flag(TEXTURE_USAGE_CAN_UPDATE_BIT);
 		usage.clear_flag(TEXTURE_USAGE_CAN_COPY_FROM_BIT);
 		usage.clear_flag(TEXTURE_USAGE_CAN_COPY_TO_BIT);
-		usage.clear_flag(TEXTURE_USAGE_CPU_READ_BIT);
 		usage.clear_flag(TEXTURE_USAGE_INPUT_ATTACHMENT_BIT);
 	}
 
@@ -3201,7 +3204,6 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 
 		dyn_offsets.clear();
 		uint32_t dyn_idx = 0;
-		uint32_t fallback_slice = 0;
 		for (uint32_t b_idx = 0; b_idx < uset->bindings.size(); b_idx++) {
 			const UniformSet::Binding &b = uset->bindings[b_idx];
 			const bool is_dyn = (b.type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC || b.type == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC);
@@ -3212,8 +3214,6 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 			dyn_idx++;
 			if (b.has_dynamic_offset) {
 				dyn_offsets.push_back(uint32_t(uint64_t(slice) * b.buffer->slice_stride));
-			} else {
-				fallback_slice = slice;
 			}
 		}
 
@@ -3234,7 +3234,7 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 		}
 
 		bool retire_bg = false;
-		WGPUBindGroup bg = _uniform_set_get_bind_group(uset, shader, g, fallback_slice, push_ptr, &retire_bg);
+		WGPUBindGroup bg = _uniform_set_get_bind_group(uset, shader, g, slot.dynamic_slices, push_ptr, &retire_bg);
 		if (!bg) {
 			return false;
 		}
@@ -3399,7 +3399,6 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 
 		dyn_offsets.clear();
 		uint32_t dyn_idx = 0;
-		uint32_t fallback_slice = 0;
 		for (uint32_t b_idx = 0; b_idx < uset->bindings.size(); b_idx++) {
 			const UniformSet::Binding &b = uset->bindings[b_idx];
 			const bool is_dyn = (b.type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC || b.type == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC);
@@ -3410,8 +3409,6 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 			dyn_idx++;
 			if (b.has_dynamic_offset) {
 				dyn_offsets.push_back(uint32_t(uint64_t(slice) * b.buffer->slice_stride));
-			} else {
-				fallback_slice = slice;
 			}
 		}
 
@@ -3432,7 +3429,7 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 		}
 
 		bool retire_bg = false;
-		WGPUBindGroup bg = _uniform_set_get_bind_group(uset, shader, g, fallback_slice, push_ptr, &retire_bg);
+		WGPUBindGroup bg = _uniform_set_get_bind_group(uset, shader, g, slot.dynamic_slices, push_ptr, &retire_bg);
 		if (!bg) {
 			return false;
 		}

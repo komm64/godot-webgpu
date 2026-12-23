@@ -2567,8 +2567,15 @@ void RenderingDevice::_texture_create_reinterpret_buffer(Texture *p_texture) {
 	uint64_t row_pitch_step = driver->api_trait_get(RDD::API_TRAIT_TEXTURE_DATA_ROW_PITCH_STEP);
 	uint64_t transfer_alignment = driver->api_trait_get(RDD::API_TRAIT_TEXTURE_TRANSFER_ALIGNMENT);
 	uint32_t pixel_bytes = get_image_format_pixel_size(p_texture->format);
-	uint32_t row_pitch = STEPIFY(p_texture->width * pixel_bytes, row_pitch_step);
-	uint64_t buffer_size = STEPIFY(pixel_bytes * row_pitch * p_texture->height * p_texture->depth * p_texture->layers, transfer_alignment);
+
+	// Must hold every mipmap of every layer. See _texture_copy_shared().
+	uint64_t buffer_size = 0;
+	for (uint32_t i = 0; i < p_texture->mipmaps; i++) {
+		uint64_t row_pitch = STEPIFY(uint64_t(MAX(1U, p_texture->width >> i)) * pixel_bytes, row_pitch_step);
+		buffer_size += STEPIFY(row_pitch * MAX(1U, p_texture->height >> i) * MAX(1U, p_texture->depth >> i), transfer_alignment);
+	}
+	buffer_size *= p_texture->layers;
+
 	p_texture->shared_fallback->buffer = driver->buffer_create(buffer_size, RDD::BUFFER_USAGE_TRANSFER_FROM_BIT | RDD::BUFFER_USAGE_TRANSFER_TO_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
 	buffer_memory += driver->buffer_get_allocation_size(p_texture->shared_fallback->buffer);
 

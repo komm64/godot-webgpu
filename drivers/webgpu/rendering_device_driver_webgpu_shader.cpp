@@ -1215,7 +1215,7 @@ void RenderingDeviceDriverWebGPU::_free_buffer_image(Texture *p_tex) {
 	}
 }
 
-WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSet *p_set, const Shader *p_shader, uint32_t p_group, uint32_t p_frame, const PushBindingInfo *p_push, bool *r_retire_after_submit) {
+WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSet *p_set, const Shader *p_shader, uint32_t p_group, const LocalVector<uint32_t> &p_dynamic_slices, const PushBindingInfo *p_push, bool *r_retire_after_submit) {
 	if (r_retire_after_submit) {
 		*r_retire_after_submit = false;
 	}
@@ -1270,6 +1270,13 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 	// Build the physical resource key and WGPUBindGroupEntry list.
 	// If any dynamic buffer fell back to static (has_dynamic_offset == false),
 	// its per-frame slice offset is baked into the bind group and included in the key.
+	auto get_static_slice = [&](const UniformSet::Binding &p_binding, uint32_t p_dynamic_index) {
+		if (p_binding.has_dynamic_offset) {
+			return 0U;
+		}
+		const uint32_t slice = p_dynamic_index < p_dynamic_slices.size() ? p_dynamic_slices[p_dynamic_index] : p_binding.buffer->slice;
+		return slice % MAX(1U, p_binding.buffer->slice_count);
+	};
 	LocalVector<uint64_t> &key = resource_key_scratch;
 	key.clear();
 	key.reserve(p_set->bindings.size() * 3U + (with_push ? 4U : 0U));
@@ -1281,13 +1288,11 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 	}
 	key.push_back(with_push);
 
-	bool has_static_fallback_dynamic = false;
+	const uint32_t slot_count = MAX(1U, frame_count);
+	uint32_t cache_slice = with_push ? (current_frame_slot % slot_count) : 0U;
+	uint32_t dynamic_index = 0;
 	for (uint32_t i = 0; i < p_set->bindings.size(); i++) {
 		const UniformSet::Binding &b = p_set->bindings[i];
-		const bool is_dyn = (b.type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC || b.type == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC);
-		if (is_dyn && !b.has_dynamic_offset) {
-			has_static_fallback_dynamic = true;
-		}
 
 		switch (b.type) {
 			case UNIFORM_TYPE_UNIFORM_BUFFER:
@@ -1303,7 +1308,8 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 			case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC: {
 				ERR_FAIL_NULL_V(b.buffer, nullptr);
 				ERR_FAIL_NULL_V(b.buffer->gpu, nullptr);
-				const uint32_t slice = b.has_dynamic_offset ? 0U : (p_frame % MAX(1U, b.buffer->slice_count));
+				const uint32_t slice = get_static_slice(b, dynamic_index++);
+				cache_slice = cache_slice * slot_count + slice;
 				const uint64_t offset = uint64_t(slice) * b.buffer->slice_stride;
 				const uint64_t size = b.buffer->slice_stride;
 				key.push_back(uint64_t(uintptr_t(b.buffer->gpu)));
@@ -1365,10 +1371,6 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 		key.push_back(p_push->dynamic_offset ? 0ULL : uint64_t(p_push->offset));
 	}
 
-	const uint32_t slot_count = MAX(1U, frame_count);
-	const uint32_t ring_slot = with_push ? (current_frame_slot % slot_count) : 0U;
-	const uint32_t dyn_slot = has_static_fallback_dynamic ? (p_frame % slot_count) : 0U;
-	const uint32_t cache_slice = ring_slot * slot_count + dyn_slot;
 	const bool is_transient = with_push && !p_push->dynamic_offset;
 
 	// Mark referenced resources as used by the upcoming submission.
@@ -1427,6 +1429,7 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 	LocalVector<WGPUBindGroupEntry> bg_entries;
 	bg_entries.reserve(p_set->bindings.size() * 2U + (with_push ? 1U : 0U));
 
+	dynamic_index = 0;
 	for (uint32_t i = 0; i < p_set->bindings.size(); i++) {
 		const UniformSet::Binding &b = p_set->bindings[i];
 		switch (b.type) {
@@ -1442,7 +1445,7 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 
 			case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC:
 			case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC: {
-				const uint32_t slice = b.has_dynamic_offset ? 0U : (p_frame % MAX(1U, b.buffer->slice_count));
+				const uint32_t slice = get_static_slice(b, dynamic_index++);
 				WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
 				e.binding = b.wgpu_binding;
 				e.buffer = b.buffer->gpu;
