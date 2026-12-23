@@ -382,9 +382,14 @@ void RenderingDeviceDriverWebGPU::_pipeline_requests_flush() {
 
 // Render pipelines go first: they belong to materials in the scene. Most compute
 // pipelines are created with the renderer, for effects that may never be used.
+// One always runs beside those a frame waits for, however many these are: the next
+// frame often needs what was requested early.
 void RenderingDeviceDriverWebGPU::_pipeline_jobs_pump() {
 	for (const bool compute : { false, true }) {
-		for (uint32_t i = 0; i < pipeline_jobs.size() && started_pipeline_jobs < max_background_pipeline_jobs; i++) {
+		for (uint32_t i = 0; i < pipeline_jobs.size(); i++) {
+			if (started_pipeline_jobs >= max_background_pipeline_jobs && started_pipeline_jobs > awaited_pipeline_jobs) {
+				return;
+			}
 			if (!pipeline_jobs[i]->started && pipeline_jobs[i]->pipeline->is_compute == compute) {
 				_pipeline_job_start(pipeline_jobs[i]);
 			}
@@ -429,8 +434,9 @@ void RenderingDeviceDriverWebGPU::_pipeline_job_finish(PipelineJob *p_job, WGPUR
 	if (driver) {
 		driver->pipeline_jobs.erase(p_job);
 		driver->started_pipeline_jobs--;
+		const bool resume = p_job->awaited && --driver->awaited_pipeline_jobs == 0;
 		driver->_pipeline_jobs_pump();
-		if (p_job->awaited && --driver->awaited_pipeline_jobs == 0) {
+		if (resume) {
 			godot_js_webgpu_resume();
 		}
 	}
