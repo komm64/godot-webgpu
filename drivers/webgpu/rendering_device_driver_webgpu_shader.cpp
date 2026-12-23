@@ -232,8 +232,9 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 	ERR_FAIL_COND_V_MSG(wgpu_container.is_null(), ShaderID(), "WebGPU: shader container is not a RenderingShaderContainerWebGPU.");
 
 	const ShaderReflection refl = wgpu_container->get_shader_reflection();
-	const RenderingShaderContainerWebGPU::WebGPUShaderManifest manifest = wgpu_container->get_webgpu_manifest();
 	const String shader_name = String::utf8(wgpu_container->shader_name.get_data(), wgpu_container->shader_name.length());
+	RenderingShaderContainerWebGPU::WebGPUShaderManifest manifest;
+	ERR_FAIL_COND_V_MSG(!wgpu_container->get_webgpu_manifest(manifest), ShaderID(), vformat("WebGPU: the data of shader '%s' is damaged.", shader_name));
 
 	Shader *shader = memnew(Shader);
 	shader->source_name = shader_name;
@@ -255,12 +256,14 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 		shader->specialization_constants[uint32_t(i)] = refl.specialization_constants[i];
 	}
 
+	BitField<ShaderStage> seen_stages = {};
 	for (int64_t i = 0; i < wgpu_container->shaders.size(); i++) {
 		const ShaderStage stage = wgpu_container->shaders[i].shader_stage;
-		if (stage >= SHADER_STAGE_MAX) {
+		if (stage >= SHADER_STAGE_MAX || seen_stages.has_flag(ShaderStage(1 << stage))) {
 			shader_free(ShaderID(shader));
-			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: invalid shader stage %d in shader '%s'.", int(stage), shader_name));
+			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: invalid or duplicate shader stage %d in shader '%s'.", int(stage), shader_name));
 		}
+		seen_stages.set_flag(ShaderStage(1 << stage));
 		if (wgpu_container->shaders[i].code_compressed_bytes.is_empty()) {
 			shader_free(ShaderID(shader));
 			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: no WGSL for shader '%s' stage %s.", shader_name, SHADER_STAGE_NAMES[stage]));
@@ -313,6 +316,36 @@ WGPUShaderModule RenderingDeviceDriverWebGPU::_shader_get_module(Shader *p_shade
 	return p_shader->modules[p_stage];
 }
 
+// Adds the IDs of the overrides that the translator declares as `@id(N) override name : u32`.
+static void _add_unsigned_override_ids(std::string_view p_wgsl, LocalVector<uint32_t> &r_ids) {
+	static constexpr std::string_view ID_PREFIX = "@id(";
+	size_t pos = p_wgsl.find(ID_PREFIX);
+	while (pos != std::string_view::npos) {
+		size_t cursor = pos + ID_PREFIX.size();
+		uint64_t id = 0;
+		const size_t digits_start = cursor;
+		while (cursor < p_wgsl.size() && cursor - digits_start < 10 && p_wgsl[cursor] >= '0' && p_wgsl[cursor] <= '9') {
+			id = id * 10 + uint64_t(p_wgsl[cursor] - '0');
+			cursor++;
+		}
+		const size_t line_end = p_wgsl.find('\n', cursor);
+		const std::string_view line = p_wgsl.substr(cursor, line_end == std::string_view::npos ? std::string_view::npos : line_end - cursor);
+		const size_t colon = line.find(':');
+		if (cursor > digits_start && id <= UINT32_MAX && colon != std::string_view::npos && line.substr(0, colon).find("override") != std::string_view::npos) {
+			size_t type_start = colon + 1;
+			while (type_start < line.size() && line[type_start] == ' ') {
+				type_start++;
+			}
+			const size_t type_end = type_start + 3;
+			const bool is_u32 = line.substr(type_start, 3) == "u32" && (type_end == line.size() || line[type_end] == ' ' || line[type_end] == '=' || line[type_end] == ';');
+			if (is_u32 && !r_ids.has(uint32_t(id))) {
+				r_ids.push_back(uint32_t(id));
+			}
+		}
+		pos = p_wgsl.find(ID_PREFIX, cursor);
+	}
+}
+
 bool RenderingDeviceDriverWebGPU::_shader_create_module(Shader *p_shader, ShaderStage p_stage, std::string_view p_wgsl) {
 	const CharString label_utf8 = (p_shader->name + " (" + String(SHADER_STAGE_NAMES[p_stage]) + ")").utf8();
 
@@ -330,11 +363,13 @@ bool RenderingDeviceDriverWebGPU::_shader_create_module(Shader *p_shader, Shader
 	WGPUShaderModule mod = wgpuDeviceCreateShaderModule(device, &mod_desc);
 	const bool has_compile_error = webgpu_pop_error_scope(device, instance, vformat("shader '%s' (%s)", p_shader->name, SHADER_STAGE_NAMES[p_stage]));
 	ERR_FAIL_NULL_V_MSG(mod, false, vformat("WebGPU: wgpuDeviceCreateShaderModule failed for shader '%s' stage %s.", p_shader->name, SHADER_STAGE_NAMES[p_stage]));
-	p_shader->modules[p_stage] = mod;
 	if (has_compile_error) {
+		wgpuShaderModuleRelease(mod);
 		return false;
 	}
 
+	p_shader->modules[p_stage] = mod;
+	_add_unsigned_override_ids(p_wgsl, p_shader->unsigned_constant_ids);
 	return true;
 }
 
@@ -1338,10 +1373,10 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 
 	// Mark referenced resources as used by the upcoming submission.
 	auto mark_all_used = [&]() {
-		if (p_set->resources_marked_generation == submitted_generation + 1) {
+		if (p_set->resources_marked_batch == replay_batch) {
 			return;
 		}
-		p_set->resources_marked_generation = submitted_generation + 1;
+		p_set->resources_marked_batch = replay_batch;
 		_mark_used(p_set);
 		if (p_set->shader) {
 			_mark_used(p_set->shader);
@@ -1359,6 +1394,9 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 				if (tex->owner) {
 					_mark_used(tex->owner);
 				}
+				// A queue write that clears this texture later in the submission must not run
+				// before this draw or dispatch.
+				_record_texture_used_in_batch(tex);
 			}
 		}
 		for (uint32_t i = 0; i < p_set->samplers.size(); i++) {

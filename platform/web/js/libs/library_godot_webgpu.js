@@ -115,17 +115,24 @@ const GodotWebGPU = {
 			const size = HEAPU32[(p_ranges >> 2) + i * 2 + 1];
 			const dst = HEAPU32[(p_dsts >> 2) + i];
 			jobs.push(buffer.mapAsync(GPUMapMode.READ, offset, size).then(() => {
-				HEAPU8.set(new Uint8Array(buffer.getMappedRange(offset, size)), dst);
-				buffer.unmap();
+				try {
+					HEAPU8.set(new Uint8Array(buffer.getMappedRange(offset, size)), dst);
+				} finally {
+					buffer.unmap();
+				}
 			}));
 		}
-		try {
-			await Promise.all(jobs);
-			return 1;
-		} catch (err) {
-			console.error(err); // eslint-disable-line no-console
-			return 0;
+		// Wait for every job, even after one fails: returning early would let the others
+		// write into wasm memory later and leave their buffers mapped.
+		const results = await Promise.allSettled(jobs);
+		let ok = 1;
+		for (const result of results) {
+			if (result.status === 'rejected') {
+				console.error(result.reason); // eslint-disable-line no-console
+				ok = 0;
+			}
 		}
+		return ok;
 	}),
 
 	// The loop replaces emscripten_set_main_loop, so it must hold the runtime

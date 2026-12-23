@@ -38,7 +38,7 @@ class RenderingShaderContainerWebGPU : public RenderingShaderContainer {
 
 public:
 	// Increase it whenever the layout of the data below or the WGSL conventions change.
-	static constexpr uint32_t FORMAT_VERSION = 10;
+	static constexpr uint32_t FORMAT_VERSION = 11;
 	// The shared loader accepts containers with an older format version, but this driver only reads
 	// its own layout. The version is part of the format so that every other version is refused.
 	static constexpr uint32_t FORMAT_MAGIC = 0x57475000 + FORMAT_VERSION; // 'WGP' + version
@@ -87,6 +87,11 @@ public:
 	};
 
 private:
+	static constexpr uint32_t MAX_BIND_GROUPS = 4;
+	static constexpr uint32_t PUSH_CONSTANT_GROUP = MAX_BIND_GROUPS - 1;
+	static constexpr uint32_t MAX_BINDING = 1000; // maxBindingsPerBindGroup in WebGPU's default limits.
+	static constexpr uint32_t MAX_BINDING_STAGES = 65536;
+
 	HeaderData wgpu_header;
 	Vector<UniformData> wgpu_uniforms_data;
 	Vector<uint32_t> wgpu_binding_stages;
@@ -104,7 +109,8 @@ protected:
 	virtual uint32_t _to_bytes_reflection_binding_uniform_extra_data(uint8_t *p_bytes, uint32_t p_index) const override final;
 
 public:
-	WebGPUShaderManifest get_webgpu_manifest() const;
+	// Fails if the data is inconsistent, for example because the file it came from is damaged.
+	bool get_webgpu_manifest(WebGPUShaderManifest &r_manifest) const;
 
 	RenderingShaderContainerWebGPU() = default;
 	virtual ~RenderingShaderContainerWebGPU() override = default;

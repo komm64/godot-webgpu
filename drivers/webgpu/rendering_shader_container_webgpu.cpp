@@ -30,8 +30,9 @@
 
 #include "rendering_shader_container_webgpu.h"
 
-#include "core/templates/hash_map.h"
 #include "spirv_to_wgsl.h"
+
+#include "core/templates/hash_map.h"
 
 #include <thirdparty/spirv-reflect/spirv_reflect.h>
 
@@ -102,9 +103,6 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 	accums.resize(reflection_binding_set_uniforms_data.size());
 
 	HashMap<uint64_t, uint32_t> key_to_flat_index;
-
-	static constexpr uint32_t MAX_BIND_GROUPS = 4;
-	static constexpr uint32_t PUSH_CONSTANT_GROUP = MAX_BIND_GROUPS - 1;
 
 	if (p_shader.uniform_sets.size() > MAX_BIND_GROUPS) {
 		ERR_FAIL_V_MSG(false, vformat("WebGPU: Shader '%s' uses %d uniform sets, exceeding the maximum of %d bind groups.", name_str, p_shader.uniform_sets.size(), MAX_BIND_GROUPS));
@@ -243,8 +241,8 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 			continue;
 		}
 		uint32_t &end = group_binding_end[rm.wgpu_group];
-		if (rm.wgpu_group == wgpu_header.push_constant_group && end == wgpu_header.push_constant_binding) {
-			end++;
+		if (rm.wgpu_group == PUSH_CONSTANT_GROUP && end == set3_dense_binding_count) {
+			end++; // Kept for push constants even without any, so that sets work with shaders that have them.
 		}
 		rm.wgpu_depth_alias_binding = end++;
 		// Recorded for every shader, so sets stay compatible; unused aliases have no stages and are omitted.
@@ -429,6 +427,9 @@ uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_extra_data(const
 	wgpu_binding_stages.clear();
 	memcpy(&wgpu_header, p_bytes, sizeof(HeaderData));
 	const uint32_t stages_count = wgpu_header.total_binding_stages_count;
+	if (stages_count > MAX_BINDING_STAGES) {
+		return sizeof(HeaderData); // Damaged data; get_webgpu_manifest() refuses it.
+	}
 	wgpu_binding_stages.resize(stages_count);
 	const uint32_t stages_bytes = stages_count * uint32_t(sizeof(uint32_t));
 	if (stages_bytes > 0) {
@@ -443,28 +444,41 @@ uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_binding_uniform_
 }
 
 uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint32_t p_index) {
-	memcpy(&wgpu_uniforms_data.ptrw()[p_index], p_bytes, sizeof(UniformData));
+	if (p_index < uint32_t(wgpu_uniforms_data.size())) {
+		memcpy(&wgpu_uniforms_data.ptrw()[p_index], p_bytes, sizeof(UniformData));
+	}
 	return sizeof(UniformData);
 }
 
-RenderingShaderContainerWebGPU::WebGPUShaderManifest RenderingShaderContainerWebGPU::get_webgpu_manifest() const {
-	WebGPUShaderManifest manifest;
-	manifest.header = wgpu_header;
-	manifest.binding_stages = wgpu_binding_stages;
+bool RenderingShaderContainerWebGPU::get_webgpu_manifest(WebGPUShaderManifest &r_manifest) const {
+	const uint32_t stages_count = wgpu_binding_stages.size();
+	ERR_FAIL_COND_V(stages_count != wgpu_header.total_binding_stages_count, false);
+	if (wgpu_header.push_constant_size > 0) {
+		ERR_FAIL_COND_V(wgpu_header.push_constant_group != PUSH_CONSTANT_GROUP || wgpu_header.push_constant_binding >= MAX_BINDING, false);
+	}
+	for (const UniformData &ud : wgpu_uniforms_data) {
+		ERR_FAIL_COND_V(ud.wgpu_binding >= MAX_BINDING || ud.binding_count > MAX_BINDING - ud.wgpu_binding, false);
+		ERR_FAIL_COND_V(ud.binding_stages_offset > stages_count || ud.binding_count > stages_count - ud.binding_stages_offset, false);
+		ERR_FAIL_COND_V(ud.depth_alias_binding != UINT32_MAX && ud.depth_alias_binding >= MAX_BINDING, false);
+		ERR_FAIL_COND_V(RDC::UniformType(ud.rd_type) == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE && (ud.binding_count % 2) != 0, false);
+	}
 
+	r_manifest.header = wgpu_header;
+	r_manifest.binding_stages = wgpu_binding_stages;
 	const uint32_t set_count = reflection_binding_set_uniforms_count.size();
-	manifest.uniform_sets.resize(set_count);
+	r_manifest.uniform_sets.resize(set_count);
 	uint32_t start = 0;
 	for (uint32_t i = 0; i < set_count; i++) {
 		const uint32_t count = reflection_binding_set_uniforms_count[i];
-		Vector<UniformData> &set_vec = manifest.uniform_sets.ptrw()[i];
+		ERR_FAIL_COND_V(count > uint32_t(wgpu_uniforms_data.size()) - start, false);
+		Vector<UniformData> &set_vec = r_manifest.uniform_sets.ptrw()[i];
 		set_vec.resize(count);
 		if (count > 0) {
 			memcpy(set_vec.ptrw(), &wgpu_uniforms_data.ptr()[start], count * sizeof(UniformData));
 		}
 		start += count;
 	}
-	return manifest;
+	return true;
 }
 
 // RenderingShaderContainerFormatWebGPU

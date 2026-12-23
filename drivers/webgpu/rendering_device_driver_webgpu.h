@@ -206,6 +206,7 @@ private:
 		LocalVector<WGPUTextureFormat> view_formats;
 		uint64_t alloc_size = 0;
 		uint64_t last_use_generation = 0;
+		uint64_t replay_batch = 0; // See _record_texture_used_in_batch().
 	};
 
 	struct Sampler {
@@ -276,6 +277,9 @@ private:
 		BitField<ShaderStage> stages_bits = {};
 		bool is_compute = false;
 		LocalVector<ShaderSpecializationConstant> specialization_constants;
+		// IDs of the specialization constants that the WGSL declares as u32 overrides. RD's INT
+		// type covers both int and uint, and WebGPU rejects a negative value for a u32 override.
+		LocalVector<uint32_t> unsigned_constant_ids;
 		Vector<ImmutableSampler> immutable_samplers;
 
 		struct PushBindGroupEntry {
@@ -329,7 +333,7 @@ private:
 		LocalVector<Buffer *> owned_buffers; // Stand-ins for a buffer bound to two writable slots.
 		LocalVector<CachedBindGroup> cached_groups;
 		uint64_t cache_lru_counter = 0;
-		uint64_t resources_marked_generation = 0;
+		uint64_t resources_marked_batch = 0;
 		uint64_t last_use_generation = 0;
 	};
 
@@ -400,6 +404,7 @@ private:
 			LocalVector<bool> color_target_has_blend;
 			LocalVector<PipelineSpecializationConstant> spec_constants;
 			LocalVector<ShaderSpecializationConstant> shader_spec_constants;
+			LocalVector<uint32_t> unsigned_constant_ids;
 		};
 		RenderDesc *render_desc = nullptr;
 		// Multiview emulation: the same pipeline with the view index override set to 1, 2, ...
@@ -555,7 +560,7 @@ private:
 
 	struct ReplayState {
 		bool detached = false;
-		static constexpr uint32_t MAX_BIND_GROUPS = 8;
+		static constexpr uint32_t MAX_BIND_GROUPS = 4;
 
 		struct BoundGroup {
 			WGPUBindGroup group = nullptr;
@@ -652,16 +657,19 @@ private:
 		Buffer *buffer = nullptr;
 		uint64_t begin = 0;
 		uint64_t end = 0;
+		uint64_t generation = 0; // Of the submission that writes the range.
 	};
 	LocalVector<PendingReadback> pending_readbacks;
 	void _queue_readback(Buffer *p_buffer, uint64_t p_offset, uint64_t p_size);
-	Error _resolve_readbacks();
+	Error _resolve_readbacks(uint64_t p_generation);
 
 	// Reusable per-submission scratch storage (no per-frame heap allocation beyond growth).
 	LocalVector<UploadedRange> replay_uploaded_ranges;
 	LocalVector<UploadedRange> prewritten_ranges;
 	LocalVector<Buffer *> gpu_written_buffers;
-	LocalVector<Texture *> replay_used_textures;
+	// Commands of the current encoder that touched a texture set its replay_batch to this; a new
+	// encoder starts a new batch.
+	uint64_t replay_batch = 1;
 	LocalVector<AcquiredSwapChain> replay_acquired_swap_chains;
 	LocalVector<RenderPassClearValue> replay_clear_values;
 	LocalVector<WGPURenderPassColorAttachment> replay_color_attachments;
