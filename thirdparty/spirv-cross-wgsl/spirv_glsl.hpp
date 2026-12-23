@@ -1008,8 +1008,10 @@ protected:
 	void begin_for_loop(const SPIRBlock &block, const SPIRBlock &test_block, const std::string &initializer,
 	                    const std::string &condition, const std::string &step);
 	void begin_while_loop(const std::string &condition);
-	void begin_bounded_loop(const std::string &initializer, const std::string &limit, const std::string &step,
-	                        const std::string &condition);
+	// Opens a loop which counts its passes, and returns the name of the counter.
+	std::string begin_guarded_loop();
+	void break_unless(const std::string &condition);
+	bool loop_counter_can_start_at_zero(const SPIRVariable &var) const;
 	std::string get_loop_counter_limit(const SPIRBlock &block, const SPIRBlock &test_block,
 	                                   const std::string &condition, const std::string &step);
 

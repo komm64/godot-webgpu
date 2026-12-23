@@ -19197,11 +19197,35 @@ string CompilerGLSL::get_loop_counter_limit(const SPIRBlock &block, const SPIRBl
 	return "";
 }
 
-void CompilerGLSL::begin_bounded_loop(const string &initializer, const string &limit, const string &step,
-                                      const string &condition)
+bool CompilerGLSL::loop_counter_can_start_at_zero(const SPIRVariable &var) const
 {
-	statement("for (", initializer, "; ", limit, "; ", step, ")");
-	begin_scope();
+	// Tint can only compute the range of a counter which starts at a constant.
+	auto *start = maybe_get<SPIRConstant>(var.static_expression);
+	if (start && !start->specialization)
+		return false;
+
+	// The variable becomes a constant in the body, so only the loop header may write it, which it does with
+	// two stores, or with the phi. Any other use than a load may be a write. Literals which happen to alias
+	// the ID only make this conservative.
+	if (var.phi_variable)
+		return true;
+	uint32_t store_count = 0;
+	for (auto block_id : current_function->blocks)
+	{
+		for (auto &i : get<SPIRBlock>(block_id).ops)
+		{
+			auto *ops = stream(i);
+			if (static_cast<Op>(i.op) == OpStore && ops[0] == var.self)
+				store_count++;
+			else if (static_cast<Op>(i.op) != OpLoad && find(ops, ops + i.length, uint32_t(var.self)) != ops + i.length)
+				return false;
+		}
+	}
+	return store_count == 2;
+}
+
+void CompilerGLSL::break_unless(const string &condition)
+{
 	if (!condition.empty())
 		statement("if (!(", condition, ")) { break; }");
 }
@@ -19222,20 +19246,45 @@ void CompilerGLSL::begin_for_loop(const SPIRBlock &block, const SPIRBlock &test_
 	if (control_flow.bounded_loops && !initializer.empty())
 		limit = get_loop_counter_limit(block, test_block, condition, step);
 
-	if (limit.empty())
-		begin_bounded_loop(initializer, condition, step, "");
-	else
-		begin_bounded_loop(initializer, limit, step, condition);
+	if (!limit.empty())
+	{
+		auto &var = get<SPIRVariable>(block.loop_variables.front());
+		if (loop_counter_can_start_at_zero(var))
+		{
+			auto name = to_name(var.self);
+			auto start = join(name, "_start");
+			update_name_cache(local_variable_names, block_names, start);
+			statement("let ", start, " = ", to_unpacked_expression(var.static_expression, false), ";");
+			auto count = begin_guarded_loop();
+			if (get_variable_data_type(var).basetype == SPIRType::Int)
+				count = join("bitcast<i32>(", count, ")");
+			statement("let ", name, " = ", start, " + ", count, ";");
+			break_unless(condition);
+			return;
+		}
+	}
+
+	statement("for (", initializer, "; ", limit.empty() ? condition : limit, "; ", step, ")");
+	begin_scope();
+	if (!limit.empty())
+		break_unless(condition);
+}
+
+string CompilerGLSL::begin_guarded_loop()
+{
+	auto guard = join("loop_guard_", loop_guard_count++);
+	add_variable(local_variable_names, block_names, guard);
+	statement("for (var ", guard, " = 0u; ", guard, " < 4294967295u; ", guard, " += 1u)");
+	begin_scope();
+	return guard;
 }
 
 void CompilerGLSL::begin_while_loop(const string &condition)
 {
 	if (control_flow.bounded_loops)
 	{
-		auto guard = join("loop_guard_", loop_guard_count++);
-		add_variable(local_variable_names, block_names, guard);
-		begin_bounded_loop(join("var ", guard, " = 0u"), join(guard, " < 4294967295u"), join(guard, " += 1u"),
-		                   condition);
+		begin_guarded_loop();
+		break_unless(condition);
 		return;
 	}
 
