@@ -634,6 +634,7 @@ private:
 	uint64_t total_memory_used = 0;
 
 	uint64_t submitted_generation = 0;
+	uint64_t registered_generation = 0;
 	uint64_t completed_generation = 0;
 	uint64_t awaited_generation = 0; // The fence_wait() in progress, 0 if none.
 	bool device_lost = false;
@@ -658,6 +659,8 @@ private:
 
 	// Reusable per-submission scratch storage (no per-frame heap allocation beyond growth).
 	LocalVector<UploadedRange> replay_uploaded_ranges;
+	LocalVector<UploadedRange> prewritten_ranges;
+	LocalVector<Buffer *> gpu_written_buffers;
 	LocalVector<Texture *> replay_used_textures;
 	LocalVector<AcquiredSwapChain> replay_acquired_swap_chains;
 	LocalVector<RenderPassClearValue> replay_clear_values;
@@ -711,6 +714,8 @@ private:
 	LocalVector<UnpackPipeline> unpack_pipelines;
 
 	Error _submit_and_signal(Fence *p_fence, WGPUCommandBuffer p_cmd_buf = nullptr);
+	void _register_work_done(uint64_t p_generation);
+	void _ensure_retirement_progress();
 	void _prune_completed_submissions(WorkDoneContext *p_fired_ctx);
 
 	template <typename T>
@@ -724,6 +729,9 @@ private:
 	void _record_texture_used_in_batch(Texture *p_tex);
 	bool _is_texture_used_in_batch(Texture *p_tex) const;
 	Error _flush_and_reopen_encoder(ReplayState &r_state);
+	static bool _get_upload_range(Buffer *p_buf, uint64_t p_offset, uint64_t p_size, UploadedRange &r_range);
+	static void _write_upload_range(WGPUQueue p_queue, const UploadedRange &p_range);
+	void _prewrite_copy_sources(WGPUQueue p_queue, VectorView<CommandBufferID> p_cmd_buffers);
 	Error _upload_cpu_buffer_range(ReplayState &r_state, Buffer *p_buf, uint64_t p_offset, uint64_t p_size);
 	void _upload_dirty_persistent_buffers(WGPUQueue p_queue);
 	WGPUTextureView _acquire_swap_chain_view(SwapChain *p_swap_chain);

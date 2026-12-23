@@ -84,8 +84,9 @@ resource in conflicting ways inside one pass, so replay does not handle it.
 `buffer_map()` returns the memory, and it stays valid until unmapped.
 
 - *Staging (upload).* At submission, the ranges named by copy commands are
-  sent with `writeBuffer()` to the GPU twin, then copied by encoded commands,
-  so uploads keep their order within one command buffer. Ranges that are not
+  sent with `writeBuffer()` to the GPU twin, then copied by encoded commands.
+  Synchronous replay combines ranges up to 4 KiB apart before encoding,
+  except for sources also written by GPU commands. Ranges that are not
   4-byte aligned are repacked into private padded storage first; a compute
   copy writes the destination one word per invocation so neighbouring bytes
   survive. `MAP_READ` buffers are never bound as storage.
@@ -146,7 +147,9 @@ until that prototype has decided how synchronous waits work.
 
 **Fences.** A detached transfer clears the fence generation. Worker waits
 and waits on detached fences return immediately. Each GPU submission gets a
-generation number, completed by `onSubmittedWorkDone()`. A fence knows the
+generation number. A fenced submission's `onSubmittedWorkDone()` covers
+earlier submissions too. Waits and resource retirement request a callback
+when necessary, even if rendering stops. A fence knows the
 generation it was last signalled with. A download is complete only when its
 `mapAsync()` has resolved, the bytes are copied into CPU memory and the
 buffer is unmapped; these are tracked separately from the fence.

@@ -95,6 +95,7 @@ void RenderingDeviceDriverWebGPU::_on_work_done(WGPUQueueWorkDoneStatus p_status
 
 	driver->_drain_retire_list(driver->device_lost);
 	driver->_prune_completed_submissions(p_ctx);
+	driver->_ensure_retirement_progress();
 	if (driver->awaited_generation != 0 && (driver->device_lost || driver->completed_generation >= driver->awaited_generation)) {
 		driver->awaited_generation = 0;
 		godot_js_webgpu_resume();
@@ -159,6 +160,22 @@ void RenderingDeviceDriverWebGPU::_retire_resource(RetiredResource::Kind p_kind,
 	retired.kind = p_kind;
 	retired.handle = p_handle;
 	retire_list.push_back(retired);
+	if (p_last_use_generation <= submitted_generation) {
+		_ensure_retirement_progress();
+	}
+}
+
+void RenderingDeviceDriverWebGPU::_ensure_retirement_progress() {
+	// A pending callback will check again, giving the next frame fence a chance to cover transfers.
+	if (device_lost || !pending_submissions.is_empty() || registered_generation == submitted_generation) {
+		return;
+	}
+	for (const RetiredResource &entry : retire_list) {
+		if (entry.generation <= submitted_generation) {
+			_register_work_done(entry.generation);
+			return;
+		}
+	}
 }
 
 void RenderingDeviceDriverWebGPU::_drain_retire_list(bool p_force) {
@@ -224,8 +241,20 @@ Error RenderingDeviceDriverWebGPU::_submit_and_signal(Fence *p_fence, WGPUComman
 	if (p_fence) {
 		p_fence->detached = false;
 		p_fence->generation = gen;
+		_register_work_done(gen);
+	} else {
+		_ensure_retirement_progress();
 	}
+	return OK;
+}
 
+void RenderingDeviceDriverWebGPU::_register_work_done(uint64_t p_generation) {
+	if (device_lost || p_generation <= registered_generation) {
+		return;
+	}
+	// The callback covers everything queued at registration, including later unfenced submits.
+	const uint64_t gen = submitted_generation;
+	registered_generation = gen;
 	WorkDoneContext *ctx = memnew(WorkDoneContext);
 	ctx->driver = this;
 	ctx->generation = gen;
@@ -236,7 +265,7 @@ Error RenderingDeviceDriverWebGPU::_submit_and_signal(Fence *p_fence, WGPUComman
 	cb.userdata1 = ctx;
 	cb.userdata2 = nullptr;
 
-	WGPUFuture future = wgpuQueueOnSubmittedWorkDone(queue, cb);
+	WGPUFuture future = wgpuQueueOnSubmittedWorkDone(context_driver->wgpu_queue(), cb);
 	// Guard against the callback having already fired synchronously during registration.
 	if (completed_generation < gen && !device_lost) {
 		PendingSubmission pending;
@@ -245,7 +274,6 @@ Error RenderingDeviceDriverWebGPU::_submit_and_signal(Fence *p_fence, WGPUComman
 		pending.context = ctx;
 		pending_submissions.push_back(pending);
 	}
-	return OK;
 }
 
 /*****************/
@@ -2133,6 +2161,7 @@ Error RenderingDeviceDriverWebGPU::fence_wait(FenceID p_fence) {
 		return OK;
 	}
 
+	_register_work_done(fence->generation);
 	if (device_lost) {
 		ERR_FAIL_V_MSG(FAILED, "WebGPU: fence_wait failed because the device was lost.");
 	}
@@ -2287,19 +2316,127 @@ Error RenderingDeviceDriverWebGPU::_flush_and_reopen_encoder(ReplayState &r_stat
 	return OK;
 }
 
-Error RenderingDeviceDriverWebGPU::_upload_cpu_buffer_range(ReplayState &r_state, Buffer *p_buf, uint64_t p_offset, uint64_t p_size) {
-	if (r_state.detached || !p_buf || !p_buf->cpu || p_buf->is_dynamic() || p_size == 0) {
-		return OK;
+bool RenderingDeviceDriverWebGPU::_get_upload_range(Buffer *p_buf, uint64_t p_offset, uint64_t p_size, UploadedRange &r_range) {
+	if (!p_buf || !p_buf->cpu || p_buf->is_dynamic() || !p_size || p_offset >= p_buf->alloc_size) {
+		return false;
 	}
-	if (p_offset >= p_buf->alloc_size) {
-		return OK;
-	}
+	const uint64_t end = p_offset + MIN(p_size, p_buf->alloc_size - p_offset);
+	r_range.buffer = p_buf;
+	r_range.start = p_offset & ~3ULL;
+	r_range.end = MIN(STEPIFY(end, 4ULL), p_buf->alloc_size);
+	return r_range.end > r_range.start;
+}
 
-	const uint64_t end_clamped = MIN(p_offset + p_size, p_buf->alloc_size);
-	const uint64_t aligned_start = p_offset & ~3ULL;
-	const uint64_t aligned_end = MIN(STEPIFY(end_clamped, 4ULL), p_buf->alloc_size);
-	if (aligned_end <= aligned_start) {
+void RenderingDeviceDriverWebGPU::_write_upload_range(WGPUQueue p_queue, const UploadedRange &p_range) {
+	Buffer *buf = p_range.buffer;
+	wgpuQueueWriteBuffer(p_queue, buf->gpu, p_range.start, buf->cpu + p_range.start, size_t(p_range.end - p_range.start));
+}
+
+void RenderingDeviceDriverWebGPU::_prewrite_copy_sources(WGPUQueue p_queue, VectorView<CommandBufferID> p_cmd_buffers) {
+	gpu_written_buffers.clear();
+	auto exclude = [&](Buffer *p_buf) {
+		if (p_buf && p_buf->cpu && !p_buf->is_dynamic() && !gpu_written_buffers.has(p_buf)) {
+			gpu_written_buffers.push_back(p_buf);
+		}
+	};
+	auto collect = [&](Buffer *p_buf, uint64_t p_offset, uint64_t p_size) {
+		UploadedRange range;
+		if (!_get_upload_range(p_buf, p_offset, p_size, range) || !p_buf->gpu) {
+			return;
+		}
+		// A new region can bridge several previously separate runs.
+		for (uint32_t i = 0; i < prewritten_ranges.size();) {
+			const UploadedRange &other = prewritten_ranges[i];
+			if (other.buffer != p_buf || other.start > range.end + 4096 || range.start > other.end + 4096) {
+				i++;
+				continue;
+			}
+			range.start = MIN(range.start, other.start);
+			range.end = MAX(range.end, other.end);
+			prewritten_ranges.remove_at_unordered(i);
+		}
+		prewritten_ranges.push_back(range);
+	};
+
+	using CmdType = WebGPUCommandList::CmdType;
+	for (uint32_t i = 0; i < p_cmd_buffers.size(); i++) {
+		const WebGPUCommandList *list = reinterpret_cast<const WebGPUCommandList *>(uintptr_t(p_cmd_buffers[i].id));
+		if (!list) {
+			continue;
+		}
+		for (const WebGPUCommandList::Cmd &cmd : list->cmds) {
+			switch (cmd.type) {
+				case CmdType::CLEAR_BUFFER:
+					exclude(reinterpret_cast<Buffer *>(uintptr_t(cmd.clear_buffer.buffer.id)));
+					break;
+				case CmdType::COPY_TEXTURE_TO_BUFFER:
+					exclude(reinterpret_cast<Buffer *>(uintptr_t(cmd.copy_buffer_texture.buffer.id)));
+					break;
+				case CmdType::COPY_BUFFER: {
+					exclude(reinterpret_cast<Buffer *>(uintptr_t(cmd.copy_buffer.dst_buffer.id)));
+					Buffer *src = reinterpret_cast<Buffer *>(uintptr_t(cmd.copy_buffer.src_buffer.id));
+					const BufferCopyRegion *regions = list->get_array<BufferCopyRegion>(cmd.data_offset);
+					for (uint32_t r = 0; r < cmd.data_count; r++) {
+						collect(src, regions[r].src_offset, regions[r].size);
+					}
+				} break;
+				case CmdType::COPY_BUFFER_TO_TEXTURE: {
+					Buffer *src = reinterpret_cast<Buffer *>(uintptr_t(cmd.copy_buffer_texture.buffer.id));
+					Texture *tex = reinterpret_cast<Texture *>(uintptr_t(cmd.copy_buffer_texture.texture.id));
+					if (!src || !src->cpu || src->is_dynamic() || !tex || !tex->tex) {
+						break;
+					}
+					const BufferTextureCopyRegion *regions = list->get_array<BufferTextureCopyRegion>(cmd.data_offset);
+					for (uint32_t r = 0; r < cmd.data_count; r++) {
+						const BufferTextureCopyRegion &reg = regions[r];
+						WGPUTexelCopyBufferInfo info = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+						WGPUExtent3D size = WGPU_EXTENT_3D_INIT;
+						collect(src, reg.buffer_offset, _copy_layout(tex, reg, _aspect_enum_to_wgpu(reg.texture_subresource.aspect), info, size));
+					}
+				} break;
+				case CmdType::BIND_RENDER_UNIFORM_SETS:
+				case CmdType::BIND_COMPUTE_UNIFORM_SETS: {
+					const UniformSetID *sets = list->get_array<UniformSetID>(cmd.data_offset);
+					for (uint32_t s = 0; s < cmd.data_count; s++) {
+						const UniformSet *set = reinterpret_cast<const UniformSet *>(uintptr_t(sets[s].id));
+						if (set) {
+							for (const UniformSet::Binding &binding : set->bindings) {
+								if (binding.writable) {
+									exclude(binding.buffer);
+								}
+							}
+						}
+					}
+				} break;
+				default:
+					break;
+			}
+		}
+	}
+	for (uint32_t i = prewritten_ranges.size(); i > 0; i--) {
+		const UploadedRange &range = prewritten_ranges[i - 1];
+		if (gpu_written_buffers.has(range.buffer)) {
+			prewritten_ranges.remove_at_unordered(i - 1);
+		} else {
+			_write_upload_range(p_queue, range);
+			_mark_used(range.buffer);
+		}
+	}
+}
+
+Error RenderingDeviceDriverWebGPU::_upload_cpu_buffer_range(ReplayState &r_state, Buffer *p_buf, uint64_t p_offset, uint64_t p_size) {
+	UploadedRange range;
+	if (r_state.detached || !_get_upload_range(p_buf, p_offset, p_size, range)) {
 		return OK;
+	}
+	const uint64_t aligned_start = range.start;
+	const uint64_t aligned_end = range.end;
+	// These sources stay unchanged through synchronous replay, including encoder splits.
+	for (const UploadedRange &ur : prewritten_ranges) {
+		if (ur.buffer == p_buf && ur.start <= aligned_start && ur.end >= aligned_end) {
+			_mark_used(p_buf);
+			return OK;
+		}
 	}
 
 	bool overlaps = false;
@@ -2331,13 +2468,7 @@ Error RenderingDeviceDriverWebGPU::_upload_cpu_buffer_range(ReplayState &r_state
 		}
 	}
 
-	const uint64_t aligned_size = aligned_end - aligned_start;
-	wgpuQueueWriteBuffer(r_state.queue, p_buf->gpu, aligned_start, p_buf->cpu + aligned_start, size_t(aligned_size));
-
-	UploadedRange range;
-	range.buffer = p_buf;
-	range.start = aligned_start;
-	range.end = aligned_end;
+	_write_upload_range(r_state.queue, range);
 	replay_uploaded_ranges.push_back(range);
 	_mark_used(p_buf);
 	return OK;
@@ -4227,6 +4358,7 @@ Error RenderingDeviceDriverWebGPU::_execute(VectorView<CommandBufferID> p_cmd_bu
 	replay_used_textures.clear();
 	replay_acquired_swap_chains.clear();
 
+	prewritten_ranges.clear();
 	if (p_writes) {
 		for (const StagingWrite &write : *p_writes) {
 			ERR_FAIL_NULL_V(write.buffer->gpu, FAILED);
@@ -4234,6 +4366,7 @@ Error RenderingDeviceDriverWebGPU::_execute(VectorView<CommandBufferID> p_cmd_bu
 		}
 	} else {
 		_upload_dirty_persistent_buffers(queue);
+		_prewrite_copy_sources(queue, p_cmd_buffers);
 	}
 
 	WGPUCommandBuffer final_cmd_buf = nullptr;
