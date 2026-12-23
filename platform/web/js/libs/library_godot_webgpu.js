@@ -29,8 +29,16 @@
 /**************************************************************************/
 
 const GodotWebGPU = {
-	$GodotWebGPU__deps: ['$GodotRuntime'],
-	$GodotWebGPU__postset: 'GodotWebGPU.patchViewUsage();',
+	$GodotWebGPU__deps: ['$GodotRuntime', 'emwgpuOnCreateComputePipelineCompleted', 'emwgpuOnCreateRenderPipelineCompleted',
+		'emwgpuOnPopErrorScopeCompleted', 'emwgpuOnWorkDoneCompleted'],
+	$GodotWebGPU__postset: function () {
+		// A pipeline can still be compiling when the game quits. Exiting the
+		// runtime destroys emdawnwebgpu's event table, so a completion that
+		// arrives later must not enter the module: it reads out of bounds.
+		addAtExit('_emwgpuOnCreateComputePipelineCompleted = _emwgpuOnCreateRenderPipelineCompleted = '
+			+ '_emwgpuOnPopErrorScopeCompleted = _emwgpuOnWorkDoneCompleted = () => {};');
+		return 'GodotWebGPU.patchViewUsage();';
+	},
 	$GodotWebGPU: {
 		running: false,
 		iterate: null,
@@ -47,7 +55,7 @@ const GodotWebGPU = {
 			GPUTexture.prototype.godotViewUsage = true;
 			GPUTexture.prototype.createView = function (p_desc) {
 				if (p_desc && p_desc.usage === undefined && (this.usage & STORAGE)
-						&& typeof p_desc.format === 'string' && p_desc.format.endsWith('-srgb') && p_desc.format !== this.format) {
+					&& typeof p_desc.format === 'string' && p_desc.format.endsWith('-srgb') && p_desc.format !== this.format) {
 					p_desc.usage = this.usage & ~STORAGE;
 				}
 				// emdawnwebgpu has no swizzle field either; the driver sets it
@@ -55,7 +63,7 @@ const GodotWebGPU = {
 				const swizzle = GodotWebGPU.nextSwizzle;
 				if (swizzle) {
 					GodotWebGPU.nextSwizzle = null;
-					p_desc = Object.assign({}, p_desc, { swizzle: swizzle, usage: GPUTextureUsage.TEXTURE_BINDING });
+					return createView.call(this, { ...p_desc, swizzle: swizzle, usage: GPUTextureUsage.TEXTURE_BINDING });
 				}
 				return createView.call(this, p_desc);
 			};

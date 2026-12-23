@@ -11,6 +11,7 @@ if (process && process.env && process.env.npm_command && !fs.existsSync('./platf
 }
 
 const emscriptenGlobals = {
+	'Asyncify': true,
 	'ERRNO_CODES': true,
 	'FS': true,
 	'GL': true,
@@ -25,9 +26,11 @@ const emscriptenGlobals = {
 	'Module': true,
 	'UTF8ToString': true,
 	'UTF8Decoder': true,
+	'WebGPU': true,
 	'_emscripten_webgl_get_current_context': true,
 	'_free': true,
 	'_malloc': true,
+	'addAtExit': true,
 	'autoAddDeps': true,
 	'addToLibrary': true,
 	'addOnPostRun': true,
