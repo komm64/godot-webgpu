@@ -261,25 +261,38 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 			shader_free(ShaderID(shader));
 			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: invalid shader stage %d in shader '%s'.", int(stage), shader_name));
 		}
-		Vector<uint8_t> buffer;
-		std::string_view wgsl;
-		if (!_container_get_wgsl(wgpu_container, i, buffer, wgsl)) {
+		if (wgpu_container->shaders[i].code_compressed_bytes.is_empty()) {
 			shader_free(ShaderID(shader));
-			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: no usable WGSL for shader '%s' stage %s.", shader_name, SHADER_STAGE_NAMES[stage]));
-		}
-		if (!_shader_create_module(shader, stage, wgsl)) {
-			shader_free(ShaderID(shader));
-			return ShaderID();
+			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: no WGSL for shader '%s' stage %s.", shader_name, SHADER_STAGE_NAMES[stage]));
 		}
 	}
+	shader->source = wgpu_container;
 	if (!_shader_create_layouts(shader)) {
 		shader_free(ShaderID(shader));
 		return ShaderID();
 	}
-	if (!shader->storage_textures.is_empty()) {
-		shader->source = wgpu_container;
-	}
 	return ShaderID(shader);
+}
+
+// Creates the module of a stage when the first pipeline needs it, because most of the shader
+// variants that the renderer creates never get a pipeline. Null if the shader lacks the stage.
+WGPUShaderModule RenderingDeviceDriverWebGPU::_shader_get_module(Shader *p_shader, ShaderStage p_stage) {
+	if (p_shader->modules[p_stage] || p_shader->source.is_null()) {
+		return p_shader->modules[p_stage];
+	}
+	for (int64_t i = 0; i < p_shader->source->shaders.size(); i++) {
+		if (p_shader->source->shaders[i].shader_stage != p_stage) {
+			continue;
+		}
+		Vector<uint8_t> buffer;
+		std::string_view wgsl;
+		ERR_FAIL_COND_V_MSG(!_container_get_wgsl(p_shader->source, i, buffer, wgsl), nullptr,
+				vformat("WebGPU: no usable WGSL for shader '%s' stage %s.", p_shader->name, SHADER_STAGE_NAMES[p_stage]));
+		if (!_shader_create_module(p_shader, p_stage, wgsl)) {
+			return nullptr;
+		}
+	}
+	return p_shader->modules[p_stage];
 }
 
 bool RenderingDeviceDriverWebGPU::_shader_create_module(Shader *p_shader, ShaderStage p_stage, std::string_view p_wgsl) {
@@ -747,6 +760,9 @@ void RenderingDeviceDriverWebGPU::shader_destroy_modules(ShaderID p_shader) {
 			wgpuShaderModuleRelease(shader->modules[i]);
 			shader->modules[i] = nullptr;
 		}
+	}
+	if (shader->storage_textures.is_empty()) { // Otherwise storage variants still need it.
+		shader->source.unref();
 	}
 }
 

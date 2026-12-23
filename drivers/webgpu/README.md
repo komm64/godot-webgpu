@@ -220,7 +220,8 @@ because the browser may otherwise hold it back until the current task ends, and
 loading can block for seconds. One callback per variant publishes the
 handle, or releases it when the pipeline was freed meanwhile. While a specialized
 pipeline compiles, `render_pipeline_is_ready()` makes the renderer draw with
-the ubershader. A submission scans its recorded commands and, before it opens
+the ubershader. Shader modules are created with the first pipeline that needs
+them: more than half of the shader variants the renderer creates never get one. A submission scans its recorded commands and, before it opens
 an encoder, suspends once until every pipeline it uses is ready. It never
 skips a draw because a pipeline is late.
 

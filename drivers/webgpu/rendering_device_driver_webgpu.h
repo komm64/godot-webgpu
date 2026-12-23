@@ -170,7 +170,8 @@ private:
 
 	struct Shader {
 		String name;
-		WGPUShaderModule modules[SHADER_STAGE_MAX] = {};
+		WGPUShaderModule modules[SHADER_STAGE_MAX] = {}; // See _shader_get_module().
+		Ref<RenderingShaderContainerWebGPU> source;
 		LocalVector<WGPUBindGroupLayout> bind_group_layouts;
 		WGPUPipelineLayout pipeline_layout = nullptr;
 		RenderingShaderContainerWebGPU::WebGPUShaderManifest manifest;
@@ -197,7 +198,7 @@ private:
 		uint32_t buffer_image_group_mask = 0;
 		// Storage images of a compute shader. Other APIs write them with the format of the bound
 		// view; WebGPU wants the declared format, so a pipeline has a variant per set of formats
-		// (see Pipeline::StorageVariant). The container is kept to make the variants from.
+		// (see Pipeline::StorageVariant).
 		struct StorageTexture {
 			uint32_t group = 0;
 			uint32_t uniform = 0; // Index in the group's list in the manifest.
@@ -206,7 +207,6 @@ private:
 			DataFormat format = DATA_FORMAT_MAX;
 		};
 		LocalVector<StorageTexture> storage_textures;
-		Ref<RenderingShaderContainerWebGPU> source;
 		bool push_constant_dynamic_offset = false;
 		bool push_constant_shared_with_set = false;
 		uint32_t push_constant_size = 0;
@@ -661,6 +661,7 @@ private:
 	void _pipeline_requests_flush();
 	void _render_desc_free(Pipeline *p_pipeline);
 	bool _shader_create_module(Shader *p_shader, ShaderStage p_stage, std::string_view p_wgsl);
+	WGPUShaderModule _shader_get_module(Shader *p_shader, ShaderStage p_stage);
 	bool _shader_create_layouts(Shader *p_shader);
 	Shader *_shader_create_storage_variant(const Shader *p_shader, VectorView<DataFormat> p_formats);
 	Pipeline *_compute_pipeline_for_sets(Pipeline *p_pipeline, const ReplayState::BoundUniformSetSlot *p_sets);

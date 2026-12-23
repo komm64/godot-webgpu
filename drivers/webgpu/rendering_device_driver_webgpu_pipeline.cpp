@@ -654,7 +654,8 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	ERR_FAIL_COND_V(!p_render_pass.id, PipelineID());
 
 	Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_shader.id));
-	ERR_FAIL_NULL_V_MSG(shader->modules[SHADER_STAGE_VERTEX], PipelineID(),
+	WGPUShaderModule vert_module = _shader_get_module(shader, SHADER_STAGE_VERTEX);
+	ERR_FAIL_NULL_V_MSG(vert_module, PipelineID(),
 			vformat("WebGPU: render_pipeline_create missing vertex module for shader '%s'.", shader->name));
 	ERR_FAIL_NULL_V_MSG(shader->pipeline_layout, PipelineID(),
 			vformat("WebGPU: render_pipeline_create missing pipeline layout for shader '%s'.", shader->name));
@@ -749,7 +750,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	}
 
 	// Color targets from the subpass, matched with p_blend_state and p_color_attachments.
-	WGPUShaderModule frag_module = p_rasterization_state.discard_primitives ? nullptr : shader->modules[SHADER_STAGE_FRAGMENT];
+	WGPUShaderModule frag_module = p_rasterization_state.discard_primitives ? nullptr : _shader_get_module(shader, SHADER_STAGE_FRAGMENT);
 	LocalVector<WGPUColorTargetState> color_targets;
 	LocalVector<WGPUBlendState> blend_states;
 	LocalVector<bool> color_target_has_blend;
@@ -839,7 +840,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 
 	// The job may start after shader_destroy_modules(), so keep references.
 	Pipeline::RenderDesc *rd = memnew(Pipeline::RenderDesc);
-	rd->vert_module = shader->modules[SHADER_STAGE_VERTEX];
+	rd->vert_module = vert_module;
 	wgpuShaderModuleAddRef(rd->vert_module);
 	rd->frag_module = frag_module;
 	if (rd->frag_module) {
@@ -934,7 +935,8 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 	ERR_FAIL_COND_V(!p_shader.id, PipelineID());
 
 	Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_shader.id));
-	ERR_FAIL_NULL_V_MSG(shader->modules[SHADER_STAGE_COMPUTE], PipelineID(),
+	WGPUShaderModule compute_module = _shader_get_module(shader, SHADER_STAGE_COMPUTE);
+	ERR_FAIL_NULL_V_MSG(compute_module, PipelineID(),
 			vformat("WebGPU: compute_pipeline_create missing compute module for shader '%s'.", shader->name));
 	ERR_FAIL_NULL_V_MSG(shader->pipeline_layout, PipelineID(),
 			vformat("WebGPU: compute_pipeline_create missing pipeline layout for shader '%s'.", shader->name));
@@ -943,7 +945,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 	pipe->is_compute = true;
 	pipe->shader = shader;
 	// The job may start after shader_destroy_modules(), so keep a reference.
-	pipe->compute_module = shader->modules[SHADER_STAGE_COMPUTE];
+	pipe->compute_module = compute_module;
 	wgpuShaderModuleAddRef(pipe->compute_module);
 	pipe->unread_alias_mask = _unread_alias_mask(shader, p_specialization_constants);
 	for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
