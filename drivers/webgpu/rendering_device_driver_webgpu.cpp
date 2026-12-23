@@ -2814,6 +2814,11 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 		_mark_depth_float_copies_dirty(depth_written);
 	}
 	_buffer_images_copy(r_state, true);
+	r_state.bound_blend_constant = {};
+	r_state.bound_stencil_reference = 0;
+	for (ReplayState::BoundGroup &bound : r_state.render_groups) {
+		bound.group = nullptr;
+	}
 	r_state.pass_encoder = wgpuCommandEncoderBeginRenderPass(r_state.encoder, &rp_desc);
 	ERR_FAIL_NULL_MSG(r_state.pass_encoder, "WebGPU: wgpuCommandEncoderBeginRenderPass failed.");
 
@@ -2870,6 +2875,49 @@ Error RenderingDeviceDriverWebGPU::_upload_uniform_set_buffers(ReplayState &r_st
 	return OK;
 }
 
+bool RenderingDeviceDriverWebGPU::ReplayState::BoundGroup::update(WGPUBindGroup p_group, uint32_t p_count, const uint32_t *p_offsets) {
+	if (p_count > std::size(offsets)) {
+		group = nullptr;
+		return true;
+	}
+	if (group && group == p_group && count == p_count && (!count || memcmp(offsets, p_offsets, count * sizeof(uint32_t)) == 0)) {
+		return false;
+	}
+	group = p_group;
+	count = p_count;
+	if (count) {
+		memcpy(offsets, p_offsets, count * sizeof(uint32_t));
+	}
+	return true;
+}
+
+void RenderingDeviceDriverWebGPU::_set_blend_constant(ReplayState &r_state, const WGPUColor &p_color) {
+	const WGPUColor &bound = r_state.bound_blend_constant;
+	if (bound.r != p_color.r || bound.g != p_color.g || bound.b != p_color.b || bound.a != p_color.a) {
+		wgpuRenderPassEncoderSetBlendConstant(r_state.pass_encoder, &p_color);
+		r_state.bound_blend_constant = p_color;
+	}
+}
+
+void RenderingDeviceDriverWebGPU::_set_stencil_reference(ReplayState &r_state, uint32_t p_reference) {
+	if (r_state.bound_stencil_reference != p_reference) {
+		wgpuRenderPassEncoderSetStencilReference(r_state.pass_encoder, p_reference);
+		r_state.bound_stencil_reference = p_reference;
+	}
+}
+
+void RenderingDeviceDriverWebGPU::_set_render_bind_group(ReplayState &r_state, uint32_t p_group, WGPUBindGroup p_bind_group, uint32_t p_count, const uint32_t *p_offsets) {
+	if (p_group >= ReplayState::MAX_BIND_GROUPS || r_state.render_groups[p_group].update(p_bind_group, p_count, p_offsets)) {
+		wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, p_group, p_bind_group, p_count, p_offsets);
+	}
+}
+
+void RenderingDeviceDriverWebGPU::_set_compute_bind_group(ReplayState &r_state, uint32_t p_group, WGPUBindGroup p_bind_group, uint32_t p_count, const uint32_t *p_offsets) {
+	if (p_group >= ReplayState::MAX_BIND_GROUPS || r_state.compute_groups[p_group].update(p_bind_group, p_count, p_offsets)) {
+		wgpuComputePassEncoderSetBindGroup(r_state.compute_encoder, p_group, p_bind_group, p_count, p_offsets);
+	}
+}
+
 bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, bool p_indexed) {
 	if (r_state.skip_render_pass || !r_state.pass_encoder) {
 		return false;
@@ -2899,13 +2947,13 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 		r_state.render_pipeline_dirty = false;
 
 		if (pipe->enable_stencil) {
-			wgpuRenderPassEncoderSetStencilReference(r_state.pass_encoder, pipe->stencil_reference);
+			_set_stencil_reference(r_state, pipe->stencil_reference);
 			r_state.stencil_reference = pipe->stencil_reference;
 			r_state.has_stencil_reference = true;
 		}
 		if (pipe->has_static_blend_constant && !r_state.has_blend_constants) {
 			WGPUColor c = { double(pipe->blend_constant.r), double(pipe->blend_constant.g), double(pipe->blend_constant.b), double(pipe->blend_constant.a) };
-			wgpuRenderPassEncoderSetBlendConstant(r_state.pass_encoder, &c);
+			_set_blend_constant(r_state, c);
 		}
 	}
 
@@ -2943,9 +2991,9 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 					return false;
 				}
 				if (shader->push_constant_dynamic_offset) {
-					wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, shader->push_constant_group, pc_bg, 1, &ring_offset);
+					_set_render_bind_group(r_state, shader->push_constant_group, pc_bg, 1, &ring_offset);
 				} else {
-					wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, shader->push_constant_group, pc_bg, 0, nullptr);
+					_set_render_bind_group(r_state, shader->push_constant_group, pc_bg, 0, nullptr);
 				}
 				if (retire_bg) {
 					_retire_resource(RetiredResource::KIND_BIND_GROUP, pc_bg, submitted_generation + 1);
@@ -2958,7 +3006,7 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 	}
 
 	// Bind dirty uniform sets and empty gap layouts lazily.
-	LocalVector<uint32_t> dyn_offsets;
+	LocalVector<uint32_t> &dyn_offsets = dynamic_offset_scratch;
 	for (uint32_t g = 0; g < total_groups; g++) {
 		if (has_push_constants && !push_shared_with_set && g == shader->push_constant_group) {
 			continue;
@@ -2971,7 +3019,7 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 			if (!empty_bg) {
 				return false;
 			}
-			wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, g, empty_bg, 0, nullptr);
+			_set_render_bind_group(r_state, g, empty_bg, 0, nullptr);
 			r_state.render_sets_dirty_mask &= ~(1U << g);
 			continue;
 		}
@@ -2986,9 +3034,9 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 					return false;
 				}
 				if (shader->push_constant_dynamic_offset) {
-					wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, g, pc_bg, 1, &r_state.last_push_offset);
+					_set_render_bind_group(r_state, g, pc_bg, 1, &r_state.last_push_offset);
 				} else {
-					wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, g, pc_bg, 0, nullptr);
+					_set_render_bind_group(r_state, g, pc_bg, 0, nullptr);
 				}
 				if (retire_bg) {
 					_retire_resource(RetiredResource::KIND_BIND_GROUP, pc_bg, submitted_generation + 1);
@@ -3039,8 +3087,8 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 		if (!bg) {
 			return false;
 		}
-		wgpuRenderPassEncoderSetBindGroup(
-				r_state.pass_encoder,
+		_set_render_bind_group(
+				r_state,
 				g,
 				bg,
 				dyn_offsets.size(),
@@ -3091,6 +3139,9 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 
 	if (!r_state.compute_encoder) {
 		_buffer_images_copy(r_state, true);
+		for (ReplayState::BoundGroup &bound : r_state.compute_groups) {
+			bound.group = nullptr;
+		}
 		r_state.compute_encoder = wgpuCommandEncoderBeginComputePass(r_state.encoder, nullptr);
 		ERR_FAIL_NULL_V_MSG(r_state.compute_encoder, false, "WebGPU: wgpuCommandEncoderBeginComputePass failed.");
 		r_state.active_wgpu_compute_pipeline = nullptr;
@@ -3141,9 +3192,9 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 					return false;
 				}
 				if (shader->push_constant_dynamic_offset) {
-					wgpuComputePassEncoderSetBindGroup(r_state.compute_encoder, shader->push_constant_group, pc_bg, 1, &ring_offset);
+					_set_compute_bind_group(r_state, shader->push_constant_group, pc_bg, 1, &ring_offset);
 				} else {
-					wgpuComputePassEncoderSetBindGroup(r_state.compute_encoder, shader->push_constant_group, pc_bg, 0, nullptr);
+					_set_compute_bind_group(r_state, shader->push_constant_group, pc_bg, 0, nullptr);
 				}
 				if (retire_bg) {
 					_retire_resource(RetiredResource::KIND_BIND_GROUP, pc_bg, submitted_generation + 1);
@@ -3155,7 +3206,7 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 		}
 	}
 
-	LocalVector<uint32_t> dyn_offsets;
+	LocalVector<uint32_t> &dyn_offsets = dynamic_offset_scratch;
 	for (uint32_t g = 0; g < total_groups; g++) {
 		if (has_push_constants && !push_shared_with_set && g == shader->push_constant_group) {
 			continue;
@@ -3168,7 +3219,7 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 			if (!empty_bg) {
 				return false;
 			}
-			wgpuComputePassEncoderSetBindGroup(r_state.compute_encoder, g, empty_bg, 0, nullptr);
+			_set_compute_bind_group(r_state, g, empty_bg, 0, nullptr);
 			r_state.compute_sets_dirty_mask &= ~(1U << g);
 			continue;
 		}
@@ -3183,9 +3234,9 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 					return false;
 				}
 				if (shader->push_constant_dynamic_offset) {
-					wgpuComputePassEncoderSetBindGroup(r_state.compute_encoder, g, pc_bg, 1, &r_state.last_push_offset);
+					_set_compute_bind_group(r_state, g, pc_bg, 1, &r_state.last_push_offset);
 				} else {
-					wgpuComputePassEncoderSetBindGroup(r_state.compute_encoder, g, pc_bg, 0, nullptr);
+					_set_compute_bind_group(r_state, g, pc_bg, 0, nullptr);
 				}
 				if (retire_bg) {
 					_retire_resource(RetiredResource::KIND_BIND_GROUP, pc_bg, submitted_generation + 1);
@@ -3234,8 +3285,8 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 		if (!bg) {
 			return false;
 		}
-		wgpuComputePassEncoderSetBindGroup(
-				r_state.compute_encoder,
+		_set_compute_bind_group(
+				r_state,
 				g,
 				bg,
 				dyn_offsets.size(),
@@ -3868,7 +3919,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				}
 				const Color &c = cmd.blend_constants.constants;
 				WGPUColor wgpu_c = { double(c.r), double(c.g), double(c.b), double(c.a) };
-				wgpuRenderPassEncoderSetBlendConstant(r_state.pass_encoder, &wgpu_c);
+				_set_blend_constant(r_state, wgpu_c);
 				r_state.has_blend_constants = true;
 			} break;
 
@@ -5649,6 +5700,10 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		idle_fence.generation = submitted_generation;
 		fence_wait(FenceID(&idle_fence));
 	}
+	for (const auto &entry : shared_layouts) {
+		_retire_resource(RetiredResource::KIND_BIND_GROUP_LAYOUT, entry.value.layout, submitted_generation);
+	}
+	shared_layouts.clear();
 	_clear_pipelines_shutdown();
 	_depth_float_copies_shutdown();
 	while (!buffer_images.is_empty()) {

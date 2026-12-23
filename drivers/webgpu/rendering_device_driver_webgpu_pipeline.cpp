@@ -1976,9 +1976,9 @@ void RenderingDeviceDriverWebGPU::_replay_clear_attachments(
 		}
 
 		wgpuRenderPassEncoderSetPipeline(r_state.pass_encoder, clear_pipe);
-		wgpuRenderPassEncoderSetBindGroup(r_state.pass_encoder, 0, bg, 1, &ring_offset);
+		_set_render_bind_group(r_state, 0, bg, 1, &ring_offset);
 		if (key.clear_stencil) {
-			wgpuRenderPassEncoderSetStencilReference(r_state.pass_encoder, ac.value.stencil);
+			_set_stencil_reference(r_state, ac.value.stencil);
 		}
 
 		for (uint32_t r = 0; r < p_rect_count; r++) {
@@ -2017,7 +2017,7 @@ void RenderingDeviceDriverWebGPU::_replay_clear_attachments(
 				uint32_t(r_state.current_scissor.size.y));
 	}
 	if (r_state.has_stencil_reference) {
-		wgpuRenderPassEncoderSetStencilReference(r_state.pass_encoder, r_state.stencil_reference);
+		_set_stencil_reference(r_state, r_state.stencil_reference);
 	}
 	r_state.active_wgpu_render_pipeline = nullptr;
 	r_state.render_pipeline_dirty = true;

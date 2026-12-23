@@ -648,17 +648,41 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 		}
 	}
 
+	p_shader->layout_keys.resize(total_groups);
 	_on_device([=, group_entries = std::move(group_entries)] {
 		for (uint32_t g = 0; g < total_groups; g++) {
 			const LocalVector<WGPUBindGroupLayoutEntry> &entries = group_entries[g];
+			Vector<uint64_t> &key = p_shader->layout_keys[g];
+			for (const WGPUBindGroupLayoutEntry &e : entries) {
+				key.push_back(e.binding);
+				key.push_back(e.visibility);
+				key.push_back(e.buffer.type);
+				key.push_back(e.buffer.hasDynamicOffset);
+				key.push_back(e.buffer.minBindingSize);
+				key.push_back(e.sampler.type);
+				key.push_back(e.texture.sampleType);
+				key.push_back(e.texture.viewDimension);
+				key.push_back(e.texture.multisampled);
+				key.push_back(e.storageTexture.access);
+				key.push_back(e.storageTexture.format);
+				key.push_back(e.storageTexture.viewDimension);
+			}
+			if (SharedLayout *shared = shared_layouts.getptr(key)) {
+				shared->users++;
+				p_shader->bind_group_layouts[g] = shared->layout;
+				continue;
+			}
+
 			WGPUBindGroupLayoutDescriptor bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
 			bgl_desc.entryCount = entries.size();
 			bgl_desc.entries = entries.is_empty() ? nullptr : entries.ptr();
 
 			WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(device, &bgl_desc);
 			if (!bgl) {
+				_shader_release_layouts(p_shader);
 				ERR_FAIL_MSG(vformat("WebGPU: failed to create bind group layout for shader '%s' group %d.", shader_name, g));
 			}
+			shared_layouts.insert(key, SharedLayout{ bgl, 1 });
 			p_shader->bind_group_layouts[g] = bgl;
 		}
 
@@ -669,6 +693,7 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 
 		p_shader->pipeline_layout = wgpuDeviceCreatePipelineLayout(device, &pl_desc);
 		if (!p_shader->pipeline_layout) {
+			_shader_release_layouts(p_shader);
 			ERR_FAIL_MSG(vformat("WebGPU: failed to create pipeline layout for shader '%s'.", shader_name));
 		}
 	});
@@ -724,6 +749,21 @@ RenderingDeviceDriverWebGPU::Shader *RenderingDeviceDriverWebGPU::_shader_create
 	return variant;
 }
 
+void RenderingDeviceDriverWebGPU::_shader_release_layouts(Shader *p_shader) {
+	for (uint32_t i = 0; i < p_shader->bind_group_layouts.size(); i++) {
+		WGPUBindGroupLayout &layout = p_shader->bind_group_layouts[i];
+		if (layout) {
+			const Vector<uint64_t> &key = p_shader->layout_keys[i];
+			if (--shared_layouts[key].users == 0) {
+				shared_layouts.erase(key);
+				// Another shader may have used this layout in the pending submission.
+				_retire_resource(RetiredResource::KIND_BIND_GROUP_LAYOUT, layout, submitted_generation + 1);
+			}
+			layout = nullptr;
+		}
+	}
+}
+
 void RenderingDeviceDriverWebGPU::shader_free(ShaderID p_shader) {
 	_on_device([=] { _shader_free(p_shader); });
 }
@@ -738,12 +778,7 @@ void RenderingDeviceDriverWebGPU::_shader_free(ShaderID p_shader) {
 			shader->modules[i] = nullptr;
 		}
 	}
-	for (uint32_t i = 0; i < shader->bind_group_layouts.size(); i++) {
-		if (shader->bind_group_layouts[i]) {
-			_retire_resource(RetiredResource::KIND_BIND_GROUP_LAYOUT, shader->bind_group_layouts[i], shader->last_use_generation);
-			shader->bind_group_layouts[i] = nullptr;
-		}
-	}
+	_shader_release_layouts(shader);
 	if (shader->pipeline_layout) {
 		_retire_resource(RetiredResource::KIND_PIPELINE_LAYOUT, shader->pipeline_layout, shader->last_use_generation);
 		shader->pipeline_layout = nullptr;
@@ -964,7 +999,6 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 
 	_on_device([=] {
 		ERR_FAIL_NULL(shader->pipeline_layout);
-		uset->layout = shader->bind_group_layouts[p_set_index];
 	});
 	return UniformSetID(uset);
 }
@@ -1201,8 +1235,16 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 	// Build the physical resource key and WGPUBindGroupEntry list.
 	// If any dynamic buffer fell back to static (has_dynamic_offset == false),
 	// its per-frame slice offset is baked into the bind group and included in the key.
-	LocalVector<uint64_t> key;
+	LocalVector<uint64_t> &key = resource_key_scratch;
+	key.clear();
 	key.reserve(p_set->bindings.size() * 3U + (with_push ? 4U : 0U));
+
+	// Layouts contain only visible entries. Distinguish omitted slots from undeclared ones.
+	key.push_back(omitted.size());
+	for (uint64_t word : omitted) {
+		key.push_back(word);
+	}
+	key.push_back(with_push);
 
 	bool has_static_fallback_dynamic = false;
 	for (uint32_t i = 0; i < p_set->bindings.size(); i++) {
@@ -1296,6 +1338,10 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 
 	// Mark referenced resources as used by the upcoming submission.
 	auto mark_all_used = [&]() {
+		if (p_set->resources_marked_generation == submitted_generation + 1) {
+			return;
+		}
+		p_set->resources_marked_generation = submitted_generation + 1;
 		_mark_used(p_set);
 		if (p_set->shader) {
 			_mark_used(p_set->shader);
@@ -1493,7 +1539,7 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 		entry.resource_key = key;
 		entry.last_use_generation = submitted_generation + 1;
 		entry.lru_stamp = stamp;
-		p_set->cached_groups.push_back(entry);
+		p_set->cached_groups.push_back(std::move(entry));
 	}
 
 	mark_all_used();

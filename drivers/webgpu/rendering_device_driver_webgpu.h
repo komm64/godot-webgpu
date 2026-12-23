@@ -32,6 +32,7 @@
 
 #include "core/os/mutex.h"
 #include "core/os/thread.h"
+#include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
 #include "drivers/webgpu/rendering_shader_container_webgpu.h"
 #include "drivers/webgpu/webgpu_command_list.h"
@@ -212,12 +213,24 @@ private:
 		uint64_t last_use_generation = 0;
 	};
 
+	struct LayoutHasher {
+		static uint32_t hash(const Vector<uint64_t> &p_key) {
+			return hash_murmur3_buffer(p_key.ptr(), p_key.size() * sizeof(uint64_t));
+		}
+	};
+	struct SharedLayout {
+		WGPUBindGroupLayout layout = nullptr;
+		uint32_t users = 0;
+	};
+	HashMap<Vector<uint64_t>, SharedLayout, LayoutHasher> shared_layouts;
+
 	struct Shader {
 		String source_name;
 		String name;
 		WGPUShaderModule modules[SHADER_STAGE_MAX] = {}; // See _shader_get_module().
 		Ref<RenderingShaderContainerWebGPU> source;
 		LocalVector<WGPUBindGroupLayout> bind_group_layouts;
+		LocalVector<Vector<uint64_t>> layout_keys;
 		WGPUPipelineLayout pipeline_layout = nullptr;
 		RenderingShaderContainerWebGPU::WebGPUShaderManifest manifest;
 		LocalVector<LocalVector<bool>> binding_has_dynamic_offset;
@@ -308,7 +321,6 @@ private:
 
 		Shader *shader = nullptr;
 		uint32_t set_index = 0;
-		WGPUBindGroupLayout layout = nullptr;
 		LocalVector<Binding> bindings;
 		LocalVector<DepthBinding> depth_bindings;
 		LocalVector<Texture *> textures;
@@ -317,6 +329,7 @@ private:
 		LocalVector<Buffer *> owned_buffers; // Stand-ins for a buffer bound to two writable slots.
 		LocalVector<CachedBindGroup> cached_groups;
 		uint64_t cache_lru_counter = 0;
+		uint64_t resources_marked_generation = 0;
 		uint64_t last_use_generation = 0;
 	};
 
@@ -536,9 +549,25 @@ private:
 	uint64_t _copy_layout(const Texture *p_tex, const BufferTextureCopyRegion &p_region, WGPUTextureAspect p_aspect, WGPUTexelCopyBufferInfo &r_info, WGPUExtent3D &r_size) const;
 	Error _execute(VectorView<CommandBufferID> p_cmd_buffers, Fence *p_fence, bool p_present, const LocalVector<StagingWrite> *p_writes);
 
+	// Device-thread draw and dispatch preparation is synchronous and non-recursive.
+	LocalVector<uint64_t> resource_key_scratch;
+	LocalVector<uint32_t> dynamic_offset_scratch;
+
 	struct ReplayState {
 		bool detached = false;
 		static constexpr uint32_t MAX_BIND_GROUPS = 8;
+
+		struct BoundGroup {
+			WGPUBindGroup group = nullptr;
+			uint32_t count = 0;
+			uint32_t offsets[8] = {};
+
+			bool update(WGPUBindGroup p_group, uint32_t p_count, const uint32_t *p_offsets);
+		};
+		WGPUColor bound_blend_constant = {};
+		uint32_t bound_stencil_reference = 0;
+		BoundGroup render_groups[MAX_BIND_GROUPS];
+		BoundGroup compute_groups[MAX_BIND_GROUPS];
 
 		struct BoundUniformSetSlot {
 			UniformSet *set = nullptr;
@@ -718,6 +747,7 @@ private:
 	void _render_desc_free(Pipeline *p_pipeline);
 	bool _shader_create_module(Shader *p_shader, ShaderStage p_stage, std::string_view p_wgsl);
 	WGPUShaderModule _shader_get_module(Shader *p_shader, ShaderStage p_stage);
+	void _shader_release_layouts(Shader *p_shader);
 	bool _shader_create_layouts(Shader *p_shader);
 	Shader *_shader_create_storage_variant(const Shader *p_shader, VectorView<DataFormat> p_formats);
 	Pipeline *_compute_pipeline_for_sets(Pipeline *p_pipeline, const ReplayState::BoundUniformSetSlot *p_sets);
@@ -730,6 +760,10 @@ private:
 	void _push_ring_flush(WGPUQueue p_queue);
 	WGPUBindGroup _shader_get_push_bind_group(Shader *p_shader, WGPUBuffer p_buffer, uint64_t p_ring_id, uint32_t p_offset, bool &r_retire_after_submit);
 	Error _upload_uniform_set_buffers(ReplayState &r_state, UniformSet *p_set);
+	void _set_blend_constant(ReplayState &r_state, const WGPUColor &p_color);
+	void _set_stencil_reference(ReplayState &r_state, uint32_t p_reference);
+	void _set_render_bind_group(ReplayState &r_state, uint32_t p_group, WGPUBindGroup p_bind_group, uint32_t p_count, const uint32_t *p_offsets);
+	void _set_compute_bind_group(ReplayState &r_state, uint32_t p_group, WGPUBindGroup p_bind_group, uint32_t p_count, const uint32_t *p_offsets);
 	bool _prepare_render_draw(ReplayState &r_state, bool p_indexed);
 	bool _prepare_compute_dispatch(ReplayState &r_state);
 	void _replay_clear_attachments(ReplayState &r_state, const AttachmentClear *p_clears, uint32_t p_clear_count, const Rect2i *p_rects, uint32_t p_rect_count);
