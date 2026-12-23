@@ -295,6 +295,36 @@ WGPUShaderModule RenderingDeviceDriverWebGPU::_shader_get_module(Shader *p_shade
 	return p_shader->modules[p_stage];
 }
 
+// Adds the IDs of the overrides that the translator declares as `@id(N) override name : u32`.
+static void _add_unsigned_override_ids(std::string_view p_wgsl, LocalVector<uint32_t> &r_ids) {
+	static constexpr std::string_view ID_PREFIX = "@id(";
+	size_t pos = p_wgsl.find(ID_PREFIX);
+	while (pos != std::string_view::npos) {
+		size_t cursor = pos + ID_PREFIX.size();
+		uint64_t id = 0;
+		const size_t digits_start = cursor;
+		while (cursor < p_wgsl.size() && cursor - digits_start < 10 && p_wgsl[cursor] >= '0' && p_wgsl[cursor] <= '9') {
+			id = id * 10 + uint64_t(p_wgsl[cursor] - '0');
+			cursor++;
+		}
+		const size_t line_end = p_wgsl.find('\n', cursor);
+		const std::string_view line = p_wgsl.substr(cursor, line_end == std::string_view::npos ? std::string_view::npos : line_end - cursor);
+		const size_t colon = line.find(':');
+		if (cursor > digits_start && id <= UINT32_MAX && colon != std::string_view::npos && line.substr(0, colon).find("override") != std::string_view::npos) {
+			size_t type_start = colon + 1;
+			while (type_start < line.size() && line[type_start] == ' ') {
+				type_start++;
+			}
+			const size_t type_end = type_start + 3;
+			const bool is_u32 = line.substr(type_start, 3) == "u32" && (type_end == line.size() || line[type_end] == ' ' || line[type_end] == '=' || line[type_end] == ';');
+			if (is_u32 && !r_ids.has(uint32_t(id))) {
+				r_ids.push_back(uint32_t(id));
+			}
+		}
+		pos = p_wgsl.find(ID_PREFIX, cursor);
+	}
+}
+
 bool RenderingDeviceDriverWebGPU::_shader_create_module(Shader *p_shader, ShaderStage p_stage, std::string_view p_wgsl) {
 	const CharString label_utf8 = (p_shader->name + " (" + String(SHADER_STAGE_NAMES[p_stage]) + ")").utf8();
 
@@ -316,6 +346,8 @@ bool RenderingDeviceDriverWebGPU::_shader_create_module(Shader *p_shader, Shader
 	if (has_compile_error) {
 		return false;
 	}
+
+	_add_unsigned_override_ids(p_wgsl, p_shader->unsigned_constant_ids);
 
 	// The translator turns gl_ViewIndex into an override; declare it so pipelines can set it per view.
 	if (p_wgsl.find("@id(65535)") != std::string_view::npos) {

@@ -267,6 +267,7 @@ static WGPUFrontFace _front_face_to_wgpu(RDD::PolygonFrontFace p_face) {
 
 static void _build_stage_constants(
 		const LocalVector<RDD::ShaderSpecializationConstant> &p_shader_specs,
+		const LocalVector<uint32_t> &p_unsigned_ids,
 		const RDD::PipelineSpecializationConstant *p_values,
 		uint32_t p_value_count,
 		RDD::ShaderStage p_stage_bit,
@@ -282,8 +283,9 @@ static void _build_stage_constants(
 
 	for (uint32_t i = 0; i < p_value_count; i++) {
 		const RDD::PipelineSpecializationConstant &sc = p_values[i];
-		// Only pass specialization constants that the shader declares for this stage.
-		bool used_in_stage = p_shader_specs.is_empty();
+		// Only pass specialization constants that the shader declares for this stage: WebGPU
+		// rejects a key that the module does not declare.
+		bool used_in_stage = false;
 		for (uint32_t s = 0; s < p_shader_specs.size(); s++) {
 			if (p_shader_specs[s].constant_id == sc.constant_id) {
 				used_in_stage = p_shader_specs[s].stages.has_flag(p_stage_bit);
@@ -302,7 +304,9 @@ static void _build_stage_constants(
 				entry.value = sc.bool_value ? 1.0 : 0.0;
 				break;
 			case RDD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT:
-				entry.value = double(int32_t(sc.int_value));
+				// A u32 override needs the unsigned value: uint constants with bit 31 set would
+				// otherwise become negative and fail pipeline creation.
+				entry.value = p_unsigned_ids.has(sc.constant_id) ? double(uint32_t(sc.int_value)) : double(int32_t(sc.int_value));
 				break;
 			case RDD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_FLOAT:
 				entry.value = double(sc.float_value);
@@ -586,12 +590,12 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_job_start(PipelineJob *p_job)
 
 	LocalVector<std::string> vert_const_keys;
 	LocalVector<WGPUConstantEntry> vert_consts;
-	_build_stage_constants(rd.shader_spec_constants, rd.spec_constants.ptr(), rd.spec_constants.size(), RDD::SHADER_STAGE_VERTEX_BIT, vert_const_keys, vert_consts);
+	_build_stage_constants(rd.shader_spec_constants, rd.unsigned_constant_ids, rd.spec_constants.ptr(), rd.spec_constants.size(), RDD::SHADER_STAGE_VERTEX_BIT, vert_const_keys, vert_consts);
 
 	LocalVector<std::string> frag_const_keys;
 	LocalVector<WGPUConstantEntry> frag_consts;
 	if (rd.frag_module) {
-		_build_stage_constants(rd.shader_spec_constants, rd.spec_constants.ptr(), rd.spec_constants.size(), RDD::SHADER_STAGE_FRAGMENT_BIT, frag_const_keys, frag_consts);
+		_build_stage_constants(rd.shader_spec_constants, rd.unsigned_constant_ids, rd.spec_constants.ptr(), rd.spec_constants.size(), RDD::SHADER_STAGE_FRAGMENT_BIT, frag_const_keys, frag_consts);
 	}
 
 	// Rebind color target blend pointers into the local blend_states copy.
@@ -886,6 +890,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	rd->blend_states = blend_states;
 	rd->color_target_has_blend = color_target_has_blend;
 	rd->shader_spec_constants = shader->specialization_constants;
+	rd->unsigned_constant_ids = shader->unsigned_constant_ids;
 	rd->spec_constants.resize(p_specialization_constants.size());
 	for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
 		rd->spec_constants[i] = p_specialization_constants[i];
@@ -987,6 +992,7 @@ void RenderingDeviceDriverWebGPU::_compute_pipeline_job_start(PipelineJob *p_job
 	LocalVector<WGPUConstantEntry> consts;
 	_build_stage_constants(
 			pipe->shader->specialization_constants,
+			pipe->shader->unsigned_constant_ids,
 			pipe->specialization_constants.ptr(),
 			pipe->specialization_constants.size(),
 			SHADER_STAGE_COMPUTE_BIT,

@@ -218,6 +218,9 @@ private:
 		BitField<ShaderStage> stages_bits = {};
 		bool is_compute = false;
 		LocalVector<ShaderSpecializationConstant> specialization_constants;
+		// IDs of the specialization constants that the WGSL declares as u32 overrides. RD's INT
+		// type covers both int and uint, and WebGPU rejects a negative value for a u32 override.
+		LocalVector<uint32_t> unsigned_constant_ids;
 		Vector<ImmutableSampler> immutable_samplers;
 
 		struct PushBindGroupEntry {
@@ -342,6 +345,7 @@ private:
 			LocalVector<bool> color_target_has_blend;
 			LocalVector<PipelineSpecializationConstant> spec_constants;
 			LocalVector<ShaderSpecializationConstant> shader_spec_constants;
+			LocalVector<uint32_t> unsigned_constant_ids;
 		};
 		RenderDesc *render_desc = nullptr;
 		// Multiview emulation: the same pipeline with the view index override set to 1, 2, ...
