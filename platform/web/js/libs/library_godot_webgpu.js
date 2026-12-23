@@ -167,6 +167,17 @@ const GodotWebGPU = {
 		}
 		requestAnimationFrame(frame);
 	},
+
+	// With JSPI, emscripten makes these two suspend. Threads call them where
+	// they can't suspend (each one loads the GDExtensions again), so keep the
+	// versions of a build without JSPI. The libraries are already compiled.
+	_dlopen_js__deps: ['$dlopenInternal'],
+	_dlopen_js__async: false,
+	_dlopen_js: (p_handle) => dlopenInternal(p_handle, { loadAsync: false }),
+
+	fd_sync__deps: [],
+	fd_sync__async: false,
+	fd_sync: (p_fd) => 0,
 };
 
 autoAddDeps(GodotWebGPU, '$GodotWebGPU');
