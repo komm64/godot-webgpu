@@ -118,21 +118,21 @@ const Engine = (function () {
 	};
 
 	// Requests the device once per instance when the WebGPU driver is selected.
-	function requestGPU(me) {
-		if (me.config.renderingDriver !== 'webgpu' || me.config.preinitializedWebGPUDevice) {
+	function requestGPU(engine) {
+		if (engine.config.renderingDriver !== 'webgpu' || engine.config.preinitializedWebGPUDevice) {
 			return Promise.resolve();
 		}
 		// The driver waits for the GPU by suspending the engine (JSPI).
 		if (!('Suspending' in WebAssembly)) {
 			return Promise.reject(new Error('WebGPU rendering needs a newer browser (WebAssembly JSPI is missing).'));
 		}
-		if (!me.gpuPromise) {
-			me.gpuPromise = Engine.requestWebGPUDevice().then(function (result) {
-				me.config.preinitializedWebGPUDevice = result.device;
-				me.config.webgpuAdapterInfo = result.adapterInfo;
+		if (!engine.gpuPromise) {
+			engine.gpuPromise = Engine.requestWebGPUDevice().then(function (result) {
+				engine.config.preinitializedWebGPUDevice = result.device;
+				engine.config.webgpuAdapterInfo = result.adapterInfo;
 			});
 		}
-		return me.gpuPromise;
+		return engine.gpuPromise;
 	}
 
 	/**
