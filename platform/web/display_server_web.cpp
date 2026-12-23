@@ -1197,6 +1197,10 @@ DisplayServerWeb::DisplayServerWeb(const String &p_rendering_driver, DisplayServ
 	bool renderer_inited = false;
 #ifdef WEBGPU_ENABLED
 	if (p_rendering_driver == "webgpu") {
+		if (OS::get_singleton()->is_separate_thread_rendering_enabled()) {
+			r_error = ERR_UNAVAILABLE;
+			ERR_FAIL_MSG("WebGPU requires main-thread rendering. Disable Separate in rendering/driver/threads/thread_model.");
+		}
 		r_error = _init_webgpu(p_vsync_mode);
 		if (r_error != OK) {
 			return;

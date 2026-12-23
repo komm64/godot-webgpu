@@ -30,6 +30,8 @@
 
 #pragma once
 
+#include "core/os/mutex.h"
+#include "core/os/thread.h"
 #include "core/templates/local_vector.h"
 #include "drivers/webgpu/rendering_shader_container_webgpu.h"
 #include "drivers/webgpu/webgpu_command_list.h"
@@ -62,7 +64,49 @@ public:
 	static void _on_work_done(WGPUQueueWorkDoneStatus p_status, WorkDoneContext *p_ctx);
 
 private:
+	void _pipeline_free(PipelineID p_pipeline);
+	void _uniform_set_free(UniformSetID p_uniform_set);
+	void _shader_free(ShaderID p_shader);
+	void _set_object_name(ObjectType p_type, ID p_driver_id, const String &p_name);
+	void _texture_free(TextureID p_texture);
+	void _buffer_free(BufferID p_buffer);
+
+#ifdef THREADS_ENABLED
+	struct DeviceOp {
+		virtual void run() = 0;
+		virtual ~DeviceOp() = default;
+	};
+	BinaryMutex device_ops_mutex;
+	LocalVector<DeviceOp *> device_ops;
+	SafeFlag device_ops_pending;
+	bool flushing_device_ops = false;
+	void _device_ops_flush();
+#else
+	void _device_ops_flush() {}
+#endif
+
+	template <typename F>
+	void _on_device(F &&p_op) {
+#ifdef THREADS_ENABLED
+		if (!Thread::is_main_thread()) {
+			struct Op final : DeviceOp {
+				F op;
+				explicit Op(F &&p_func) : op(std::move(p_func)) {}
+				void run() override { op(); }
+			};
+			DeviceOp *op = memnew(Op(std::move(p_op)));
+			MutexLock lock(device_ops_mutex);
+			device_ops.push_back(op);
+			device_ops_pending.set();
+			return;
+		}
+		_device_ops_flush();
+#endif
+		p_op();
+	}
+
 	struct Fence {
+		bool detached = false;
 		uint64_t generation = 0;
 	};
 
@@ -169,6 +213,7 @@ private:
 	};
 
 	struct Shader {
+		String source_name;
 		String name;
 		WGPUShaderModule modules[SHADER_STAGE_MAX] = {}; // See _shader_get_module().
 		Ref<RenderingShaderContainerWebGPU> source;
@@ -483,7 +528,16 @@ private:
 		bool in_buffer = false; // The buffer holds the current contents, not the texture.
 	};
 
+	struct StagingWrite {
+		Buffer *buffer = nullptr;
+		uint64_t offset = 0;
+		LocalVector<uint8_t> bytes;
+	};
+	uint64_t _copy_layout(const Texture *p_tex, const BufferTextureCopyRegion &p_region, WGPUTextureAspect p_aspect, WGPUTexelCopyBufferInfo &r_info, WGPUExtent3D &r_size) const;
+	Error _execute(VectorView<CommandBufferID> p_cmd_buffers, Fence *p_fence, bool p_present, const LocalVector<StagingWrite> *p_writes);
+
 	struct ReplayState {
+		bool detached = false;
 		static constexpr uint32_t MAX_BIND_GROUPS = 8;
 
 		struct BoundUniformSetSlot {
@@ -718,6 +772,7 @@ private:
 	static bool _are_formats_view_compatible(WGPUTextureFormat p_a, WGPUTextureFormat p_b);
 	static WGPUTextureAspect _default_aspect_for_format(DataFormat p_format);
 	static bool _resolve_swizzle(const TextureView &p_view, TextureSwizzle r_swizzle[4]);
+	TextureID _create_shared_view(Texture *p_shared, WGPUTextureViewDescriptor p_desc);
 	void _prepare_view_swizzle(WGPUTexture p_tex, WGPUTextureFormat p_view_format, const TextureSwizzle p_swizzle[4]);
 	uint64_t _compute_texture_size(const TextureFormat &p_format) const;
 

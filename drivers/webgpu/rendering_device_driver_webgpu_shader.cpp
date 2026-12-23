@@ -28,9 +28,8 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#include "rendering_device_driver_webgpu.h"
-
 #include "rendering_context_driver_webgpu.h"
+#include "rendering_device_driver_webgpu.h"
 #include "rendering_shader_container_webgpu.h"
 #include "spirv_to_wgsl.h"
 
@@ -237,6 +236,7 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 	const String shader_name = String::utf8(wgpu_container->shader_name.get_data(), wgpu_container->shader_name.length());
 
 	Shader *shader = memnew(Shader);
+	shader->source_name = shader_name;
 	shader->name = shader_name;
 	shader->manifest = manifest;
 	shader->push_constant_size = manifest.header.push_constant_size;
@@ -264,6 +264,24 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 		if (wgpu_container->shaders[i].code_compressed_bytes.is_empty()) {
 			shader_free(ShaderID(shader));
 			ERR_FAIL_V_MSG(ShaderID(), vformat("WebGPU: no WGSL for shader '%s' stage %s.", shader_name, SHADER_STAGE_NAMES[stage]));
+		}
+		// The translator turns gl_ViewIndex into an override; declare it so pipelines can set it per view.
+		Vector<uint8_t> buffer;
+		std::string_view wgsl;
+		if (refl.has_multiview && !shader->is_compute && _container_get_wgsl(wgpu_container, i, buffer, wgsl) && wgsl.find("@id(65535)") != std::string_view::npos) {
+			ShaderSpecializationConstant *view_index = nullptr;
+			for (ShaderSpecializationConstant &sc : shader->specialization_constants) {
+				if (sc.constant_id == VIEW_INDEX_CONSTANT_ID) {
+					view_index = &sc;
+				}
+			}
+			if (!view_index) {
+				shader->specialization_constants.push_back(ShaderSpecializationConstant());
+				view_index = &shader->specialization_constants[shader->specialization_constants.size() - 1];
+				view_index->type = PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+				view_index->constant_id = VIEW_INDEX_CONSTANT_ID;
+			}
+			view_index->stages.set_flag(ShaderStage(1 << stage));
 		}
 	}
 	shader->source = wgpu_container;
@@ -317,22 +335,6 @@ bool RenderingDeviceDriverWebGPU::_shader_create_module(Shader *p_shader, Shader
 		return false;
 	}
 
-	// The translator turns gl_ViewIndex into an override; declare it so pipelines can set it per view.
-	if (p_wgsl.find("@id(65535)") != std::string_view::npos) {
-		ShaderSpecializationConstant *view_index = nullptr;
-		for (ShaderSpecializationConstant &sc : p_shader->specialization_constants) {
-			if (sc.constant_id == VIEW_INDEX_CONSTANT_ID) {
-				view_index = &sc;
-			}
-		}
-		if (!view_index) {
-			p_shader->specialization_constants.push_back(ShaderSpecializationConstant());
-			view_index = &p_shader->specialization_constants[p_shader->specialization_constants.size() - 1];
-			view_index->type = PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
-			view_index->constant_id = VIEW_INDEX_CONSTANT_ID;
-		}
-		view_index->stages.set_flag(ShaderStage(1 << p_stage));
-	}
 	return true;
 }
 
@@ -644,29 +646,33 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 		if (entries.is_empty() && g < 32U) {
 			p_shader->empty_bind_group_mask |= (1U << g);
 		}
+	}
 
-		WGPUBindGroupLayoutDescriptor bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-		bgl_desc.entryCount = entries.size();
-		bgl_desc.entries = entries.is_empty() ? nullptr : entries.ptr();
+	_on_device([=, group_entries = std::move(group_entries)] {
+		for (uint32_t g = 0; g < total_groups; g++) {
+			const LocalVector<WGPUBindGroupLayoutEntry> &entries = group_entries[g];
+			WGPUBindGroupLayoutDescriptor bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+			bgl_desc.entryCount = entries.size();
+			bgl_desc.entries = entries.is_empty() ? nullptr : entries.ptr();
 
-		WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(device, &bgl_desc);
-		if (!bgl) {
-			ERR_FAIL_V_MSG(false, vformat("WebGPU: failed to create bind group layout for shader '%s' group %d.", shader_name, g));
+			WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(device, &bgl_desc);
+			if (!bgl) {
+				ERR_FAIL_MSG(vformat("WebGPU: failed to create bind group layout for shader '%s' group %d.", shader_name, g));
+			}
+			p_shader->bind_group_layouts[g] = bgl;
 		}
-		p_shader->bind_group_layouts[g] = bgl;
-	}
 
-	// 3. Create the WGPUPipelineLayout.
-	WGPUPipelineLayoutDescriptor pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-	pl_desc.bindGroupLayoutCount = p_shader->bind_group_layouts.size();
-	pl_desc.bindGroupLayouts = p_shader->bind_group_layouts.is_empty() ? nullptr : p_shader->bind_group_layouts.ptr();
+		// 3. Create the WGPUPipelineLayout.
+		WGPUPipelineLayoutDescriptor pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+		pl_desc.bindGroupLayoutCount = p_shader->bind_group_layouts.size();
+		pl_desc.bindGroupLayouts = p_shader->bind_group_layouts.is_empty() ? nullptr : p_shader->bind_group_layouts.ptr();
 
-	p_shader->pipeline_layout = wgpuDeviceCreatePipelineLayout(device, &pl_desc);
-	if (!p_shader->pipeline_layout) {
-		ERR_FAIL_V_MSG(false, vformat("WebGPU: failed to create pipeline layout for shader '%s'.", shader_name));
-	}
-
-	return true;
+		p_shader->pipeline_layout = wgpuDeviceCreatePipelineLayout(device, &pl_desc);
+		if (!p_shader->pipeline_layout) {
+			ERR_FAIL_MSG(vformat("WebGPU: failed to create pipeline layout for shader '%s'.", shader_name));
+		}
+	});
+	return !Thread::is_main_thread() || p_shader->pipeline_layout;
 }
 
 // Makes a copy of a compute shader that declares its storage images with other formats.
@@ -719,6 +725,10 @@ RenderingDeviceDriverWebGPU::Shader *RenderingDeviceDriverWebGPU::_shader_create
 }
 
 void RenderingDeviceDriverWebGPU::shader_free(ShaderID p_shader) {
+	_on_device([=] { _shader_free(p_shader); });
+}
+
+void RenderingDeviceDriverWebGPU::_shader_free(ShaderID p_shader) {
 	ERR_FAIL_COND(!p_shader);
 	Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_shader.id));
 
@@ -751,19 +761,21 @@ void RenderingDeviceDriverWebGPU::shader_free(ShaderID p_shader) {
 }
 
 void RenderingDeviceDriverWebGPU::shader_destroy_modules(ShaderID p_shader) {
-	ERR_FAIL_COND(!p_shader);
-	Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_shader.id));
+	_on_device([=] {
+		ERR_FAIL_COND(!p_shader);
+		Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_shader.id));
 
-	for (uint32_t i = 0; i < SHADER_STAGE_MAX; i++) {
-		if (shader->modules[i]) {
-			// WebGPU pipelines keep their own reference to the compiled shader module.
-			wgpuShaderModuleRelease(shader->modules[i]);
-			shader->modules[i] = nullptr;
+		for (uint32_t i = 0; i < SHADER_STAGE_MAX; i++) {
+			if (shader->modules[i]) {
+				// WebGPU pipelines keep their own reference to the compiled shader module.
+				wgpuShaderModuleRelease(shader->modules[i]);
+				shader->modules[i] = nullptr;
+			}
 		}
-	}
-	if (shader->storage_textures.is_empty()) { // Otherwise storage variants still need it.
-		shader->source.unref();
-	}
+		if (shader->storage_textures.is_empty()) { // Otherwise storage variants still need it.
+			shader->source.unref();
+		}
+	});
 }
 
 /*********************/
@@ -774,10 +786,9 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 	ERR_FAIL_NULL_V_MSG(device, UniformSetID(), "WebGPU: device is not initialized.");
 	ERR_FAIL_COND_V(!p_shader, UniformSetID());
 
-
 	Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_shader.id));
 	ERR_FAIL_COND_V_MSG(p_set_index >= uint32_t(shader->manifest.uniform_sets.size()), UniformSetID(),
-			vformat("WebGPU: uniform set index %d out of range for shader '%s' (set count %d).", p_set_index, shader->name, shader->manifest.uniform_sets.size()));
+			vformat("WebGPU: uniform set index %d out of range for shader '%s' (set count %d).", p_set_index, shader->source_name, shader->manifest.uniform_sets.size()));
 
 	const Vector<RenderingShaderContainerWebGPU::UniformData> &manifest_set = shader->manifest.uniform_sets[p_set_index];
 	const LocalVector<bool> &dyn_flags = shader->binding_has_dynamic_offset[p_set_index];
@@ -785,7 +796,6 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 	UniformSet *uset = memnew(UniformSet);
 	uset->shader = shader;
 	uset->set_index = p_set_index;
-	uset->layout = shader->bind_group_layouts[p_set_index];
 
 	for (int64_t m_idx = 0; m_idx < manifest_set.size(); m_idx++) {
 		const RenderingShaderContainerWebGPU::UniformData &ud = manifest_set[m_idx];
@@ -812,8 +822,8 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 		}
 
 		if (!bound && !imm_sampler) {
-			memdelete(uset);
-			ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: missing binding %d in uniform set %d for shader '%s'.", ud.rd_binding, p_set_index, shader->name));
+			uniform_set_free(UniformSetID(uset));
+			ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: missing binding %d in uniform set %d for shader '%s'.", ud.rd_binding, p_set_index, shader->source_name));
 		}
 
 		UniformSet::Binding b;
@@ -830,17 +840,17 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 			case UNIFORM_TYPE_STORAGE_BUFFER:
 			case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC: {
 				if (bound->ids.is_empty() || !bound->ids[0].id) {
-					memdelete(uset);
-					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: null buffer for set %d binding %d in shader '%s'.", p_set_index, ud.rd_binding, shader->name));
+					uniform_set_free(UniformSetID(uset));
+					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: null buffer for set %d binding %d in shader '%s'.", p_set_index, ud.rd_binding, shader->source_name));
 				}
 				Buffer *buf = reinterpret_cast<Buffer *>(uintptr_t(bound->ids[0].id));
 				const bool is_dyn_uniform = (expected_type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC || expected_type == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC);
 				if (is_dyn_uniform && !buf->is_dynamic()) {
-					memdelete(uset);
+					uniform_set_free(UniformSetID(uset));
 					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: buffer without BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT bound to dynamic binding %d in set %d.", ud.rd_binding, p_set_index));
 				}
 				if (!is_dyn_uniform && buf->is_dynamic()) {
-					memdelete(uset);
+					uniform_set_free(UniformSetID(uset));
 					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: persistent dynamic buffer bound to non-dynamic binding %d in set %d.", ud.rd_binding, p_set_index));
 				}
 				if (ud.writable && !is_dyn_uniform) {
@@ -849,6 +859,10 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 					for (const UniformSet::Binding &prev : uset->bindings) {
 						if (prev.type == UNIFORM_TYPE_STORAGE_BUFFER && prev.writable && prev.buffer == buf) {
 							buf = reinterpret_cast<Buffer *>(buffer_create(buf->size, BUFFER_USAGE_STORAGE_BIT, MEMORY_ALLOCATION_TYPE_GPU, 0).id);
+							if (!buf) {
+								uniform_set_free(UniformSetID(uset));
+								return UniformSetID();
+							}
 							uset->owned_buffers.push_back(buf);
 							break;
 						}
@@ -864,8 +878,8 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 			case UNIFORM_TYPE_SAMPLER: {
 				const LocalVector<ID> &ids = imm_sampler ? imm_sampler->ids : bound->ids;
 				if (ids.is_empty() || !ids[0].id) {
-					memdelete(uset);
-					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: null sampler for set %d binding %d in shader '%s'.", p_set_index, ud.rd_binding, shader->name));
+					uniform_set_free(UniformSetID(uset));
+					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: null sampler for set %d binding %d in shader '%s'.", p_set_index, ud.rd_binding, shader->source_name));
 				}
 				const uint32_t count = MAX(1U, ud.binding_count);
 				b.sampler_offset = uset->samplers.size();
@@ -884,8 +898,8 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 			case UNIFORM_TYPE_IMAGE:
 			case UNIFORM_TYPE_INPUT_ATTACHMENT: {
 				if (bound->ids.is_empty() || !bound->ids[0].id) {
-					memdelete(uset);
-					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: null texture for set %d binding %d in shader '%s'.", p_set_index, ud.rd_binding, shader->name));
+					uniform_set_free(UniformSetID(uset));
+					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: null texture for set %d binding %d in shader '%s'.", p_set_index, ud.rd_binding, shader->source_name));
 				}
 				const uint32_t count = MAX(1U, ud.binding_count);
 				b.texture_offset = uset->textures.size();
@@ -902,8 +916,8 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 
 			case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
 				if (bound->ids.size() < 2 || !bound->ids[0].id || !bound->ids[1].id) {
-					memdelete(uset);
-					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: invalid sampler+texture pair for set %d binding %d in shader '%s'.", p_set_index, ud.rd_binding, shader->name));
+					uniform_set_free(UniformSetID(uset));
+					ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: invalid sampler+texture pair for set %d binding %d in shader '%s'.", p_set_index, ud.rd_binding, shader->source_name));
 				}
 				// RD packs SAMPLER_WITH_TEXTURE as alternating [sampler_0, texture_0, sampler_1, texture_1, ...].
 				const uint32_t count = MAX(1U, ud.binding_count / 2U);
@@ -931,7 +945,7 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 			} break;
 
 			default: {
-				memdelete(uset);
+				uniform_set_free(UniformSetID(uset));
 				ERR_FAIL_V_MSG(UniformSetID(), vformat("WebGPU: unsupported uniform type %d in uniform_set_create.", int(expected_type)));
 			}
 		}
@@ -948,6 +962,10 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 		uset->bindings.push_back(b);
 	}
 
+	_on_device([=] {
+		ERR_FAIL_NULL(shader->pipeline_layout);
+		uset->layout = shader->bind_group_layouts[p_set_index];
+	});
 	return UniformSetID(uset);
 }
 
@@ -1483,6 +1501,10 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 }
 
 void RenderingDeviceDriverWebGPU::uniform_set_free(UniformSetID p_uniform_set) {
+	_on_device([=] { _uniform_set_free(p_uniform_set); });
+}
+
+void RenderingDeviceDriverWebGPU::_uniform_set_free(UniformSetID p_uniform_set) {
 	ERR_FAIL_COND(!p_uniform_set);
 	UniformSet *uset = reinterpret_cast<UniformSet *>(uintptr_t(p_uniform_set.id));
 
@@ -1495,7 +1517,7 @@ void RenderingDeviceDriverWebGPU::uniform_set_free(UniformSetID p_uniform_set) {
 	}
 	uset->cached_groups.clear();
 	for (Buffer *buf : uset->owned_buffers) {
-		buffer_free(BufferID(buf));
+		_buffer_free(BufferID(buf));
 	}
 
 	memdelete(uset);

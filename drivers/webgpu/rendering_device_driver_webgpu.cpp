@@ -51,6 +51,28 @@ static void _work_done_callback(WGPUQueueWorkDoneStatus p_status, void *p_userda
 	RenderingDeviceDriverWebGPU::_on_work_done(p_status, static_cast<RenderingDeviceDriverWebGPU::WorkDoneContext *>(p_userdata1));
 }
 
+#ifdef THREADS_ENABLED
+void RenderingDeviceDriverWebGPU::_device_ops_flush() {
+	if (!device_ops_pending.is_set() || !Thread::is_main_thread() || flushing_device_ops) {
+		return;
+	}
+	flushing_device_ops = true;
+	while (device_ops_pending.is_set()) {
+		LocalVector<DeviceOp *> batch;
+		{
+			MutexLock lock(device_ops_mutex);
+			batch = std::move(device_ops);
+			device_ops_pending.clear();
+		}
+		for (DeviceOp *op : batch) {
+			op->run();
+			memdelete(op);
+		}
+	}
+	flushing_device_ops = false;
+}
+#endif
+
 void RenderingDeviceDriverWebGPU::_on_work_done(WGPUQueueWorkDoneStatus p_status, WorkDoneContext *p_ctx) {
 	if (!p_ctx) {
 		return;
@@ -200,6 +222,7 @@ Error RenderingDeviceDriverWebGPU::_submit_and_signal(Fence *p_fence, WGPUComman
 
 	uint64_t gen = ++submitted_generation;
 	if (p_fence) {
+		p_fence->detached = false;
 		p_fence->generation = gen;
 	}
 
@@ -347,22 +370,16 @@ RDD::BufferID RenderingDeviceDriverWebGPU::buffer_create(uint64_t p_size, BitFie
 	desc.size = total_size;
 	desc.mappedAtCreation = false;
 
-	WGPUBuffer gpu_buf = wgpuDeviceCreateBuffer(device, &desc);
-	ERR_FAIL_NULL_V_MSG(gpu_buf, BufferID(), "WebGPU: failed to create GPU buffer.");
-
 	uint8_t *cpu_mem = nullptr;
 	if (is_cpu_visible) {
 		cpu_mem = static_cast<uint8_t *>(memalloc(size_t(total_size)));
 		if (!cpu_mem) {
-			wgpuBufferDestroy(gpu_buf);
-			wgpuBufferRelease(gpu_buf);
 			ERR_FAIL_V_MSG(BufferID(), "WebGPU: failed to allocate CPU backing memory for buffer.");
 		}
 		memset(cpu_mem, 0, size_t(total_size));
 	}
 
 	Buffer *buf = memnew(Buffer);
-	buf->gpu = gpu_buf;
 	buf->size = p_size;
 	buf->alloc_size = total_size;
 	buf->usage = p_usage;
@@ -374,11 +391,18 @@ RDD::BufferID RenderingDeviceDriverWebGPU::buffer_create(uint64_t p_size, BitFie
 	buf->last_use_generation = 0;
 	buf->readback = is_download;
 
-	if (is_persistent) {
-		persistent_buffers.push_back(buf);
+	_on_device([=] {
+		buf->gpu = wgpuDeviceCreateBuffer(device, &desc);
+		ERR_FAIL_NULL_MSG(buf->gpu, "WebGPU: failed to create GPU buffer.");
+		if (is_persistent) {
+			persistent_buffers.push_back(buf);
+		}
+		total_memory_used += total_size;
+	});
+	if (Thread::is_main_thread() && !buf->gpu) {
+		_buffer_free(BufferID(buf));
+		return BufferID();
 	}
-
-	total_memory_used += total_size;
 	return BufferID(buf);
 }
 
@@ -390,6 +414,10 @@ bool RenderingDeviceDriverWebGPU::buffer_set_texel_format(BufferID p_buffer, Dat
 }
 
 void RenderingDeviceDriverWebGPU::buffer_free(BufferID p_buffer) {
+	_on_device([=] { _buffer_free(p_buffer); });
+}
+
+void RenderingDeviceDriverWebGPU::_buffer_free(BufferID p_buffer) {
 	ERR_FAIL_COND(!p_buffer.id);
 	Buffer *buf = reinterpret_cast<Buffer *>(uintptr_t(p_buffer.id));
 	if (buf->is_dynamic()) {
@@ -400,10 +428,8 @@ void RenderingDeviceDriverWebGPU::buffer_free(BufferID p_buffer) {
 			}
 		}
 	}
-	if (total_memory_used >= buf->alloc_size) {
-		total_memory_used -= buf->alloc_size;
-	} else {
-		total_memory_used = 0;
+	if (buf->gpu) {
+		total_memory_used -= MIN(total_memory_used, buf->alloc_size);
 	}
 	if (buf->readback) {
 		for (uint32_t i = 0; i < pending_readbacks.size(); i++) {
@@ -441,6 +467,7 @@ void RenderingDeviceDriverWebGPU::buffer_unmap(BufferID p_buffer) {
 }
 
 uint8_t *RenderingDeviceDriverWebGPU::buffer_persistent_map_advance(BufferID p_buffer, uint64_t p_frames_drawn) {
+	_device_ops_flush();
 	ERR_FAIL_COND_V(!p_buffer, nullptr);
 	Buffer *buf = reinterpret_cast<Buffer *>(uintptr_t(p_buffer.id));
 	ERR_FAIL_COND_V_MSG(!buf->is_dynamic(), nullptr, "Buffer must have BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT. Use buffer_map() instead.");
@@ -477,6 +504,7 @@ uint64_t RenderingDeviceDriverWebGPU::buffer_get_dynamic_offsets(Span<BufferID> 
 }
 
 void RenderingDeviceDriverWebGPU::buffer_flush(BufferID p_buffer, uint32_t p_used_size) {
+	_device_ops_flush();
 	ERR_FAIL_COND(!p_buffer);
 	Buffer *buf = reinterpret_cast<Buffer *>(uintptr_t(p_buffer.id));
 	if (!buf->is_dynamic()) {
@@ -1396,10 +1424,6 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 	tex_desc.mipLevelCount = MAX(1U, p_format.mipmaps);
 	tex_desc.sampleCount = sample_count;
 	tex_desc.viewFormatCount = view_formats.size();
-	tex_desc.viewFormats = view_formats.is_empty() ? nullptr : view_formats.ptr();
-
-	WGPUTexture wgpu_tex = wgpuDeviceCreateTexture(device, &tex_desc);
-	ERR_FAIL_NULL_V_MSG(wgpu_tex, TextureID(), "WebGPU: failed to create texture.");
 
 	WGPUTextureViewDescriptor view_desc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
 	view_desc.format = view_wgpu_format;
@@ -1410,25 +1434,9 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 	view_desc.arrayLayerCount = view_layer_count;
 	view_desc.aspect = _default_aspect_for_format(view_rd_format);
 
-	_view_usage_for_format(view_desc, wgpu_tex, wgpu_format);
-	{
-		TextureSwizzle swizzle[4];
-		if (_resolve_swizzle(p_view, swizzle)) {
-			_prepare_view_swizzle(wgpu_tex, view_wgpu_format, swizzle);
-		}
-	}
-	WGPUTextureView wgpu_view = wgpuTextureCreateView(wgpu_tex, &view_desc);
-	if (!wgpu_view) {
-		wgpuTextureDestroy(wgpu_tex);
-		wgpuTextureRelease(wgpu_tex);
-		ERR_FAIL_V_MSG(TextureID(), "WebGPU: failed to create default texture view.");
-	}
-
 	const uint64_t alloc_size = _compute_texture_size(p_format);
 
 	Texture *tex = memnew(Texture);
-	tex->tex = wgpu_tex;
-	tex->view = wgpu_view;
 	tex->owner = nullptr;
 	tex->format = p_format;
 	tex->wgpu_format = wgpu_format;
@@ -1439,11 +1447,31 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 	tex->base_layer = 0;
 	tex->layer_count = view_layer_count;
 	tex->needs_shader_swizzle = _resolve_swizzle(p_view, tex->swizzle);
-	tex->view_formats = view_formats;
+	tex->view_formats = std::move(view_formats);
 	tex->alloc_size = alloc_size;
-	tex->last_use_generation = 0;
 
-	total_memory_used += alloc_size;
+	_on_device([=]() mutable {
+		tex_desc.viewFormats = tex->view_formats.is_empty() ? nullptr : tex->view_formats.ptr();
+		WGPUTexture wgpu_tex = wgpuDeviceCreateTexture(device, &tex_desc);
+		ERR_FAIL_NULL_MSG(wgpu_tex, "WebGPU: failed to create texture.");
+		_view_usage_for_format(view_desc, wgpu_tex, wgpu_format);
+		if (tex->needs_shader_swizzle) {
+			_prepare_view_swizzle(wgpu_tex, view_desc.format, tex->swizzle);
+		}
+		WGPUTextureView wgpu_view = wgpuTextureCreateView(wgpu_tex, &view_desc);
+		if (!wgpu_view) {
+			wgpuTextureDestroy(wgpu_tex);
+			wgpuTextureRelease(wgpu_tex);
+			ERR_FAIL_MSG("WebGPU: failed to create default texture view.");
+		}
+		tex->tex = wgpu_tex;
+		tex->view = wgpu_view;
+		total_memory_used += alloc_size;
+	});
+	if (Thread::is_main_thread() && !tex->view) {
+		memdelete(tex);
+		return TextureID();
+	}
 	return TextureID(tex);
 }
 
@@ -1470,19 +1498,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared(TextureID p_or
 	view_desc.arrayLayerCount = owner->layer_count;
 	view_desc.aspect = _default_aspect_for_format(view_rd_format);
 
-	_view_usage_for_format(view_desc, owner->tex, wgpuTextureGetFormat(owner->tex));
-	{
-		TextureSwizzle swizzle[4];
-		if (_resolve_swizzle(p_view, swizzle)) {
-			_prepare_view_swizzle(owner->tex, view_wgpu_format, swizzle);
-		}
-	}
-	WGPUTextureView wgpu_view = wgpuTextureCreateView(owner->tex, &view_desc);
-	ERR_FAIL_NULL_V_MSG(wgpu_view, TextureID(), "WebGPU: failed to create shared texture view.");
-
 	Texture *shared = memnew(Texture);
-	shared->tex = owner->tex;
-	shared->view = wgpu_view;
 	shared->owner = owner;
 	shared->format = owner->format;
 	shared->wgpu_format = view_wgpu_format;
@@ -1494,9 +1510,28 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared(TextureID p_or
 	shared->layer_count = owner->layer_count;
 	shared->needs_shader_swizzle = _resolve_swizzle(p_view, shared->swizzle);
 	shared->alloc_size = 0;
-	shared->last_use_generation = 0;
 
-	return TextureID(shared);
+	return _create_shared_view(shared, view_desc);
+}
+
+RDD::TextureID RenderingDeviceDriverWebGPU::_create_shared_view(Texture *p_shared, WGPUTextureViewDescriptor p_desc) {
+	Texture *owner = p_shared->owner;
+	_on_device([=]() mutable {
+		ERR_FAIL_NULL(owner->tex);
+		_view_usage_for_format(p_desc, owner->tex, wgpuTextureGetFormat(owner->tex));
+		if (p_shared->needs_shader_swizzle) {
+			_prepare_view_swizzle(owner->tex, p_desc.format, p_shared->swizzle);
+		}
+		WGPUTextureView wgpu_view = wgpuTextureCreateView(owner->tex, &p_desc);
+		ERR_FAIL_NULL_MSG(wgpu_view, "WebGPU: failed to create shared texture view.");
+		p_shared->tex = owner->tex;
+		p_shared->view = wgpu_view;
+	});
+	if (Thread::is_main_thread() && !p_shared->view) {
+		memdelete(p_shared);
+		return TextureID();
+	}
+	return TextureID(p_shared);
 }
 
 RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared_from_slice(TextureID p_original_texture, const TextureView &p_view, TextureSliceType p_slice_type, uint32_t p_layer, uint32_t p_layers, uint32_t p_mipmap, uint32_t p_mipmaps) {
@@ -1543,19 +1578,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared_from_slice(Tex
 	view_desc.arrayLayerCount = layer_count;
 	view_desc.aspect = _default_aspect_for_format(view_rd_format);
 
-	_view_usage_for_format(view_desc, owner->tex, wgpuTextureGetFormat(owner->tex));
-	{
-		TextureSwizzle swizzle[4];
-		if (_resolve_swizzle(p_view, swizzle)) {
-			_prepare_view_swizzle(owner->tex, view_wgpu_format, swizzle);
-		}
-	}
-	WGPUTextureView wgpu_view = wgpuTextureCreateView(owner->tex, &view_desc);
-	ERR_FAIL_NULL_V_MSG(wgpu_view, TextureID(), "WebGPU: failed to create shared texture slice view.");
-
 	Texture *shared = memnew(Texture);
-	shared->tex = owner->tex;
-	shared->view = wgpu_view;
 	shared->owner = owner;
 	shared->format = owner->format;
 	shared->wgpu_format = view_wgpu_format;
@@ -1567,12 +1590,15 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared_from_slice(Tex
 	shared->layer_count = layer_count;
 	shared->needs_shader_swizzle = _resolve_swizzle(p_view, shared->swizzle);
 	shared->alloc_size = 0;
-	shared->last_use_generation = 0;
 
-	return TextureID(shared);
+	return _create_shared_view(shared, view_desc);
 }
 
 void RenderingDeviceDriverWebGPU::texture_free(TextureID p_texture) {
+	_on_device([=] { _texture_free(p_texture); });
+}
+
+void RenderingDeviceDriverWebGPU::_texture_free(TextureID p_texture) {
 	ERR_FAIL_COND(!p_texture);
 	Texture *tex = reinterpret_cast<Texture *>(uintptr_t(p_texture.id));
 	_free_depth_float_copy(tex);
@@ -1853,20 +1879,25 @@ RDD::SamplerID RenderingDeviceDriverWebGPU::sampler_create(const SamplerState &p
 		desc.maxAnisotropy = 1;
 	}
 
-	WGPUSampler wgpu_sampler = wgpuDeviceCreateSampler(device, &desc);
-	ERR_FAIL_NULL_V_MSG(wgpu_sampler, SamplerID(), "WebGPU: failed to create sampler.");
-
 	Sampler *samp = memnew(Sampler);
-	samp->sampler = wgpu_sampler;
-	samp->last_use_generation = 0;
+	_on_device([=] {
+		samp->sampler = wgpuDeviceCreateSampler(device, &desc);
+		ERR_FAIL_NULL_MSG(samp->sampler, "WebGPU: failed to create sampler.");
+	});
+	if (Thread::is_main_thread() && !samp->sampler) {
+		memdelete(samp);
+		return SamplerID();
+	}
 	return SamplerID(samp);
 }
 
 void RenderingDeviceDriverWebGPU::sampler_free(SamplerID p_sampler) {
-	ERR_FAIL_COND(!p_sampler);
-	Sampler *samp = reinterpret_cast<Sampler *>(uintptr_t(p_sampler.id));
-	_retire_resource(RetiredResource::KIND_SAMPLER, samp->sampler, samp->last_use_generation);
-	memdelete(samp);
+	_on_device([=] {
+		ERR_FAIL_COND(!p_sampler);
+		Sampler *samp = reinterpret_cast<Sampler *>(uintptr_t(p_sampler.id));
+		_retire_resource(RetiredResource::KIND_SAMPLER, samp->sampler, samp->last_use_generation);
+		memdelete(samp);
+	});
 }
 
 bool RenderingDeviceDriverWebGPU::sampler_is_format_supported_for_filter(DataFormat p_format, SamplerFilter p_filter) {
@@ -2060,9 +2091,11 @@ RDD::VertexFormatID RenderingDeviceDriverWebGPU::vertex_format_create(Span<Verte
 }
 
 void RenderingDeviceDriverWebGPU::vertex_format_free(VertexFormatID p_vertex_format) {
-	ERR_FAIL_COND(!p_vertex_format);
-	VertexFormat *vf = reinterpret_cast<VertexFormat *>(uintptr_t(p_vertex_format.id));
-	memdelete(vf);
+	_on_device([=] {
+		ERR_FAIL_COND(!p_vertex_format);
+		VertexFormat *vf = reinterpret_cast<VertexFormat *>(uintptr_t(p_vertex_format.id));
+		memdelete(vf);
+	});
 }
 
 /******************/
@@ -2091,7 +2124,14 @@ RDD::FenceID RenderingDeviceDriverWebGPU::fence_create() {
 
 Error RenderingDeviceDriverWebGPU::fence_wait(FenceID p_fence) {
 	ERR_FAIL_COND_V(!p_fence, ERR_INVALID_PARAMETER);
+	if (!Thread::is_main_thread()) {
+		return OK;
+	}
+	_device_ops_flush();
 	const Fence *fence = reinterpret_cast<const Fence *>(uintptr_t(p_fence.id));
+	if (fence->detached) {
+		return OK;
+	}
 
 	if (device_lost) {
 		ERR_FAIL_V_MSG(FAILED, "WebGPU: fence_wait failed because the device was lost.");
@@ -2153,9 +2193,11 @@ Error RenderingDeviceDriverWebGPU::_resolve_readbacks() {
 }
 
 void RenderingDeviceDriverWebGPU::fence_free(FenceID p_fence) {
-	ERR_FAIL_COND(!p_fence);
-	Fence *fence = reinterpret_cast<Fence *>(uintptr_t(p_fence.id));
-	memdelete(fence);
+	_on_device([=] {
+		ERR_FAIL_COND(!p_fence);
+		Fence *fence = reinterpret_cast<Fence *>(uintptr_t(p_fence.id));
+		memdelete(fence);
+	});
 }
 
 /********************/
@@ -2246,7 +2288,7 @@ Error RenderingDeviceDriverWebGPU::_flush_and_reopen_encoder(ReplayState &r_stat
 }
 
 Error RenderingDeviceDriverWebGPU::_upload_cpu_buffer_range(ReplayState &r_state, Buffer *p_buf, uint64_t p_offset, uint64_t p_size) {
-	if (!p_buf || !p_buf->cpu || p_buf->is_dynamic() || p_size == 0) {
+	if (r_state.detached || !p_buf || !p_buf->cpu || p_buf->is_dynamic() || p_size == 0) {
 		return OK;
 	}
 	if (p_offset >= p_buf->alloc_size) {
@@ -3207,6 +3249,43 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 	return true;
 }
 
+uint64_t RenderingDeviceDriverWebGPU::_copy_layout(const Texture *p_tex, const BufferTextureCopyRegion &p_region, WGPUTextureAspect p_aspect, WGPUTexelCopyBufferInfo &r_info, WGPUExtent3D &r_size) const {
+	uint32_t bw = 1;
+	uint32_t bh = 1;
+	get_compressed_image_format_block_dimensions(p_tex->format.format, bw, bh);
+	const uint32_t block_byte_size = get_compressed_image_format_block_byte_size(p_tex->format.format);
+	const uint32_t reg_w = uint32_t(MAX(1, p_region.texture_region_size.x));
+	const uint32_t reg_h = uint32_t(MAX(1, p_region.texture_region_size.y));
+	const uint32_t reg_d = uint32_t(MAX(1, p_region.texture_region_size.z));
+	const uint32_t copy_w = STEPIFY(reg_w, bw);
+	const uint32_t copy_h = STEPIFY(reg_h, bh);
+	const uint32_t blocks_w = (reg_w + bw - 1U) / bw;
+	const uint32_t blocks_h = (reg_h + bh - 1U) / bh;
+
+	uint32_t bytes_per_row = uint32_t(p_region.row_pitch);
+	if (bytes_per_row == 0) {
+		uint64_t unaligned = 0;
+		if (bw > 1 || bh > 1) {
+			unaligned = uint64_t(blocks_w) * block_byte_size;
+		} else if (p_aspect == WGPUTextureAspect_StencilOnly) {
+			unaligned = uint64_t(reg_w);
+		} else if (p_aspect == WGPUTextureAspect_DepthOnly && p_tex->format.format == DATA_FORMAT_D32_SFLOAT_S8_UINT) {
+			unaligned = uint64_t(reg_w) * 4ULL;
+		} else {
+			unaligned = uint64_t(reg_w) * get_image_format_pixel_size(p_tex->format.format);
+		}
+		bytes_per_row = uint32_t(STEPIFY(unaligned, 256ULL));
+	}
+
+	r_info.layout.offset = p_region.buffer_offset;
+	r_info.layout.bytesPerRow = bytes_per_row;
+	r_info.layout.rowsPerImage = blocks_h;
+	r_size.width = copy_w;
+	r_size.height = copy_h;
+	r_size.depthOrArrayLayers = reg_d;
+	return uint64_t(bytes_per_row) * blocks_h * reg_d;
+}
+
 Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, const WebGPUCommandList &p_cmd_list) {
 	uint32_t multiview_pass_begin = 0;
 	r_state.cmd_list = &p_cmd_list;
@@ -3327,10 +3406,6 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 					_mark_depth_float_copies_dirty(tex);
 				}
 
-				uint32_t bw = 1;
-				uint32_t bh = 1;
-				get_compressed_image_format_block_dimensions(tex->format.format, bw, bh);
-				const uint32_t block_byte_size = get_compressed_image_format_block_byte_size(tex->format.format);
 				const bool is_3d = (tex->format.texture_type == TEXTURE_TYPE_3D);
 
 				for (uint32_t r = 0; r < cmd.data_count; r++) {
@@ -3352,34 +3427,10 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 						}
 					}
 
-					const uint32_t reg_w = uint32_t(MAX(1, reg.texture_region_size.x));
-					const uint32_t reg_h = uint32_t(MAX(1, reg.texture_region_size.y));
-					const uint32_t reg_d = uint32_t(MAX(1, reg.texture_region_size.z));
-					const uint32_t copy_w = STEPIFY(reg_w, bw);
-					const uint32_t copy_h = STEPIFY(reg_h, bh);
-					const uint32_t blocks_w = (reg_w + bw - 1U) / bw;
-					const uint32_t blocks_h = (reg_h + bh - 1U) / bh;
-
-					uint32_t bytes_per_row = uint32_t(reg.row_pitch);
-					if (bytes_per_row == 0) {
-						uint64_t unaligned = 0;
-						if (bw > 1 || bh > 1) {
-							unaligned = uint64_t(blocks_w) * block_byte_size;
-						} else if (aspect == WGPUTextureAspect_StencilOnly) {
-							unaligned = uint64_t(reg_w);
-						} else if (aspect == WGPUTextureAspect_DepthOnly && tex->format.format == DATA_FORMAT_D32_SFLOAT_S8_UINT) {
-							unaligned = uint64_t(reg_w) * 4ULL;
-						} else {
-							unaligned = uint64_t(reg_w) * get_image_format_pixel_size(tex->format.format);
-						}
-						bytes_per_row = uint32_t(STEPIFY(unaligned, 256ULL));
-					}
-
 					WGPUTexelCopyBufferInfo buf_info = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
 					buf_info.buffer = buf->gpu;
-					buf_info.layout.offset = reg.buffer_offset;
-					buf_info.layout.bytesPerRow = bytes_per_row;
-					buf_info.layout.rowsPerImage = blocks_h;
+					WGPUExtent3D copy_size = WGPU_EXTENT_3D_INIT;
+					const uint64_t copy_bytes = _copy_layout(tex, reg, aspect, buf_info, copy_size);
 
 					WGPUTexelCopyTextureInfo tex_info = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
 					tex_info.texture = tex->tex;
@@ -3389,14 +3440,8 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 					tex_info.origin.z = is_3d ? uint32_t(reg.texture_offset.z) : (tex->base_layer + reg.texture_subresource.layer);
 					tex_info.aspect = aspect;
 
-					WGPUExtent3D copy_size = WGPU_EXTENT_3D_INIT;
-					copy_size.width = copy_w;
-					copy_size.height = copy_h;
-					copy_size.depthOrArrayLayers = reg_d;
-
 					if (is_b2t) {
-						const uint64_t read_bytes = uint64_t(bytes_per_row) * uint64_t(blocks_h) * uint64_t(reg_d);
-						Error err = _upload_cpu_buffer_range(r_state, buf, reg.buffer_offset, read_bytes);
+						Error err = _upload_cpu_buffer_range(r_state, buf, reg.buffer_offset, copy_bytes);
 						if (err != OK) {
 							return err;
 						}
@@ -3409,8 +3454,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 						ERR_CONTINUE_MSG(_get_unpacked_format(tex->format.format), vformat("WebGPU: textures in format %d cannot be read back.", tex->format.format));
 						wgpuCommandEncoderCopyTextureToBuffer(r_state.encoder, &tex_info, &buf_info, &copy_size);
 						if (buf->readback) {
-							const uint64_t written = uint64_t(bytes_per_row) * uint64_t(blocks_h) * uint64_t(reg_d);
-							_queue_readback(buf, reg.buffer_offset, written);
+							_queue_readback(buf, reg.buffer_offset, copy_bytes);
 						}
 					}
 				}
@@ -4048,25 +4092,103 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 
 Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) {
 	ERR_FAIL_COND_V(!p_cmd_queue.id, ERR_INVALID_PARAMETER);
+	Fence *fence = p_cmd_fence.id ? reinterpret_cast<Fence *>(uintptr_t(p_cmd_fence.id)) : nullptr;
+#ifdef THREADS_ENABLED
+	if (!Thread::is_main_thread()) {
+		ERR_FAIL_COND_V_MSG(p_swap_chains.size(), ERR_INVALID_PARAMETER, "WebGPU: workers cannot present.");
+		LocalVector<StagingWrite> writes;
+		auto snapshot = [&](Buffer *p_src, uint64_t p_offset, uint64_t p_size) {
+			if (!p_src->cpu || p_src->is_dynamic() || !p_size || p_offset >= p_src->alloc_size) {
+				return;
+			}
+			// Include the padding required by writeBuffer and tail copies.
+			StagingWrite write;
+			write.buffer = p_src;
+			write.offset = p_offset & ~3ULL;
+			const uint64_t end = STEPIFY(MIN(p_src->alloc_size, p_offset + p_size), 4ULL);
+			write.bytes.resize(end - write.offset);
+			memcpy(write.bytes.ptr(), p_src->cpu + write.offset, write.bytes.size());
+			writes.push_back(std::move(write));
+		};
+
+		LocalVector<WebGPUCommandList> lists;
+		lists.resize(p_cmd_buffers.size());
+		for (uint32_t i = 0; i < p_cmd_buffers.size(); i++) {
+			WebGPUCommandList *list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffers[i].id));
+			ERR_FAIL_NULL_V(list, ERR_INVALID_PARAMETER);
+			for (const WebGPUCommandList::Cmd &cmd : list->cmds) {
+				if (cmd.type == WebGPUCommandList::CmdType::COPY_BUFFER) {
+					Buffer *src = reinterpret_cast<Buffer *>(uintptr_t(cmd.copy_buffer.src_buffer.id));
+					const BufferCopyRegion *regions = list->get_array<BufferCopyRegion>(cmd.data_offset);
+					for (uint32_t r = 0; r < cmd.data_count; r++) {
+						snapshot(src, regions[r].src_offset, regions[r].size);
+					}
+				} else if (cmd.type == WebGPUCommandList::CmdType::COPY_BUFFER_TO_TEXTURE) {
+					Buffer *src = reinterpret_cast<Buffer *>(uintptr_t(cmd.copy_buffer_texture.buffer.id));
+					Texture *tex = reinterpret_cast<Texture *>(uintptr_t(cmd.copy_buffer_texture.texture.id));
+					const BufferTextureCopyRegion *regions = list->get_array<BufferTextureCopyRegion>(cmd.data_offset);
+					for (uint32_t r = 0; r < cmd.data_count; r++) {
+						const BufferTextureCopyRegion &reg = regions[r];
+						WGPUTexelCopyBufferInfo info = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+						WGPUExtent3D size = WGPU_EXTENT_3D_INIT;
+						snapshot(src, reg.buffer_offset, _copy_layout(tex, reg, _aspect_enum_to_wgpu(reg.texture_subresource.aspect), info, size));
+					}
+				} else {
+					ERR_FAIL_V_MSG(ERR_INVALID_DATA, "WebGPU: transfer workers may only submit buffer copies and barriers.");
+				}
+			}
+			lists[i].cmds = std::move(list->cmds);
+			lists[i].arena = std::move(list->arena);
+		}
+		if (fence) {
+			fence->generation = 0;
+			fence->detached = true;
+		}
+		_on_device([this, lists = std::move(lists), writes = std::move(writes)]() mutable {
+			LocalVector<CommandBufferID> ids;
+			for (WebGPUCommandList &list : lists) {
+				ids.push_back(CommandBufferID(&list));
+			}
+			ERR_FAIL_COND_MSG(_execute(ids, nullptr, false, &writes) != OK, "WebGPU: transfer submission failed.");
+		});
+		return OK;
+	}
+#endif
+	_device_ops_flush();
+	return _execute(p_cmd_buffers, fence, p_swap_chains.size() != 0, nullptr);
+}
+
+Error RenderingDeviceDriverWebGPU::_execute(VectorView<CommandBufferID> p_cmd_buffers, Fence *p_fence, bool p_present, const LocalVector<StagingWrite> *p_writes) {
 	if (device_lost) {
 		ERR_FAIL_V_MSG(FAILED, "WebGPU: cannot execute commands because the device was lost.");
 	}
 	WGPUQueue queue = context_driver ? context_driver->wgpu_queue() : nullptr;
 	ERR_FAIL_NULL_V_MSG(queue, FAILED, "WebGPU: cannot execute commands without a valid queue.");
 
+	if (!p_writes) {
+		_wait_for_used_pipelines(p_cmd_buffers);
+		if (device_lost) {
+			ERR_FAIL_V_MSG(FAILED, "WebGPU: device was lost while waiting for pipelines.");
+		}
+	}
+
 	replay_uploaded_ranges.clear();
 	replay_used_textures.clear();
 	replay_acquired_swap_chains.clear();
 
-	_wait_for_used_pipelines(p_cmd_buffers);
-	if (device_lost) {
-		ERR_FAIL_V_MSG(FAILED, "WebGPU: device was lost while waiting for pipelines.");
+	if (p_writes) {
+		for (const StagingWrite &write : *p_writes) {
+			ERR_FAIL_NULL_V(write.buffer->gpu, FAILED);
+			wgpuQueueWriteBuffer(queue, write.buffer->gpu, write.offset, write.bytes.ptr(), write.bytes.size());
+		}
+	} else {
+		_upload_dirty_persistent_buffers(queue);
 	}
-	_upload_dirty_persistent_buffers(queue);
 
 	WGPUCommandBuffer final_cmd_buf = nullptr;
 	if (p_cmd_buffers.size() != 0) {
 		ReplayState state;
+		state.detached = p_writes != nullptr;
 		state.queue = queue;
 		state.encoder = wgpuDeviceCreateCommandEncoder(device, nullptr);
 		if (!state.encoder) {
@@ -4113,9 +4235,8 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 		}
 	}
 
-	Fence *fence = p_cmd_fence.id ? reinterpret_cast<Fence *>(uintptr_t(p_cmd_fence.id)) : nullptr;
-	if (final_cmd_buf || fence || p_swap_chains.size() != 0) {
-		Error err = _submit_and_signal(fence, final_cmd_buf);
+	if (final_cmd_buf || p_fence || p_present) {
+		Error err = _submit_and_signal(p_fence, final_cmd_buf);
 		_release_acquired_swap_chains();
 		if (err != OK) {
 			return err;
@@ -4151,13 +4272,15 @@ bool RenderingDeviceDriverWebGPU::command_pool_reset(CommandPoolID p_cmd_pool) {
 }
 
 void RenderingDeviceDriverWebGPU::command_pool_free(CommandPoolID p_cmd_pool) {
-	ERR_FAIL_COND(!p_cmd_pool.id);
-	CommandPool *pool = reinterpret_cast<CommandPool *>(uintptr_t(p_cmd_pool.id));
-	for (uint32_t i = 0; i < pool->buffers.size(); i++) {
-		memdelete(pool->buffers[i]);
-	}
-	pool->buffers.clear();
-	memdelete(pool);
+	_on_device([=] {
+		ERR_FAIL_COND(!p_cmd_pool.id);
+		CommandPool *pool = reinterpret_cast<CommandPool *>(uintptr_t(p_cmd_pool.id));
+		for (uint32_t i = 0; i < pool->buffers.size(); i++) {
+			memdelete(pool->buffers[i]);
+		}
+		pool->buffers.clear();
+		memdelete(pool);
+	});
 }
 
 // ----- BUFFER -----
@@ -4211,6 +4334,7 @@ void RenderingDeviceDriverWebGPU::command_buffer_execute_secondary(CommandBuffer
 /********************/
 
 RDD::SwapChainID RenderingDeviceDriverWebGPU::swap_chain_create(RenderingContextDriver::SurfaceID p_surface) {
+	_device_ops_flush();
 	ERR_FAIL_NULL_V_MSG(context_driver, SwapChainID(), "WebGPU: context driver is null.");
 	WGPUSurface wgpu_surf = context_driver->surface_get_wgpu(p_surface);
 	ERR_FAIL_NULL_V_MSG(wgpu_surf, SwapChainID(), "WebGPU: invalid surface for swap chain.");
@@ -4287,6 +4411,7 @@ RDD::SwapChainID RenderingDeviceDriverWebGPU::swap_chain_create(RenderingContext
 }
 
 Error RenderingDeviceDriverWebGPU::swap_chain_resize(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, uint32_t p_desired_framebuffer_count) {
+	_device_ops_flush();
 	ERR_FAIL_COND_V(!p_cmd_queue.id, ERR_INVALID_PARAMETER);
 	ERR_FAIL_COND_V(!p_swap_chain.id, ERR_INVALID_PARAMETER);
 	ERR_FAIL_NULL_V_MSG(device, ERR_UNCONFIGURED, "WebGPU: device is not initialized.");
@@ -4328,6 +4453,7 @@ Error RenderingDeviceDriverWebGPU::swap_chain_resize(CommandQueueID p_cmd_queue,
 }
 
 RDD::FramebufferID RenderingDeviceDriverWebGPU::swap_chain_acquire_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, bool &r_resize_required) {
+	_device_ops_flush();
 	r_resize_required = false;
 	ERR_FAIL_COND_V(!p_cmd_queue.id, FramebufferID());
 	ERR_FAIL_COND_V(!p_swap_chain.id, FramebufferID());
@@ -4367,6 +4493,7 @@ bool RenderingDeviceDriverWebGPU::swap_chain_get_hdr_output_supported(SwapChainI
 }
 
 void RenderingDeviceDriverWebGPU::swap_chain_free(SwapChainID p_swap_chain) {
+	_device_ops_flush();
 	ERR_FAIL_COND(!p_swap_chain.id);
 	SwapChain *sc = reinterpret_cast<SwapChain *>(uintptr_t(p_swap_chain.id));
 	if (sc->configured && sc->wgpu_surface) {
@@ -4410,10 +4537,12 @@ RDD::FramebufferID RenderingDeviceDriverWebGPU::framebuffer_create(RenderPassID 
 }
 
 void RenderingDeviceDriverWebGPU::framebuffer_free(FramebufferID p_framebuffer) {
-	ERR_FAIL_COND(!p_framebuffer.id);
-	Framebuffer *fb = reinterpret_cast<Framebuffer *>(uintptr_t(p_framebuffer.id));
-	_framebuffer_free_unused_target(fb);
-	memdelete(fb);
+	_on_device([=] {
+		ERR_FAIL_COND(!p_framebuffer.id);
+		Framebuffer *fb = reinterpret_cast<Framebuffer *>(uintptr_t(p_framebuffer.id));
+		_framebuffer_free_unused_target(fb);
+		memdelete(fb);
+	});
 }
 
 /****************/
@@ -4656,9 +4785,11 @@ RDD::RenderPassID RenderingDeviceDriverWebGPU::render_pass_create(VectorView<Att
 }
 
 void RenderingDeviceDriverWebGPU::render_pass_free(RenderPassID p_render_pass) {
-	ERR_FAIL_COND(!p_render_pass.id);
-	RenderPass *rp = reinterpret_cast<RenderPass *>(uintptr_t(p_render_pass.id));
-	memdelete(rp);
+	_on_device([=] {
+		ERR_FAIL_COND(!p_render_pass.id);
+		RenderPass *rp = reinterpret_cast<RenderPass *>(uintptr_t(p_render_pass.id));
+		memdelete(rp);
+	});
 }
 
 // ----- COMMANDS -----
@@ -5187,6 +5318,7 @@ void RenderingDeviceDriverWebGPU::command_insert_breadcrumb(CommandBufferID p_cm
 /********************/
 
 void RenderingDeviceDriverWebGPU::begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) {
+	_device_ops_flush();
 	if (!push_rings.is_empty()) {
 		current_frame_slot = p_frame_index % push_rings.size();
 		push_rings[current_frame_slot].cursor = 0;
@@ -5202,6 +5334,10 @@ void RenderingDeviceDriverWebGPU::end_segment() {
 /**************/
 
 void RenderingDeviceDriverWebGPU::set_object_name(ObjectType p_type, ID p_driver_id, const String &p_name) {
+	_on_device([=] { _set_object_name(p_type, p_driver_id, p_name); });
+}
+
+void RenderingDeviceDriverWebGPU::_set_object_name(ObjectType p_type, ID p_driver_id, const String &p_name) {
 	if (!p_driver_id.id) {
 		return;
 	}
@@ -5260,6 +5396,7 @@ void RenderingDeviceDriverWebGPU::set_object_name(ObjectType p_type, ID p_driver
 }
 
 uint64_t RenderingDeviceDriverWebGPU::get_resource_native_handle(DriverResource p_type, ID p_driver_id) {
+	_device_ops_flush();
 	switch (p_type) {
 		case DRIVER_RESOURCE_LOGICAL_DEVICE: {
 			return (uint64_t)(uintptr_t)device;
@@ -5326,6 +5463,7 @@ uint64_t RenderingDeviceDriverWebGPU::get_resource_native_handle(DriverResource 
 }
 
 uint64_t RenderingDeviceDriverWebGPU::get_total_memory_used() {
+	_device_ops_flush();
 	return total_memory_used;
 }
 
@@ -5505,6 +5643,7 @@ RenderingDeviceDriverWebGPU::RenderingDeviceDriverWebGPU(RenderingContextDriverW
 }
 
 RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
+	_device_ops_flush();
 	if (!device_lost && submitted_generation > completed_generation) {
 		Fence idle_fence;
 		idle_fence.generation = submitted_generation;

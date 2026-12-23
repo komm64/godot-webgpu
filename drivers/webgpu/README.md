@@ -64,11 +64,10 @@ One path serves the main thread, RD's transfer workers and secondary command
 buffers. Recording, copying and encoding are timed separately; a second,
 direct encoding path is added only if replay shows up in profiles.
 
-When a submission is queued, everything it needs is detached from RD's
-memory: the commands, the contents of secondary command buffers, references
-to the resources, the bytes of staging ranges, and the generations of the
-semaphores and fence. RD may then reset the pool, reuse staging or free the
-objects as soon as `fence_wait()` returns.
+Transfer workers move their copy commands and snapshot the staging ranges
+into one queued operation. The main thread drains the queue in order before
+its own device work, so pool resets and staging reuse are safe immediately
+and later frees cannot overtake a copy.
 
 The device thread is the browser main thread. `RENDER_SEPARATE_THREAD` and
 `PROXY_TO_PTHREAD` are not supported at first; asking for them is an error
@@ -145,11 +144,12 @@ compute pass that expands the texels.
 This section depends on prototype 0 (section 10). Nothing below it is built
 until that prototype has decided how synchronous waits work.
 
-**Fences.** Each submission gets a generation number, completed by
-`onSubmittedWorkDone()`. A fence knows the generation it was last signalled
-with. A download is complete only when its `mapAsync()` has resolved, the
-bytes are copied into CPU memory and the buffer is unmapped; these are
-tracked separately from the fence.
+**Fences.** A detached transfer clears the fence generation. Worker waits
+and waits on detached fences return immediately. Each GPU submission gets a
+generation number, completed by `onSubmittedWorkDone()`. A fence knows the
+generation it was last signalled with. A download is complete only when its
+`mapAsync()` has resolved, the bytes are copied into CPU memory and the
+buffer is unmapped; these are tracked separately from the fence.
 
 **Frame start.** RD ends a frame, submits and begins the next one inside one
 `main_loop_callback()` iteration, and beginning a frame waits on the slot it
@@ -161,8 +161,8 @@ from overlapping, so it was removed.
 
 **Other waits.** RD also waits in the middle of a frame:
 `_flush_and_stall_for_all_frames()`, synchronous `buffer_get_data()` and
-`texture_get_data()` (including the direct path for `TEXTURE_USAGE_CPU_READ_BIT`
-textures, which skips the graph flush), transfer worker waits, local
+`texture_get_data()` (including the direct path for
+`TEXTURE_USAGE_CPU_READ_BIT` textures, which skips the graph flush), local
 devices, timestamps and shutdown. `fence_wait()` must therefore really wait.
 Prototype 0 compares three ways to do that and keeps the first that passes:
 

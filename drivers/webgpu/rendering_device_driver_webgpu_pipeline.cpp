@@ -465,6 +465,7 @@ void RenderingDeviceDriverWebGPU::_pipeline_job_finish(PipelineJob *p_job, WGPUR
 }
 
 void RenderingDeviceDriverWebGPU::_pipeline_await(const Pipeline *p_pipeline) {
+	_device_ops_flush();
 	for (PipelineJob *job : pipeline_jobs) {
 		if (job->pipeline == p_pipeline && !job->awaited) {
 			job->awaited = true;
@@ -547,6 +548,7 @@ void RenderingDeviceDriverWebGPU::_wait_for_used_pipelines(VectorView<CommandBuf
 }
 
 bool RenderingDeviceDriverWebGPU::render_pipeline_is_ready(PipelineID p_pipeline) {
+	_device_ops_flush();
 	for (const Pipeline *p = reinterpret_cast<const Pipeline *>(uintptr_t(p_pipeline.id)); p; p = p->next_view) {
 		if (!p->render_pipeline_undefined) {
 			return false;
@@ -678,12 +680,6 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	ERR_FAIL_COND_V(!p_render_pass.id, PipelineID());
 
 	Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_shader.id));
-	WGPUShaderModule vert_module = _shader_get_module(shader, SHADER_STAGE_VERTEX);
-	ERR_FAIL_NULL_V_MSG(vert_module, PipelineID(),
-			vformat("WebGPU: render_pipeline_create missing vertex module for shader '%s'.", shader->name));
-	ERR_FAIL_NULL_V_MSG(shader->pipeline_layout, PipelineID(),
-			vformat("WebGPU: render_pipeline_create missing pipeline layout for shader '%s'.", shader->name));
-
 	const RenderPass *rp = reinterpret_cast<const RenderPass *>(uintptr_t(p_render_pass.id));
 	ERR_FAIL_COND_V_MSG(p_render_subpass >= rp->subpasses.size(), PipelineID(), "WebGPU: render_pipeline_create subpass index out of range.");
 	const Subpass &sp = rp->subpasses[p_render_subpass];
@@ -774,12 +770,12 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	}
 
 	// Color targets from the subpass, matched with p_blend_state and p_color_attachments.
-	WGPUShaderModule frag_module = p_rasterization_state.discard_primitives ? nullptr : _shader_get_module(shader, SHADER_STAGE_FRAGMENT);
+	const bool has_fragment = !p_rasterization_state.discard_primitives && shader->stages_bits.has_flag(SHADER_STAGE_FRAGMENT_BIT);
 	LocalVector<WGPUColorTargetState> color_targets;
 	LocalVector<WGPUBlendState> blend_states;
 	LocalVector<bool> color_target_has_blend;
 
-	if (frag_module) {
+	if (has_fragment) {
 		const bool has_attachments = _subpass_has_attachments(*rp, sp);
 		const uint32_t target_count = has_attachments ? sp.color_references.size() : 1;
 		color_targets.resize(target_count);
@@ -864,14 +860,6 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 
 	// The job may start after shader_destroy_modules(), so keep references.
 	Pipeline::RenderDesc *rd = memnew(Pipeline::RenderDesc);
-	rd->vert_module = vert_module;
-	wgpuShaderModuleAddRef(rd->vert_module);
-	rd->frag_module = frag_module;
-	if (rd->frag_module) {
-		wgpuShaderModuleAddRef(rd->frag_module);
-	}
-	rd->pipeline_layout = shader->pipeline_layout;
-	wgpuPipelineLayoutAddRef(rd->pipeline_layout);
 	rd->topology = topology;
 	rd->front_face = front_face;
 	rd->cull_mode = cull_mode;
@@ -893,8 +881,24 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	pipe->render_desc = rd;
 	pipe->unread_alias_mask = _unread_alias_mask(shader, p_specialization_constants);
 
-	// The primary (non-strip or non-indexed strip) pipeline.
-	_pipeline_job_queue(pipe, shader->name, &pipe->render_pipeline_undefined);
+	_on_device([=] {
+		ERR_FAIL_NULL(shader->pipeline_layout);
+		WGPUShaderModule vert = _shader_get_module(shader, SHADER_STAGE_VERTEX);
+		ERR_FAIL_NULL_MSG(vert, vformat("WebGPU: missing vertex module for shader '%s'.", shader->name));
+		rd->vert_module = vert;
+		wgpuShaderModuleAddRef(vert);
+		rd->frag_module = has_fragment ? _shader_get_module(shader, SHADER_STAGE_FRAGMENT) : nullptr;
+		if (rd->frag_module) {
+			wgpuShaderModuleAddRef(rd->frag_module);
+		}
+		rd->pipeline_layout = shader->pipeline_layout;
+		wgpuPipelineLayoutAddRef(rd->pipeline_layout);
+		_pipeline_job_queue(pipe, shader->name, &pipe->render_pipeline_undefined);
+	});
+	if (Thread::is_main_thread() && pipe->render_desc && !pipe->render_desc->vert_module) {
+		_pipeline_free(PipelineID(pipe));
+		return PipelineID();
+	}
 
 	// Emulated multiview: one pipeline per view, each with the view index override set.
 	bool shader_reads_view_index = false;
@@ -934,7 +938,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 
 WGPURenderPipeline RenderingDeviceDriverWebGPU::_render_pipeline_get_variant(Pipeline *p_pipeline, WGPUIndexFormat p_strip_index_format) {
 	ERR_FAIL_NULL_V(p_pipeline, nullptr);
-	if (!p_pipeline->is_strip || p_strip_index_format == WGPUIndexFormat_Undefined) {
+	if (!p_pipeline->is_strip || !p_pipeline->render_desc->vert_module || p_strip_index_format == WGPUIndexFormat_Undefined) {
 		return p_pipeline->render_pipeline_undefined;
 	}
 
@@ -962,21 +966,23 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 	ERR_FAIL_COND_V(!p_shader.id, PipelineID());
 
 	Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_shader.id));
-	WGPUShaderModule compute_module = _shader_get_module(shader, SHADER_STAGE_COMPUTE);
-	ERR_FAIL_NULL_V_MSG(compute_module, PipelineID(),
-			vformat("WebGPU: compute_pipeline_create missing compute module for shader '%s'.", shader->name));
-	ERR_FAIL_NULL_V_MSG(shader->pipeline_layout, PipelineID(),
-			vformat("WebGPU: compute_pipeline_create missing pipeline layout for shader '%s'.", shader->name));
-
 	Pipeline *pipe = memnew(Pipeline);
 	pipe->is_compute = true;
 	pipe->shader = shader;
-	// The first use may come after shader_destroy_modules(), so keep a reference.
-	pipe->compute_module = compute_module;
-	wgpuShaderModuleAddRef(pipe->compute_module);
 	pipe->unread_alias_mask = _unread_alias_mask(shader, p_specialization_constants);
 	for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
 		pipe->specialization_constants.push_back(p_specialization_constants[i]);
+	}
+	_on_device([=] {
+		ERR_FAIL_NULL(shader->pipeline_layout);
+		pipe->compute_module = _shader_get_module(shader, SHADER_STAGE_COMPUTE);
+		ERR_FAIL_NULL_MSG(pipe->compute_module, vformat("WebGPU: missing compute module for shader '%s'.", shader->name));
+		// The first dispatch may come after shader_destroy_modules().
+		wgpuShaderModuleAddRef(pipe->compute_module);
+	});
+	if (Thread::is_main_thread() && !pipe->compute_module) {
+		memdelete(pipe);
+		return PipelineID();
 	}
 	return PipelineID(pipe);
 }
@@ -1076,28 +1082,36 @@ void RenderingDeviceDriverWebGPU::_render_desc_free(Pipeline *p_pipeline) {
 		return;
 	}
 	// The browser keeps what a pending creation needs.
-	wgpuShaderModuleRelease(rd->vert_module);
+	if (rd->vert_module) {
+		wgpuShaderModuleRelease(rd->vert_module);
+	}
 	if (rd->frag_module) {
 		wgpuShaderModuleRelease(rd->frag_module);
 	}
-	wgpuPipelineLayoutRelease(rd->pipeline_layout);
+	if (rd->pipeline_layout) {
+		wgpuPipelineLayoutRelease(rd->pipeline_layout);
+	}
 	memdelete(rd);
 	p_pipeline->render_desc = nullptr;
 }
 
 void RenderingDeviceDriverWebGPU::pipeline_free(PipelineID p_pipeline) {
+	_on_device([=] { _pipeline_free(p_pipeline); });
+}
+
+void RenderingDeviceDriverWebGPU::_pipeline_free(PipelineID p_pipeline) {
 	ERR_FAIL_COND(!p_pipeline.id);
 	Pipeline *pipe = reinterpret_cast<Pipeline *>(uintptr_t(p_pipeline.id));
 
 	if (pipe->next_view) {
-		pipeline_free(PipelineID(pipe->next_view));
+		_pipeline_free(PipelineID(pipe->next_view));
 		pipe->next_view = nullptr;
 	}
 	for (const Pipeline::StorageVariant &variant : pipe->storage_variants) {
 		if (variant.pipeline) {
 			const ShaderID variant_shader = ShaderID(variant.pipeline->shader);
-			pipeline_free(PipelineID(variant.pipeline));
-			shader_free(variant_shader);
+			_pipeline_free(PipelineID(variant.pipeline));
+			_shader_free(variant_shader);
 		}
 	}
 	pipe->storage_variants.clear();
@@ -1348,7 +1362,7 @@ void RenderingDeviceDriverWebGPU::_unpack_buffer_to_texture(WGPUCommandEncoder p
 				"  textureStore(dst, %s, texel);\n}\n",
 				is_3d ? "3d" : "2d_array", p_dst->wgpu_format == WGPUTextureFormat_RGBA16Float ? "rgba16float" : "rgba8unorm",
 				get_image_format_pixel_size(unpacked->format), texel, is_3d ? "pos" : "pos.xy, pos.z")
-										 .utf8();
+										.utf8();
 		WGPUShaderSourceWGSL wgsl_src = WGPU_SHADER_SOURCE_WGSL_INIT;
 		wgsl_src.code = WGPUStringView{ wgsl.get_data(), size_t(wgsl.length()) };
 		WGPUShaderModuleDescriptor mod_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
