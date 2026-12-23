@@ -380,19 +380,15 @@ void RenderingDeviceDriverWebGPU::_pipeline_requests_flush() {
 	wgpuQueueSubmit(context_driver->wgpu_queue(), 0, nullptr);
 }
 
-// Render pipelines go first: they belong to materials in the scene. Most compute
-// pipelines are created with the renderer, for effects that may never be used.
 // The limit leaves out those a frame waits for: the next frame often needs what was
 // requested early, and must not wait for a compile that starts only then.
 void RenderingDeviceDriverWebGPU::_pipeline_jobs_pump() {
-	for (const bool compute : { false, true }) {
-		for (uint32_t i = 0; i < pipeline_jobs.size(); i++) {
-			if (started_pipeline_jobs - awaited_pipeline_jobs >= max_background_pipeline_jobs) {
-				return;
-			}
-			if (!pipeline_jobs[i]->started && pipeline_jobs[i]->pipeline->is_compute == compute) {
-				_pipeline_job_start(pipeline_jobs[i]);
-			}
+	for (uint32_t i = 0; i < pipeline_jobs.size(); i++) {
+		if (started_pipeline_jobs - awaited_pipeline_jobs >= max_background_pipeline_jobs) {
+			return;
+		}
+		if (!pipeline_jobs[i]->started) {
+			_pipeline_job_start(pipeline_jobs[i]);
 		}
 	}
 }
@@ -494,8 +490,11 @@ void RenderingDeviceDriverWebGPU::_wait_for_used_pipelines(VectorView<CommandBuf
 				} break;
 				case CmdType::DISPATCH:
 				case CmdType::DISPATCH_INDIRECT: {
-					const Pipeline *used = _compute_pipeline_for_sets(compute_pipeline, compute_sets);
+					Pipeline *used = _compute_pipeline_for_sets(compute_pipeline, compute_sets);
 					if (used && !used->compute_pipeline) {
+						if (used->compute_module) { // First use, see compute_pipeline_create().
+							_pipeline_job_queue(used, used->shader->name);
+						}
 						_pipeline_await(used);
 					}
 				} break;
@@ -930,6 +929,9 @@ WGPURenderPipeline RenderingDeviceDriverWebGPU::_render_pipeline_get_variant(Pip
 	return *slot;
 }
 
+// The browser compiles the pipeline when a submission first dispatches it. The renderer creates
+// more than a hundred at startup, most of them for effects that a project never uses, and their
+// results would push the pipelines of the scene out of the browser's small shader cache.
 RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_specialization_constants) {
 	ERR_FAIL_NULL_V_MSG(device, PipelineID(), "WebGPU: device is not initialized.");
 	ERR_FAIL_COND_V(!p_shader.id, PipelineID());
@@ -944,14 +946,13 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 	Pipeline *pipe = memnew(Pipeline);
 	pipe->is_compute = true;
 	pipe->shader = shader;
-	// The job may start after shader_destroy_modules(), so keep a reference.
+	// The first use may come after shader_destroy_modules(), so keep a reference.
 	pipe->compute_module = compute_module;
 	wgpuShaderModuleAddRef(pipe->compute_module);
 	pipe->unread_alias_mask = _unread_alias_mask(shader, p_specialization_constants);
 	for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
 		pipe->specialization_constants.push_back(p_specialization_constants[i]);
 	}
-	_pipeline_job_queue(pipe, shader->name);
 	return PipelineID(pipe);
 }
 
