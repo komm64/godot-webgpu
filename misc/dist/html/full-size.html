@@ -162,6 +162,7 @@ const engine = new Engine(GODOT_CONFIG);
 
 	const missing = Engine.getMissingFeatures({
 		threads: GODOT_THREADS_ENABLED,
+		webgpu: GODOT_CONFIG['renderingDriver'] === 'webgpu',
 	});
 
 	if (missing.length !== 0) {
