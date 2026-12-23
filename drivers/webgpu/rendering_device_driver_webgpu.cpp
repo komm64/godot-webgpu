@@ -5336,8 +5336,9 @@ uint64_t RenderingDeviceDriverWebGPU::get_lazily_memory_used() {
 uint64_t RenderingDeviceDriverWebGPU::limit_get(Limit p_limit) {
 	switch (p_limit) {
 		case LIMIT_MAX_BOUND_UNIFORM_SETS:
-			// Reserve the last bind group for push constants.
-			return limits.maxBindGroups > 1 ? limits.maxBindGroups - 1 : 0;
+			// Push constants share group 3 with set 3 (see _shader_create_layouts()), so set 3 stays
+			// bindable. Shaders can use at most four sets.
+			return MIN(limits.maxBindGroups, 4U);
 		case LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS:
 			return limits.maxColorAttachments;
 		case LIMIT_MAX_TEXTURES_PER_UNIFORM_SET:
