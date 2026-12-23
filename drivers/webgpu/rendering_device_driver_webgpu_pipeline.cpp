@@ -31,6 +31,7 @@
 #include "rendering_device_driver_webgpu.h"
 
 #include "core/math/math_funcs.h"
+#include "core/templates/hashfuncs.h"
 #include "drivers/webgpu/rendering_context_driver_webgpu.h"
 
 #include <webgpu/webgpu.h>
@@ -367,6 +368,15 @@ void RenderingDeviceDriverWebGPU::_pipeline_job_queue(Pipeline *p_pipeline, cons
 	job->render_slot = p_render_slot;
 	job->strip_index_format = p_strip_index_format;
 	job->label = p_label;
+	if (const Pipeline::RenderDesc *rd = p_pipeline->render_desc) {
+		uint32_t h = hash_murmur3_one_64(uint64_t(uintptr_t(rd->vert_module)));
+		h = hash_murmur3_one_64(uint64_t(uintptr_t(rd->frag_module)), h);
+		for (const PipelineSpecializationConstant &sc : rd->spec_constants) {
+			h = hash_murmur3_one_32(sc.constant_id, h);
+			h = hash_murmur3_one_32(sc.int_value, h);
+		}
+		job->program_hash = hash_fmix32(h);
+	}
 	pipeline_jobs.push_back(job);
 	_pipeline_jobs_pump();
 	if (job->started) {
@@ -380,14 +390,29 @@ void RenderingDeviceDriverWebGPU::_pipeline_requests_flush() {
 	wgpuQueueSubmit(context_driver->wgpu_queue(), 0, nullptr);
 }
 
+bool RenderingDeviceDriverWebGPU::_pipeline_job_program_in_flight(const PipelineJob *p_job) const {
+	if (p_job->program_hash == 0) {
+		return false;
+	}
+	for (const PipelineJob *job : pipeline_jobs) {
+		if (job->started && job->program_hash == p_job->program_hash) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // The limit leaves out those a frame waits for: the next frame often needs what was
 // requested early, and must not wait for a compile that starts only then.
+// Pipelines that differ only in fixed state (sample count, formats, culling) start one
+// after the other: the browser reuses the compiled shaders of a finished pipeline, but
+// compiles them once more for one requested meanwhile.
 void RenderingDeviceDriverWebGPU::_pipeline_jobs_pump() {
 	for (uint32_t i = 0; i < pipeline_jobs.size(); i++) {
 		if (started_pipeline_jobs - awaited_pipeline_jobs >= max_background_pipeline_jobs) {
 			return;
 		}
-		if (!pipeline_jobs[i]->started) {
+		if (!pipeline_jobs[i]->started && !_pipeline_job_program_in_flight(pipeline_jobs[i])) {
 			_pipeline_job_start(pipeline_jobs[i]);
 		}
 	}

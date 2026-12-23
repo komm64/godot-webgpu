@@ -211,19 +211,22 @@ A lost device or a rejected promise ends every wait with an error.
 **Pipelines.** Creation is asynchronous (`create*PipelineAsync()`), so the
 browser compiles in parallel. Creations queue in the driver, at most half the
 logical cores less one at a time, because background compiles compete with the
-pipelines a frame waits for. Those a submission uses start at once
-and do not count towards the limit, because the next frame often needs what was
-requested early. A compute pipeline is requested when a submission first
-dispatches it: the renderer creates more than a hundred at startup, most of them
-for effects a project never uses, and the browser keeps only a few megabytes of
-compiled shaders for the next start. An empty submission follows each request,
-because the browser may otherwise hold it back until the current task ends, and
-loading can block for seconds. One callback per variant publishes the
-handle, or releases it when the pipeline was freed meanwhile. While a specialized
-pipeline compiles, `render_pipeline_is_ready()` makes the renderer draw with
-the ubershader. Shader modules are created with the first pipeline that needs
-them: more than half of the shader variants the renderer creates never get one. A submission scans its recorded commands and, before it opens
-an encoder, suspends once until every pipeline it uses is ready. It never
+pipelines a frame waits for. Of queued pipelines with the same shaders and
+constants, one compiles at a time: the browser reuses the compiled shaders of a
+finished pipeline, but not of one still in progress. Those a submission uses
+start at once and do not count towards the limit, because the next frame often
+needs what was requested early. A compute pipeline is requested when a
+submission first dispatches it: the renderer creates more than a hundred at
+startup, most of them for effects a project never uses, and the browser keeps
+only a few megabytes of compiled shaders for the next start. An empty submission
+follows each request, because the browser may otherwise hold it back until the
+current task ends, and loading can block for seconds. One callback per variant
+publishes the handle, or releases it when the pipeline was freed meanwhile.
+While a specialized pipeline compiles, `render_pipeline_is_ready()` makes the
+renderer draw with the ubershader. Shader modules are created with the first
+pipeline that needs them: more than half of the shader variants the renderer
+creates never get one. A submission scans its recorded commands and, before it
+opens an encoder, suspends once until every pipeline it uses is ready. It never
 skips a draw because a pipeline is late.
 
 ## 6. Shaders and binding

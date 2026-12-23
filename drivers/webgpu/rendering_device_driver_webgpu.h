@@ -367,6 +367,7 @@ private:
 		WGPURenderPipeline *render_slot = nullptr;
 		WGPUIndexFormat strip_index_format = WGPUIndexFormat_Undefined;
 		String label;
+		uint32_t program_hash = 0; // Render only: the shader modules and their constants.
 		bool started = false;
 		bool awaited = false;
 	};
@@ -657,6 +658,7 @@ private:
 	void _pipeline_job_start(PipelineJob *p_job);
 	void _render_pipeline_job_start(PipelineJob *p_job);
 	void _compute_pipeline_job_start(PipelineJob *p_job);
+	bool _pipeline_job_program_in_flight(const PipelineJob *p_job) const;
 	void _pipeline_jobs_pump();
 	void _pipeline_requests_flush();
 	void _render_desc_free(Pipeline *p_pipeline);
