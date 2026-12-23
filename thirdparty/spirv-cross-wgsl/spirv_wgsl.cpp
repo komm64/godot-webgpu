@@ -110,6 +110,7 @@ string CompilerWGSL::compile()
 	control_flow.unreachable_requires_switch_break = false;
 	// A function must not reach its end without returning a value, even when that end is unreachable.
 	control_flow.unreachable_requires_return = true;
+	control_flow.bounded_loops = true;
 
 	auto &execution = get_entry_point();
 	if (execution.model != ExecutionModelVertex && execution.model != ExecutionModelFragment &&
@@ -4862,8 +4863,7 @@ void CompilerWGSL::emit_atomic_op(const Instruction &instruction)
 		auto new_value = join(is_min ? "min(" : "max(", bitcast_expression(op_type, ptr_type.basetype, old_value),
 		                      ", ", bitcast_expression(op_type, ptr_type.basetype, value_expr(ops[5])), ")");
 		statement(old_value, " = atomicLoad(", ptr_expr, ");");
-		statement("loop");
-		begin_scope();
+		begin_while_loop("");
 		statement("let ", exchange, " = atomicCompareExchangeWeak(", ptr_expr, ", ", old_value, ", ",
 		          bitcast_expression(ptr_type, op_type.basetype, new_value), ");");
 		statement("if (", exchange, ".exchanged)");

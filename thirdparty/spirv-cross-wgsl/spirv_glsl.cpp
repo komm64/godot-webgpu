@@ -391,6 +391,7 @@ void CompilerGLSL::reset(uint32_t iteration_count)
 	statement_count = 0;
 	indent = 0;
 	current_loop_level = 0;
+	loop_guard_count = 0;
 }
 
 void CompilerGLSL::remap_pls_variables()
@@ -19163,6 +19164,88 @@ void CompilerGLSL::emit_block_instructions_with_masked_debug(SPIRBlock &block)
 	block_debug_directives = old_block_debug_directives;
 }
 
+// If the loop steps its variable by one up to a bound which is not constant, returns a limit for that variable
+// which is a literal and never ends the loop before the bound does.
+string CompilerGLSL::get_loop_counter_limit(const SPIRBlock &block, const SPIRBlock &test_block,
+                                            const string &condition, const string &step)
+{
+	if (block.loop_variables.size() != 1)
+		return "";
+
+	auto &var = get<SPIRVariable>(block.loop_variables.front());
+	auto basetype = get_variable_data_type(var).basetype;
+	if (basetype != SPIRType::Int && basetype != SPIRType::UInt)
+		return "";
+
+	bool is_signed = basetype == SPIRType::Int;
+	auto name = to_name(var.self);
+	if (step != join(name, "++") && step != join(name, " += ", is_signed ? "bitcast<i32>(1u)" : "bitcast<u32>(1)"))
+		return "";
+	if (condition.compare(0, name.size() + 3, join(name, " < ")) != 0)
+		return "";
+
+	for (auto &i : test_block.ops)
+	{
+		auto *ops = stream(i);
+		if (static_cast<Op>(i.op) == (is_signed ? OpSLessThan : OpULessThan) && ops[1] == test_block.condition)
+		{
+			auto *bound = maybe_get<SPIRConstant>(ops[3]);
+			if (!bound || bound->specialization)
+				return join(name, is_signed ? " < 2147483647" : " < 4294967295u");
+		}
+	}
+	return "";
+}
+
+void CompilerGLSL::begin_bounded_loop(const string &initializer, const string &limit, const string &step,
+                                      const string &condition)
+{
+	statement("for (", initializer, "; ", limit, "; ", step, ")");
+	begin_scope();
+	if (!condition.empty())
+		statement("if (!(", condition, ")) { break; }");
+}
+
+void CompilerGLSL::begin_for_loop(const SPIRBlock &block, const SPIRBlock &test_block, const string &initializer,
+                                  const string &condition, const string &step)
+{
+	// Without a step, a continue has nothing to skip, so the loop can be a while loop.
+	if (control_flow.bounded_loops && step.empty())
+	{
+		if (!initializer.empty())
+			statement(initializer, ";");
+		begin_while_loop(condition);
+		return;
+	}
+
+	string limit;
+	if (control_flow.bounded_loops && !initializer.empty())
+		limit = get_loop_counter_limit(block, test_block, condition, step);
+
+	if (limit.empty())
+		begin_bounded_loop(initializer, condition, step, "");
+	else
+		begin_bounded_loop(initializer, limit, step, condition);
+}
+
+void CompilerGLSL::begin_while_loop(const string &condition)
+{
+	if (control_flow.bounded_loops)
+	{
+		auto guard = join("loop_guard_", loop_guard_count++);
+		add_variable(local_variable_names, block_names, guard);
+		begin_bounded_loop(join("var ", guard, " = 0u"), join(guard, " < 4294967295u"), join(guard, " += 1u"),
+		                   condition);
+		return;
+	}
+
+	if (condition.empty())
+		statement(control_flow.infinite_loop_header);
+	else
+		statement("while (", condition, ")");
+	begin_scope();
+}
+
 bool CompilerGLSL::attempt_emit_loop_header(SPIRBlock &block, SPIRBlock::Method method)
 {
 	SPIRBlock::ContinueBlockType continue_type = continue_block_type(get<SPIRBlock>(block.continue_block));
@@ -19210,10 +19293,10 @@ bool CompilerGLSL::attempt_emit_loop_header(SPIRBlock &block, SPIRBlock::Method 
 						begin_scope(); // We'll see an end_scope() later.
 						return false;
 					}
-					statement("for (", initializer, "; ", condition, "; ", continue_block, ")");
+					begin_for_loop(block, block, initializer, condition, continue_block);
 				}
 				else
-					statement("for (", initializer, "; ", condition, "; )");
+					begin_for_loop(block, block, initializer, condition, "");
 				break;
 			}
 
@@ -19229,7 +19312,7 @@ bool CompilerGLSL::attempt_emit_loop_header(SPIRBlock &block, SPIRBlock::Method 
 				if (execution_is_noop(get<SPIRBlock>(block.true_block), get<SPIRBlock>(block.merge_block)))
 					condition = join("!", enclose_expression(condition));
 
-				statement("while (", condition, ")");
+				begin_while_loop(condition);
 				break;
 			}
 
@@ -19240,7 +19323,6 @@ bool CompilerGLSL::attempt_emit_loop_header(SPIRBlock &block, SPIRBlock::Method 
 				return false;
 			}
 
-			begin_scope();
 			return true;
 		}
 		else
@@ -19303,7 +19385,7 @@ bool CompilerGLSL::attempt_emit_loop_header(SPIRBlock &block, SPIRBlock::Method 
 					return false;
 				}
 				emit_block_hints(block);
-				statement("for (", initializer, "; ", condition, "; ", continue_block, ")");
+				begin_for_loop(block, child, initializer, condition, continue_block);
 				break;
 			}
 
@@ -19320,7 +19402,7 @@ bool CompilerGLSL::attempt_emit_loop_header(SPIRBlock &block, SPIRBlock::Method 
 					target_block = child.false_block;
 				}
 
-				statement("while (", condition, ")");
+				begin_while_loop(condition);
 				break;
 			}
 
@@ -19331,7 +19413,6 @@ bool CompilerGLSL::attempt_emit_loop_header(SPIRBlock &block, SPIRBlock::Method 
 				return false;
 			}
 
-			begin_scope();
 			branch(child.self, target_block);
 			return true;
 		}
@@ -19562,8 +19643,7 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 		// so force-declare temporaries here.
 		emit_hoisted_temporaries(block.potential_declare_temporary);
 		emit_block_hints(block);
-		statement(control_flow.infinite_loop_header);
-		begin_scope();
+		begin_while_loop("");
 
 		emit_block_instructions(block);
 	}
@@ -20083,22 +20163,25 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 		// Only when this block ends a switch (its merge block or a case target): control
 		// leaves the switch through a break. After if/else chains that return on every
 		// path, a return would be unreachable code.
-		bool switch_target = false;
+		// An endless loop which is bounded by a counter also needs it: its end counts as reachable.
+		bool needs_return = false;
 		if (control_flow.unreachable_requires_return && current_function)
 		{
 			for (auto id : current_function->blocks)
 			{
 				auto &sw = get<SPIRBlock>(id);
+				if (control_flow.bounded_loops && sw.merge == SPIRBlock::MergeLoop && sw.merge_block == block.self)
+					needs_return = true;
 				if (sw.terminator != SPIRBlock::MultiSelect)
 					continue;
 				if (sw.merge_block == block.self || sw.default_block == block.self)
-					switch_target = true;
+					needs_return = true;
 				for (auto &c : get_case_list(sw))
 					if (c.block == block.self)
-						switch_target = true;
+						needs_return = true;
 			}
 		}
-		if (switch_target)
+		if (needs_return)
 		{
 			auto &ret_type = get<SPIRType>(current_function->return_type);
 			if (ret_type.basetype != SPIRType::Void)

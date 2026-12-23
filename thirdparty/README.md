@@ -1102,6 +1102,8 @@ Patches:
   written in a format without `read_write` access, such as `rg16float` and `rg32float`.
 - `0019-depth-alias-condition.patch` (Godot-specific): `get_depth_alias_condition` tells which bits of a
   specialization constant or push constant guard every read of the float alias of a depth image.
+- `0020-bounded-loops.patch` (Godot-specific): write loops as `for` loops that count up to a literal, the only form
+  which Tint can prove finite.
 
 
 ## spirv-headers

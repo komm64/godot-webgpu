@@ -247,6 +247,9 @@ Repairs in the translator, all general rather than by shader name:
   winding, screen UV, offscreen orientation and an asymmetric culled
   triangle before the rule is fixed;
 - specialization constants become `override`s;
+- loops become `for` loops that count an integer by one up to a literal, with
+  the shader's own condition as a `break` inside. Tint adds a 64-bit counter to
+  every loop it cannot prove finite, which costs compile time;
 - arrays of separate textures (Mobile `lightmap_textures`, particles) are
   expanded to individual bindings with dynamic indexing lowered to a switch,
   keeping derivatives uniform.
