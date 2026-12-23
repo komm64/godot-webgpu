@@ -213,9 +213,9 @@ browser compiles in parallel. Creations queue in the driver, at most half the
 logical cores less one at a time, because background compiles compete with the
 pipelines a frame waits for. Render pipelines start before compute pipelines:
 the renderer creates more than a hundred of the latter at startup, most of them
-for effects a project never uses. Those a submission uses start at once,
-whatever the limit, and one other always runs beside them, because the next frame
-often needs what was requested early. An empty submission follows each request,
+for effects a project never uses. Those a submission uses start at once
+and do not count towards the limit, because the next frame often needs what was
+requested early. An empty submission follows each request,
 because the browser may otherwise hold it back until the current task ends, and
 loading can block for seconds. One callback per variant publishes the
 handle, or releases it when the pipeline was freed meanwhile. While a specialized
