@@ -314,6 +314,7 @@ private:
 		Shader *shader = nullptr;
 		uint32_t unread_alias_mask = 0; // Shader::conditional_aliases that the specialization constants turn off.
 		WGPUComputePipeline compute_pipeline = nullptr;
+		WGPUShaderModule compute_module = nullptr; // Kept until the pipeline has been requested from the browser.
 		WGPURenderPipeline render_pipeline_undefined = nullptr;
 		WGPURenderPipeline render_pipeline_u16 = nullptr;
 		WGPURenderPipeline render_pipeline_u32 = nullptr;
@@ -652,9 +653,10 @@ private:
 	void _end_subpass(ReplayState &r_state);
 	void _end_compute_pass(ReplayState &r_state);
 	static void _pipeline_job_finish(PipelineJob *p_job, WGPURenderPipeline p_render, WGPUComputePipeline p_compute, WGPUCreatePipelineAsyncStatus p_status, WGPUStringView p_message);
-	PipelineJob *_pipeline_job_create(Pipeline *p_pipeline, WGPURenderPipeline *p_render_slot, const String &p_label);
-	void _render_pipeline_job_queue(Pipeline *p_pipeline, WGPURenderPipeline *p_render_slot, WGPUIndexFormat p_strip_index_format, const String &p_label);
+	void _pipeline_job_queue(Pipeline *p_pipeline, const String &p_label, WGPURenderPipeline *p_render_slot = nullptr, WGPUIndexFormat p_strip_index_format = WGPUIndexFormat_Undefined);
+	void _pipeline_job_start(PipelineJob *p_job);
 	void _render_pipeline_job_start(PipelineJob *p_job);
+	void _compute_pipeline_job_start(PipelineJob *p_job);
 	void _pipeline_jobs_pump();
 	void _pipeline_requests_flush();
 	void _render_desc_free(Pipeline *p_pipeline);

@@ -358,21 +358,16 @@ static bool _wgpu_format_is_sint(WGPUTextureFormat p_fmt) {
 
 // Pipelines are created asynchronously and in parallel. Drawing with one that is
 // still compiling waits in _wait_for_used_pipelines(); nothing is ever skipped.
-// Compute pipelines start at once. Render pipelines start in order, a few at a time,
-// except that the ones a frame waits for never queue behind the others.
-RenderingDeviceDriverWebGPU::PipelineJob *RenderingDeviceDriverWebGPU::_pipeline_job_create(Pipeline *p_pipeline, WGPURenderPipeline *p_render_slot, const String &p_label) {
+// Creations queue and start a few at a time, except that the ones a frame waits for
+// never queue behind the others.
+void RenderingDeviceDriverWebGPU::_pipeline_job_queue(Pipeline *p_pipeline, const String &p_label, WGPURenderPipeline *p_render_slot, WGPUIndexFormat p_strip_index_format) {
 	PipelineJob *job = memnew(PipelineJob);
 	job->driver = this;
 	job->pipeline = p_pipeline;
 	job->render_slot = p_render_slot;
+	job->strip_index_format = p_strip_index_format;
 	job->label = p_label;
 	pipeline_jobs.push_back(job);
-	return job;
-}
-
-void RenderingDeviceDriverWebGPU::_render_pipeline_job_queue(Pipeline *p_pipeline, WGPURenderPipeline *p_render_slot, WGPUIndexFormat p_strip_index_format, const String &p_label) {
-	PipelineJob *job = _pipeline_job_create(p_pipeline, p_render_slot, p_label);
-	job->strip_index_format = p_strip_index_format;
 	_pipeline_jobs_pump();
 	if (job->started) {
 		_pipeline_requests_flush();
@@ -385,11 +380,25 @@ void RenderingDeviceDriverWebGPU::_pipeline_requests_flush() {
 	wgpuQueueSubmit(context_driver->wgpu_queue(), 0, nullptr);
 }
 
+// Render pipelines go first: they belong to materials in the scene. Most compute
+// pipelines are created with the renderer, for effects that may never be used.
 void RenderingDeviceDriverWebGPU::_pipeline_jobs_pump() {
-	for (uint32_t i = 0; i < pipeline_jobs.size() && started_pipeline_jobs < max_background_pipeline_jobs; i++) {
-		if (!pipeline_jobs[i]->started) {
-			_render_pipeline_job_start(pipeline_jobs[i]);
+	for (const bool compute : { false, true }) {
+		for (uint32_t i = 0; i < pipeline_jobs.size() && started_pipeline_jobs < max_background_pipeline_jobs; i++) {
+			if (!pipeline_jobs[i]->started && pipeline_jobs[i]->pipeline->is_compute == compute) {
+				_pipeline_job_start(pipeline_jobs[i]);
+			}
 		}
+	}
+}
+
+void RenderingDeviceDriverWebGPU::_pipeline_job_start(PipelineJob *p_job) {
+	p_job->started = true;
+	started_pipeline_jobs++;
+	if (p_job->pipeline->is_compute) {
+		_compute_pipeline_job_start(p_job);
+	} else {
+		_render_pipeline_job_start(p_job);
 	}
 }
 
@@ -434,7 +443,7 @@ void RenderingDeviceDriverWebGPU::_pipeline_await(const Pipeline *p_pipeline) {
 			job->awaited = true;
 			awaited_pipeline_jobs++;
 			if (!job->started) {
-				_render_pipeline_job_start(job);
+				_pipeline_job_start(job);
 			}
 		}
 	}
@@ -517,8 +526,6 @@ bool RenderingDeviceDriverWebGPU::render_pipeline_is_ready(PipelineID p_pipeline
 }
 
 void RenderingDeviceDriverWebGPU::_render_pipeline_job_start(PipelineJob *p_job) {
-	p_job->started = true;
-	started_pipeline_jobs++;
 	const Pipeline::RenderDesc &rd = *p_job->pipeline->render_desc;
 
 	// Build contiguous vertex buffer layouts indexed by binding slot.
@@ -856,7 +863,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	pipe->unread_alias_mask = _unread_alias_mask(shader, p_specialization_constants);
 
 	// The primary (non-strip or non-indexed strip) pipeline.
-	_render_pipeline_job_queue(pipe, &pipe->render_pipeline_undefined, WGPUIndexFormat_Undefined, shader->name);
+	_pipeline_job_queue(pipe, shader->name, &pipe->render_pipeline_undefined);
 
 	// Emulated multiview: one pipeline per view, each with the view index override set.
 	bool shader_reads_view_index = false;
@@ -912,7 +919,7 @@ WGPURenderPipeline RenderingDeviceDriverWebGPU::_render_pipeline_get_variant(Pip
 	const String label = (p_pipeline->shader ? p_pipeline->shader->name : String("strip")) +
 			((p_strip_index_format == WGPUIndexFormat_Uint16) ? " [u16]" : " [u32]");
 
-	_render_pipeline_job_queue(p_pipeline, slot, p_strip_index_format, label);
+	_pipeline_job_queue(p_pipeline, label, slot, p_strip_index_format);
 	return *slot;
 }
 
@@ -926,47 +933,50 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 	ERR_FAIL_NULL_V_MSG(shader->pipeline_layout, PipelineID(),
 			vformat("WebGPU: compute_pipeline_create missing pipeline layout for shader '%s'.", shader->name));
 
+	Pipeline *pipe = memnew(Pipeline);
+	pipe->is_compute = true;
+	pipe->shader = shader;
+	// The job may start after shader_destroy_modules(), so keep a reference.
+	pipe->compute_module = shader->modules[SHADER_STAGE_COMPUTE];
+	wgpuShaderModuleAddRef(pipe->compute_module);
+	pipe->unread_alias_mask = _unread_alias_mask(shader, p_specialization_constants);
+	for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
+		pipe->specialization_constants.push_back(p_specialization_constants[i]);
+	}
+	_pipeline_job_queue(pipe, shader->name);
+	return PipelineID(pipe);
+}
+
+void RenderingDeviceDriverWebGPU::_compute_pipeline_job_start(PipelineJob *p_job) {
+	Pipeline *pipe = p_job->pipeline;
 	LocalVector<std::string> const_keys;
 	LocalVector<WGPUConstantEntry> consts;
 	_build_stage_constants(
-			shader->specialization_constants,
-			p_specialization_constants.ptr(),
-			p_specialization_constants.size(),
+			pipe->shader->specialization_constants,
+			pipe->specialization_constants.ptr(),
+			pipe->specialization_constants.size(),
 			SHADER_STAGE_COMPUTE_BIT,
 			const_keys,
 			consts);
 
-	CharString label_utf8 = shader->name.utf8();
+	CharString label_utf8 = p_job->label.utf8();
 	WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
 	desc.label = WGPUStringView{ label_utf8.get_data(), size_t(label_utf8.length()) };
-	desc.layout = shader->pipeline_layout;
-	desc.compute.module = shader->modules[SHADER_STAGE_COMPUTE];
+	desc.layout = pipe->shader->pipeline_layout;
+	desc.compute.module = pipe->compute_module;
 	desc.compute.entryPoint = WGPU_STRING_VIEW_INIT;
 	desc.compute.constantCount = consts.size();
 	desc.compute.constants = consts.is_empty() ? nullptr : consts.ptr();
-
-	Pipeline *pipe = memnew(Pipeline);
-	pipe->is_compute = true;
-	pipe->shader = shader;
-	pipe->unread_alias_mask = _unread_alias_mask(shader, p_specialization_constants);
-	if (shader->source.is_valid()) {
-		for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
-			pipe->specialization_constants.push_back(p_specialization_constants[i]);
-		}
-	}
 
 	WGPUCreateComputePipelineAsyncCallbackInfo cb = WGPU_CREATE_COMPUTE_PIPELINE_ASYNC_CALLBACK_INFO_INIT;
 	cb.mode = WGPUCallbackMode_AllowSpontaneous;
 	cb.callback = [](WGPUCreatePipelineAsyncStatus p_status, WGPUComputePipeline p_handle, WGPUStringView p_message, void *p_job, void *) {
 		_pipeline_job_finish(static_cast<PipelineJob *>(p_job), nullptr, p_handle, p_status, p_message);
 	};
-	PipelineJob *job = _pipeline_job_create(pipe, nullptr, shader->name);
-	job->started = true;
-	started_pipeline_jobs++;
-	cb.userdata1 = job;
+	cb.userdata1 = p_job;
 	wgpuDeviceCreateComputePipelineAsync(device, &desc, cb);
-	_pipeline_requests_flush();
-	return PipelineID(pipe);
+	wgpuShaderModuleRelease(pipe->compute_module);
+	pipe->compute_module = nullptr;
 }
 
 // Returns the variant of a compute pipeline that declares the formats of the bound storage images,
@@ -1068,6 +1078,10 @@ void RenderingDeviceDriverWebGPU::pipeline_free(PipelineID p_pipeline) {
 			memdelete(job);
 			pipeline_jobs.remove_at(i--);
 		}
+	}
+	if (pipe->compute_module) {
+		wgpuShaderModuleRelease(pipe->compute_module);
+		pipe->compute_module = nullptr;
 	}
 	if (pipe->compute_pipeline) {
 		_retire_resource(RetiredResource::KIND_COMPUTE_PIPELINE, pipe->compute_pipeline, pipe->last_use_generation);

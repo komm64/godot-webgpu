@@ -209,10 +209,12 @@ bytes.
 A lost device or a rejected promise ends every wait with an error.
 
 **Pipelines.** Creation is asynchronous (`create*PipelineAsync()`), so the
-browser compiles in parallel. Render pipelines queue in the driver and start in
-order, at most half the logical cores less one at a time, because background
-compiles compete with the pipelines a frame waits for. Those a submission uses
-start at once, whatever the limit. An empty submission follows each request,
+browser compiles in parallel. Creations queue in the driver, at most half the
+logical cores less one at a time, because background compiles compete with the
+pipelines a frame waits for. Render pipelines start before compute pipelines:
+the renderer creates more than a hundred of the latter at startup, most of them
+for effects a project never uses. Those a submission uses start at once,
+whatever the limit. An empty submission follows each request,
 because the browser may otherwise hold it back until the current task ends, and
 loading can block for seconds. One callback per variant publishes the
 handle, or releases it when the pipeline was freed meanwhile. While a specialized
