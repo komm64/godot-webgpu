@@ -256,6 +256,10 @@ void RenderingDeviceDriverWebGPU::_destroy_and_release(RetiredResource::Kind p_k
 		case RetiredResource::KIND_COMPUTE_PIPELINE:
 			wgpuComputePipelineRelease(static_cast<WGPUComputePipeline>(p_handle));
 			break;
+		case RetiredResource::KIND_QUERY_SET:
+			wgpuQuerySetDestroy(static_cast<WGPUQuerySet>(p_handle));
+			wgpuQuerySetRelease(static_cast<WGPUQuerySet>(p_handle));
+			break;
 	}
 }
 
@@ -2638,13 +2642,9 @@ Error RenderingDeviceDriverWebGPU::fence_wait(FenceID p_fence) {
 	}
 
 	if (!godot_js_webgpu_can_suspend()) {
-		bool reads_back = false;
-		for (const PendingReadback &pr : pending_readbacks) {
-			reads_back = reads_back || pr.generation <= fence->generation;
-		}
 		// The driver keeps resources by generation, so RD can go on and the next frame waits.
 		// With JSPI, a read-back can't be had below a JavaScript frame: the suspension reports it.
-		if (!has_jspi || !reads_back) {
+		if (!has_jspi || !_needs_readback(fence->generation)) {
 			if (held_generation == 0) {
 				godot_js_webgpu_hold();
 			}
@@ -2779,12 +2779,25 @@ void RenderingDeviceDriverWebGPU::_drop_readback(Buffer *p_buffer) {
 	}
 }
 
+// Whether RD relies on data from the submissions up to a generation. Timestamps can come later.
+bool RenderingDeviceDriverWebGPU::_needs_readback(uint64_t p_generation) const {
+	for (const PendingReadback &pr : pending_readbacks) {
+		if (pr.generation <= p_generation && !pr.buffer->readback_optional) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // RD reads a download buffer only after a fence_wait covering the copy, so
 // the copy-back lives here: one JSPI suspension maps every pending buffer of
 // the awaited submissions. Later submissions keep theirs: mapping waits for
 // all GPU work that uses the buffer, and the CPU and the GPU must overlap.
 Error RenderingDeviceDriverWebGPU::_resolve_readbacks(uint64_t p_generation) {
 	if (!has_jspi || pending_readbacks.is_empty()) {
+		return OK;
+	}
+	if (!_needs_readback(p_generation) && !godot_js_webgpu_can_suspend()) {
 		return OK;
 	}
 	const LocalVector<PendingReadback> ready = _take_readbacks(p_generation);
@@ -5066,8 +5079,15 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 						ind_buf->gpu,
 						cmd.dispatch_indirect.offset);
 			} break;
+
+			case WebGPUCommandList::CmdType::WRITE_TIMESTAMP: {
+				_end_compute_pass(r_state);
+				ERR_FAIL_COND_V_MSG(r_state.pass_encoder != nullptr, ERR_INVALID_DATA, "WebGPU: command_timestamp_write replayed inside an open render pass.");
+				_write_timestamp(r_state, reinterpret_cast<QueryPool *>(uintptr_t(cmd.write_timestamp.pool.id)), cmd.write_timestamp.index);
+			} break;
 		}
 	}
+	_resolve_timestamps(r_state);
 	return OK;
 }
 
@@ -6369,21 +6389,114 @@ void RenderingDeviceDriverWebGPU::command_trace_rays(CommandBufferID p_cmd_buffe
 // Basic.
 
 RDD::QueryPoolID RenderingDeviceDriverWebGPU::timestamp_query_pool_create(uint32_t p_query_count) {
-	// Return a non-null sentinel; timestamps read zero (matching Metal without timestamp queries).
-	return QueryPoolID(uint64_t(1));
+	if (!features.timestamp_query) {
+		// Return a non-null sentinel; timestamps read zero (matching Metal without timestamp queries).
+		return QueryPoolID(uint64_t(1));
+	}
+	const uint32_t count = CLAMP(p_query_count, 1U, MAX_QUERY_SET_SIZE - 1);
+	const uint64_t size = count * sizeof(uint64_t);
+	const BufferID results = buffer_create(size, BUFFER_USAGE_TRANSFER_TO_BIT, MEMORY_ALLOCATION_TYPE_CPU, 0);
+	ERR_FAIL_COND_V(!results, QueryPoolID());
+
+	QueryPool *pool = memnew(QueryPool);
+	pool->count = count;
+	pool->results = reinterpret_cast<Buffer *>(uintptr_t(results.id));
+	pool->results->readback_optional = true;
+	_on_device([=] {
+		WGPUQuerySetDescriptor set_desc = WGPU_QUERY_SET_DESCRIPTOR_INIT;
+		set_desc.type = WGPUQueryType_Timestamp;
+		set_desc.count = count + 1;
+		pool->query_set = wgpuDeviceCreateQuerySet(device, &set_desc);
+		WGPUBufferDescriptor buffer_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+		buffer_desc.usage = WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc;
+		buffer_desc.size = size;
+		pool->resolve_buffer = wgpuDeviceCreateBuffer(device, &buffer_desc);
+	});
+	return QueryPoolID(pool);
+}
+
+// Null without the feature.
+RenderingDeviceDriverWebGPU::QueryPool *RenderingDeviceDriverWebGPU::_query_pool_get(QueryPoolID p_pool_id) const {
+	return features.timestamp_query ? reinterpret_cast<QueryPool *>(uintptr_t(p_pool_id.id)) : nullptr;
 }
 
 void RenderingDeviceDriverWebGPU::timestamp_query_pool_free(QueryPoolID p_pool_id) {
+	QueryPool *pool = _query_pool_get(p_pool_id);
+	if (!pool) {
+		return;
+	}
+	_on_device([=] {
+		_retire_resource(RetiredResource::KIND_QUERY_SET, pool->query_set, pool->last_use_generation);
+		_retire_resource(RetiredResource::KIND_BUFFER, pool->resolve_buffer, pool->last_use_generation);
+		_buffer_free(BufferID(pool->results));
+		memdelete(pool);
+	});
 }
 
 void RenderingDeviceDriverWebGPU::timestamp_query_pool_get_results(QueryPoolID p_pool_id, uint32_t p_query_count, uint64_t *r_results) {
-	if (r_results && p_query_count > 0) {
-		memset(r_results, 0, p_query_count * sizeof(uint64_t));
+	const QueryPool *pool = _query_pool_get(p_pool_id);
+	const uint64_t *values = pool ? reinterpret_cast<const uint64_t *>(pool->results->cpu) : nullptr;
+	const uint32_t count = pool ? MIN(p_query_count, pool->count) : 0;
+	// RD's users subtract earlier results as unsigned numbers, but a browser can return 0 or a lower
+	// value. So a result is at least the one before it, and leading zeros become the first real one.
+	uint64_t last = 0;
+	for (uint32_t i = 0; i < count && last == 0; i++) {
+		last = values[i];
+	}
+	for (uint32_t i = 0; i < p_query_count; i++) {
+		if (i < count) {
+			last = MAX(last, values[i]);
+		}
+		r_results[i] = last;
 	}
 }
 
 uint64_t RenderingDeviceDriverWebGPU::timestamp_query_result_to_time(uint64_t p_result) {
-	return p_result;
+	return p_result; // Already in nanoseconds.
+}
+
+// Browsers only write timestamps at the start and the end of a pass, so this makes an empty one.
+// The end counts, because Firefox writes the start on Vulkan before earlier work has finished.
+// emdawnwebgpu can't leave the start out, so it goes to a spare query. That has to be the last one
+// of the set: Firefox resets the queries between the two.
+void RenderingDeviceDriverWebGPU::_write_timestamp(ReplayState &r_state, QueryPool *p_pool, uint32_t p_index) {
+	ERR_FAIL_COND(!p_pool->query_set || !p_pool->resolve_buffer || !p_pool->results->gpu);
+	WGPUPassTimestampWrites writes = WGPU_PASS_TIMESTAMP_WRITES_INIT;
+	writes.querySet = p_pool->query_set;
+	writes.beginningOfPassWriteIndex = p_pool->count;
+	writes.endOfPassWriteIndex = p_index;
+	WGPUComputePassDescriptor desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+	desc.timestampWrites = &writes;
+	WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(r_state.encoder, &desc);
+	wgpuComputePassEncoderEnd(pass);
+	wgpuComputePassEncoderRelease(pass);
+	_mark_used(p_pool);
+	_mark_used(p_pool->results);
+
+	if (r_state.query_pool != p_pool) {
+		_resolve_timestamps(r_state);
+		r_state.query_pool = p_pool;
+		r_state.first_query = p_index;
+		r_state.last_query = p_index;
+	}
+	r_state.first_query = MIN(r_state.first_query, p_index);
+	r_state.last_query = MAX(r_state.last_query, p_index);
+}
+
+void RenderingDeviceDriverWebGPU::_resolve_timestamps(ReplayState &r_state) {
+	QueryPool *pool = r_state.query_pool;
+	if (!pool) {
+		return;
+	}
+	r_state.query_pool = nullptr;
+	_end_compute_pass(r_state);
+	const uint32_t count = r_state.last_query - r_state.first_query + 1;
+	const uint64_t offset = r_state.first_query * sizeof(uint64_t);
+	const uint64_t size = count * sizeof(uint64_t);
+	// Resolves to the start of the buffer: WebGPU wants a multiple of 256 there.
+	wgpuCommandEncoderResolveQuerySet(r_state.encoder, pool->query_set, r_state.first_query, count, pool->resolve_buffer, 0);
+	wgpuCommandEncoderCopyBufferToBuffer(r_state.encoder, pool->resolve_buffer, 0, pool->results->gpu, offset, size);
+	_queue_readback(pool->results, offset, size);
 }
 
 // Commands.
@@ -6392,6 +6505,17 @@ void RenderingDeviceDriverWebGPU::command_timestamp_query_pool_reset(CommandBuff
 }
 
 void RenderingDeviceDriverWebGPU::command_timestamp_write(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_index) {
+	ERR_FAIL_COND(!p_cmd_buffer.id);
+	const QueryPool *pool = _query_pool_get(p_pool_id);
+	if (!pool || p_index >= pool->count) {
+		return;
+	}
+	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
+	WebGPUCommandList::Cmd cmd;
+	cmd.type = WebGPUCommandList::CmdType::WRITE_TIMESTAMP;
+	cmd.write_timestamp.pool = p_pool_id;
+	cmd.write_timestamp.index = p_index;
+	cmd_list->cmds.push_back(cmd);
 }
 
 /****************/
