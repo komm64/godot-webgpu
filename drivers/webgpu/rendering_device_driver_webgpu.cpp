@@ -1432,6 +1432,10 @@ static uint32_t _wgpu_format_channel_count(WGPUTextureFormat p_format) {
 		case WGPUTextureFormat_R32Float:
 		case WGPUTextureFormat_R32Uint:
 		case WGPUTextureFormat_R32Sint:
+		case WGPUTextureFormat_BC4RUnorm:
+		case WGPUTextureFormat_BC4RSnorm:
+		case WGPUTextureFormat_EACR11Unorm:
+		case WGPUTextureFormat_EACR11Snorm:
 			return 1;
 		case WGPUTextureFormat_RG8Unorm:
 		case WGPUTextureFormat_RG8Snorm:
@@ -1443,7 +1447,14 @@ static uint32_t _wgpu_format_channel_count(WGPUTextureFormat p_format) {
 		case WGPUTextureFormat_RG32Float:
 		case WGPUTextureFormat_RG32Uint:
 		case WGPUTextureFormat_RG32Sint:
+		case WGPUTextureFormat_BC5RGUnorm:
+		case WGPUTextureFormat_BC5RGSnorm:
+		case WGPUTextureFormat_EACRG11Unorm:
+		case WGPUTextureFormat_EACRG11Snorm:
 			return 2;
+		case WGPUTextureFormat_RG11B10Ufloat:
+		case WGPUTextureFormat_RGB9E5Ufloat:
+			return 3;
 		default:
 			return 4;
 	}
