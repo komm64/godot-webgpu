@@ -5845,9 +5845,6 @@ void RenderingDeviceDriverWebGPU::_set_object_name(ObjectType p_type, ID p_drive
 		case OBJECT_TYPE_SHADER: {
 			Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_driver_id.id));
 			shader->name = p_name;
-			if (shader->pipeline_layout) {
-				wgpuPipelineLayoutSetLabel(shader->pipeline_layout, label);
-			}
 		} break;
 		case OBJECT_TYPE_PIPELINE: {
 			Pipeline *pipe = reinterpret_cast<Pipeline *>(uintptr_t(p_driver_id.id));
@@ -6127,6 +6124,10 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		idle_fence.generation = submitted_generation;
 		fence_wait(FenceID(&idle_fence));
 	}
+	for (const auto &entry : shared_pipeline_layouts) {
+		_retire_resource(RetiredResource::KIND_PIPELINE_LAYOUT, entry.value.layout, submitted_generation);
+	}
+	shared_pipeline_layouts.clear();
 	for (const auto &entry : shared_layouts) {
 		_retire_resource(RetiredResource::KIND_BIND_GROUP_LAYOUT, entry.value.layout, submitted_generation);
 	}

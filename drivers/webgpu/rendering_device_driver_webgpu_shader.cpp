@@ -404,6 +404,14 @@ bool RenderingDeviceDriverWebGPU::_shader_create_module(Shader *p_shader, Shader
 	return true;
 }
 
+static Vector<uint64_t> _pipeline_layout_key(const LocalVector<WGPUBindGroupLayout> &p_layouts) {
+	Vector<uint64_t> key;
+	for (WGPUBindGroupLayout layout : p_layouts) {
+		key.push_back(uint64_t(uintptr_t(layout)));
+	}
+	return key;
+}
+
 bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 	const RenderingShaderContainerWebGPU::WebGPUShaderManifest &manifest = p_shader->manifest;
 	const String &shader_name = p_shader->name;
@@ -759,19 +767,32 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 			shared_layouts.insert(key, SharedLayout{ bgl, 1 });
 			p_shader->bind_group_layouts[g] = bgl;
 		}
-
-		// 3. Create the WGPUPipelineLayout.
-		WGPUPipelineLayoutDescriptor pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-		pl_desc.bindGroupLayoutCount = p_shader->bind_group_layouts.size();
-		pl_desc.bindGroupLayouts = p_shader->bind_group_layouts.is_empty() ? nullptr : p_shader->bind_group_layouts.ptr();
-
-		p_shader->pipeline_layout = wgpuDeviceCreatePipelineLayout(device, &pl_desc);
-		if (!p_shader->pipeline_layout) {
-			_shader_release_layouts(p_shader);
-			ERR_FAIL_MSG(vformat("WebGPU: failed to create pipeline layout for shader '%s'.", shader_name));
-		}
 	});
-	return !Thread::is_main_thread() || p_shader->pipeline_layout;
+	return !Thread::is_main_thread() || !p_shader->bind_group_layouts.has(nullptr);
+}
+
+// The first pipeline of a shader creates the pipeline layout, and shaders with the same bind group
+// layouts share it. Firefox takes 0.1 to 0.3 s for each one on Direct3D 12, and the renderer creates
+// hundreds of shaders at startup, most of them for effects that a project never uses.
+WGPUPipelineLayout RenderingDeviceDriverWebGPU::_shader_get_pipeline_layout(Shader *p_shader) {
+	if (p_shader->pipeline_layout) {
+		return p_shader->pipeline_layout;
+	}
+	ERR_FAIL_COND_V(p_shader->bind_group_layouts.has(nullptr), nullptr);
+
+	const Vector<uint64_t> key = _pipeline_layout_key(p_shader->bind_group_layouts);
+	SharedPipelineLayout *shared = shared_pipeline_layouts.getptr(key);
+	if (!shared) {
+		WGPUPipelineLayoutDescriptor desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+		desc.bindGroupLayoutCount = p_shader->bind_group_layouts.size();
+		desc.bindGroupLayouts = p_shader->bind_group_layouts.ptr();
+		WGPUPipelineLayout layout = wgpuDeviceCreatePipelineLayout(device, &desc);
+		ERR_FAIL_NULL_V_MSG(layout, nullptr, vformat("WebGPU: failed to create pipeline layout for shader '%s'.", p_shader->name));
+		shared = &shared_pipeline_layouts.insert(key, SharedPipelineLayout{ layout, 0 })->value;
+	}
+	shared->users++;
+	p_shader->pipeline_layout = shared->layout;
+	return p_shader->pipeline_layout;
 }
 
 // Makes a copy of a compute shader that declares its storage images with other formats.
@@ -824,6 +845,14 @@ RenderingDeviceDriverWebGPU::Shader *RenderingDeviceDriverWebGPU::_shader_create
 }
 
 void RenderingDeviceDriverWebGPU::_shader_release_layouts(Shader *p_shader) {
+	if (p_shader->pipeline_layout) {
+		const Vector<uint64_t> key = _pipeline_layout_key(p_shader->bind_group_layouts);
+		if (--shared_pipeline_layouts[key].users == 0) {
+			shared_pipeline_layouts.erase(key);
+			_retire_resource(RetiredResource::KIND_PIPELINE_LAYOUT, p_shader->pipeline_layout, submitted_generation + 1);
+		}
+		p_shader->pipeline_layout = nullptr;
+	}
 	for (uint32_t i = 0; i < p_shader->bind_group_layouts.size(); i++) {
 		WGPUBindGroupLayout &layout = p_shader->bind_group_layouts[i];
 		if (layout) {
@@ -853,10 +882,6 @@ void RenderingDeviceDriverWebGPU::_shader_free(ShaderID p_shader) {
 		}
 	}
 	_shader_release_layouts(shader);
-	if (shader->pipeline_layout) {
-		_retire_resource(RetiredResource::KIND_PIPELINE_LAYOUT, shader->pipeline_layout, shader->last_use_generation);
-		shader->pipeline_layout = nullptr;
-	}
 
 	for (uint32_t i = 0; i < shader->push_bind_groups.size(); i++) {
 		const Shader::PushBindGroupEntry &entry = shader->push_bind_groups[i];
@@ -1072,9 +1097,6 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 		uset->bindings.push_back(b);
 	}
 
-	_on_device([=] {
-		ERR_FAIL_NULL(shader->pipeline_layout);
-	});
 	return UniformSetID(uset);
 }
 

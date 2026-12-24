@@ -230,6 +230,11 @@ private:
 		uint32_t users = 0;
 	};
 	HashMap<Vector<uint64_t>, SharedLayout, LayoutHasher> shared_layouts;
+	struct SharedPipelineLayout {
+		WGPUPipelineLayout layout = nullptr;
+		uint32_t users = 0;
+	};
+	HashMap<Vector<uint64_t>, SharedPipelineLayout, LayoutHasher> shared_pipeline_layouts; // By bind group layouts.
 
 	struct Shader {
 		String source_name;
@@ -238,7 +243,7 @@ private:
 		Ref<RenderingShaderContainerWebGPU> source;
 		LocalVector<WGPUBindGroupLayout> bind_group_layouts;
 		LocalVector<Vector<uint64_t>> layout_keys;
-		WGPUPipelineLayout pipeline_layout = nullptr;
+		WGPUPipelineLayout pipeline_layout = nullptr; // See _shader_get_pipeline_layout().
 		RenderingShaderContainerWebGPU::WebGPUShaderManifest manifest;
 		LocalVector<LocalVector<bool>> binding_has_dynamic_offset;
 		// Per group, a bitset of texture and sampler bindings that no stage uses. They are
@@ -809,6 +814,7 @@ private:
 	WGPUShaderModule _shader_get_module(Shader *p_shader, ShaderStage p_stage);
 	void _shader_release_layouts(Shader *p_shader);
 	bool _shader_create_layouts(Shader *p_shader);
+	WGPUPipelineLayout _shader_get_pipeline_layout(Shader *p_shader);
 	Shader *_shader_create_storage_variant(const Shader *p_shader, VectorView<DataFormat> p_formats);
 	Pipeline *_compute_pipeline_for_sets(Pipeline *p_pipeline, const ReplayState::BoundUniformSetSlot *p_sets);
 	void _pipeline_await(const Pipeline *p_pipeline);

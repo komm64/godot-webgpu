@@ -501,7 +501,7 @@ void RenderingDeviceDriverWebGPU::_wait_for_used_pipelines(VectorView<CommandBuf
 					if (used && !used->compute_pipeline) {
 						if (!used->compute_requested) { // First use, see compute_pipeline_create().
 							used->compute_requested = true;
-							if (used->shader->pipeline_layout && _shader_get_module(used->shader, SHADER_STAGE_COMPUTE)) {
+							if (_shader_get_pipeline_layout(used->shader) && _shader_get_module(used->shader, SHADER_STAGE_COMPUTE)) {
 								_pipeline_job_queue(used, used->shader->name);
 							}
 						}
@@ -867,7 +867,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	pipe->unread_alias_mask = _unread_alias_mask(shader, p_specialization_constants);
 
 	_on_device([=] {
-		ERR_FAIL_NULL(shader->pipeline_layout);
+		ERR_FAIL_NULL(_shader_get_pipeline_layout(shader));
 		WGPUShaderModule vert = _shader_get_module(shader, SHADER_STAGE_VERTEX);
 		ERR_FAIL_NULL_MSG(vert, vformat("WebGPU: missing vertex module for shader '%s'.", shader->name));
 		if (needs_empty_fragment && !empty_fragment) {
