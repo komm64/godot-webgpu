@@ -160,7 +160,10 @@ const GodotWebGPU = {
 				GodotRuntime.get_func(p_callback)();
 			}
 		}
-		retry();
+		// A thread can hold a lock while it waits for its own call to this thread. No such call runs
+		// until this one has returned, so the engine must not take the lock before that.
+		GodotWebGPU.idlePending = true;
+		queueMicrotask(retry);
 	},
 
 	godot_js_webgpu_has_feature__deps: ['$WebGPU'],
