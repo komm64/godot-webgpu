@@ -119,12 +119,15 @@ const Engine = (function () {
 
 	// Requests the device once per instance when the WebGPU driver is selected.
 	function requestGPU(engine) {
-		if (engine.config.renderingDriver !== 'webgpu' || engine.config.preinitializedWebGPUDevice) {
+		if (engine.config.renderingDriver !== 'webgpu') {
 			return Promise.resolve();
 		}
 		// The driver waits for the GPU by suspending the engine (JSPI).
 		if (!('Suspending' in WebAssembly)) {
 			return Promise.reject(new Error('WebGPU rendering needs a newer browser (WebAssembly JSPI is missing).'));
+		}
+		if (engine.config.preinitializedWebGPUDevice) {
+			return Promise.resolve();
 		}
 		if (!engine.gpuPromise) {
 			// Ask again after a failure or a lost device, so that start() can be retried.

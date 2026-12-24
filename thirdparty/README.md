@@ -1109,6 +1109,8 @@ Patches:
 - `0022-wgsl-correctness.patch` (Godot-specific): preserve 16-bit integer extension, compute gradients
   before dynamic resource switches, reject unsupported storage textures and track image reads
   independently of block order.
+- `0023-uniform-copies-in-functions.patch` (Godot-specific): load the uniform blocks of `0021` into a local
+  variable of every function which reads them, so that barriers can depend on them.
 
 
 ## spirv-headers

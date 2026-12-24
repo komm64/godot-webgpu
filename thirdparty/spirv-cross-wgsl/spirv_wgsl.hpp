@@ -236,7 +236,8 @@ protected:
 	bool valid_uniform_layout(uint32_t type_id);
 	std::string uniform_value(const std::string &raw, uint32_t type_id, uint32_t offset, bool transpose);
 	void emit_uniform_block(const SPIRVariable &var, const std::string &attributes);
-	SmallVector<std::string> uniform_initializers;
+	void emit_uniform_copies(const SPIRFunction &func);
+	std::unordered_map<uint32_t, std::string> uniform_loads; // Functions that read a uniform with a raw host layout.
 	void emit_push_constant_block(const SPIRVariable &var) override;
 	void emit_uniform(const SPIRVariable &var) override;
 	void replace_illegal_names() override;

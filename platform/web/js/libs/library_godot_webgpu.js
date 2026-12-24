@@ -66,6 +66,16 @@ const GodotWebGPU = {
 			}
 		},
 
+		// An error in a promise only reaches 'unhandledrejection'. Throw it where window.onerror sees it,
+		// as without JSPI. emscripten_force_exit() throws an ExitStatus, which is no error.
+		rethrow: function (p_err) {
+			if (p_err.name !== 'ExitStatus') {
+				queueMicrotask(() => {
+					throw p_err;
+				});
+			}
+		},
+
 		wrapCallbacks: function () {
 			this.getRawFunc = GodotRuntime.get_func;
 			GodotRuntime.get_func = (ptr) => {
@@ -84,13 +94,7 @@ const GodotWebGPU = {
 						promising = WebAssembly.promising(raw);
 					}
 					const promise = this.enter(promising, args);
-					promise.catch((err) => {
-						if (err.name !== 'ExitStatus') {
-							queueMicrotask(() => {
-								throw err;
-							});
-						}
-					});
+					promise.catch(this.rethrow);
 					return promise;
 				};
 			};
@@ -232,9 +236,7 @@ const GodotWebGPU = {
 				}
 			}, function (err) {
 				GodotWebGPU.running = false;
-				if (err.name !== 'ExitStatus') { // Thrown by emscripten_force_exit().
-					throw err; // Let the page see the crash, as with emscripten_set_main_loop().
-				}
+				GodotWebGPU.rethrow(err);
 			});
 		}
 		requestAnimationFrame(frame);

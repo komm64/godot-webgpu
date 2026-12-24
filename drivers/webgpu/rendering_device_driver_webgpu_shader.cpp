@@ -1174,10 +1174,16 @@ void RenderingDeviceDriverWebGPU::_buffer_images_collect(ReplayState &r_state, c
 					continue;
 				}
 				Texture *texture = uset->textures[b.texture_offset + i];
+				bool matches = true;
 				for (const auto &ud : p_shader->manifest.uniform_sets[g]) {
 					// The shader packs the texels itself, in the declared format.
-					ERR_FAIL_COND_MSG(ud.wgpu_binding == b.wgpu_binding && _format_to_wgpu(DataFormat(ud.storage_format)) != _format_to_wgpu(texture->view_format),
-							vformat("WebGPU: shader '%s' declares the storage image at set %d binding %d as %s, which cannot access a texture of format %s.", p_shader->name, g, ud.rd_binding, FORMAT_NAMES[ud.storage_format], FORMAT_NAMES[texture->view_format]));
+					if (ud.wgpu_binding == b.wgpu_binding && _format_to_wgpu(DataFormat(ud.storage_format)) != _format_to_wgpu(texture->view_format)) {
+						ERR_PRINT(vformat("WebGPU: shader '%s' declares the storage image at set %d binding %d as %s, which cannot access a texture of format %s.", p_shader->name, g, ud.rd_binding, FORMAT_NAMES[ud.storage_format], FORMAT_NAMES[texture->view_format]));
+						matches = false;
+					}
+				}
+				if (!matches) {
+					continue;
 				}
 				BufferImage *image = _buffer_image_get(texture);
 				if (image && !r_state.buffer_images.has(image)) {

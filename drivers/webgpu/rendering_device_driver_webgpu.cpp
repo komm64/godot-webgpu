@@ -1424,8 +1424,8 @@ void RenderingDeviceDriverWebGPU::_set_view_swizzle(Texture *p_tex, const Textur
 	} else if (_integer_or_stencil_format(format) || _wgpu_format_has_depth(format) || p_tex->format.samples != TEXTURE_SAMPLES_1 || p_tex->view_dim == WGPUTextureViewDimension_1D) {
 		WARN_PRINT_ONCE("WebGPU: without texture-component-swizzle, non-default swizzles on integer, depth/stencil, multisampled or 1D textures are ignored.");
 	} else {
-		// Uploaded RGB already has an opaque alpha. Only what the GPU writes can differ from it.
-		p_tex->swizzled_copy = (changed & 7U) || (p_tex->format.usage_bits & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_STORAGE_BIT));
+		// Uploaded RGB already has an opaque alpha. Only what the GPU writes or copies can differ from it.
+		p_tex->swizzled_copy = (changed & 7U) || (p_tex->format.usage_bits & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_STORAGE_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT));
 	}
 }
 
