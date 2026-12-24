@@ -365,9 +365,12 @@ The table groups related files by their role relative to `4.7.2-stable`.
 
 ## 10. Known limitations
 
-- **Runtime.** Main-thread rendering and JSPI are required. There is no live
-  device recovery or HDR output. On web, `add_frame_delay()` does nothing.
-  Animation callbacks pace frames and the loop skips callbacks for the FPS cap.
+- **Runtime.** Main-thread rendering and JSPI are required. JSPI sets the
+  oldest usable browsers: Chrome and Edge 137, Firefox 153 and Safari 27.
+  Safari on iOS comes with the system, so iOS 26 cannot run these templates.
+  There is no live device recovery or HDR output. On web, `add_frame_delay()`
+  does nothing. Animation callbacks pace frames and the loop skips callbacks for
+  the FPS cap.
 - **Resources.** `texture_create_from_extension()` always fails. Direct
   CPU-readable textures are unsupported. Use buffer readback. Incompatible
   shared formats support reads through RD's copy fallback. Writes through
