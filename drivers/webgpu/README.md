@@ -65,8 +65,9 @@ and adapter information to the module before calling main.
 Requests on the same engine share a promise. A failed request rejects startup
 and clears the cached promise and device. Calling `startGame()` again retries
 the request. Device loss also clears that cache. The loader logs loss and
-uncaptured errors to the browser console. A failed queue completion marks
-the C++ device lost, wakes a waiting fence and prevents further submissions.
+uncaptured errors to the browser console. The driver listens to `device.lost`,
+because the browser reports queue completions as successful after a loss too.
+It then releases every wait and prevents further submissions.
 A running engine cannot replace the device.
 
 ## 3. Objects, threads and command buffers
@@ -336,13 +337,18 @@ images and the sample count to use without attachments.
 - Binding a pipeline with static blend constants replaces any earlier
   dynamic value in the pass, as in Vulkan. A dynamic pipeline uses the
   current value.
+- Browsers allow as few as eight vertex buffers, and Godot's meshes use one per
+  attribute. Below 15, `MeshStorage` gives the attributes that lie in one buffer
+  a common binding, and all missing ones a buffer with default values. A mesh
+  then needs at most seven. A custom vertex format above the limit is not drawn.
 - Indexed strips need pipeline variants for the two index widths. Indirect
   draws read the argument buffer directly, one WebGPU call per draw.
 - Multiview replays the pass once per view with single-layer attachments.
   `MAX_EMULATED_VIEWS` is four. The per-view pipeline sets `@id(65535)`
   for shaders that read the view index.
 
-The surface follows the canvas size. Replay acquires the current canvas
+The surface follows the canvas size. The canvas is opaque unless the project
+allows per-pixel transparency. Replay acquires the current canvas
 texture after pipeline waits. It also configures the canvas only then, because
 that clears it. The browser handles presentation.
 
@@ -400,6 +406,9 @@ The table groups related files by their role relative to `4.7.2-stable`.
 | `render_forward_clustered.cpp`, `render_forward_mobile.cpp` | Sized flushes |
 | `light_storage.*` | Signal probe use to both renderers for pipeline setup |
 | `effects/fsr2.cpp` | Avoid quad operations when unavailable |
+| `mesh_storage.*` | Share vertex buffers on devices with few of them |
+| `rendering_device_driver_d3d12.cpp` | Report the vertex buffer limit |
+| `web_callback.h`, `webrtc_peer_connection_js.cpp`, `webxr_interface_js.cpp` | Defer events that arrive during a GPU wait |
 | `thirdparty/README.md`, `COPYRIGHT.txt` | Translator provenance and licence |
 | `misc/scripts/webgpu/` | Adapter report, binding audit and JSPI probe |
 | `.github/workflows/`, `.github/scripts/webgpu_release.py` | Builds and releases |
@@ -425,6 +434,8 @@ The table groups related files by their role relative to `4.7.2-stable`.
   depth. D32S8 needs device support. Buffer uploads to 32-bit float depth
   are skipped. Normalised 16-bit values can lose low bits through half-float
   storage. Conversion and depth-stencil copy restrictions are in section 4.
+  Compressed 3D textures need the `sliced-3d` device features, and ETC2 has none.
+  Integer targets never blend, 32-bit float ones only with `float32-blendable`.
 - **Sampling.** Samplers require normalised coordinates. Border clamp and
   mirror clamp fall back to edge clamp. LOD bias is ignored. Filtering 32-bit
   float colour textures has no emulation without `float32-filterable`.
