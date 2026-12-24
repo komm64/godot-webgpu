@@ -40,7 +40,7 @@
 #include <cstring>
 #include <string>
 
-extern "C" void godot_js_webgpu_suspend(); // library_godot_webgpu.js, suspends via JSPI.
+extern "C" int godot_js_webgpu_suspend(); // library_godot_webgpu.js, suspends via JSPI.
 extern "C" void godot_js_webgpu_resume(); // Same, ends that wait.
 
 namespace {
@@ -339,7 +339,7 @@ static bool _wgpu_format_is_sint(WGPUTextureFormat p_fmt) {
 /******************/
 
 // Pipelines are created asynchronously and in parallel. Drawing with one that is
-// still compiling waits in _wait_for_used_pipelines(); nothing is ever skipped.
+// still compiling waits in _wait_for_used_pipelines().
 // Creations queue and start a few at a time, except that the ones a frame waits for
 // never queue behind the others.
 void RenderingDeviceDriverWebGPU::_pipeline_job_queue(Pipeline *p_pipeline, const String &p_label, WGPURenderPipeline *p_render_slot, WGPUIndexFormat p_strip_index_format) {
@@ -526,8 +526,12 @@ void RenderingDeviceDriverWebGPU::_wait_for_used_pipelines(VectorView<CommandBuf
 		}
 	}
 	_pipeline_jobs_pump();
-	if (awaited_pipeline_jobs > 0) {
-		godot_js_webgpu_suspend();
+	if (awaited_pipeline_jobs > 0 && !godot_js_webgpu_suspend()) {
+		for (PipelineJob *job : pipeline_jobs) {
+			job->awaited = false;
+		}
+		awaited_pipeline_jobs = 0;
+		ERR_PRINT("WebGPU: could not wait for pipeline compilation.");
 	}
 }
 

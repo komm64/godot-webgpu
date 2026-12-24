@@ -37,11 +37,79 @@ const GodotWebGPU = {
 		// arrives later must not enter the module: it reads out of bounds.
 		addAtExit('_emwgpuOnCreateComputePipelineCompleted = _emwgpuOnCreateRenderPipelineCompleted = '
 			+ '_emwgpuOnPopErrorScopeCompleted = _emwgpuOnWorkDoneCompleted = () => {};');
-		return 'GodotWebGPU.patchViewUsage();';
+		return 'GodotWebGPU.patchViewUsage(); GodotWebGPU.wrapCallbacks();';
 	},
 	$GodotWebGPU: {
 		running: false,
 		iterate: null,
+		active: true, // main() already runs under WebAssembly.promising.
+		suspended: false,
+		nested: 0,
+		getRawFunc: null,
+
+		enter: function (p_promising, p_args) {
+			this.active = true;
+			const leave = () => {
+				this.active = false;
+			};
+			try {
+				const promise = p_promising(...p_args);
+				if (this.suspended) {
+					promise.then(leave, leave);
+				} else {
+					leave();
+				}
+				return promise;
+			} catch (err) {
+				leave();
+				throw err;
+			}
+		},
+
+		wrapCallbacks: function () {
+			this.getRawFunc = GodotRuntime.get_func;
+			GodotRuntime.get_func = (ptr) => {
+				const raw = this.getRawFunc(ptr);
+				let promising;
+				return (...args) => {
+					if (this.active) {
+						this.nested++;
+						try {
+							return raw(...args);
+						} finally {
+							this.nested--;
+						}
+					}
+					if (!promising) {
+						promising = WebAssembly.promising(raw);
+					}
+					const promise = this.enter(promising, args);
+					promise.catch((err) => {
+						if (err.name !== 'ExitStatus') {
+							queueMicrotask(() => {
+								throw err;
+							});
+						}
+					});
+					return promise;
+				};
+			};
+		},
+
+		wait: function (p_start) {
+			if (this.nested > 0) {
+				console.error('A script called from JavaScript inside the engine cannot wait for the GPU.'); // eslint-disable-line no-console
+				return 0;
+			}
+			this.suspended = true;
+			const promise = Asyncify.handleAsync(p_start);
+			const clear = () => {
+				this.suspended = false;
+			};
+			// Register before JSPI resumes the wasm stack.
+			promise.then(clear, clear);
+			return promise;
+		},
 
 		// emdawnwebgpu drops WGPUTextureViewDescriptor.usage. An sRGB view of a
 		// storage-capable texture needs it: sRGB formats can't be storage-bound,
@@ -83,14 +151,17 @@ const GodotWebGPU = {
 		GodotWebGPU.nextSwizzle = GodotRuntime.parseString(p_code);
 	},
 
+	godot_js_webgpu_is_suspended__sig: 'i',
+	godot_js_webgpu_is_suspended: () => (GodotWebGPU.suspended ? 1 : 0),
+
 	// The frame suspends here through JSPI for a fence or for pipelines still
 	// compiling; the WebGPU callback that completes them calls
 	// godot_js_webgpu_resume(). Replaces wgpuInstanceWaitAny, whose i64 future id
 	// and C++ state did not survive the suspension (std::overflow_error from a
 	// corrupted local unordered_map).
-	godot_js_webgpu_suspend__sig: 'v',
+	godot_js_webgpu_suspend__sig: 'i',
 	godot_js_webgpu_suspend__async: true,
-	godot_js_webgpu_suspend: () => Asyncify.handleAsync(() => new Promise((resolve) => {
+	godot_js_webgpu_suspend: () => GodotWebGPU.wait(() => new Promise((resolve) => {
 		GodotWebGPU.resume = resolve;
 	})),
 
@@ -98,7 +169,7 @@ const GodotWebGPU = {
 	godot_js_webgpu_resume: function () {
 		const resolve = GodotWebGPU.resume;
 		GodotWebGPU.resume = null;
-		resolve();
+		resolve(1);
 	},
 
 	// fence_wait() copies what the GPU wrote into download buffers back to their
@@ -107,7 +178,7 @@ const GodotWebGPU = {
 	godot_js_webgpu_buffers_read__deps: ['$WebGPU'],
 	godot_js_webgpu_buffers_read__sig: 'iippp',
 	godot_js_webgpu_buffers_read__async: true,
-	godot_js_webgpu_buffers_read: (p_count, p_buffers, p_ranges, p_dsts) => Asyncify.handleAsync(async () => {
+	godot_js_webgpu_buffers_read: (p_count, p_buffers, p_ranges, p_dsts) => GodotWebGPU.wait(async () => {
 		const jobs = [];
 		for (let i = 0; i < p_count; i++) {
 			const buffer = WebGPU.getJsObject(HEAPU32[(p_buffers >> 2) + i]);
@@ -140,17 +211,22 @@ const GodotWebGPU = {
 	godot_js_webgpu_loop_start__deps: ['$runtimeKeepalivePush'],
 	godot_js_webgpu_loop_start__sig: 'vi',
 	godot_js_webgpu_loop_start: function (p_fn) {
-		GodotWebGPU.iterate = WebAssembly.promising(GodotRuntime.get_func(p_fn));
+		GodotWebGPU.iterate = WebAssembly.promising(GodotWebGPU.getRawFunc(p_fn));
 		if (GodotWebGPU.running) {
 			return; // The running loop goes on with the new function.
 		}
+		GodotWebGPU.active = false;
 		GodotWebGPU.running = true;
 		runtimeKeepalivePush();
 		function frame() {
 			if (!GodotWebGPU.running) {
 				return;
 			}
-			GodotWebGPU.iterate().then(function () {
+			if (GodotWebGPU.active) {
+				requestAnimationFrame(frame);
+				return;
+			}
+			GodotWebGPU.enter(GodotWebGPU.iterate, []).then(function () {
 				if (GodotWebGPU.running) {
 					requestAnimationFrame(frame);
 				}

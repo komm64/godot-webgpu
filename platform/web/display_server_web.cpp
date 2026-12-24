@@ -33,18 +33,16 @@
 #include "dom_keys.inc"
 #include "godot_js.h"
 #include "os_web.h"
+#include "web_callback.h"
 
 #include "core/config/project_settings.h"
 #include "core/input/input.h"
 #include "core/input/input_event.h"
+#include "core/object/callable_mp.h"
 #include "core/os/main_loop.h"
 #include "core/os/os.h"
 #include "servers/display/native_menu.h"
 #include "servers/rendering/dummy/rasterizer_dummy.h"
-
-#ifdef PROXY_TO_PTHREAD_ENABLED
-#include "core/object/callable_mp.h"
-#endif
 
 #ifdef GLES3_ENABLED
 #include "drivers/gles3/rasterizer_gles3.h"
@@ -87,12 +85,10 @@ bool DisplayServerWeb::check_size_force_redraw() {
 }
 
 void DisplayServerWeb::fullscreen_change_callback(int p_fullscreen) {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_fullscreen_change_callback).call_deferred(p_fullscreen);
 		return;
 	}
-#endif
 
 	_fullscreen_change_callback(p_fullscreen);
 }
@@ -113,12 +109,10 @@ void DisplayServerWeb::drop_files_js_callback(const char **p_filev, int p_filec)
 		files.push_back(String::utf8(p_filev[i]));
 	}
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_drop_files_js_callback).call_deferred(files);
 		return;
 	}
-#endif
 
 	_drop_files_js_callback(files);
 }
@@ -143,12 +137,10 @@ void DisplayServerWeb::_drop_files_js_callback(const Vector<String> &p_files) {
 
 // Web quit request callback.
 void DisplayServerWeb::request_quit_callback() {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_request_quit_callback).call_deferred();
 		return;
 	}
-#endif
 
 	_request_quit_callback();
 }
@@ -185,12 +177,10 @@ void DisplayServerWeb::key_callback(int p_pressed, int p_repeat, int p_modifiers
 	const String code = String::utf8(key_event.code);
 	const String key = String::utf8(key_event.key);
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_key_callback).call_deferred(code, key, p_pressed, p_repeat, p_modifiers);
 		return;
 	}
-#endif
 
 	_key_callback(code, key, p_pressed, p_repeat, p_modifiers);
 }
@@ -238,12 +228,10 @@ void DisplayServerWeb::_key_callback(const String &p_key_event_code, const Strin
 // Mouse
 
 int DisplayServerWeb::mouse_button_callback(int p_pressed, int p_button, double p_x, double p_y, int p_modifiers) {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_mouse_button_callback).call_deferred(p_pressed, p_button, p_x, p_y, p_modifiers);
 		return true;
 	}
-#endif
 
 	return _mouse_button_callback(p_pressed, p_button, p_x, p_y, p_modifiers);
 }
@@ -325,12 +313,10 @@ int DisplayServerWeb::_mouse_button_callback(int p_pressed, int p_button, double
 }
 
 void DisplayServerWeb::mouse_move_callback(double p_x, double p_y, double p_rel_x, double p_rel_y, int p_modifiers, double p_pressure) {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_mouse_move_callback).call_deferred(p_x, p_y, p_rel_x, p_rel_y, p_modifiers, p_pressure);
 		return;
 	}
-#endif
 
 	_mouse_move_callback(p_x, p_y, p_rel_x, p_rel_y, p_modifiers, p_pressure);
 }
@@ -417,12 +403,10 @@ void DisplayServerWeb::update_voices_callback(int p_size, const char **p_voice) 
 		voices.append(String::utf8(p_voice[i]));
 	}
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_update_voices_callback).call_deferred(voices);
 		return;
 	}
-#endif
 
 	_update_voices_callback(voices);
 }
@@ -479,12 +463,10 @@ void DisplayServerWeb::tts_stop() {
 }
 
 void DisplayServerWeb::js_utterance_callback(int p_event, int64_t p_id, int p_pos) {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_js_utterance_callback).call_deferred(p_event, p_id, p_pos);
 		return;
 	}
-#endif
 
 	_js_utterance_callback(p_event, p_id, p_pos);
 }
@@ -654,12 +636,10 @@ Point2i DisplayServerWeb::mouse_get_position() const {
 
 // Wheel
 int DisplayServerWeb::mouse_wheel_callback(int p_delta_mode, double p_delta_x, double p_delta_y) {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_mouse_wheel_callback).call_deferred(p_delta_mode, p_delta_x, p_delta_y);
 		return true;
 	}
-#endif
 
 	return _mouse_wheel_callback(p_delta_mode, p_delta_x, p_delta_y);
 }
@@ -740,27 +720,34 @@ int DisplayServerWeb::_mouse_wheel_callback(int p_delta_mode, double p_delta_x, 
 
 // Touch
 void DisplayServerWeb::touch_callback(int p_type, int p_count) {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
-		callable_mp_static(DisplayServerWeb::_touch_callback).call_deferred(p_type, p_count);
+	const JSTouchEvent &event = get_singleton()->touch_event;
+	PackedFloat64Array data;
+	data.resize(p_count * 3);
+	for (int i = 0; i < p_count; i++) {
+		data.write[i * 3] = int(event.identifier[i]);
+		data.write[i * 3 + 1] = event.coords[i * 2];
+		data.write[i * 3 + 2] = event.coords[i * 2 + 1];
+	}
+
+	if (web_callback_must_defer()) {
+		callable_mp_static(DisplayServerWeb::_touch_callback).call_deferred(p_type, data);
 		return;
 	}
-#endif
 
-	_touch_callback(p_type, p_count);
+	_touch_callback(p_type, data);
 }
 
-void DisplayServerWeb::_touch_callback(int p_type, int p_count) {
+void DisplayServerWeb::_touch_callback(int p_type, const PackedFloat64Array &p_touches) {
 	DisplayServerWeb *ds = get_singleton();
 
-	const JSTouchEvent &touch_event = ds->touch_event;
-	for (int i = 0; i < p_count; i++) {
-		Point2 point(touch_event.coords[i * 2], touch_event.coords[i * 2 + 1]);
+	const int count = p_touches.size() / 3;
+	for (int i = 0; i < count; i++) {
+		Point2 point(p_touches[i * 3 + 1], p_touches[i * 3 + 2]);
 		if (p_type == 2) {
 			// touchmove
 			Ref<InputEventScreenDrag> ev;
 			ev.instantiate();
-			ev->set_index(touch_event.identifier[i]);
+			ev->set_index(int(p_touches[i * 3]));
 			ev->set_position(point);
 
 			Point2 &prev = ds->touches[i];
@@ -777,7 +764,7 @@ void DisplayServerWeb::_touch_callback(int p_type, int p_count) {
 			OS_Web::get_singleton()->resume_audio();
 
 			ev.instantiate();
-			ev->set_index(touch_event.identifier[i]);
+			ev->set_index(int(p_touches[i * 3]));
 			ev->set_position(point);
 			ev->set_pressed(p_type == 0);
 			ds->touches[i] = point;
@@ -798,12 +785,10 @@ bool DisplayServerWeb::is_touchscreen_available() const {
 void DisplayServerWeb::vk_input_text_callback(const char *p_text, int p_cursor) {
 	String text = String::utf8(p_text);
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_vk_input_text_callback).call_deferred(text, p_cursor);
 		return;
 	}
-#endif
 
 	_vk_input_text_callback(text, p_cursor);
 }
@@ -841,12 +826,10 @@ void DisplayServerWeb::virtual_keyboard_hide() {
 }
 
 void DisplayServerWeb::window_blur_callback() {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_window_blur_callback).call_deferred();
 		return;
 	}
-#endif
 
 	_window_blur_callback();
 }
@@ -860,12 +843,10 @@ void DisplayServerWeb::gamepad_callback(int p_index, int p_connected, const char
 	String id = p_id;
 	String guid = p_guid;
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_gamepad_callback).call_deferred(p_index, p_connected, id, guid);
 		return;
 	}
-#endif
 
 	_gamepad_callback(p_index, p_connected, id, guid);
 }
@@ -889,12 +870,10 @@ void DisplayServerWeb::_gamepad_callback(int p_index, int p_connected, const Str
 void DisplayServerWeb::ime_callback(int p_type, const char *p_text) {
 	String text = String::utf8(p_text);
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_ime_callback).call_deferred(p_type, text);
 		return;
 	}
-#endif
 
 	_ime_callback(p_type, text);
 }
@@ -1027,12 +1006,10 @@ Vector<String> DisplayServerWeb::get_rendering_drivers_func() {
 void DisplayServerWeb::update_clipboard_callback(const char *p_text) {
 	String text = String::utf8(p_text);
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_update_clipboard_callback).call_deferred(text);
 		return;
 	}
-#endif
 
 	_update_clipboard_callback(text);
 }
@@ -1053,12 +1030,10 @@ String DisplayServerWeb::clipboard_get() const {
 }
 
 void DisplayServerWeb::send_window_event_callback(int p_notification) {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_send_window_event_callback).call_deferred(p_notification);
 		return;
 	}
-#endif
 
 	_send_window_event_callback(p_notification);
 }

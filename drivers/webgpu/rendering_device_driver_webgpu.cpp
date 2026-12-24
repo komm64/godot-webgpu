@@ -41,7 +41,7 @@
 
 #include <cstdint>
 
-extern "C" void godot_js_webgpu_suspend(); // library_godot_webgpu.js, suspends via JSPI.
+extern "C" int godot_js_webgpu_suspend(); // library_godot_webgpu.js, suspends via JSPI.
 extern "C" void godot_js_webgpu_resume(); // Same, ends that wait.
 extern "C" int godot_js_webgpu_buffers_read(uint32_t p_count, const WGPUBuffer *p_buffers, const uint32_t *p_ranges, uint8_t *const *p_dsts); // Same, maps and copies back.
 extern "C" int godot_js_webgpu_has_feature(WGPUDevice p_device, const char *p_name); // library_godot_webgpu.js.
@@ -2248,7 +2248,10 @@ Error RenderingDeviceDriverWebGPU::fence_wait(FenceID p_fence) {
 	// Wait for this fence only, not for later submissions: RD waits for the frame
 	// before the one it just submitted, and the CPU and the GPU must overlap.
 	awaited_generation = fence->generation;
-	godot_js_webgpu_suspend();
+	if (!godot_js_webgpu_suspend()) {
+		awaited_generation = 0;
+		ERR_FAIL_V_MSG(FAILED, "WebGPU: could not wait for the fence.");
+	}
 	if (device_lost) {
 		ERR_FAIL_V_MSG(FAILED, "WebGPU: device was lost while waiting on fence.");
 	}
