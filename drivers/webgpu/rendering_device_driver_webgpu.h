@@ -286,7 +286,7 @@ private:
 		LocalVector<Vector<uint64_t>> layout_keys;
 		WGPUPipelineLayout pipeline_layout = nullptr; // See _shader_get_pipeline_layout().
 		RenderingShaderContainerWebGPU::WebGPUShaderManifest manifest;
-		LocalVector<LocalVector<bool>> binding_has_dynamic_offset;
+		LocalVector<LocalVector<bool>> binding_has_dynamic_offset; // See has_dynamic_offset().
 		// Per group, a bitset of texture and sampler bindings that no stage uses. They are
 		// left out of the layout, so bind groups for it must leave them out too.
 		LocalVector<LocalVector<uint64_t>> omitted_bindings;
@@ -346,6 +346,11 @@ private:
 		LocalVector<PushBindGroupEntry> push_bind_groups;
 
 		uint64_t last_use_generation = 0;
+
+		// Depends on what the shader uses, so a set made with a compatible shader can't store it.
+		_FORCE_INLINE_ bool has_dynamic_offset(uint32_t p_group, uint32_t p_uniform) const {
+			return p_group < binding_has_dynamic_offset.size() && p_uniform < binding_has_dynamic_offset[p_group].size() && binding_has_dynamic_offset[p_group][p_uniform];
+		}
 	};
 
 	struct UniformSet {
@@ -355,7 +360,6 @@ private:
 			uint32_t wgpu_binding = 0;
 			uint32_t binding_count = 0;
 			uint32_t depth_alias_binding = UINT32_MAX; // Float alias of a depth texture (see the README).
-			bool has_dynamic_offset = false;
 			bool writable = false;
 			Buffer *buffer = nullptr;
 			uint32_t texture_offset = 0;
@@ -381,7 +385,7 @@ private:
 
 		Shader *shader = nullptr;
 		uint32_t set_index = 0;
-		LocalVector<Binding> bindings;
+		LocalVector<Binding> bindings; // One per uniform, in the order of the manifest.
 		LocalVector<CopiedBinding> copied_bindings;
 		LocalVector<Texture *> textures;
 		LocalVector<Sampler *> samplers;

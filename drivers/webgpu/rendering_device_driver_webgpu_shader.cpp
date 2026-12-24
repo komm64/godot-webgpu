@@ -926,7 +926,6 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 			vformat("WebGPU: uniform set index %d out of range for shader '%s' (set count %d).", p_set_index, shader->source_name, shader->manifest.uniform_sets.size()));
 
 	const Vector<RenderingShaderContainerWebGPU::UniformData> &manifest_set = shader->manifest.uniform_sets[p_set_index];
-	const LocalVector<bool> &dyn_flags = shader->binding_has_dynamic_offset[p_set_index];
 
 	UniformSet *uset = memnew(UniformSet);
 	uset->shader = shader;
@@ -967,7 +966,6 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 		b.wgpu_binding = ud.wgpu_binding;
 		b.binding_count = ud.binding_count;
 		b.depth_alias_binding = ud.depth_alias_binding;
-		b.has_dynamic_offset = dyn_flags[uint32_t(m_idx)];
 
 		switch (expected_type) {
 			case UNIFORM_TYPE_UNIFORM_BUFFER:
@@ -1356,14 +1354,15 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 	}
 
 	// Build the physical resource key and WGPUBindGroupEntry list.
-	// If any dynamic buffer fell back to static (has_dynamic_offset == false),
+	// If any dynamic buffer fell back to static (Shader::has_dynamic_offset() is false),
 	// its per-frame slice offset is baked into the bind group and included in the key.
-	auto get_static_slice = [&](const UniformSet::Binding &p_binding, uint32_t p_dynamic_index) {
-		if (p_binding.has_dynamic_offset) {
+	auto get_static_slice = [&](uint32_t p_index, uint32_t p_dynamic_index) {
+		if (p_shader->has_dynamic_offset(p_group, p_index)) {
 			return 0U;
 		}
-		const uint32_t slice = p_dynamic_index < p_dynamic_slices.size() ? p_dynamic_slices[p_dynamic_index] : p_binding.buffer->slice;
-		return slice % MAX(1U, p_binding.buffer->slice_count);
+		const Buffer *buffer = p_set->bindings[p_index].buffer;
+		const uint32_t slice = p_dynamic_index < p_dynamic_slices.size() ? p_dynamic_slices[p_dynamic_index] : buffer->slice;
+		return slice % MAX(1U, buffer->slice_count);
 	};
 	LocalVector<uint64_t> &key = resource_key_scratch;
 	key.clear();
@@ -1396,13 +1395,14 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 			case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC: {
 				ERR_FAIL_NULL_V(b.buffer, nullptr);
 				ERR_FAIL_NULL_V(b.buffer->gpu, nullptr);
-				const uint32_t slice = get_static_slice(b, dynamic_index++);
+				const uint32_t slice = get_static_slice(i, dynamic_index++);
 				cache_slice = cache_slice * slot_count + slice;
 				const uint64_t offset = uint64_t(slice) * b.buffer->slice_stride;
 				const uint64_t size = b.buffer->slice_stride;
 				key.push_back(uint64_t(uintptr_t(b.buffer->gpu)));
 				key.push_back(offset);
 				key.push_back(size);
+				key.push_back(p_shader->has_dynamic_offset(p_group, i)); // Slice 0 has the same offset either way.
 			} break;
 
 			case UNIFORM_TYPE_SAMPLER: {
@@ -1532,7 +1532,7 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 
 			case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC:
 			case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC: {
-				const uint32_t slice = get_static_slice(b, dynamic_index++);
+				const uint32_t slice = get_static_slice(i, dynamic_index++);
 				WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
 				e.binding = b.wgpu_binding;
 				e.buffer = b.buffer->gpu;

@@ -3612,7 +3612,7 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 			}
 			const uint32_t slice = (dyn_idx < slot.dynamic_slices.size()) ? slot.dynamic_slices[dyn_idx] : b.buffer->slice;
 			dyn_idx++;
-			if (b.has_dynamic_offset) {
+			if (shader->has_dynamic_offset(g, b_idx)) {
 				dyn_offsets.push_back(uint32_t(uint64_t(slice) * b.buffer->slice_stride));
 			}
 		}
@@ -3807,7 +3807,7 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 			}
 			const uint32_t slice = (dyn_idx < slot.dynamic_slices.size()) ? slot.dynamic_slices[dyn_idx] : b.buffer->slice;
 			dyn_idx++;
-			if (b.has_dynamic_offset) {
+			if (shader->has_dynamic_offset(g, b_idx)) {
 				dyn_offsets.push_back(uint32_t(uint64_t(slice) * b.buffer->slice_stride));
 			}
 		}
