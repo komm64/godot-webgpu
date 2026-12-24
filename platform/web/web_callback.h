@@ -32,17 +32,33 @@
 
 #include "godot_js.h"
 
+#include "core/object/callable_mp.h"
 #include "core/os/thread.h"
 
-// A JavaScript event arriving during a GPU wait must not run engine code mid-frame.
-static inline bool web_callback_must_defer() {
+#ifdef WEBGPU_ENABLED
+// Whether events deferred during a GPU wait are still in the message queue.
+inline bool web_callback_queued = false;
+
+inline void web_callback_queue_flushed() {
+	web_callback_queued = false;
+}
+#endif
+
+// A JavaScript event arriving during a GPU wait must not run engine code mid-frame,
+// and an event arriving later must not overtake the ones that were deferred.
+inline bool web_callback_must_defer() {
 #ifdef PROXY_TO_PTHREAD_ENABLED
 	if (!Thread::is_main_thread()) {
 		return true;
 	}
 #endif
 #ifdef WEBGPU_ENABLED
-	return godot_js_webgpu_is_suspended() != 0;
+	if (!web_callback_queued && godot_js_webgpu_is_suspended()) {
+		// Runs right before the first deferred event.
+		web_callback_queued = true;
+		callable_mp_static(&web_callback_queue_flushed).call_deferred();
+	}
+	return web_callback_queued;
 #else
 	return false;
 #endif
