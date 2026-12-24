@@ -68,6 +68,14 @@ jobs:
     name: WebGPU web template (threads=${{ inputs.threads }}, dlink=${{ inputs.dlink }})
 
     steps:
+      - name: Check the extra SCons arguments
+        if: inputs.extra_scons
+        env:
+          EXTRA: ${{ inputs.extra_scons }} # Ends up in a shell command of the build action.
+        run: |
+          allowed='^[A-Za-z0-9_=.,:/ -]+$'
+          [[ "$EXTRA" =~ $allowed ]]
+
       - name: Checkout
         uses: actions/checkout@v7
         with:
@@ -75,7 +83,7 @@ jobs:
           submodules: recursive
 
       - name: Set up Emscripten
-        uses: emscripten-core/setup-emsdk@v16
+        uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
         with:
           version: ${{ env.EM_VERSION }}
           no-cache: true
