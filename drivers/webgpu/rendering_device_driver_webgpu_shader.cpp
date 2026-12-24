@@ -361,12 +361,8 @@ bool RenderingDeviceDriverWebGPU::_shader_create_module(Shader *p_shader, Shader
 	// a garbage pointer when the info has no messages, corrupting the heap.
 	wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
 	WGPUShaderModule mod = wgpuDeviceCreateShaderModule(device, &mod_desc);
-	const bool has_compile_error = webgpu_pop_error_scope(device, instance, vformat("shader '%s' (%s)", p_shader->name, SHADER_STAGE_NAMES[p_stage]));
+	webgpu_pop_error_scope(device, vformat("shader '%s' (%s)", p_shader->name, SHADER_STAGE_NAMES[p_stage]));
 	ERR_FAIL_NULL_V_MSG(mod, false, vformat("WebGPU: wgpuDeviceCreateShaderModule failed for shader '%s' stage %s.", p_shader->name, SHADER_STAGE_NAMES[p_stage]));
-	if (has_compile_error) {
-		wgpuShaderModuleRelease(mod);
-		return false;
-	}
 
 	p_shader->modules[p_stage] = mod;
 	_add_unsigned_override_ids(p_wgsl, p_shader->unsigned_constant_ids);
@@ -470,7 +466,7 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 				case UNIFORM_TYPE_UNIFORM_BUFFER:
 				case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC: {
 					bool use_dyn = false;
-					if (rtype == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC && dyn_ubo_used < dyn_ubo_budget) {
+					if (rtype == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC && get_binding_vis(ud, 0) && dyn_ubo_used < dyn_ubo_budget) {
 						use_dyn = true;
 						dyn_ubo_used++;
 					}
@@ -488,7 +484,7 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 				case UNIFORM_TYPE_STORAGE_BUFFER:
 				case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC: {
 					bool use_dyn = false;
-					if (rtype == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC && dyn_ssbo_used < max_dyn_ssbo) {
+					if (rtype == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC && get_binding_vis(ud, 0) && dyn_ssbo_used < max_dyn_ssbo) {
 						use_dyn = true;
 						dyn_ssbo_used++;
 					}
@@ -1255,7 +1251,7 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 		}
 		if (p_tex->view_dim == WGPUTextureViewDimension_2DArray && _bitset_test(flat_slots, p_binding)) {
 			if (!p_tex->flat_view) {
-				p_tex->flat_view = _create_layer_view(p_tex, 0, p_tex->mip_count);
+				p_tex->flat_view = _create_layer_view(p_tex, 0, p_tex->mip_count, true);
 			}
 			return p_tex->flat_view;
 		}

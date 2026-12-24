@@ -75,9 +75,19 @@ Error RenderingContextDriverWebGPU::initialize() {
 		}
 		return WebGPU["importJsDevice"](d);
 	});
+	if (!device_handle) {
+		wgpuInstanceRelease(instance);
+		instance = nullptr;
+	}
 	ERR_FAIL_NULL_V_MSG(device_handle, ERR_CANT_CREATE, "WebGPU: no device; the loader must request it before the engine starts.");
 
 	queue = wgpuDeviceGetQueue(device_handle);
+	if (!queue) {
+		wgpuDeviceRelease(device_handle);
+		device_handle = nullptr;
+		wgpuInstanceRelease(instance);
+		instance = nullptr;
+	}
 	ERR_FAIL_NULL_V_MSG(queue, ERR_CANT_CREATE, "WebGPU: failed to get device queue.");
 
 	char vendor_buf[128] = {};
@@ -96,9 +106,7 @@ Error RenderingContextDriverWebGPU::initialize() {
 		}
 		if (info["description"]) {
 			stringToUTF8(String(info["description"]), $4, $5);
-		}
-	},
-			vendor_buf, sizeof(vendor_buf), arch_buf, sizeof(arch_buf), desc_buf, sizeof(desc_buf));
+		} }, vendor_buf, sizeof(vendor_buf), arch_buf, sizeof(arch_buf), desc_buf, sizeof(desc_buf));
 
 	String vendor_str = String::utf8(vendor_buf).strip_edges();
 	String arch_str = String::utf8(arch_buf).strip_edges();
@@ -143,6 +151,7 @@ void RenderingContextDriverWebGPU::driver_free(RenderingDeviceDriver *p_driver) 
 }
 
 RenderingContextDriver::SurfaceID RenderingContextDriverWebGPU::surface_create(const void *p_platform_data) {
+	ERR_FAIL_NULL_V(instance, 0);
 	const WindowPlatformData *wpd = static_cast<const WindowPlatformData *>(p_platform_data);
 	const char *canvas_selector = (wpd && wpd->canvas_selector && wpd->canvas_selector[0] != '\0') ? wpd->canvas_selector : "#canvas";
 

@@ -44,9 +44,9 @@
 
 class RenderingContextDriverWebGPU;
 
-// Pops the innermost error scope and prints its error, if any. Returns true
-// only when the error is already known (the callback ran synchronously).
-bool webgpu_pop_error_scope(WGPUDevice p_device, WGPUInstance p_instance, const String &p_context_name);
+// Pops the innermost error scope and prints its error, if any, once the
+// browser reports it.
+void webgpu_pop_error_scope(WGPUDevice p_device, const String &p_context_name);
 
 // WebGPU only has 1x and 4x multisampling. Every other MSAA count (2x, 8x, ...)
 // becomes 4x, so textures, render passes and pipelines always agree and RD's
@@ -660,6 +660,7 @@ private:
 		uint64_t generation = 0; // Of the submission that writes the range.
 	};
 	LocalVector<PendingReadback> pending_readbacks;
+	void _warn_indirect_first_instance() const;
 	void _queue_readback(Buffer *p_buffer, uint64_t p_offset, uint64_t p_size);
 	Error _resolve_readbacks(uint64_t p_generation);
 
@@ -689,6 +690,7 @@ private:
 
 	// Internal CLEAR_ATTACHMENTS draw pipeline cache.
 	WGPUBindGroupLayout clear_bind_group_layout = nullptr;
+	WGPUShaderModule empty_fragment = nullptr;
 	WGPUPipelineLayout clear_pipeline_layout = nullptr;
 	LocalVector<ClearPipelineEntry> clear_pipelines;
 	LocalVector<ClearBindGroupEntry> clear_bind_groups;
@@ -720,6 +722,7 @@ private:
 		WGPUComputePipeline pipeline;
 	};
 	LocalVector<UnpackPipeline> unpack_pipelines;
+	WGPUComputePipeline byte_copy_pipeline = nullptr;
 
 	Error _submit_and_signal(Fence *p_fence, WGPUCommandBuffer p_cmd_buf = nullptr);
 	void _register_work_done(uint64_t p_generation);
@@ -744,7 +747,7 @@ private:
 	void _upload_dirty_persistent_buffers(WGPUQueue p_queue);
 	WGPUTextureView _acquire_swap_chain_view(SwapChain *p_swap_chain);
 	void _release_acquired_swap_chains();
-	WGPUTextureView _create_layer_view(const Texture *p_tex, uint32_t p_layer, uint32_t p_mip_count) const;
+	WGPUTextureView _create_layer_view(const Texture *p_tex, uint32_t p_layer, uint32_t p_mip_count, bool p_sampled) const;
 	WGPUTextureView _attachment_view(Texture *p_tex, const ReplayState &p_state);
 	static bool _subpass_has_attachments(const RenderPass &p_render_pass, const Subpass &p_subpass);
 	WGPUTextureView _framebuffer_get_unused_target(Framebuffer *p_framebuffer);
@@ -789,6 +792,7 @@ private:
 	WGPUTextureView _depth_placeholder_view(WGPUTextureViewDimension p_dimension);
 	static uint32_t _unread_alias_mask(const Shader *p_shader, VectorView<PipelineSpecializationConstant> p_constants);
 	void _request_depth_float_copies(const Pipeline *p_pipeline, const UniformSet *const *p_sets, const LocalVector<uint8_t> &p_push_constants);
+	Error _copy_buffer_bytes(ReplayState &r_state, Buffer *p_src, uint64_t p_src_offset, Buffer *p_dst, uint64_t p_dst_offset, uint64_t p_size);
 	void _unpack_buffer_to_texture(WGPUCommandEncoder p_encoder, const WGPUTexelCopyBufferInfo &p_src, const Texture *p_dst, const WGPUTexelCopyTextureInfo &p_dst_info, const WGPUExtent3D &p_size);
 	void _mark_depth_float_copies_dirty(const Texture *p_tex);
 	void _fill_depth_float_copies(ReplayState &r_state);
@@ -823,7 +827,7 @@ private:
 	static WGPUTextureAspect _default_aspect_for_format(DataFormat p_format);
 	static bool _resolve_swizzle(const TextureView &p_view, TextureSwizzle r_swizzle[4]);
 	TextureID _create_shared_view(Texture *p_shared, WGPUTextureViewDescriptor p_desc);
-	void _prepare_view_swizzle(WGPUTexture p_tex, WGPUTextureFormat p_view_format, const TextureSwizzle p_swizzle[4]);
+	void _prepare_view_swizzle(WGPUTexture p_tex, WGPUTextureFormat p_view_format, const TextureSwizzle p_swizzle[4]) const;
 	uint64_t _compute_texture_size(const TextureFormat &p_format) const;
 
 	RenderingShaderContainerFormatWebGPU shader_container_format;

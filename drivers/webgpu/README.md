@@ -86,10 +86,9 @@ resource in conflicting ways inside one pass, so replay does not handle it.
 - *Staging (upload).* At submission, the ranges named by copy commands are
   sent with `writeBuffer()` to the GPU twin, then copied by encoded commands.
   Synchronous replay combines ranges up to 4 KiB apart before encoding,
-  except for sources also written by GPU commands. Ranges that are not
-  4-byte aligned are repacked into private padded storage first; a compute
-  copy writes the destination one word per invocation so neighbouring bytes
-  survive. `MAP_READ` buffers are never bound as storage.
+  except for sources also written by GPU commands. Unaligned buffer copies
+  and clears use temporary storage buffers. One compute invocation updates
+  each destination word, preserving neighbouring bytes.
 - *Persistent (`BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT`).* RD picks the slice;
   each command records the slice and offset it used when recorded, never a
   global frame index. Mapped slices are sent before the submission, up to the
@@ -123,7 +122,8 @@ compute pass that expands the texels.
 - Swizzles that only restate the format's default are identity. Others use
   `texture-component-swizzle` (Chrome/Edge 143+) on a sampled-only view, so a
   render target's texture also gets one (an opaque viewport reads alpha 1).
-  Without the feature the swizzle is not applied yet; the WGSL fallback is
+  Without the feature the driver warns once and ignores non-default
+  swizzles. The WGSL fallback is
   planned (`needs_shader_swizzle` records it). RD's L8 and LA8 images rely
   on this (R8 as RRR1, RG8 as RRRG).
 - WebGPU has only 1x and 4x MSAA. Every other count becomes 4x in textures,

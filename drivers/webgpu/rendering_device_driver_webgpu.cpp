@@ -893,6 +893,60 @@ static uint32_t _float_to_ufloat_10(float p_val) {
 	return uint32_t((h & 0x7FFFU) >> 5U) & 0x3FFU;
 }
 
+// Clamp in double precision so INT32_MAX and UINT32_MAX remain representable.
+static WGPUColor _clear_value(RDD::DataFormat p_format, const Color &p_color) {
+	double low = 0;
+	double high = 0;
+	switch (p_format) {
+		case RDD::DATA_FORMAT_R8_UINT:
+		case RDD::DATA_FORMAT_R8G8_UINT:
+		case RDD::DATA_FORMAT_R8G8B8A8_UINT:
+			high = UINT8_MAX;
+			break;
+		case RDD::DATA_FORMAT_R8_SINT:
+		case RDD::DATA_FORMAT_R8G8_SINT:
+		case RDD::DATA_FORMAT_R8G8B8A8_SINT:
+			low = INT8_MIN;
+			high = INT8_MAX;
+			break;
+		case RDD::DATA_FORMAT_R16_UINT:
+		case RDD::DATA_FORMAT_R16G16_UINT:
+		case RDD::DATA_FORMAT_R16G16B16A16_UINT:
+			high = UINT16_MAX;
+			break;
+		case RDD::DATA_FORMAT_R16_SINT:
+		case RDD::DATA_FORMAT_R16G16_SINT:
+		case RDD::DATA_FORMAT_R16G16B16A16_SINT:
+			low = INT16_MIN;
+			high = INT16_MAX;
+			break;
+		case RDD::DATA_FORMAT_R32_UINT:
+		case RDD::DATA_FORMAT_R32G32_UINT:
+		case RDD::DATA_FORMAT_R32G32B32A32_UINT:
+			high = UINT32_MAX;
+			break;
+		case RDD::DATA_FORMAT_R32_SINT:
+		case RDD::DATA_FORMAT_R32G32_SINT:
+		case RDD::DATA_FORMAT_R32G32B32A32_SINT:
+			low = INT32_MIN;
+			high = INT32_MAX;
+			break;
+		case RDD::DATA_FORMAT_A2B10G10R10_UINT_PACK32:
+			high = 1023;
+			break;
+		default:
+			return { p_color.r, p_color.g, p_color.b, p_color.a };
+	}
+	auto channel = [&](float p_value) -> double {
+		return Math::is_nan(p_value) ? 0.0 : double(int64_t(CLAMP(double(p_value), low, high)));
+	};
+	WGPUColor value = { channel(p_color.r), channel(p_color.g), channel(p_color.b), channel(p_color.a) };
+	if (p_format == RDD::DATA_FORMAT_A2B10G10R10_UINT_PACK32) {
+		value.a = MIN(value.a, 3.0);
+	}
+	return value;
+}
+
 bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format, const Color &p_color, uint8_t r_pixel[16], uint32_t &r_pixel_size) {
 	memset(r_pixel, 0, 16);
 	r_pixel_size = 0;
@@ -905,6 +959,7 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 	};
 
 	const Color srgb = p_color.linear_to_srgb();
+	const WGPUColor integer = _clear_value(p_format, p_color);
 
 	switch (p_format) {
 		case DATA_FORMAT_R8_UNORM:
@@ -916,11 +971,11 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 			r_pixel_size = 1;
 			return true;
 		case DATA_FORMAT_R8_UINT:
-			r_pixel[0] = uint8_t(CLAMP(int64_t(p_color.r), int64_t(0), int64_t(255)));
+			r_pixel[0] = uint8_t(integer.r);
 			r_pixel_size = 1;
 			return true;
 		case DATA_FORMAT_R8_SINT:
-			r_pixel[0] = uint8_t(int8_t(CLAMP(int64_t(p_color.r), int64_t(-128), int64_t(127))));
+			r_pixel[0] = uint8_t(int8_t(integer.r));
 			r_pixel_size = 1;
 			return true;
 		case DATA_FORMAT_R8G8_UNORM:
@@ -934,13 +989,13 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 			r_pixel_size = 2;
 			return true;
 		case DATA_FORMAT_R8G8_UINT:
-			r_pixel[0] = uint8_t(CLAMP(int64_t(p_color.r), int64_t(0), int64_t(255)));
-			r_pixel[1] = uint8_t(CLAMP(int64_t(p_color.g), int64_t(0), int64_t(255)));
+			r_pixel[0] = uint8_t(integer.r);
+			r_pixel[1] = uint8_t(integer.g);
 			r_pixel_size = 2;
 			return true;
 		case DATA_FORMAT_R8G8_SINT:
-			r_pixel[0] = uint8_t(int8_t(CLAMP(int64_t(p_color.r), int64_t(-128), int64_t(127))));
-			r_pixel[1] = uint8_t(int8_t(CLAMP(int64_t(p_color.g), int64_t(-128), int64_t(127))));
+			r_pixel[0] = uint8_t(int8_t(integer.r));
+			r_pixel[1] = uint8_t(int8_t(integer.g));
 			r_pixel_size = 2;
 			return true;
 		case DATA_FORMAT_R8G8B8A8_UNORM:
@@ -979,17 +1034,17 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 			r_pixel_size = 4;
 			return true;
 		case DATA_FORMAT_R8G8B8A8_UINT:
-			r_pixel[0] = uint8_t(CLAMP(int64_t(p_color.r), int64_t(0), int64_t(255)));
-			r_pixel[1] = uint8_t(CLAMP(int64_t(p_color.g), int64_t(0), int64_t(255)));
-			r_pixel[2] = uint8_t(CLAMP(int64_t(p_color.b), int64_t(0), int64_t(255)));
-			r_pixel[3] = uint8_t(CLAMP(int64_t(p_color.a), int64_t(0), int64_t(255)));
+			r_pixel[0] = uint8_t(integer.r);
+			r_pixel[1] = uint8_t(integer.g);
+			r_pixel[2] = uint8_t(integer.b);
+			r_pixel[3] = uint8_t(integer.a);
 			r_pixel_size = 4;
 			return true;
 		case DATA_FORMAT_R8G8B8A8_SINT:
-			r_pixel[0] = uint8_t(int8_t(CLAMP(int64_t(p_color.r), int64_t(-128), int64_t(127))));
-			r_pixel[1] = uint8_t(int8_t(CLAMP(int64_t(p_color.g), int64_t(-128), int64_t(127))));
-			r_pixel[2] = uint8_t(int8_t(CLAMP(int64_t(p_color.b), int64_t(-128), int64_t(127))));
-			r_pixel[3] = uint8_t(int8_t(CLAMP(int64_t(p_color.a), int64_t(-128), int64_t(127))));
+			r_pixel[0] = uint8_t(int8_t(integer.r));
+			r_pixel[1] = uint8_t(int8_t(integer.g));
+			r_pixel[2] = uint8_t(int8_t(integer.b));
+			r_pixel[3] = uint8_t(int8_t(integer.a));
 			r_pixel_size = 4;
 			return true;
 		case DATA_FORMAT_A2B10G10R10_UNORM_PACK32: {
@@ -1003,10 +1058,10 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 			return true;
 		}
 		case DATA_FORMAT_A2B10G10R10_UINT_PACK32: {
-			uint32_t r = uint32_t(CLAMP(int64_t(p_color.r), int64_t(0), int64_t(1023)));
-			uint32_t g = uint32_t(CLAMP(int64_t(p_color.g), int64_t(0), int64_t(1023)));
-			uint32_t b = uint32_t(CLAMP(int64_t(p_color.b), int64_t(0), int64_t(1023)));
-			uint32_t a = uint32_t(CLAMP(int64_t(p_color.a), int64_t(0), int64_t(3)));
+			uint32_t r = uint32_t(integer.r);
+			uint32_t g = uint32_t(integer.g);
+			uint32_t b = uint32_t(integer.b);
+			uint32_t a = uint32_t(integer.a);
 			uint32_t packed = r | (g << 10U) | (b << 20U) | (a << 30U);
 			memcpy(r_pixel, &packed, 4);
 			r_pixel_size = 4;
@@ -1028,13 +1083,13 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 			return true;
 		}
 		case DATA_FORMAT_R16_UINT: {
-			uint16_t v = uint16_t(CLAMP(int64_t(p_color.r), int64_t(0), int64_t(65535)));
+			uint16_t v = uint16_t(integer.r);
 			memcpy(r_pixel, &v, 2);
 			r_pixel_size = 2;
 			return true;
 		}
 		case DATA_FORMAT_R16_SINT: {
-			int16_t v = int16_t(CLAMP(int64_t(p_color.r), int64_t(-32768), int64_t(32767)));
+			int16_t v = int16_t(integer.r);
 			memcpy(r_pixel, &v, 2);
 			r_pixel_size = 2;
 			return true;
@@ -1047,8 +1102,8 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 		}
 		case DATA_FORMAT_R16G16_UINT: {
 			uint16_t v[2] = {
-				uint16_t(CLAMP(int64_t(p_color.r), int64_t(0), int64_t(65535))),
-				uint16_t(CLAMP(int64_t(p_color.g), int64_t(0), int64_t(65535))),
+				uint16_t(integer.r),
+				uint16_t(integer.g),
 			};
 			memcpy(r_pixel, v, 4);
 			r_pixel_size = 4;
@@ -1056,8 +1111,8 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 		}
 		case DATA_FORMAT_R16G16_SINT: {
 			int16_t v[2] = {
-				int16_t(CLAMP(int64_t(p_color.r), int64_t(-32768), int64_t(32767))),
-				int16_t(CLAMP(int64_t(p_color.g), int64_t(-32768), int64_t(32767))),
+				int16_t(integer.r),
+				int16_t(integer.g),
 			};
 			memcpy(r_pixel, v, 4);
 			r_pixel_size = 4;
@@ -1071,10 +1126,10 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 		}
 		case DATA_FORMAT_R16G16B16A16_UINT: {
 			uint16_t v[4] = {
-				uint16_t(CLAMP(int64_t(p_color.r), int64_t(0), int64_t(65535))),
-				uint16_t(CLAMP(int64_t(p_color.g), int64_t(0), int64_t(65535))),
-				uint16_t(CLAMP(int64_t(p_color.b), int64_t(0), int64_t(65535))),
-				uint16_t(CLAMP(int64_t(p_color.a), int64_t(0), int64_t(65535))),
+				uint16_t(integer.r),
+				uint16_t(integer.g),
+				uint16_t(integer.b),
+				uint16_t(integer.a),
 			};
 			memcpy(r_pixel, v, 8);
 			r_pixel_size = 8;
@@ -1082,10 +1137,10 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 		}
 		case DATA_FORMAT_R16G16B16A16_SINT: {
 			int16_t v[4] = {
-				int16_t(CLAMP(int64_t(p_color.r), int64_t(-32768), int64_t(32767))),
-				int16_t(CLAMP(int64_t(p_color.g), int64_t(-32768), int64_t(32767))),
-				int16_t(CLAMP(int64_t(p_color.b), int64_t(-32768), int64_t(32767))),
-				int16_t(CLAMP(int64_t(p_color.a), int64_t(-32768), int64_t(32767))),
+				int16_t(integer.r),
+				int16_t(integer.g),
+				int16_t(integer.b),
+				int16_t(integer.a),
 			};
 			memcpy(r_pixel, v, 8);
 			r_pixel_size = 8;
@@ -1103,13 +1158,13 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 			return true;
 		}
 		case DATA_FORMAT_R32_UINT: {
-			uint32_t v = uint32_t(MAX(0.0f, p_color.r));
+			uint32_t v = uint32_t(integer.r);
 			memcpy(r_pixel, &v, 4);
 			r_pixel_size = 4;
 			return true;
 		}
 		case DATA_FORMAT_R32_SINT: {
-			int32_t v = int32_t(p_color.r);
+			int32_t v = int32_t(integer.r);
 			memcpy(r_pixel, &v, 4);
 			r_pixel_size = 4;
 			return true;
@@ -1121,13 +1176,13 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 			return true;
 		}
 		case DATA_FORMAT_R32G32_UINT: {
-			uint32_t v[2] = { uint32_t(MAX(0.0f, p_color.r)), uint32_t(MAX(0.0f, p_color.g)) };
+			uint32_t v[2] = { uint32_t(integer.r), uint32_t(integer.g) };
 			memcpy(r_pixel, v, 8);
 			r_pixel_size = 8;
 			return true;
 		}
 		case DATA_FORMAT_R32G32_SINT: {
-			int32_t v[2] = { int32_t(p_color.r), int32_t(p_color.g) };
+			int32_t v[2] = { int32_t(integer.r), int32_t(integer.g) };
 			memcpy(r_pixel, v, 8);
 			r_pixel_size = 8;
 			return true;
@@ -1140,17 +1195,17 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 		}
 		case DATA_FORMAT_R32G32B32A32_UINT: {
 			uint32_t v[4] = {
-				uint32_t(MAX(0.0f, p_color.r)),
-				uint32_t(MAX(0.0f, p_color.g)),
-				uint32_t(MAX(0.0f, p_color.b)),
-				uint32_t(MAX(0.0f, p_color.a)),
+				uint32_t(integer.r),
+				uint32_t(integer.g),
+				uint32_t(integer.b),
+				uint32_t(integer.a),
 			};
 			memcpy(r_pixel, v, 16);
 			r_pixel_size = 16;
 			return true;
 		}
 		case DATA_FORMAT_R32G32B32A32_SINT: {
-			int32_t v[4] = { int32_t(p_color.r), int32_t(p_color.g), int32_t(p_color.b), int32_t(p_color.a) };
+			int32_t v[4] = { int32_t(integer.r), int32_t(integer.g), int32_t(integer.b), int32_t(integer.a) };
 			memcpy(r_pixel, v, 16);
 			r_pixel_size = 16;
 			return true;
@@ -1312,8 +1367,8 @@ static uint32_t _wgpu_format_channel_count(WGPUTextureFormat p_format) {
 // 1). A swizzled view is sampled only (the JS side narrows its usage to
 // TEXTURE_BINDING), so render targets still get one: an opaque viewport's
 // texture reads alpha as 1 through it.
-void RenderingDeviceDriverWebGPU::_prepare_view_swizzle(WGPUTexture p_tex, WGPUTextureFormat p_view_format, const TextureSwizzle p_swizzle[4]) {
-	if (!features.component_swizzle || !(wgpuTextureGetUsage(p_tex) & WGPUTextureUsage_TextureBinding)) {
+void RenderingDeviceDriverWebGPU::_prepare_view_swizzle(WGPUTexture p_tex, WGPUTextureFormat p_view_format, const TextureSwizzle p_swizzle[4]) const {
+	if (!(wgpuTextureGetUsage(p_tex) & WGPUTextureUsage_TextureBinding)) {
 		return;
 	}
 	const uint32_t channels = _wgpu_format_channel_count(p_view_format);
@@ -1329,7 +1384,9 @@ void RenderingDeviceDriverWebGPU::_prepare_view_swizzle(WGPUTexture p_tex, WGPUT
 		is_default = is_default && s == def;
 		code[i] = CHARS[s];
 	}
-	if (!is_default) {
+	if (!is_default && !features.component_swizzle) {
+		WARN_PRINT_ONCE("WebGPU: texture-component-swizzle is unavailable. Non-default texture swizzles are ignored.");
+	} else if (!is_default) {
 		godot_js_webgpu_next_view_swizzle(code);
 	}
 }
@@ -1659,9 +1716,10 @@ void RenderingDeviceDriverWebGPU::texture_get_copyable_layout(TextureID p_textur
 	ERR_FAIL_NULL(r_layout);
 	const Texture *tex = reinterpret_cast<const Texture *>(uintptr_t(p_texture.id));
 
-	const uint32_t w = MAX(1U, tex->format.width >> p_subresource.mipmap);
-	const uint32_t h = MAX(1U, tex->format.height >> p_subresource.mipmap);
-	const uint32_t d = (tex->format.texture_type == TEXTURE_TYPE_3D) ? MAX(1U, tex->format.depth >> p_subresource.mipmap) : 1U;
+	const uint32_t mip = tex->base_mip + p_subresource.mipmap;
+	const uint32_t w = MAX(1U, tex->format.width >> mip);
+	const uint32_t h = MAX(1U, tex->format.height >> mip);
+	const uint32_t d = (tex->format.texture_type == TEXTURE_TYPE_3D) ? MAX(1U, tex->format.depth >> mip) : 1U;
 
 	uint32_t bw = 1;
 	uint32_t bh = 1;
@@ -1675,7 +1733,7 @@ void RenderingDeviceDriverWebGPU::texture_get_copyable_layout(TextureID p_textur
 		unaligned_row_pitch = uint64_t(blocks_w) * block_byte_size;
 	} else if (p_subresource.aspect == TEXTURE_ASPECT_STENCIL) {
 		unaligned_row_pitch = uint64_t(w);
-	} else if (p_subresource.aspect == TEXTURE_ASPECT_DEPTH && tex->format.format == DATA_FORMAT_D32_SFLOAT_S8_UINT) {
+	} else if (tex->format.format == DATA_FORMAT_D32_SFLOAT_S8_UINT) {
 		unaligned_row_pitch = uint64_t(w) * 4ULL;
 	} else {
 		unaligned_row_pitch = uint64_t(w) * get_image_format_pixel_size(tex->format.format);
@@ -1704,7 +1762,10 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 
 	BitField<TextureUsageBits> usage = {};
 	usage.set_flag(TEXTURE_USAGE_SAMPLING_BIT);
-	usage.set_flag(TEXTURE_USAGE_CAN_UPDATE_BIT);
+	// WebGPU copies textures into 32-bit float depth, but not buffers.
+	if (fmt != WGPUTextureFormat_Depth32Float && fmt != WGPUTextureFormat_Depth32FloatStencil8) {
+		usage.set_flag(TEXTURE_USAGE_CAN_UPDATE_BIT);
+	}
 	usage.set_flag(TEXTURE_USAGE_CAN_COPY_FROM_BIT);
 	usage.set_flag(TEXTURE_USAGE_CAN_COPY_TO_BIT);
 	usage.set_flag(TEXTURE_USAGE_INPUT_ATTACHMENT_BIT);
@@ -1884,6 +1945,22 @@ static WGPUCompareFunction _compare_op_to_wgpu(RDD::CompareOperator p_op) {
 
 RDD::SamplerID RenderingDeviceDriverWebGPU::sampler_create(const SamplerState &p_state) {
 	ERR_FAIL_NULL_V_MSG(device, SamplerID(), "WebGPU: device is not initialized.");
+
+	for (SamplerRepeatMode mode : { p_state.repeat_u, p_state.repeat_v, p_state.repeat_w }) {
+		// The stock glow sampler requests a transparent black border.
+		if (mode == SAMPLER_REPEAT_MODE_CLAMP_TO_BORDER && p_state.border_color != SAMPLER_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK) {
+			WARN_PRINT_ONCE("WebGPU: clamp to border is unsupported. Using clamp to edge.");
+		}
+		if (mode == SAMPLER_REPEAT_MODE_MIRROR_CLAMP_TO_EDGE) {
+			WARN_PRINT_ONCE("WebGPU: mirror clamp to edge is unsupported. Using clamp to edge.");
+		}
+	}
+	if (p_state.lod_bias != 0.0f && p_state.max_lod > p_state.min_lod) {
+		WARN_PRINT_ONCE("WebGPU: sampler LOD bias is ignored.");
+	}
+	if (p_state.unnormalized_uvw) {
+		WARN_PRINT_ONCE("WebGPU: samplers require normalized coordinates.");
+	}
 
 	WGPUSamplerDescriptor desc = WGPU_SAMPLER_DESCRIPTOR_INIT;
 	desc.addressModeU = _address_mode_to_wgpu(p_state.repeat_u);
@@ -2645,7 +2722,7 @@ void RenderingDeviceDriverWebGPU::_framebuffer_free_unused_target(Framebuffer *p
 }
 
 // A 2D view of one layer of an array view.
-WGPUTextureView RenderingDeviceDriverWebGPU::_create_layer_view(const Texture *p_tex, uint32_t p_layer, uint32_t p_mip_count) const {
+WGPUTextureView RenderingDeviceDriverWebGPU::_create_layer_view(const Texture *p_tex, uint32_t p_layer, uint32_t p_mip_count, bool p_sampled) const {
 	WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
 	vd.format = _format_to_wgpu(p_tex->view_format);
 	vd.dimension = WGPUTextureViewDimension_2D;
@@ -2653,13 +2730,16 @@ WGPUTextureView RenderingDeviceDriverWebGPU::_create_layer_view(const Texture *p
 	vd.mipLevelCount = p_mip_count;
 	vd.baseArrayLayer = p_tex->base_layer + p_layer;
 	vd.arrayLayerCount = 1;
-	_view_usage_for_format(vd, p_tex->tex, p_tex->wgpu_format);
+	_view_usage_for_format(vd, p_tex->tex, wgpuTextureGetFormat(p_tex->tex));
+	if (p_sampled && p_tex->needs_shader_swizzle) {
+		_prepare_view_swizzle(p_tex->tex, vd.format, p_tex->swizzle);
+	}
 	return wgpuTextureCreateView(p_tex->tex, &vd);
 }
 
 WGPUTextureView RenderingDeviceDriverWebGPU::_attachment_view(Texture *p_tex, const ReplayState &p_state) {
 	const uint32_t view_count = p_state.render_pass->view_count;
-	if (view_count <= 1) {
+	if (view_count <= 1 && !(features.component_swizzle && p_tex->needs_shader_swizzle)) {
 		return p_tex->view;
 	}
 	ERR_FAIL_COND_V(p_state.view_index >= p_tex->layer_count, p_tex->view);
@@ -2671,7 +2751,7 @@ WGPUTextureView RenderingDeviceDriverWebGPU::_attachment_view(Texture *p_tex, co
 	}
 	WGPUTextureView &view = p_tex->layer_views[p_state.view_index];
 	if (!view) {
-		view = _create_layer_view(p_tex, p_state.view_index, 1);
+		view = _create_layer_view(p_tex, p_state.view_index, 1, false);
 	}
 	return view;
 }
@@ -2826,7 +2906,7 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 
 		if (ref.attachment < replay_clear_values.size()) {
 			const Color &c = replay_clear_values[ref.attachment].color;
-			ca.clearValue = { double(c.r), double(c.g), double(c.b), double(c.a) };
+			ca.clearValue = _clear_value(att.format, c);
 		} else {
 			ca.clearValue = { 0.0, 0.0, 0.0, 0.0 };
 		}
@@ -2842,7 +2922,7 @@ void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const Att
 			const AttachmentClear &ac = p_clear_overrides[ov];
 			if (ac.aspect.has_flag(TEXTURE_ASPECT_COLOR_BIT) && ac.color_attachment == i) {
 				ca.loadOp = WGPULoadOp_Clear;
-				ca.clearValue = { double(ac.value.color.r), double(ac.value.color.g), double(ac.value.color.b), double(ac.value.color.a) };
+				ca.clearValue = _clear_value(att.format, ac.value.color);
 			}
 		}
 
@@ -3468,7 +3548,7 @@ uint64_t RenderingDeviceDriverWebGPU::_copy_layout(const Texture *p_tex, const B
 			unaligned = uint64_t(blocks_w) * block_byte_size;
 		} else if (p_aspect == WGPUTextureAspect_StencilOnly) {
 			unaligned = uint64_t(reg_w);
-		} else if (p_aspect == WGPUTextureAspect_DepthOnly && p_tex->format.format == DATA_FORMAT_D32_SFLOAT_S8_UINT) {
+		} else if (p_tex->format.format == DATA_FORMAT_D32_SFLOAT_S8_UINT) {
 			unaligned = uint64_t(reg_w) * 4ULL;
 		} else {
 			unaligned = uint64_t(reg_w) * get_image_format_pixel_size(p_tex->format.format);
@@ -3497,9 +3577,20 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				ERR_FAIL_COND_V_MSG(r_state.pass_encoder != nullptr, ERR_INVALID_DATA, "WebGPU: command_clear_buffer replayed inside an open render pass.");
 				Buffer *buf = reinterpret_cast<Buffer *>(uintptr_t(cmd.clear_buffer.buffer.id));
 				ERR_CONTINUE(!buf || !buf->gpu);
-				ERR_CONTINUE_MSG((cmd.clear_buffer.offset % 4ULL) != 0 || (cmd.clear_buffer.size % 4ULL) != 0, "WebGPU: command_clear_buffer offset and size must be multiples of 4.");
 				_mark_used(buf);
-				wgpuCommandEncoderClearBuffer(r_state.encoder, buf->gpu, cmd.clear_buffer.offset, cmd.clear_buffer.size);
+				const uint64_t offset = cmd.clear_buffer.offset;
+				const uint64_t size = cmd.clear_buffer.size;
+				if ((offset | size) & 3) {
+					Error err = _copy_buffer_bytes(r_state, nullptr, 0, buf, offset, size);
+					if (err != OK) {
+						return err;
+					}
+				} else {
+					wgpuCommandEncoderClearBuffer(r_state.encoder, buf->gpu, offset, size);
+					if (buf->readback && size) {
+						_queue_readback(buf, offset, size);
+					}
+				}
 			} break;
 
 			case WebGPUCommandList::CmdType::COPY_BUFFER: {
@@ -3511,8 +3602,6 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				const BufferCopyRegion *regions = p_cmd_list.get_array<BufferCopyRegion>(cmd.data_offset);
 				_mark_used(src);
 				_mark_used(dst);
-				// Note: copies targeting a CPU-allocated readback buffer go to the GPU twin only;
-				// GPU-to-CPU readback (buffer_get_data) is implemented in a later task.
 				for (uint32_t r = 0; r < cmd.data_count; r++) {
 					const BufferCopyRegion &reg = regions[r];
 					if (reg.size == 0) {
@@ -3531,7 +3620,10 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 								(src_off + padded_size) <= src->alloc_size) {
 							copy_size = padded_size;
 						} else {
-							ERR_PRINT_ONCE("WebGPU: unaligned command_copy_buffer region requires compute copy (C2c); skipping.");
+							Error err = _copy_buffer_bytes(r_state, src, src_off, dst, dst_off, copy_size);
+							if (err != OK) {
+								return err;
+							}
 							continue;
 						}
 					}
@@ -3584,6 +3676,30 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 					copy_size.height = uint32_t(reg.size.y);
 					copy_size.depthOrArrayLayers = (src_is_3d || dst_is_3d) ? uint32_t(MAX(1, reg.size.z)) : MAX(1U, reg.src_subresources.layer_count);
 
+					const bool depth = _wgpu_format_has_depth(src->wgpu_format);
+					const bool stencil = _wgpu_format_has_stencil(src->wgpu_format);
+					if (depth || stencil) {
+						if (depth && stencil && (src_info.aspect != WGPUTextureAspect_All || dst_info.aspect != WGPUTextureAspect_All)) {
+							ERR_PRINT_ONCE("WebGPU: a depth-stencil texture copy requires both aspects.");
+							continue;
+						}
+						auto whole_mip = [&](const WGPUTexelCopyTextureInfo &p_info) {
+							return !p_info.origin.x && !p_info.origin.y &&
+									copy_size.width == MAX(1U, wgpuTextureGetWidth(p_info.texture) >> p_info.mipLevel) &&
+									copy_size.height == MAX(1U, wgpuTextureGetHeight(p_info.texture) >> p_info.mipLevel);
+						};
+						if (!whole_mip(src_info) || !whole_mip(dst_info)) {
+							ERR_PRINT_ONCE("WebGPU: a depth or stencil copy requires whole subresources.");
+							continue;
+						}
+						src_info.aspect = dst_info.aspect = WGPUTextureAspect_All;
+					} else {
+						uint32_t bw = 1;
+						uint32_t bh = 1;
+						get_compressed_image_format_block_dimensions(src->format.format, bw, bh);
+						copy_size.width = STEPIFY(copy_size.width, bw);
+						copy_size.height = STEPIFY(copy_size.height, bh);
+					}
 					wgpuCommandEncoderCopyTextureToTexture(r_state.encoder, &src_info, &dst_info, &copy_size);
 				}
 			} break;
@@ -3762,7 +3878,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 								ca.depthSlice = z;
 								ca.loadOp = WGPULoadOp_Clear;
 								ca.storeOp = WGPUStoreOp_Store;
-								ca.clearValue = { double(color.r), double(color.g), double(color.b), double(color.a) };
+								ca.clearValue = _clear_value(tex->format.format, color);
 
 								WGPURenderPassDescriptor rp_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
 								rp_desc.colorAttachmentCount = 1;
@@ -3791,7 +3907,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 								ca.view = view;
 								ca.loadOp = WGPULoadOp_Clear;
 								ca.storeOp = WGPUStoreOp_Store;
-								ca.clearValue = { double(color.r), double(color.g), double(color.b), double(color.a) };
+								ca.clearValue = _clear_value(tex->format.format, color);
 
 								WGPURenderPassDescriptor rp_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
 								rp_desc.colorAttachmentCount = 1;
@@ -5190,12 +5306,19 @@ void RenderingDeviceDriverWebGPU::command_render_draw_indexed(CommandBufferID p_
 	cmd_list->cmds.push_back(cmd);
 }
 
+void RenderingDeviceDriverWebGPU::_warn_indirect_first_instance() const {
+	if (!features.indirect_first_instance) {
+		WARN_PRINT_ONCE("WebGPU: indirect-first-instance is unavailable. Indirect draws with a nonzero first instance will be skipped.");
+	}
+}
+
 void RenderingDeviceDriverWebGPU::command_render_draw_indexed_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
 	ERR_FAIL_COND(!p_cmd_buffer.id);
 	ERR_FAIL_COND(!p_indirect_buffer.id);
 	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
 	WebGPUCommandList::Cmd cmd;
 	cmd.type = WebGPUCommandList::CmdType::DRAW_INDEXED_INDIRECT;
+	_warn_indirect_first_instance();
 	cmd.draw_indirect.indirect_buffer = p_indirect_buffer;
 	cmd.draw_indirect.offset = p_offset;
 	cmd.draw_indirect.draw_count = p_draw_count;
@@ -5210,6 +5333,7 @@ void RenderingDeviceDriverWebGPU::command_render_draw_indexed_indirect_count(Com
 	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
 	WebGPUCommandList::Cmd cmd;
 	cmd.type = WebGPUCommandList::CmdType::DRAW_INDEXED_INDIRECT_COUNT;
+	_warn_indirect_first_instance();
 	cmd.draw_indirect.indirect_buffer = p_indirect_buffer;
 	cmd.draw_indirect.offset = p_offset;
 	cmd.draw_indirect.count_buffer = p_count_buffer;
@@ -5226,6 +5350,7 @@ void RenderingDeviceDriverWebGPU::command_render_draw_indirect(CommandBufferID p
 	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
 	WebGPUCommandList::Cmd cmd;
 	cmd.type = WebGPUCommandList::CmdType::DRAW_INDIRECT;
+	_warn_indirect_first_instance();
 	cmd.draw_indirect.indirect_buffer = p_indirect_buffer;
 	cmd.draw_indirect.offset = p_offset;
 	cmd.draw_indirect.draw_count = p_draw_count;
@@ -5240,6 +5365,7 @@ void RenderingDeviceDriverWebGPU::command_render_draw_indirect_count(CommandBuff
 	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
 	WebGPUCommandList::Cmd cmd;
 	cmd.type = WebGPUCommandList::CmdType::DRAW_INDIRECT_COUNT;
+	_warn_indirect_first_instance();
 	cmd.draw_indirect.indirect_buffer = p_indirect_buffer;
 	cmd.draw_indirect.offset = p_offset;
 	cmd.draw_indirect.count_buffer = p_count_buffer;

@@ -47,8 +47,6 @@ namespace {
 
 struct ErrorScopeContext {
 	String context_name;
-	bool *callback_fired_out = nullptr;
-	bool *has_error_out = nullptr;
 };
 
 static void _error_scope_callback(
@@ -62,12 +60,9 @@ static void _error_scope_callback(
 		return;
 	}
 
-	bool has_error = false;
 	if (p_status != WGPUPopErrorScopeStatus_Success) {
-		has_error = true;
 		ERR_PRINT(vformat("WebGPU: popErrorScope failed for %s (status %d).", ctx->context_name, int(p_status)));
 	} else if (p_type != WGPUErrorType_NoError) {
-		has_error = true;
 		String msg;
 		if (p_message.data != nullptr) {
 			if (p_message.length == WGPU_STRLEN) {
@@ -79,24 +74,14 @@ static void _error_scope_callback(
 		ERR_PRINT(vformat("WebGPU: error in %s (type %d): %s", ctx->context_name, int(p_type), msg));
 	}
 
-	if (ctx->has_error_out) {
-		*ctx->has_error_out = has_error;
-	}
-	if (ctx->callback_fired_out) {
-		*ctx->callback_fired_out = true;
-	}
 	memdelete(ctx);
 }
 
 } // namespace
 
-bool webgpu_pop_error_scope(WGPUDevice p_device, WGPUInstance p_instance, const String &p_context_name) {
-	bool callback_fired = false;
-	bool has_error = false;
+void webgpu_pop_error_scope(WGPUDevice p_device, const String &p_context_name) {
 	ErrorScopeContext *ctx = memnew(ErrorScopeContext);
 	ctx->context_name = p_context_name;
-	ctx->callback_fired_out = &callback_fired;
-	ctx->has_error_out = &has_error;
 
 	WGPUPopErrorScopeCallbackInfo cb = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
 	cb.mode = WGPUCallbackMode_AllowSpontaneous;
@@ -105,14 +90,6 @@ bool webgpu_pop_error_scope(WGPUDevice p_device, WGPUInstance p_instance, const 
 	cb.userdata2 = nullptr;
 
 	wgpuDevicePopErrorScope(p_device, cb);
-	if (p_instance && !callback_fired) {
-		wgpuInstanceProcessEvents(p_instance);
-	}
-	if (!callback_fired) {
-		ctx->callback_fired_out = nullptr;
-		ctx->has_error_out = nullptr;
-	}
-	return has_error;
 }
 
 namespace {
@@ -596,7 +573,7 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_job_start(PipelineJob *p_job)
 
 	LocalVector<std::string> frag_const_keys;
 	LocalVector<WGPUConstantEntry> frag_consts;
-	if (rd.frag_module) {
+	if (rd.frag_module && rd.frag_module != empty_fragment) {
 		_build_stage_constants(rd.shader_spec_constants, rd.unsigned_constant_ids, rd.spec_constants.ptr(), rd.spec_constants.size(), RDD::SHADER_STAGE_FRAGMENT_BIT, frag_const_keys, frag_consts);
 	}
 
@@ -733,7 +710,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 			has_depth_stencil = true;
 			ds.format = ds_fmt;
 			if (has_depth) {
-				ds.depthWriteEnabled = p_depth_stencil_state.enable_depth_write ? WGPUOptionalBool_True : WGPUOptionalBool_False;
+				ds.depthWriteEnabled = (!p_rasterization_state.discard_primitives && p_depth_stencil_state.enable_depth_test && p_depth_stencil_state.enable_depth_write) ? WGPUOptionalBool_True : WGPUOptionalBool_False;
 				ds.depthCompare = p_depth_stencil_state.enable_depth_test
 						? _pipeline_compare_op_to_wgpu(p_depth_stencil_state.depth_compare_operator)
 						: WGPUCompareFunction_Always;
@@ -742,13 +719,13 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 				ds.depthCompare = WGPUCompareFunction_Undefined;
 			}
 
-			if (p_rasterization_state.depth_bias_enabled) {
+			if (p_rasterization_state.depth_bias_enabled && (topology == WGPUPrimitiveTopology_TriangleList || topology == WGPUPrimitiveTopology_TriangleStrip)) {
 				ds.depthBias = int32_t(p_rasterization_state.depth_bias_constant_factor);
 				ds.depthBiasSlopeScale = p_rasterization_state.depth_bias_slope_factor;
 				ds.depthBiasClamp = p_rasterization_state.depth_bias_clamp;
 			}
 
-			if (has_stencil && p_depth_stencil_state.enable_stencil) {
+			if (!p_rasterization_state.discard_primitives && has_stencil && p_depth_stencil_state.enable_stencil) {
 				ds.stencilFront.compare = _pipeline_compare_op_to_wgpu(p_depth_stencil_state.front_op.compare);
 				ds.stencilFront.failOp = _stencil_op_to_wgpu(p_depth_stencil_state.front_op.fail);
 				ds.stencilFront.depthFailOp = _stencil_op_to_wgpu(p_depth_stencil_state.front_op.depth_fail);
@@ -779,8 +756,9 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	LocalVector<WGPUBlendState> blend_states;
 	LocalVector<bool> color_target_has_blend;
 
-	if (has_fragment) {
-		const bool has_attachments = _subpass_has_attachments(*rp, sp);
+	const bool has_attachments = _subpass_has_attachments(*rp, sp);
+	const bool needs_empty_fragment = !has_fragment && has_attachments && !sp.color_references.is_empty();
+	if (has_fragment || needs_empty_fragment) {
 		const uint32_t target_count = has_attachments ? sp.color_references.size() : 1;
 		color_targets.resize(target_count);
 		blend_states.resize(target_count);
@@ -844,7 +822,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 
 		// Slot i is color target i; p_color_attachments[i] is the framebuffer
 		// attachment index behind it (UNUSED leaves the slot masked off).
-		for (uint32_t i = 0; has_attachments && i < target_count && i < uint32_t(p_blend_state.attachments.size()); i++) {
+		for (uint32_t i = 0; has_fragment && has_attachments && i < target_count && i < uint32_t(p_blend_state.attachments.size()); i++) {
 			if (i < p_color_attachments.size() && p_color_attachments[i] == ATTACHMENT_UNUSED) {
 				continue;
 			}
@@ -870,7 +848,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	rd->unclipped_depth = unclipped_depth;
 	rd->sample_count = sample_count;
 	rd->sample_mask = sample_mask;
-	rd->alpha_to_coverage = alpha_to_coverage;
+	rd->alpha_to_coverage = has_fragment && alpha_to_coverage;
 	rd->has_depth_stencil = has_depth_stencil;
 	rd->depth_stencil = ds;
 	rd->vertex_bindings = vertex_bindings;
@@ -889,9 +867,18 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 		ERR_FAIL_NULL(shader->pipeline_layout);
 		WGPUShaderModule vert = _shader_get_module(shader, SHADER_STAGE_VERTEX);
 		ERR_FAIL_NULL_MSG(vert, vformat("WebGPU: missing vertex module for shader '%s'.", shader->name));
+		if (needs_empty_fragment && !empty_fragment) {
+			WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
+			source.code = WGPUStringView{ "@fragment fn main() {}", WGPU_STRLEN };
+			WGPUShaderModuleDescriptor desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+			desc.nextInChain = &source.chain;
+			empty_fragment = wgpuDeviceCreateShaderModule(device, &desc);
+		}
+		WGPUShaderModule frag = has_fragment ? _shader_get_module(shader, SHADER_STAGE_FRAGMENT) : (needs_empty_fragment ? empty_fragment : nullptr);
+		ERR_FAIL_COND_MSG((has_fragment || needs_empty_fragment) && !frag, vformat("WebGPU: missing fragment module for shader '%s'.", shader->name));
 		rd->vert_module = vert;
 		wgpuShaderModuleAddRef(vert);
-		rd->frag_module = has_fragment ? _shader_get_module(shader, SHADER_STAGE_FRAGMENT) : nullptr;
+		rd->frag_module = frag;
 		if (rd->frag_module) {
 			wgpuShaderModuleAddRef(rd->frag_module);
 		}
@@ -1327,6 +1314,106 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_shader_get_push_bind_group(
 	return bg;
 }
 
+Error RenderingDeviceDriverWebGPU::_copy_buffer_bytes(ReplayState &r_state, Buffer *p_src, uint64_t p_src_offset, Buffer *p_dst, uint64_t p_dst_offset, uint64_t p_size) {
+	if (p_src) {
+		Error err = _upload_cpu_buffer_range(r_state, p_src, p_src_offset, p_size);
+		if (err != OK) {
+			return err;
+		}
+	}
+	if (!byte_copy_pipeline) {
+		WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
+		source.code = WGPUStringView{ R"(
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(2) var<uniform> region: vec4u;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+	if (id.x >= arrayLength(&dst)) { return; }
+	var word = dst[id.x];
+	for (var i = 0u; i < 4u; i++) {
+		let offset = id.x * 4u + i - region.y;
+		if (offset < region.z) {
+			let pos = region.x + offset;
+			var value = 0u;
+			if (region.w != 0u) {
+				value = (src[pos / 4u] >> ((pos % 4u) * 8u)) & 255u;
+			}
+			word = (word & ~(255u << (8u * i))) | (value << (8u * i));
+		}
+	}
+	dst[id.x] = word;
+}
+)",
+			WGPU_STRLEN };
+		WGPUShaderModuleDescriptor module_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+		module_desc.nextInChain = &source.chain;
+		WGPUShaderModule module = wgpuDeviceCreateShaderModule(device, &module_desc);
+		ERR_FAIL_NULL_V(module, FAILED);
+		WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+		desc.compute.module = module;
+		byte_copy_pipeline = wgpuDeviceCreateComputePipeline(device, &desc);
+		wgpuShaderModuleRelease(module);
+		ERR_FAIL_NULL_V(byte_copy_pipeline, FAILED);
+	}
+
+	if (p_dst->readback) {
+		// A MapRead buffer can't be a copy source, so the bytes in front of the
+		// range can't be kept. RenderingDevice aligns its download offsets.
+		ERR_FAIL_COND_V_MSG(p_dst_offset % 4, ERR_INVALID_PARAMETER, "WebGPU: a download must start at a multiple of 4 bytes.");
+		_queue_readback(p_dst, p_dst_offset, p_size);
+	}
+	// Bound both storage bindings and the dispatch. Finish each non-final chunk on a word boundary.
+	while (p_size) {
+		const uint32_t src_head = p_src_offset % 4;
+		const uint32_t dst_head = p_dst_offset % 4;
+		const uint32_t size = uint32_t(MIN(p_size, uint64_t(8 * 1024 * 1024 - dst_head)));
+		const uint32_t region[4] = { src_head, dst_head, size, uint32_t(p_src != nullptr) };
+		const uint32_t sizes[3] = { p_src ? STEPIFY(src_head + size, 4U) : 4U, STEPIFY(dst_head + size, 4U), sizeof(region) };
+		WGPUBindGroupEntry entries[3] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
+		for (uint32_t i = 0; i < 3; i++) {
+			WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+			desc.size = sizes[i];
+			desc.usage = WGPUBufferUsage_CopyDst | (i == 2 ? WGPUBufferUsage_Uniform : WGPUBufferUsage_Storage);
+			if (i == 1) {
+				desc.usage |= WGPUBufferUsage_CopySrc;
+			}
+			entries[i].binding = i;
+			entries[i].buffer = wgpuDeviceCreateBuffer(device, &desc);
+			ERR_FAIL_NULL_V(entries[i].buffer, FAILED);
+			_retire_resource(RetiredResource::KIND_BUFFER, entries[i].buffer, submitted_generation + 1);
+		}
+		wgpuQueueWriteBuffer(r_state.queue, entries[2].buffer, 0, region, sizeof(region));
+		WGPUBindGroupDescriptor group = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+		group.layout = wgpuComputePipelineGetBindGroupLayout(byte_copy_pipeline, 0);
+		group.entryCount = 3;
+		group.entries = entries;
+		WGPUBindGroup bind_group = wgpuDeviceCreateBindGroup(device, &group);
+		wgpuBindGroupLayoutRelease(group.layout);
+		ERR_FAIL_NULL_V(bind_group, FAILED);
+
+		if (p_src) {
+			wgpuCommandEncoderCopyBufferToBuffer(r_state.encoder, p_src->gpu, p_src_offset - src_head, entries[0].buffer, 0, sizes[0]);
+		}
+		if (!p_dst->readback) {
+			wgpuCommandEncoderCopyBufferToBuffer(r_state.encoder, p_dst->gpu, p_dst_offset - dst_head, entries[1].buffer, 0, sizes[1]);
+		}
+		WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(r_state.encoder, nullptr);
+		wgpuComputePassEncoderSetPipeline(pass, byte_copy_pipeline);
+		wgpuComputePassEncoderSetBindGroup(pass, 0, bind_group, 0, nullptr);
+		wgpuComputePassEncoderDispatchWorkgroups(pass, (sizes[1] + 255) / 256, 1, 1);
+		wgpuComputePassEncoderEnd(pass);
+		wgpuComputePassEncoderRelease(pass);
+		_retire_resource(RetiredResource::KIND_BIND_GROUP, bind_group, submitted_generation + 1);
+		wgpuCommandEncoderCopyBufferToBuffer(r_state.encoder, entries[1].buffer, 0, p_dst->gpu, p_dst_offset - dst_head, sizes[1]);
+		p_src_offset += size;
+		p_dst_offset += size;
+		p_size -= size;
+	}
+	return OK;
+}
+
 /**************************/
 /**** UNPACKED UPLOADS ****/
 /**************************/
@@ -1708,6 +1795,14 @@ void RenderingDeviceDriverWebGPU::_clear_pipelines_shutdown() {
 		_retire_resource(RetiredResource::KIND_COMPUTE_PIPELINE, unpack.pipeline, submitted_generation);
 	}
 	unpack_pipelines.clear();
+	if (byte_copy_pipeline) {
+		wgpuComputePipelineRelease(byte_copy_pipeline);
+		byte_copy_pipeline = nullptr;
+	}
+	if (empty_fragment) {
+		wgpuShaderModuleRelease(empty_fragment);
+		empty_fragment = nullptr;
+	}
 }
 
 void RenderingDeviceDriverWebGPU::_replay_clear_attachments(
@@ -1752,12 +1847,14 @@ void RenderingDeviceDriverWebGPU::_replay_clear_attachments(
 	// Determine subpass formats and sample count.
 	const uint32_t color_count = MIN(uint32_t(sp.color_references.size()), ClearPipelineKey::MAX_COLOR_TARGETS);
 	WGPUTextureFormat color_formats[ClearPipelineKey::MAX_COLOR_TARGETS] = {};
-	uint32_t sample_count = 1;
+	uint32_t sample_count = 0;
 	for (uint32_t i = 0; i < color_count; i++) {
 		const AttachmentReference &ref = sp.color_references[i];
 		if (ref.attachment != AttachmentReference::UNUSED && ref.attachment < rp->attachments.size()) {
 			color_formats[i] = _format_to_wgpu(rp->attachments[ref.attachment].format);
-			sample_count = webgpu_sample_count(rp->attachments[ref.attachment].samples);
+			if (!sample_count) {
+				sample_count = webgpu_sample_count(rp->attachments[ref.attachment].samples);
+			}
 		} else {
 			color_formats[i] = WGPUTextureFormat_Undefined;
 		}
@@ -1766,7 +1863,7 @@ void RenderingDeviceDriverWebGPU::_replay_clear_attachments(
 	WGPUTextureFormat ds_format = WGPUTextureFormat_Undefined;
 	if (sp.depth_stencil_reference.attachment != AttachmentReference::UNUSED && sp.depth_stencil_reference.attachment < rp->attachments.size()) {
 		ds_format = _format_to_wgpu(rp->attachments[sp.depth_stencil_reference.attachment].format);
-		if (color_count == 0) {
+		if (!sample_count) {
 			sample_count = webgpu_sample_count(rp->attachments[sp.depth_stencil_reference.attachment].samples);
 		}
 	}
@@ -1882,12 +1979,9 @@ void RenderingDeviceDriverWebGPU::_replay_clear_attachments(
 
 		wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
 		WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(device, &pipe_desc);
-		const bool err = webgpu_pop_error_scope(device, instance, "internal clear_attachments pipeline");
+		webgpu_pop_error_scope(device, "internal clear_attachments pipeline");
 		wgpuShaderModuleRelease(mod);
-		if (err || !pipe) {
-			if (pipe) {
-				wgpuRenderPipelineRelease(pipe);
-			}
+		if (!pipe) {
 			return nullptr;
 		}
 
