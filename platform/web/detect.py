@@ -273,8 +273,10 @@ def configure(env: "SConsEnvironment"):
             sys.exit(255)
         env.AppendUnique(CPPDEFINES=["WEBGPU_ENABLED", "RD_ENABLED"])
         # Pass --use-port=emdawnwebgpu to both CCFLAGS (for headers) and LINKFLAGS (for JS glue).
+        # The port defaults to -O0 with assertions. That emits its class RefCounted, and the linker
+        # merges the constructor with that of Godot's RefCounted. -O2 inlines it.
         env.Append(CCFLAGS=["--use-port=emdawnwebgpu"])
-        env.Append(LINKFLAGS=["--use-port=emdawnwebgpu"])
+        env.Append(LINKFLAGS=["--use-port=emdawnwebgpu:opt_level=2"])
         # JSPI: emscripten wraps main() with WebAssembly.promising(); the frame loop in
         # library_godot_webgpu.js wraps each frame itself (README section 5).
         env.Append(LINKFLAGS=["-sJSPI=1"])
