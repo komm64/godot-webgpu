@@ -41,6 +41,7 @@ const GodotWebGPU = {
 	},
 	$GodotWebGPU: {
 		running: false,
+		idlePending: false,
 		iterate: null,
 		active: true, // main() already runs under WebAssembly.promising.
 		suspended: false,
@@ -142,6 +143,24 @@ const GodotWebGPU = {
 		},
 		nextSwizzle: null,
 		resume: null,
+	},
+
+	godot_js_webgpu_run_idle__proxy: 'async',
+	godot_js_webgpu_run_idle__sig: 'vi',
+	godot_js_webgpu_run_idle: function (p_callback) {
+		if (GodotWebGPU.idlePending) {
+			return;
+		}
+		function retry() {
+			// Emscripten can run proxies while the engine waits for a lock.
+			GodotWebGPU.idlePending = GodotWebGPU.active;
+			if (GodotWebGPU.active) {
+				setTimeout(retry, 50);
+			} else if (GodotWebGPU.running) {
+				GodotRuntime.get_func(p_callback)();
+			}
+		}
+		retry();
 	},
 
 	godot_js_webgpu_has_feature__deps: ['$WebGPU'],

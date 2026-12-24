@@ -82,6 +82,8 @@ private:
 	LocalVector<DeviceOp *> device_ops;
 	SafeFlag device_ops_pending;
 	bool flushing_device_ops = false;
+	static void _flush_all_device_ops();
+	void _queue_device_op(DeviceOp *p_op);
 	void _device_ops_flush();
 #else
 	void _device_ops_flush() {}
@@ -96,10 +98,7 @@ private:
 				explicit Op(F &&p_func) : op(std::move(p_func)) {}
 				void run() override { op(); }
 			};
-			DeviceOp *op = memnew(Op(std::move(p_op)));
-			MutexLock lock(device_ops_mutex);
-			device_ops.push_back(op);
-			device_ops_pending.set();
+			_queue_device_op(memnew(Op(std::move(p_op))));
 			return;
 		}
 		_device_ops_flush();

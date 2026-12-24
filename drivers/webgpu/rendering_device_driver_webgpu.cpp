@@ -52,6 +52,32 @@ static void _work_done_callback(WGPUQueueWorkDoneStatus p_status, void *p_userda
 }
 
 #ifdef THREADS_ENABLED
+extern "C" void godot_js_webgpu_run_idle(void (*p_callback)());
+
+static BinaryMutex live_drivers_mutex;
+static LocalVector<RenderingDeviceDriverWebGPU *> live_drivers;
+
+void RenderingDeviceDriverWebGPU::_flush_all_device_ops() {
+	MutexLock lock(live_drivers_mutex);
+	for (RenderingDeviceDriverWebGPU *driver : live_drivers) {
+		driver->_device_ops_flush();
+	}
+}
+
+void RenderingDeviceDriverWebGPU::_queue_device_op(DeviceOp *p_op) {
+	bool was_pending;
+	{
+		MutexLock lock(device_ops_mutex);
+		was_pending = device_ops_pending.is_set();
+		device_ops.push_back(p_op);
+		device_ops_pending.set();
+	}
+	// Hidden tabs may receive no animation frames to drain the queue.
+	if (!was_pending) {
+		godot_js_webgpu_run_idle(_flush_all_device_ops);
+	}
+}
+
 void RenderingDeviceDriverWebGPU::_device_ops_flush() {
 	if (!device_ops_pending.is_set() || !Thread::is_main_thread() || flushing_device_ops) {
 		return;
@@ -6118,9 +6144,19 @@ const RenderingShaderContainerFormat &RenderingDeviceDriverWebGPU::get_shader_co
 RenderingDeviceDriverWebGPU::RenderingDeviceDriverWebGPU(RenderingContextDriverWebGPU *p_context_driver) :
 		context_driver(p_context_driver) {
 	frame_queue_size = MAX(2U, uint32_t(GLOBAL_GET("rendering/rendering_device/vsync/frame_queue_size")));
+#ifdef THREADS_ENABLED
+	MutexLock lock(live_drivers_mutex);
+	live_drivers.push_back(this);
+#endif
 }
 
 RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
+#ifdef THREADS_ENABLED
+	{
+		MutexLock lock(live_drivers_mutex);
+		live_drivers.erase(this);
+	}
+#endif
 	_device_ops_flush();
 	if (!device_lost && submitted_generation > completed_generation) {
 		Fence idle_fence;
