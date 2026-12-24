@@ -422,28 +422,37 @@ uint32_t RenderingShaderContainerWebGPU::_to_bytes_reflection_binding_uniform_ex
 	return sizeof(UniformData);
 }
 
-uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_extra_data(const uint8_t *p_bytes) {
+uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining) {
 	wgpu_uniforms_data.clear();
 	wgpu_binding_stages.clear();
+	if (p_bytes_remaining < sizeof(HeaderData)) {
+		return UINT32_MAX;
+	}
 	memcpy(&wgpu_header, p_bytes, sizeof(HeaderData));
 	const uint32_t stages_count = wgpu_header.total_binding_stages_count;
 	if (stages_count > MAX_BINDING_STAGES) {
 		return sizeof(HeaderData); // Damaged data; get_webgpu_manifest() refuses it.
 	}
+	const uint64_t stages_bytes = uint64_t(stages_count) * sizeof(uint32_t);
+	if (stages_bytes > p_bytes_remaining - sizeof(HeaderData)) {
+		return UINT32_MAX;
+	}
 	wgpu_binding_stages.resize(stages_count);
-	const uint32_t stages_bytes = stages_count * uint32_t(sizeof(uint32_t));
 	if (stages_bytes > 0) {
 		memcpy(wgpu_binding_stages.ptrw(), p_bytes + sizeof(HeaderData), stages_bytes);
 	}
-	return uint32_t(sizeof(HeaderData)) + stages_bytes;
+	return uint32_t(sizeof(HeaderData) + stages_bytes);
 }
 
-uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes) {
+uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes, uint64_t p_bytes_remaining) {
 	wgpu_uniforms_data.resize(reflection_binding_set_uniforms_data.size());
 	return 0;
 }
 
-uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint32_t p_index) {
+uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining, uint32_t p_index) {
+	if (p_bytes_remaining < sizeof(UniformData)) {
+		return UINT32_MAX;
+	}
 	if (p_index < uint32_t(wgpu_uniforms_data.size())) {
 		memcpy(&wgpu_uniforms_data.ptrw()[p_index], p_bytes, sizeof(UniformData));
 	}

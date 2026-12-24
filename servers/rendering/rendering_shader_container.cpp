@@ -75,39 +75,39 @@ const Span<uint32_t> RenderingShaderContainer::ReflectShaderStage::spirv() const
 	return _spirv_data.span().reinterpret<uint32_t>();
 }
 
-uint32_t RenderingShaderContainer::_from_bytes_header_extra_data(const uint8_t *p_bytes) {
+uint32_t RenderingShaderContainer::_from_bytes_header_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining) {
 	return 0;
 }
 
-uint32_t RenderingShaderContainer::_from_bytes_reflection_extra_data(const uint8_t *p_bytes) {
+uint32_t RenderingShaderContainer::_from_bytes_reflection_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining) {
 	return 0;
 }
 
-uint32_t RenderingShaderContainer::_from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes) {
+uint32_t RenderingShaderContainer::_from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes, uint64_t p_bytes_remaining) {
 	return 0;
 }
 
-uint32_t RenderingShaderContainer::_from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint32_t p_index) {
+uint32_t RenderingShaderContainer::_from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining, uint32_t p_index) {
 	return 0;
 }
 
-uint32_t RenderingShaderContainer::_from_bytes_reflection_specialization_extra_data_start(const uint8_t *p_bytes) {
+uint32_t RenderingShaderContainer::_from_bytes_reflection_specialization_extra_data_start(const uint8_t *p_bytes, uint64_t p_bytes_remaining) {
 	return 0;
 }
 
-uint32_t RenderingShaderContainer::_from_bytes_reflection_specialization_extra_data(const uint8_t *p_bytes, uint32_t p_index) {
+uint32_t RenderingShaderContainer::_from_bytes_reflection_specialization_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining, uint32_t p_index) {
 	return 0;
 }
 
-uint32_t RenderingShaderContainer::_from_bytes_shader_extra_data_start(const uint8_t *p_bytes) {
+uint32_t RenderingShaderContainer::_from_bytes_shader_extra_data_start(const uint8_t *p_bytes, uint64_t p_bytes_remaining) {
 	return 0;
 }
 
-uint32_t RenderingShaderContainer::_from_bytes_shader_extra_data(const uint8_t *p_bytes, uint32_t p_index) {
+uint32_t RenderingShaderContainer::_from_bytes_shader_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining, uint32_t p_index) {
 	return 0;
 }
 
-uint32_t RenderingShaderContainer::_from_bytes_footer_extra_data(const uint8_t *p_bytes) {
+uint32_t RenderingShaderContainer::_from_bytes_footer_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining) {
 	return 0;
 }
 
@@ -770,11 +770,25 @@ bool RenderingShaderContainer::from_bytes(const PackedByteArray &p_bytes) {
 	const uint8_t *bytes_ptr = p_bytes.ptr();
 	uint64_t bytes_offset = 0;
 
+	// Reads one piece of driver extra data, failing if it claims more bytes than remain.
+	auto read_extra_data = [&](auto p_read) -> bool {
+		if (bytes_offset > uint64_t(p_bytes.size())) {
+			return false;
+		}
+		const uint64_t bytes_remaining = uint64_t(p_bytes.size()) - bytes_offset;
+		const uint32_t bytes_read = p_read(&bytes_ptr[bytes_offset], bytes_remaining);
+		if (uint64_t(bytes_read) > bytes_remaining) {
+			return false;
+		}
+		bytes_offset += bytes_read;
+		return true;
+	};
+
 	// Read container header.
 	ERR_FAIL_COND_V_MSG(int64_t(bytes_offset + sizeof(ContainerHeader)) > p_bytes.size(), false, "Not enough bytes for a container header in shader container.");
 	const ContainerHeader &container_header = *(const ContainerHeader *)(&bytes_ptr[bytes_offset]);
 	bytes_offset += sizeof(ContainerHeader);
-	bytes_offset += _from_bytes_header_extra_data(&bytes_ptr[bytes_offset]);
+	ERR_FAIL_COND_V_MSG(!read_extra_data([&](const uint8_t *p_ptr, uint64_t p_remaining) { return _from_bytes_header_extra_data(p_ptr, p_remaining); }), false, "Not enough bytes for header extra data in shader container.");
 
 	ERR_FAIL_COND_V_MSG(container_header.magic_number != CONTAINER_MAGIC_NUMBER, false, "Incorrect magic number in shader container.");
 	ERR_FAIL_COND_V_MSG(container_header.version > CONTAINER_VERSION, false, "Unsupported version in shader container.");
@@ -788,7 +802,7 @@ bool RenderingShaderContainer::from_bytes(const PackedByteArray &p_bytes) {
 	ERR_FAIL_COND_V_MSG(int64_t(bytes_offset + sizeof(ReflectionData)) > p_bytes.size(), false, "Not enough bytes for reflection data in shader container.");
 	reflection_data = *(const ReflectionData *)(&bytes_ptr[bytes_offset]);
 	bytes_offset += sizeof(ReflectionData);
-	bytes_offset += _from_bytes_reflection_extra_data(&bytes_ptr[bytes_offset]);
+	ERR_FAIL_COND_V_MSG(!read_extra_data([&](const uint8_t *p_ptr, uint64_t p_remaining) { return _from_bytes_reflection_extra_data(p_ptr, p_remaining); }), false, "Not enough bytes for reflection extra data in shader container.");
 
 	// Read shader name.
 	ERR_FAIL_COND_V_MSG(int64_t(bytes_offset + reflection_data.shader_name_len) > p_bytes.size(), false, "Not enough bytes for shader name in shader container.");
@@ -812,32 +826,32 @@ bool RenderingShaderContainer::from_bytes(const PackedByteArray &p_bytes) {
 		bytes_offset += sizeof(uint32_t);
 
 		reflection_binding_set_uniforms_data.resize(reflection_binding_set_uniforms_data.size() + uniforms_count);
-		bytes_offset += _from_bytes_reflection_binding_uniform_extra_data_start(&bytes_ptr[bytes_offset]);
+		ERR_FAIL_COND_V_MSG(!read_extra_data([&](const uint8_t *p_ptr, uint64_t p_remaining) { return _from_bytes_reflection_binding_uniform_extra_data_start(p_ptr, p_remaining); }), false, "Not enough bytes for uniform extra data in shader container.");
 
 		for (uint32_t j = 0; j < uniforms_count; j++) {
 			ERR_FAIL_COND_V_MSG(int64_t(bytes_offset + sizeof(ReflectionBindingData)) > p_bytes.size(), false, "Not enough bytes for uniform in shader container.");
 			memcpy(&reflection_binding_set_uniforms_data.ptrw()[uniform_index], &bytes_ptr[bytes_offset], sizeof(ReflectionBindingData));
 			bytes_offset += sizeof(ReflectionBindingData);
-			bytes_offset += _from_bytes_reflection_binding_uniform_extra_data(&bytes_ptr[bytes_offset], uniform_index);
+			ERR_FAIL_COND_V_MSG(!read_extra_data([&](const uint8_t *p_ptr, uint64_t p_remaining) { return _from_bytes_reflection_binding_uniform_extra_data(p_ptr, p_remaining, uniform_index); }), false, "Not enough bytes for uniform extra data in shader container.");
 			uniform_index++;
 		}
 	}
 
 	reflection_specialization_data.resize(reflection_data.specialization_constants_count);
-	bytes_offset += _from_bytes_reflection_specialization_extra_data_start(&bytes_ptr[bytes_offset]);
+	ERR_FAIL_COND_V_MSG(!read_extra_data([&](const uint8_t *p_ptr, uint64_t p_remaining) { return _from_bytes_reflection_specialization_extra_data_start(p_ptr, p_remaining); }), false, "Not enough bytes for specialization extra data in shader container.");
 
 	for (uint32_t i = 0; i < reflection_data.specialization_constants_count; i++) {
 		ERR_FAIL_COND_V_MSG(int64_t(bytes_offset + sizeof(ReflectionSpecializationData)) > p_bytes.size(), false, "Not enough bytes for specialization in shader container.");
 		memcpy(&reflection_specialization_data.ptrw()[i], &bytes_ptr[bytes_offset], sizeof(ReflectionSpecializationData));
 		bytes_offset += sizeof(ReflectionSpecializationData);
-		bytes_offset += _from_bytes_reflection_specialization_extra_data(&bytes_ptr[bytes_offset], i);
+		ERR_FAIL_COND_V_MSG(!read_extra_data([&](const uint8_t *p_ptr, uint64_t p_remaining) { return _from_bytes_reflection_specialization_extra_data(p_ptr, p_remaining, i); }), false, "Not enough bytes for specialization extra data in shader container.");
 	}
 
 	const uint32_t stage_count = reflection_data.stage_count;
 	if (stage_count > 0) {
 		ERR_FAIL_COND_V_MSG(int64_t(bytes_offset + stage_count * sizeof(RDC::ShaderStage)) > p_bytes.size(), false, "Not enough bytes for stages in shader container.");
 		reflection_shader_stages.resize(stage_count);
-		bytes_offset += _from_bytes_shader_extra_data_start(&bytes_ptr[bytes_offset]);
+		ERR_FAIL_COND_V_MSG(!read_extra_data([&](const uint8_t *p_ptr, uint64_t p_remaining) { return _from_bytes_shader_extra_data_start(p_ptr, p_remaining); }), false, "Not enough bytes for shader extra data in shader container.");
 		memcpy(reflection_shader_stages.ptrw(), &bytes_ptr[bytes_offset], stage_count * sizeof(RDC::ShaderStage));
 		bytes_offset += stage_count * sizeof(RDC::ShaderStage);
 	}
@@ -856,10 +870,10 @@ bool RenderingShaderContainer::from_bytes(const PackedByteArray &p_bytes) {
 		shader.code_compressed_bytes.resize(header.code_compressed_size);
 		memcpy(shader.code_compressed_bytes.ptrw(), &bytes_ptr[bytes_offset], header.code_compressed_size);
 		bytes_offset = aligned_to(bytes_offset + header.code_compressed_size, alignment);
-		bytes_offset += _from_bytes_shader_extra_data(&bytes_ptr[bytes_offset], i);
+		ERR_FAIL_COND_V_MSG(!read_extra_data([&](const uint8_t *p_ptr, uint64_t p_remaining) { return _from_bytes_shader_extra_data(p_ptr, p_remaining, i); }), false, "Not enough bytes for shader extra data in shader container.");
 	}
 
-	bytes_offset += _from_bytes_footer_extra_data(&bytes_ptr[bytes_offset]);
+	ERR_FAIL_COND_V_MSG(!read_extra_data([&](const uint8_t *p_ptr, uint64_t p_remaining) { return _from_bytes_footer_extra_data(p_ptr, p_remaining); }), false, "Not enough bytes for footer extra data in shader container.");
 
 	ERR_FAIL_COND_V_MSG(bytes_offset != (uint64_t)p_bytes.size(), false, "Amount of bytes in the container does not match the amount of bytes read.");
 	return true;

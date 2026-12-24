@@ -255,41 +255,58 @@ uint32_t RenderingShaderContainerD3D12::_format_version() const {
 	return FORMAT_VERSION;
 }
 
-uint32_t RenderingShaderContainerD3D12::_from_bytes_reflection_extra_data(const uint8_t *p_bytes) {
+uint32_t RenderingShaderContainerD3D12::_from_bytes_reflection_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining) {
+	const uint64_t extra_size = sizeof(ReflectionDataD3D12) + (uint64_t(reflection_data.set_count) * sizeof(ReflectionBindingSetDataD3D12));
+	if (extra_size > p_bytes_remaining || extra_size > UINT32_MAX) {
+		return UINT32_MAX;
+	}
 	reflection_data_d3d12 = *(const ReflectionDataD3D12 *)(p_bytes);
 	reflection_binding_set_data_d3d12.resize(reflection_data.set_count);
 	for (uint32_t i = 0; i < reflection_binding_set_data_d3d12.size(); i++) {
 		reflection_binding_set_data_d3d12.ptrw()[i] = *(const ReflectionBindingSetDataD3D12 *)(p_bytes + sizeof(ReflectionDataD3D12) + (i * sizeof(ReflectionBindingSetDataD3D12)));
 	}
-	return sizeof(ReflectionDataD3D12) + (reflection_binding_set_data_d3d12.size() * sizeof(ReflectionBindingSetDataD3D12));
+	return uint32_t(extra_size);
 }
 
-uint32_t RenderingShaderContainerD3D12::_from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes) {
+uint32_t RenderingShaderContainerD3D12::_from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes, uint64_t p_bytes_remaining) {
 	reflection_binding_set_uniforms_data_d3d12.resize(reflection_binding_set_uniforms_data.size());
 	return 0;
 }
 
-uint32_t RenderingShaderContainerD3D12::_from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint32_t p_index) {
+uint32_t RenderingShaderContainerD3D12::_from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining, uint32_t p_index) {
+	if (p_bytes_remaining < sizeof(ReflectionBindingDataD3D12) || p_index >= uint32_t(reflection_binding_set_uniforms_data_d3d12.size())) {
+		return UINT32_MAX;
+	}
 	reflection_binding_set_uniforms_data_d3d12.ptrw()[p_index] = *(const ReflectionBindingDataD3D12 *)(p_bytes);
 	return sizeof(ReflectionBindingDataD3D12);
 }
 
-uint32_t RenderingShaderContainerD3D12::_from_bytes_reflection_specialization_extra_data_start(const uint8_t *p_bytes) {
+uint32_t RenderingShaderContainerD3D12::_from_bytes_reflection_specialization_extra_data_start(const uint8_t *p_bytes, uint64_t p_bytes_remaining) {
 	reflection_specialization_data_d3d12.resize(reflection_specialization_data.size());
 	return 0;
 }
 
-uint32_t RenderingShaderContainerD3D12::_from_bytes_reflection_specialization_extra_data(const uint8_t *p_bytes, uint32_t p_index) {
+uint32_t RenderingShaderContainerD3D12::_from_bytes_reflection_specialization_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining, uint32_t p_index) {
+	if (p_bytes_remaining < sizeof(ReflectionSpecializationDataD3D12) || p_index >= uint32_t(reflection_specialization_data_d3d12.size())) {
+		return UINT32_MAX;
+	}
 	reflection_specialization_data_d3d12.ptrw()[p_index] = *(const ReflectionSpecializationDataD3D12 *)(p_bytes);
 	return sizeof(ReflectionSpecializationDataD3D12);
 }
 
-uint32_t RenderingShaderContainerD3D12::_from_bytes_footer_extra_data(const uint8_t *p_bytes) {
+uint32_t RenderingShaderContainerD3D12::_from_bytes_footer_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining) {
+	if (p_bytes_remaining < sizeof(ContainerFooterD3D12)) {
+		return UINT32_MAX;
+	}
 	ContainerFooterD3D12 footer = *(const ContainerFooterD3D12 *)(p_bytes);
+	const uint64_t extra_size = sizeof(ContainerFooterD3D12) + uint64_t(footer.root_signature_length);
+	if (extra_size > p_bytes_remaining || extra_size > UINT32_MAX) {
+		return UINT32_MAX;
+	}
 	root_signature_crc = footer.root_signature_crc;
 	root_signature_bytes.resize(footer.root_signature_length);
 	memcpy(root_signature_bytes.ptrw(), p_bytes + sizeof(ContainerFooterD3D12), root_signature_bytes.size());
-	return sizeof(ContainerFooterD3D12) + footer.root_signature_length;
+	return uint32_t(extra_size);
 }
 
 uint32_t RenderingShaderContainerD3D12::_to_bytes_reflection_extra_data(uint8_t *p_bytes) const {

@@ -782,27 +782,36 @@ uint32_t RenderingShaderContainerMetal::_to_bytes_shader_extra_data(uint8_t *p_b
 	return sizeof(StageData);
 }
 
-uint32_t RenderingShaderContainerMetal::_from_bytes_reflection_extra_data(const uint8_t *p_bytes) {
+uint32_t RenderingShaderContainerMetal::_from_bytes_reflection_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining) {
+	if (p_bytes_remaining < sizeof(HeaderData)) {
+		return UINT32_MAX;
+	}
 	mtl_reflection_data = *(HeaderData *)p_bytes;
 	return sizeof(HeaderData);
 }
 
-uint32_t RenderingShaderContainerMetal::_from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes) {
+uint32_t RenderingShaderContainerMetal::_from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes, uint64_t p_bytes_remaining) {
 	mtl_reflection_binding_set_uniforms_data.resize(reflection_binding_set_uniforms_data.size());
 	return 0;
 }
 
-uint32_t RenderingShaderContainerMetal::_from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint32_t p_index) {
+uint32_t RenderingShaderContainerMetal::_from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining, uint32_t p_index) {
+	if (p_bytes_remaining < sizeof(UniformData) || p_index >= uint32_t(mtl_reflection_binding_set_uniforms_data.size())) {
+		return UINT32_MAX;
+	}
 	mtl_reflection_binding_set_uniforms_data.ptrw()[p_index] = *(UniformData *)p_bytes;
 	return sizeof(UniformData);
 }
 
-uint32_t RenderingShaderContainerMetal::_from_bytes_shader_extra_data_start(const uint8_t *p_bytes) {
+uint32_t RenderingShaderContainerMetal::_from_bytes_shader_extra_data_start(const uint8_t *p_bytes, uint64_t p_bytes_remaining) {
 	mtl_shaders.resize(shaders.size());
 	return 0;
 }
 
-uint32_t RenderingShaderContainerMetal::_from_bytes_shader_extra_data(const uint8_t *p_bytes, uint32_t p_index) {
+uint32_t RenderingShaderContainerMetal::_from_bytes_shader_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining, uint32_t p_index) {
+	if (p_bytes_remaining < sizeof(StageData) || p_index >= uint32_t(mtl_shaders.size())) {
+		return UINT32_MAX;
+	}
 	mtl_shaders.ptrw()[p_index] = *(StageData *)p_bytes;
 	return sizeof(StageData);
 }

@@ -105,16 +105,18 @@ protected:
 	virtual uint32_t _format() const = 0;
 	virtual uint32_t _format_version() const = 0;
 
-	// These methods will always be called with a valid pointer.
-	virtual uint32_t _from_bytes_header_extra_data(const uint8_t *p_bytes);
-	virtual uint32_t _from_bytes_reflection_extra_data(const uint8_t *p_bytes);
-	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes);
-	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint32_t p_index);
-	virtual uint32_t _from_bytes_reflection_specialization_extra_data_start(const uint8_t *p_bytes);
-	virtual uint32_t _from_bytes_reflection_specialization_extra_data(const uint8_t *p_bytes, uint32_t p_index);
-	virtual uint32_t _from_bytes_shader_extra_data_start(const uint8_t *p_bytes);
-	virtual uint32_t _from_bytes_shader_extra_data(const uint8_t *p_bytes, uint32_t p_index);
-	virtual uint32_t _from_bytes_footer_extra_data(const uint8_t *p_bytes);
+	// These methods will always be called with a valid pointer. p_bytes_remaining is the
+	// number of bytes left in the container, including the extra data itself. Implementations
+	// must not read past it, and must return UINT32_MAX if the extra data does not fit.
+	virtual uint32_t _from_bytes_header_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining);
+	virtual uint32_t _from_bytes_reflection_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining);
+	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes, uint64_t p_bytes_remaining);
+	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining, uint32_t p_index);
+	virtual uint32_t _from_bytes_reflection_specialization_extra_data_start(const uint8_t *p_bytes, uint64_t p_bytes_remaining);
+	virtual uint32_t _from_bytes_reflection_specialization_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining, uint32_t p_index);
+	virtual uint32_t _from_bytes_shader_extra_data_start(const uint8_t *p_bytes, uint64_t p_bytes_remaining);
+	virtual uint32_t _from_bytes_shader_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining, uint32_t p_index);
+	virtual uint32_t _from_bytes_footer_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining);
 
 	// These methods will be called with a nullptr to retrieve the size of the data.
 	virtual uint32_t _to_bytes_header_extra_data(uint8_t *p_bytes) const;

@@ -101,9 +101,9 @@ protected:
 	virtual uint32_t _format_version() const override final;
 	virtual bool _set_code_from_spirv(const ReflectShader &p_shader) override final;
 
-	virtual uint32_t _from_bytes_reflection_extra_data(const uint8_t *p_bytes) override final;
-	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes) override final;
-	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint32_t p_index) override final;
+	virtual uint32_t _from_bytes_reflection_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining) override final;
+	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes, uint64_t p_bytes_remaining) override final;
+	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint64_t p_bytes_remaining, uint32_t p_index) override final;
 
 	virtual uint32_t _to_bytes_reflection_extra_data(uint8_t *p_bytes) const override final;
 	virtual uint32_t _to_bytes_reflection_binding_uniform_extra_data(uint8_t *p_bytes, uint32_t p_index) const override final;
