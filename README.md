@@ -22,7 +22,7 @@ scratch. The former driver stays available in the
 [releases](https://github.com/komm64/godot-webgpu/releases) up to
 `v4.7.2-webgpu.17` and on the branch
 [`webgpu-17`](https://github.com/komm64/godot-webgpu/tree/webgpu-17). Releases
-from `v4.7.2-webgpu.18-rc1` (a pre-release) contain the new driver.
+from `v4.7.2-webgpu.18` contain the new driver.
 
 ## Ground rules
 
@@ -129,7 +129,7 @@ A manual run of `komm64 WebGPU Release` builds and checks, but never publishes.
 
 1. Download a template and the Windows editor of the same
    [Release](https://github.com/komm64/godot-webgpu/releases),
-   `v4.7.2-webgpu.18-rc1` or later, or build both from one commit.
+   `v4.7.2-webgpu.18` or later, or build both from one commit.
 2. Set `rendering/renderer/rendering_method.web` to `forward_plus` or
    `mobile`. The default is Compatibility, which the release templates do not
    contain.
@@ -144,6 +144,12 @@ The page needs `renderingDriver: "webgpu"` in `GODOT_CONFIG`; this fork's
 editor writes it. With a stock Godot 4.7 editor, set the renderer in
 `project.godot` by hand and add `renderingDriver` to the exported
 `index.html`. A stock editor cannot bake WebGPU shaders.
+
+**Hosting.** As with stock Godot, `index.js`, `index.wasm` and `index.pck` keep
+their names from one export to the next. If the server lets browsers reuse them
+without asking, an old and a new file can meet after an update, and the game
+does not start. Send `Cache-Control: no-cache` for these files: browsers still
+cache them, but ask first whether they changed.
 
 **Baked shaders.** `shader_baker/enabled` is on by default in the Web preset.
 The editor must run with the renderer of the web export, or it bakes nothing.
