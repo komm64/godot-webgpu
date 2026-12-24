@@ -4476,7 +4476,11 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 			} break;
 
 			case WebGPUCommandList::CmdType::BIND_VERTEX_BUFFERS: {
-				ERR_FAIL_COND_V(cmd.data_count > MIN(limits.maxVertexBuffers, ReplayState::MAX_VERTEX_BUFFERS), ERR_INVALID_DATA);
+				if (cmd.data_count > MIN(limits.maxVertexBuffers, ReplayState::MAX_VERTEX_BUFFERS)) {
+					// No pipeline exists for so many either, so only these draws are left out.
+					ERR_PRINT_ONCE(vformat("WebGPU: a draw needs %d vertex buffers, but this device has %d.", cmd.data_count, limits.maxVertexBuffers));
+					break;
+				}
 				r_state.vertex_count = MAX(r_state.vertex_count, cmd.data_count);
 				const WebGPUCommandList::VertexBufferBinding *bindings = p_cmd_list.get_array<WebGPUCommandList::VertexBufferBinding>(cmd.data_offset);
 				for (uint32_t b = 0; b < cmd.data_count; b++) {
