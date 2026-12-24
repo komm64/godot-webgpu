@@ -1,0 +1,11 @@
+config_version=5
+
+[application]
+
+config/name="WebGPU browser check"
+run/main_scene="res://main.tscn"
+
+[display]
+
+window/size/viewport_width=256
+window/size/viewport_height=256

@@ -86,13 +86,13 @@ def collect(tag, commit):
 if __name__ == "__main__":
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     event = os.environ["GITHUB_EVENT_NAME"]
-    if event == "workflow_dispatch":
+    if event in ("workflow_dispatch", "pull_request"):
         # Branch names can contain path separators. Never label a rehearsal as a release.
         tag_name = f"dry-run-{sha[:12]}"
     elif event == "push" and os.environ["GITHUB_REF_TYPE"] == "tag":
         tag_name = os.environ["GITHUB_REF_NAME"]
     else:
-        sys.exit("Expected a tag push or a manual dry run")
+        sys.exit("Expected a tag push, a pull request or a manual dry run")
     if sys.argv[1:] == ["collect"]:
         if sha != os.environ["GITHUB_SHA"]:
             sys.exit("Checked-out commit differs from the workflow commit")
