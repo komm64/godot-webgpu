@@ -87,8 +87,19 @@ WebGPU orders the passes and RD must avoid conflicting uses within a pass.
 Workers can submit buffer-to-buffer and buffer-to-texture copies. They move
 the lists and snapshot staging bytes into a queued operation. RD can reset
 the pool and reuse staging memory. The detached fence has generation zero.
-Worker waits and waits on detached fences return immediately. Workers cannot
-present or wait for the main thread to replay a transfer.
+Waits on detached fences return immediately on the main thread. Workers
+cannot present.
+
+A worker that waits for a fence while more than 64 MiB of staging bytes are
+queued pauses until the main thread has replayed enough of them. It asks for
+that with a call proxied to the main thread, which also runs while that thread
+is blocked on a lock or a task, and in a hidden tab, where no frames run. So
+the worker can pause while it holds a lock that the main thread wants. A
+`DeviceScope` marks the main thread's own device work, including its GPU
+waits. A request that arrives inside one is refused and the worker asks again.
+The pause ends after a second in any case, and then no upload pauses until the
+queue is drained. A main thread that is busy with something else for longer
+delays loading once but cannot stop it, and the queue has no limit until then.
 
 The display server rejects `RENDER_SEPARATE_THREAD` for WebGPU. The web build
 disables `PROXY_TO_PTHREAD` with a warning. Threads and GDExtensions
@@ -139,10 +150,13 @@ require a four-byte aligned row pitch and buffer offset.
 **Swizzles.** A swizzle that restates the format's defaults is an identity.
 With `texture-component-swizzle`, the driver applies other swizzles to a
 sampled-only view. Without the feature (Firefox 162), a texture whose
-swizzle changes a colour channel, or that is a colour attachment or storage
-image, gets a sampled copy with the swizzle applied. Section 6 describes how
-it stays current. If only alpha differs on a texture that is only uploaded to,
-the swizzle is ignored because expanded RGB data already has an alpha of 1.
+swizzle changes a colour channel, or that is a colour attachment, storage
+image or copy destination, gets a sampled copy with the swizzle applied.
+Section 6 describes how it stays current. If only alpha differs on a texture
+that is only uploaded to, the swizzle is ignored because expanded RGB data
+already has an alpha of 1. BC1 is the exception, as WebGPU has no opaque
+variant of it. The driver checks the uploaded blocks and makes the copy once
+one of them has transparent texels.
 
 **Multisampling.** Textures and pipelines use one sample or four. Every
 multisample request becomes 4x. Renderable single-sample 2D copy destinations
@@ -244,6 +258,7 @@ The patch numbers below correspond to `thirdparty/spirv-cross-wgsl/patches/`.
 | 0020 | Give loops a literal upper bound so Tint can prove termination. |
 | 0021 | Rebuild packed uniforms from vectors and pack half-float bitcasts. |
 | 0022 | Fix integer extension, gradients before switches, formats and read tracking. |
+| 0023 | Keep values of rebuilt uniforms uniform, so that they can guard barriers. |
 
 **Binding allocation.** The driver uses at most four groups. The container
 assigns dense binding numbers within each set across stages. Push constants
@@ -398,7 +413,7 @@ The table groups related files by their role relative to `4.7.2-stable`.
   Depth textures in float copy slots cannot be 1D or 3D. Without
   `texture-component-swizzle`, swizzles of integer, depth, multisampled and
   1D textures are ignored with a warning. An opaque alpha swizzle does not
-  affect an uploaded BC1 texture, so its transparent blocks stay transparent.
+  affect other alpha values uploaded to an uncompressed RGBA texture.
 - **Shaders.** Sparse varying locations can exceed the limit in section 6.
   A storage image cannot use buffer emulation in only some stages. A storage
   image array cannot mix formats in a compute variant. Storage buffers visible

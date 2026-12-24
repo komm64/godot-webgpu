@@ -287,6 +287,10 @@ const GodotWebGPU = {
 	godot_js_webgpu_is_suspended__sig: 'i',
 	godot_js_webgpu_is_suspended: () => (GodotWebGPU.suspended ? 1 : 0),
 
+	// False in a WebGPU callback or another task that did not enter the engine.
+	godot_js_webgpu_is_active__sig: 'i',
+	godot_js_webgpu_is_active: () => (GodotWebGPU.active ? 1 : 0),
+
 	godot_js_webgpu_has_jspi__sig: 'i',
 	godot_js_webgpu_has_jspi: () => (GodotWebGPU.jspi ? 1 : 0),
 

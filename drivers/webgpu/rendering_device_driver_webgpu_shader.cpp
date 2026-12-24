@@ -1199,6 +1199,9 @@ void RenderingDeviceDriverWebGPU::_request_sampled_copies(const Pipeline *p_pipe
 	const Shader *shader = p_pipeline->shader;
 	auto is_read = [&](uint32_t p_group, const UniformSet::CopiedBinding &p_copy) {
 		const uint32_t p_binding = p_copy.binding;
+		if (p_copy.texture->swizzled_copy && !p_copy.texture->reads_swizzled_copy()) {
+			return false;
+		}
 		const LocalVector<uint64_t> &slots = p_copy.texture->swizzled_copy ? shader->swizzled_texture_bindings[p_group] : shader->float_texture_bindings[p_group];
 		if (!_bitset_test(slots, p_binding)) {
 			return false;
@@ -1304,7 +1307,7 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 	const LocalVector<uint64_t> &float_slots = p_shader->float_texture_bindings[p_group];
 	const LocalVector<uint64_t> &flat_slots = p_shader->flat_texture_bindings[p_group];
 	auto uses_copy = [&](const Texture *p_tex, uint32_t p_binding) {
-		return p_tex->swizzled_copy ? _bitset_test(p_shader->swizzled_texture_bindings[p_group], p_binding) : (_wgpu_format_has_depth(p_tex->wgpu_format) && _bitset_test(float_slots, p_binding));
+		return p_tex->swizzled_copy ? (p_tex->reads_swizzled_copy() && _bitset_test(p_shader->swizzled_texture_bindings[p_group], p_binding)) : (_wgpu_format_has_depth(p_tex->wgpu_format) && _bitset_test(float_slots, p_binding));
 	};
 	auto texture_view_for = [&](Texture *p_tex, uint32_t p_binding) {
 		const bool flat = p_tex->view_dim == WGPUTextureViewDimension_2DArray && _bitset_test(flat_slots, p_binding);

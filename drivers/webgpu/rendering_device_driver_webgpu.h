@@ -81,13 +81,47 @@ private:
 	BinaryMutex device_ops_mutex;
 	LocalVector<DeviceOp *> device_ops;
 	SafeFlag device_ops_pending;
-	bool flushing_device_ops = false;
+	uint32_t device_scopes = 0; // Main thread only.
 	static void _flush_all_device_ops();
 	void _queue_device_op(DeviceOp *p_op);
 	void _device_ops_flush();
-#else
-	void _device_ops_flush() {}
+
+	// Workers that queue uploads faster than the main thread sends them wait in fence_wait(),
+	// or loading while the main thread is busy could fill the heap with staging data.
+	static constexpr uint64_t MAX_QUEUED_UPLOAD_BYTES = 64 * 1024 * 1024;
+	// The wait ends anyway after this time: the main thread may be unable to help. Then no
+	// upload waits until the queue is drained, or each would lose this time.
+	static constexpr uint64_t MAX_UPLOAD_WAIT_USEC = 1000 * 1000;
+	SafeNumeric<uint64_t> queued_upload_bytes;
+	SafeFlag upload_wait_timed_out;
+	void _wait_for_queued_uploads();
+	static void _upload_flush_requested(void *);
 #endif
+
+	// Held while the main thread works with the device, also when it suspends there. A blocked main
+	// thread can run the operations of a waiting worker at any lock, even one inside the allocator,
+	// and they must not run in the middle of other device work. Does nothing on workers.
+	struct DeviceScope {
+#ifdef THREADS_ENABLED
+		RenderingDeviceDriverWebGPU *driver;
+		explicit DeviceScope(RenderingDeviceDriverWebGPU *p_driver, bool p_flush = true) :
+				driver(Thread::is_main_thread() ? p_driver : nullptr) {
+			if (driver) {
+				if (p_flush) {
+					driver->_device_ops_flush();
+				}
+				driver->device_scopes++;
+			}
+		}
+		~DeviceScope() {
+			if (driver) {
+				driver->device_scopes--;
+			}
+		}
+#else
+		explicit DeviceScope(RenderingDeviceDriverWebGPU *, bool = true) {}
+#endif
+	};
 
 	template <typename F>
 	void _on_device(F &&p_op) {
@@ -101,8 +135,8 @@ private:
 			_queue_device_op(memnew(Op(std::move(p_op))));
 			return;
 		}
-		_device_ops_flush();
 #endif
+		DeviceScope scope(this);
 		p_op();
 	}
 
@@ -207,6 +241,8 @@ private:
 		char swizzle[5] = {};
 		WGPUTextureUsage usage = WGPUTextureUsage_None;
 		bool swizzled_copy = false; // Shaders read a sampled copy with the swizzle applied.
+		bool copy_if_transparent = false; // They do so only if the owner has transparent texels.
+		bool transparent_texels = false; // Owners only, see _bc1_has_transparent_texels().
 		bool needs_shader_swizzle = false;
 		bool is_swap_chain_image = false;
 		SwapChain *swap_chain = nullptr;
@@ -214,6 +250,10 @@ private:
 		uint64_t alloc_size = 0;
 		uint64_t last_use_generation = 0;
 		uint64_t replay_batch = 0; // See _record_texture_used_in_batch().
+
+		_FORCE_INLINE_ bool reads_swizzled_copy() const {
+			return swizzled_copy && (!copy_if_transparent || (owner ? owner : this)->transparent_texels);
+		}
 	};
 
 	struct Sampler {
@@ -580,7 +620,7 @@ private:
 	LocalVector<uint32_t> dynamic_offset_scratch;
 
 	struct ReplayState {
-		bool detached = false;
+		const LocalVector<StagingWrite> *writes = nullptr; // A worker's transfer, which already uploaded its sources.
 		static constexpr uint32_t MAX_BIND_GROUPS = 4;
 
 		struct BoundGroup {
@@ -892,6 +932,7 @@ private:
 	static bool _resolve_swizzle(const TextureView &p_view, TextureSwizzle r_swizzle[4]);
 	TextureID _create_shared_view(Texture *p_shared, WGPUTextureViewDescriptor p_desc);
 	void _set_view_swizzle(Texture *p_tex, const TextureView &p_view) const;
+	bool _upload_has_transparent_texels(const ReplayState &r_state, const Buffer *p_src, const WGPUTexelCopyBufferLayout &p_layout, const WGPUExtent3D &p_size) const;
 	uint64_t _compute_texture_size(const TextureFormat &p_format) const;
 
 	RenderingShaderContainerFormatWebGPU shader_container_format;
