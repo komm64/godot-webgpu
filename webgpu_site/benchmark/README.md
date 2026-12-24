@@ -84,30 +84,8 @@ including asset-specific licenses. 2D particles and screen-space shaders were
 excluded after B runtime diagnostics, and 2D Platformer was omitted pending a
 music-rights check. Neither the engine nor sample packs are committed to Git.
 
-## Manual GitHub Pages rollout
+## Publishing
 
-This package serves the repository's **Pages root**. Do not overwrite an
-existing site. The entry paths work under a project subpath as well. The
-workflow has no push, scheduled or pull-request triggers.
-
-1. Review the static files, B runtime redistribution and included notices.
-   Merge the source change into the default branch only after review. Configure
-   the repository's Pages source as GitHub Actions and protect github-pages.
-2. Once publication is approved, put only godot-webgpu-lab-pages.zip on a
-   dedicated release in this repository. Do not change the .17 release. Select
-   a tag not matching the production WebGPU template release pattern.
-3. Run WebGPU Startup Lab Pages from the default branch with that tag.
-   Leave deploy unchecked to validate without changing Pages. Verify the
-   catalog, checksum and landing paths. Only after review, rerun with deploy
-   checked to publish. The workflow verifies the exact ZIP before extraction;
-   update pages.sha256 explicitly for a new pack.
-4. On the actual site, select Dodge and run all six. Expect four verified
-   downloads for .1, three for .17, four for B and zero downloads on cached
-   runs. After a solo cached run, mark Playable now, stop, check seven CSV rows, clear and
-   confirm cached buttons are unavailable while results remain. Confirm other
-   applications' data is untouched. Validate other samples in the same way.
-
-The source workflow does not publish on its own. Public hosting exposes the
-three executable JS/Wasm builds, the .1 side Wasm and the B translator, demo packs, launcher and notices;
-it includes no private source zip, trace data, credentials, user settings or
-machine-specific logs.
+GitHub Pages now shows the [sample site](../samples) in place of this lab, so
+there is no workflow for it any more. The ZIP of the last published lab stays on
+its own pre-release, and `pages.sha256` still matches it.

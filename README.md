@@ -12,6 +12,9 @@ as small a diff from upstream as possible. The
 [driver's README](drivers/webgpu/README.md) explains the design and lists the
 main changes outside the driver.
 
+**[Try the samples in your browser](https://godot-webgpu.komm64.com)**: official
+Godot demo projects, with and without threads.
+
 This fork began as a continuation of
 [dwalter/godotwebgpu](https://github.com/dwalter/godotwebgpu), which built the
 first WebGPU driver on Godot 4.6.2. The driver here is a new one, written from
