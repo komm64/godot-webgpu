@@ -30,6 +30,22 @@ if (CATALOG.gzip) {
 	};
 }
 
+// The engine runs for some seconds before its first picture, because it waits
+// for the shaders. Keep the loading screen until then.
+function hideStatusAtFirstPicture() {
+	const context = GPUCanvasContext.prototype;
+	const acquire = context.getCurrentTexture;
+	context.getCurrentTexture = function () {
+		if (this.canvas.id === 'canvas') {
+			context.getCurrentTexture = acquire;
+			requestAnimationFrame(() => {
+				document.getElementById('status').hidden = true;
+			});
+		}
+		return acquire.call(this);
+	};
+}
+
 document.getElementById('splash').src = `samples/${sample.id}/thumb.jpg`;
 
 const script = document.createElement('script');
@@ -41,6 +57,7 @@ script.onload = () => {
 		fail(new Error(`This browser cannot run the sample. Missing: ${missing.join(', ')}`));
 		return;
 	}
+	hideStatusAtFirstPicture();
 	const engine = new Engine({
 		args: sample.args,
 		canvasResizePolicy: 2,
@@ -53,10 +70,8 @@ script.onload = () => {
 	engine.startGame({
 		onProgress: (current, total) => {
 			progress.value = total ? current / total : 0;
-			message.textContent = current < total ? `Loading ${Math.round(current / 1e6)} of ${Math.round(total / 1e6)} MB` : 'Starting';
+			message.textContent = current < total ? `Loading ${Math.round(current / 1e6)} of ${Math.round(total / 1e6)} MB` : 'Preparing shaders';
 		},
-	}).then(() => {
-		document.getElementById('status').hidden = true;
-	}, fail);
+	}).catch(fail);
 };
 document.head.append(script);
