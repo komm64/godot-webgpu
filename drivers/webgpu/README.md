@@ -358,7 +358,8 @@ framebuffer of the swap chain.
 resource limits use the smaller of the binding limit and the corresponding
 per-stage limit. The push constant size limit is the maximum uniform buffer
 binding size. Below 48 sampled textures per stage the RD compositor selects
-Mobile even when the project requests Forward+.
+Mobile even when the project requests Forward+. Safari offers 44, so it always
+draws with Mobile. This rule is the same as in stock Godot.
 
 `has_feature()` exposes half precision when the device supports it and
 allows fragment shaders with only side effects. Multiview has a separate
@@ -389,6 +390,7 @@ The table groups related files by their role relative to `4.7.2-stable`.
 | `library_godot_webgpu.js`, `godot_js.h`, `eslint.config.cjs` | JS bridge |
 | `web_main.cpp`, `web_runtime.cpp`, `os_web.cpp` | Frame pacing and JSPI |
 | `library_godot_audio.js` | Skip redundant gain and playback rate writes |
+| `javascript_bridge_singleton.cpp`, `library_godot_javascript_singleton.js` | Pass `PackedByteArray` to JS as a `Uint8Array` |
 | `core/object/worker_thread_pool.cpp` | Group cleanup without threads |
 | `rendering_device.*` | Size shared copies for all mips, layers and slices |
 | `rendering_device_driver.h`, `rendering_device.*` | Flush size and readiness |
