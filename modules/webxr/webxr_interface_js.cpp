@@ -37,6 +37,7 @@
 #include "core/input/input.h"
 #include "core/os/os.h"
 #include "drivers/gles3/storage/texture_storage.h"
+#include "platform/web/web_callback.h"
 #include "scene/main/scene_tree.h"
 #include "scene/main/window.h"
 #include "scene/scene_string_names.h"
@@ -47,32 +48,53 @@
 
 #include <cstdlib>
 
-void _emwebxr_on_session_supported(char *p_session_mode, int p_supported) {
+static void _on_session_supported(const String &p_session_mode, bool p_supported) {
 	XRServer *xr_server = XRServer::get_singleton();
 	ERR_FAIL_NULL(xr_server);
 
 	Ref<WebXRInterfaceJS> interface = xr_server->find_interface("WebXR");
 	ERR_FAIL_COND(interface.is_null());
 
-	String session_mode = String(p_session_mode);
-	interface->emit_signal(SNAME("session_supported"), session_mode, p_supported ? true : false);
+	interface->emit_signal(SNAME("session_supported"), p_session_mode, p_supported);
 }
 
-void _emwebxr_on_session_started(char *p_reference_space_type, char *p_enabled_features, char *p_environment_blend_mode) {
+void _emwebxr_on_session_supported(char *p_session_mode, int p_supported) {
+	String session_mode = String(p_session_mode);
+	bool supported = p_supported ? true : false;
+	if (web_callback_must_defer()) {
+		callable_mp_static(_on_session_supported).call_deferred(session_mode, supported);
+		return;
+	}
+
+	_on_session_supported(session_mode, supported);
+}
+
+static void _on_session_started(const String &p_reference_space_type, const String &p_enabled_features, const String &p_environment_blend_mode) {
 	XRServer *xr_server = XRServer::get_singleton();
 	ERR_FAIL_NULL(xr_server);
 
 	Ref<WebXRInterfaceJS> interface = xr_server->find_interface("WebXR");
 	ERR_FAIL_COND(interface.is_null());
 
-	String reference_space_type = String(p_reference_space_type);
-	interface->_set_reference_space_type(reference_space_type);
+	interface->_set_reference_space_type(p_reference_space_type);
 	interface->_set_enabled_features(p_enabled_features);
 	interface->_set_environment_blend_mode(p_environment_blend_mode);
 	interface->emit_signal(SNAME("session_started"));
 }
 
-void _emwebxr_on_session_ended() {
+void _emwebxr_on_session_started(char *p_reference_space_type, char *p_enabled_features, char *p_environment_blend_mode) {
+	String reference_space_type = String(p_reference_space_type);
+	String enabled_features = String(p_enabled_features);
+	String environment_blend_mode = String(p_environment_blend_mode);
+	if (web_callback_must_defer()) {
+		callable_mp_static(_on_session_started).call_deferred(reference_space_type, enabled_features, environment_blend_mode);
+		return;
+	}
+
+	_on_session_started(reference_space_type, enabled_features, environment_blend_mode);
+}
+
+static void _on_session_ended() {
 	XRServer *xr_server = XRServer::get_singleton();
 	ERR_FAIL_NULL(xr_server);
 
@@ -83,7 +105,16 @@ void _emwebxr_on_session_ended() {
 	interface->emit_signal(SNAME("session_ended"));
 }
 
-void _emwebxr_on_session_failed(char *p_message) {
+void _emwebxr_on_session_ended() {
+	if (web_callback_must_defer()) {
+		callable_mp_static(_on_session_ended).call_deferred();
+		return;
+	}
+
+	_on_session_ended();
+}
+
+static void _on_session_failed(const String &p_message) {
 	XRServer *xr_server = XRServer::get_singleton();
 	ERR_FAIL_NULL(xr_server);
 
@@ -92,10 +123,20 @@ void _emwebxr_on_session_failed(char *p_message) {
 
 	interface->uninitialize();
 
-	String message = String(p_message);
-	interface->emit_signal(SNAME("session_failed"), message);
+	interface->emit_signal(SNAME("session_failed"), p_message);
 }
 
+void _emwebxr_on_session_failed(char *p_message) {
+	String message = String(p_message);
+	if (web_callback_must_defer()) {
+		callable_mp_static(_on_session_failed).call_deferred(message);
+		return;
+	}
+
+	_on_session_failed(message);
+}
+
+// Never deferred: the poses can only be read from the event's frame, which is gone afterwards.
 extern "C" EMSCRIPTEN_KEEPALIVE void _emwebxr_on_input_event(int p_event_type, int p_input_source_id) {
 	XRServer *xr_server = XRServer::get_singleton();
 	ERR_FAIL_NULL(xr_server);
@@ -106,15 +147,24 @@ extern "C" EMSCRIPTEN_KEEPALIVE void _emwebxr_on_input_event(int p_event_type, i
 	interface->_on_input_event(p_event_type, p_input_source_id);
 }
 
-extern "C" EMSCRIPTEN_KEEPALIVE void _emwebxr_on_simple_event(char *p_signal_name) {
+static void _on_simple_event(const StringName &p_signal_name) {
 	XRServer *xr_server = XRServer::get_singleton();
 	ERR_FAIL_NULL(xr_server);
 
 	Ref<WebXRInterfaceJS> interface = xr_server->find_interface("WebXR");
 	ERR_FAIL_COND(interface.is_null());
 
+	interface->emit_signal(p_signal_name);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void _emwebxr_on_simple_event(char *p_signal_name) {
 	StringName signal_name = StringName(p_signal_name);
-	interface->emit_signal(signal_name);
+	if (web_callback_must_defer()) {
+		callable_mp_static(_on_simple_event).call_deferred(signal_name);
+		return;
+	}
+
+	_on_simple_event(signal_name);
 }
 
 void WebXRInterfaceJS::is_session_supported(const String &p_session_mode) {
