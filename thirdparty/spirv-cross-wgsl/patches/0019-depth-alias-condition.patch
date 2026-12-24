@@ -1,0 +1,334 @@
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+index 2064d802d24..a497c554a80 100644
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -160,6 +160,8 @@ string CompilerWGSL::compile()
+ 	analyze_workgroup_uniform_loads();
+ 	prepare_buffer_layouts();
+ 	analyze_active_resources();
++	if (!depth_alias_bindings.empty())
++		analyze_definitions();
+ 
+ 	uint32_t pass_count = 0;
+ 	do
+@@ -172,6 +174,7 @@ string CompilerWGSL::compile()
+ 		pointer_parameters.clear();
+ 		resource_array_accesses.clear();
+ 		active_resource_override.clear();
++		depth_alias_conditions.clear();
+ 		warnings.clear();
+ 
+ 		emit_header();
+@@ -1678,7 +1681,7 @@ string CompilerWGSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32
+ 		uint32_t alias_var = depth_alias_variable(id);
+ 		if (!alias_var)
+ 			SPIRV_CROSS_THROW("A depth image without a float alias is passed to a function which samples it without a comparison.");
+-		alias = join(", ", use_depth_alias(alias_var));
++		alias = join(", ", use_depth_alias(alias_var, depth_alias_conditions[arg.id]));
+ 	}
+ 
+ 	auto override_itr = active_resource_override.find(id);
+@@ -3225,10 +3228,239 @@ uint32_t CompilerWGSL::depth_alias_variable(uint32_t img)
+ 	return var->self;
+ }
+ 
+-string CompilerWGSL::use_depth_alias(uint32_t var)
++CompilerWGSL::DepthAliasCondition CompilerWGSL::get_depth_alias_condition(VariableID id) const
++{
++	DepthAliasCondition condition;
++	auto itr = depth_alias_conditions.find(id);
++	if (itr != depth_alias_conditions.end() && !itr->second.empty())
++	{
++		auto &bits = *itr->second.begin();
++		condition.source = bits.first.first;
++		condition.index = bits.first.second;
++		condition.mask = bits.second;
++	}
++	return condition;
++}
++
++void CompilerWGSL::analyze_definitions()
++{
++	ir.for_each_typed_id<SPIRBlock>([&](uint32_t id, SPIRBlock &block) {
++		for (auto &phi : block.phi_variables)
++			phi_blocks[phi.function_variable] = id;
++		for (auto &instruction : block.ops)
++		{
++			uint32_t result_type = 0, result_id = 0;
++			if (instruction_to_result_type(result_type, result_id, static_cast<Op>(instruction.op), stream(instruction),
++			                               instruction.length))
++				definitions[result_id] = &instruction;
++		}
++	});
++}
++
++// What holds if both a and b hold. One mask per value is enough.
++CompilerWGSL::NonZeroBits CompilerWGSL::conditions_of_both(NonZeroBits a, const NonZeroBits &b)
++{
++	a.insert(b.begin(), b.end());
++	return a;
++}
++
++// What holds if a or b holds.
++CompilerWGSL::NonZeroBits CompilerWGSL::conditions_of_either(const NonZeroBits &a, const NonZeroBits &b)
++{
++	NonZeroBits result;
++	for (auto &bits : a)
++	{
++		auto itr = b.find(bits.first);
++		if (itr != b.end())
++			result[bits.first] = bits.second | itr->second;
++	}
++	return result;
++}
++
++uint32_t CompilerWGSL::single_return_value(uint32_t func) const
++{
++	uint32_t value = 0;
++	for (auto block_id : get<SPIRFunction>(func).blocks)
++	{
++		auto &block = get<SPIRBlock>(block_id);
++		if (block.terminator != SPIRBlock::Return)
++			continue;
++		if (value)
++			return 0;
++		value = block.return_value;
++	}
++	return value;
++}
++
++// Whether the integer is ((source & mask) >> shift) of a specialization constant or a push constant.
++bool CompilerWGSL::find_source_bits(uint32_t id, SourceBits &bits, uint32_t depth) const
++{
++	auto is_word = [](const SPIRType &type) {
++		return (type.basetype == SPIRType::UInt || type.basetype == SPIRType::Int) && type.width == 32 &&
++		       type.vecsize == 1 && type.columns == 1 && type.array.empty();
++	};
++
++	if (depth == 0)
++		return false;
++
++	if (auto *constant = maybe_get<SPIRConstant>(id))
++	{
++		if (!constant->specialization || !has_decoration(id, DecorationSpecId) ||
++		    !is_word(get<SPIRType>(constant->constant_type)))
++			return false;
++		bits = { { DepthAliasCondition::SpecConstant, get_decoration(id, DecorationSpecId) }, ~0u, 0 };
++		return true;
++	}
++
++	auto itr = definitions.find(id);
++	if (itr == definitions.end())
++		return false;
++	auto *ops = stream(*itr->second);
++
++	switch (static_cast<Op>(itr->second->op))
++	{
++	case OpFunctionCall:
++	{
++		uint32_t value = single_return_value(ops[2]);
++		return value && find_source_bits(value, bits, depth - 1);
++	}
++
++	case OpShiftRightLogical:
++	case OpBitwiseAnd:
++	{
++		auto *operand = maybe_get<SPIRConstant>(ops[3]);
++		if (!operand || operand->specialization || !is_word(get<SPIRType>(operand->constant_type)) ||
++		    !find_source_bits(ops[2], bits, depth - 1))
++			return false;
++		if (itr->second->op == OpBitwiseAnd)
++			bits.mask &= operand->scalar() << bits.shift;
++		else if (operand->scalar() + bits.shift < 32)
++		{
++			bits.shift += operand->scalar();
++			bits.mask &= ~0u << bits.shift;
++		}
++		else
++			return false;
++		return true;
++	}
++
++	case OpLoad:
++	{
++		auto chain = definitions.find(ops[2]);
++		if (chain == definitions.end() || chain->second->op != OpAccessChain || chain->second->length != 4)
++			return false;
++		auto *chain_ops = stream(*chain->second);
++		auto *var = maybe_get<SPIRVariable>(chain_ops[2]);
++		if (!var || var->storage != StorageClassPushConstant)
++			return false;
++		auto &type = get_variable_data_type(*var);
++		uint32_t member = get<SPIRConstant>(chain_ops[3]).scalar();
++		if (type.basetype != SPIRType::Struct || !is_word(get<SPIRType>(type.member_types[member])))
++			return false;
++		bits = { { DepthAliasCondition::PushConstant, type_struct_member_offset(type, member) }, ~0u, 0 };
++		return true;
++	}
++
++	default:
++		return false;
++	}
++}
++
++// What holds if the boolean is true. Anything that is not understood adds no condition.
++CompilerWGSL::NonZeroBits CompilerWGSL::conditions_of_true(const CFG &cfg, uint32_t id, uint32_t depth) const
++{
++	if (depth == 0)
++		return {};
++
++	// A short-circuiting && or ||.
++	auto phi_itr = phi_blocks.find(id);
++	if (phi_itr != phi_blocks.end())
++	{
++		uint32_t dominator = cfg.get_immediate_dominator(phi_itr->second);
++		NonZeroBits result;
++		bool first = true;
++		for (auto &phi : get<SPIRBlock>(phi_itr->second).phi_variables)
++		{
++			if (phi.function_variable != id)
++				continue;
++			auto *constant = maybe_get<SPIRConstant>(phi.local_variable);
++			if (constant && !constant->specialization && constant->scalar() == 0)
++				continue;
++			auto conditions = conditions_of_both(conditions_of_true(cfg, phi.local_variable, depth - 1),
++			                                     conditions_of_block(cfg, phi.parent, dominator, depth - 1));
++			result = first ? conditions : conditions_of_either(result, conditions);
++			first = false;
++		}
++		return result;
++	}
++
++	auto itr = definitions.find(id);
++	if (itr == definitions.end())
++		return {};
++	auto *ops = stream(*itr->second);
++
++	switch (static_cast<Op>(itr->second->op))
++	{
++	case OpFunctionCall:
++	{
++		uint32_t value = single_return_value(ops[2]);
++		return value ? conditions_of_true(get_cfg_for_function(ops[2]), value, depth - 1) : NonZeroBits();
++	}
++
++	case OpLogicalAnd:
++		return conditions_of_both(conditions_of_true(cfg, ops[2], depth - 1), conditions_of_true(cfg, ops[3], depth - 1));
++
++	case OpLogicalOr:
++		return conditions_of_either(conditions_of_true(cfg, ops[2], depth - 1), conditions_of_true(cfg, ops[3], depth - 1));
++
++	case OpINotEqual:
++	{
++		auto *zero = maybe_get<SPIRConstant>(ops[3]);
++		SourceBits bits;
++		if (!zero || zero->specialization || zero->scalar() != 0 || !find_source_bits(ops[2], bits, depth - 1))
++			return {};
++		return { { bits.source, bits.mask } };
++	}
++
++	default:
++		return {};
++	}
++}
++
++// What holds in a block because of the branches that lead to it from a block that dominates it.
++CompilerWGSL::NonZeroBits CompilerWGSL::conditions_of_block(const CFG &cfg, uint32_t block, uint32_t from,
++                                                            uint32_t depth) const
++{
++	NonZeroBits result;
++	while (block != from)
++	{
++		uint32_t dominator = cfg.get_immediate_dominator(block);
++		if (dominator == 0 || dominator == block)
++			break;
++		auto &branch = get<SPIRBlock>(dominator);
++		if (branch.terminator == SPIRBlock::Select && branch.true_block == block && branch.false_block != block &&
++		    cfg.get_preceding_edges(block).size() == 1)
++			result = conditions_of_both(move(result), conditions_of_true(cfg, branch.condition, depth));
++		block = dominator;
++	}
++	return result;
++}
++
++string CompilerWGSL::use_depth_alias(uint32_t var, const NonZeroBits &conditions)
+ {
+ 	if (depth_aliases_used.insert(var).second)
+ 		force_recompile();
++
++	NonZeroBits use = conditions;
++	if (current_emitting_block)
++		use = conditions_of_both(move(use), conditions_of_block(get_cfg_for_current_function(),
++		                                                        current_emitting_block->self, 0, 8));
++	auto itr = depth_alias_conditions.find(var);
++	if (itr == depth_alias_conditions.end())
++		depth_alias_conditions[var] = use;
++	else
++		itr->second = conditions_of_either(itr->second, use);
++
+ 	return join(to_name(var), "_float");
+ }
+ 
+@@ -4393,7 +4625,7 @@ string CompilerWGSL::to_function_args(const TextureFunctionArguments &args, bool
+ 			arglist.push_back("0");
+ 	}
+ 
+-	arglist.push_back(depth_alias_var ? use_depth_alias(depth_alias_var) : to_image_expression(img));
++	arglist.push_back(depth_alias_var ? use_depth_alias(depth_alias_var, {}) : to_image_expression(img));
+ 	arglist.push_back(to_sampler_expression(img));
+ 
+ 	// Coordinates.
+diff --git a/spirv_wgsl.hpp b/spirv_wgsl.hpp
+index 7b69e370afb..ef7e893e017 100644
+--- a/spirv_wgsl.hpp
++++ b/spirv_wgsl.hpp
+@@ -165,6 +165,22 @@ public:
+ 	void set_depth_alias_binding(VariableID id, uint32_t binding);
+ 	bool is_depth_alias_used(VariableID id) const;
+ 
++	// The alias is only read when (value & mask) != 0 for a 32-bit integer the caller knows: a specialization
++	// constant, or a push constant. Without such a condition (Always) it may be read by any invocation.
++	struct DepthAliasCondition
++	{
++		enum Source
++		{
++			Always,
++			SpecConstant,
++			PushConstant
++		};
++		Source source = Always;
++		uint32_t index = 0; // The constant ID, or the byte offset in the push constant block.
++		uint32_t mask = 0;
++	};
++	DepthAliasCondition get_depth_alias_condition(VariableID id) const;
++
+ 	// Whether the image is emitted as a storage buffer, because of Options::unsupported_images_as_buffers.
+ 	// The caller binds a buffer of 32-bit words which holds the texels, and copies it from and to the image:
+ 	// - words 0 to 3 are the width, the height, the depth or the number of layers (or 1), and the distance
+@@ -395,7 +411,25 @@ private:
+ 	std::unordered_map<uint32_t, uint32_t> depth_alias_bindings;
+ 	std::unordered_set<uint32_t> depth_aliases_used;
+ 	uint32_t depth_alias_variable(uint32_t img);
+-	std::string use_depth_alias(uint32_t var);
++	// Maps values to a mask of bits of which at least one is set.
++	using NonZeroBits = std::map<std::pair<DepthAliasCondition::Source, uint32_t>, uint32_t>;
++	struct SourceBits
++	{
++		std::pair<DepthAliasCondition::Source, uint32_t> source;
++		uint32_t mask;
++		uint32_t shift;
++	};
++	std::unordered_map<uint32_t, NonZeroBits> depth_alias_conditions;
++	std::unordered_map<uint32_t, const Instruction *> definitions;
++	std::unordered_map<uint32_t, uint32_t> phi_blocks;
++	void analyze_definitions();
++	static NonZeroBits conditions_of_both(NonZeroBits a, const NonZeroBits &b);
++	static NonZeroBits conditions_of_either(const NonZeroBits &a, const NonZeroBits &b);
++	uint32_t single_return_value(uint32_t func) const;
++	bool find_source_bits(uint32_t id, SourceBits &bits, uint32_t depth) const;
++	NonZeroBits conditions_of_true(const CFG &cfg, uint32_t id, uint32_t depth) const;
++	NonZeroBits conditions_of_block(const CFG &cfg, uint32_t block, uint32_t from, uint32_t depth) const;
++	std::string use_depth_alias(uint32_t var, const NonZeroBits &conditions);
+ 	std::string depth_alias_type(const SPIRType &type) const;
+ 
+ 	// Active resources and expanded resource-array elements reachable from the entry point.

@@ -44,7 +44,6 @@
 #include "servers/rendering/rendering_device_driver.h"
 #include "servers/rendering/rendering_device_enums.h"
 #include "servers/rendering/rendering_device_graph.h"
-#include "servers/rendering/rendering_shader_container.h"
 
 class RDTextureFormat;
 class RDTextureView;
@@ -159,9 +158,6 @@ private:
 		STAGING_REQUIRED_ACTION_STALL_PREVIOUS,
 	};
 
-	// frame_used of a download block whose data a deferred download still needs.
-	static constexpr uint64_t STAGING_BLOCK_HELD = UINT64_MAX;
-
 	struct StagingBufferBlock {
 		RDD::BufferID driver_id;
 		uint64_t frame_used = 0;
@@ -179,7 +175,7 @@ private:
 	};
 
 	Error _staging_buffer_allocate(StagingBuffers &p_staging_buffers, uint32_t p_amount, uint32_t p_required_align, uint32_t &r_alloc_offset, uint32_t &r_alloc_size, StagingRequiredAction &r_required_action, bool p_can_segment = true);
-	Error _staging_buffer_execute_required_action(StagingBuffers &p_staging_buffers, StagingRequiredAction p_required_action);
+	void _staging_buffer_execute_required_action(StagingBuffers &p_staging_buffers, StagingRequiredAction p_required_action);
 	Error _insert_staging_block(StagingBuffers &p_staging_buffers);
 
 	StagingBuffers upload_staging_buffers;
@@ -268,13 +264,6 @@ public:
 	 * @return				Status result of the operation.
 	 */
 	Error buffer_update(RID p_buffer, uint32_t p_offset, uint32_t p_size, const void *p_data, bool p_skip_check = false);
-	void buffer_update_direct(RID p_buffer, uint32_t p_offset, uint32_t p_size, const void *p_data);
-	bool supports_buffer_direct_write();
-	bool supports_input_attachments() const { return driver->supports_input_attachments(); }
-	bool requires_texture_source_fallback() const { return driver->requires_texture_source_fallback(); }
-	bool force_omni_dual_paraboloid_shadows();
-	bool supports_batch_instance_draws();
-	bool supports_first_instance_index();
 	Error buffer_clear(RID p_buffer, uint32_t p_offset, uint32_t p_size);
 	Vector<uint8_t> buffer_get_data(RID p_buffer, uint32_t p_offset = 0, uint32_t p_size = 0); // This causes stall, only use to retrieve large buffers for saving.
 	Error buffer_get_data_async(RID p_buffer, const Callable &p_callback, uint32_t p_offset = 0, uint32_t p_size = 0);
@@ -444,8 +433,6 @@ public:
 		uint32_t depth = 0;
 		uint32_t mipmaps = 0;
 		RDD::DataFormat format = RDD::DATA_FORMAT_MAX;
-		uint32_t gpu_pixel_size = 0; // Non-zero when driver promotes format (e.g. R8→R32Float).
-		RDD::TextureID driver_texture_id = {}; // For readback conversion.
 	};
 
 public:
@@ -1142,7 +1129,7 @@ public:
 	};
 
 	typedef Uniform PipelineImmutableSampler;
-	RID shader_create_from_bytecode_with_samplers(const Vector<uint8_t> &p_shader_binary, RID p_placeholder = RID(), const Vector<PipelineImmutableSampler> &p_immutable_samplers = Vector<PipelineImmutableSampler>(), RenderingShaderContainer::BytecodeSource p_source = RenderingShaderContainer::BytecodeSource::UNSPECIFIED);
+	RID shader_create_from_bytecode_with_samplers(const Vector<uint8_t> &p_shader_binary, RID p_placeholder = RID(), const Vector<PipelineImmutableSampler> &p_immutable_samplers = Vector<PipelineImmutableSampler>());
 
 private:
 	static const uint32_t MAX_UNIFORM_SETS = 16;
@@ -1568,7 +1555,7 @@ public:
 	void draw_list_set_line_width(DrawListID p_list, float p_width);
 	void draw_list_set_push_constant(DrawListID p_list, const void *p_data, uint32_t p_data_size);
 
-	void draw_list_draw(DrawListID p_list, bool p_use_indices, uint32_t p_instances = 1, uint32_t p_procedural_vertices = 0, uint32_t p_first_instance = 0);
+	void draw_list_draw(DrawListID p_list, bool p_use_indices, uint32_t p_instances = 1, uint32_t p_procedural_vertices = 0);
 	void draw_list_draw_indirect(DrawListID p_list, bool p_use_indices, RID p_buffer, uint32_t p_offset = 0, uint32_t p_draw_count = 1, uint32_t p_stride = 0);
 
 	void draw_list_set_viewport(DrawListID p_list, const Rect2 &p_rect);
@@ -1791,27 +1778,7 @@ private:
 	// nature of the GPU. They will get deleted
 	// when the frame is cycled.
 
-	// Pending asynchronous data transfers of one frame.
-	struct DownloadBatch {
-		// Pending asynchronous data transfer for buffers.
-		LocalVector<RDD::BufferID> download_buffer_staging_buffers;
-		LocalVector<RDD::BufferCopyRegion> download_buffer_copy_regions;
-		LocalVector<BufferGetDataRequest> download_buffer_get_data_requests;
-
-		// Pending asynchronous data transfer for textures.
-		LocalVector<RDD::BufferID> download_texture_staging_buffers;
-		LocalVector<RDD::BufferTextureCopyRegion> download_buffer_texture_copy_regions;
-		LocalVector<uint32_t> download_texture_mipmap_offsets;
-		LocalVector<TextureGetDataRequest> download_texture_get_data_requests;
-	};
-
-	// Batches whose staging buffers the driver has not mapped yet even though
-	// the frame's fence was waited on (WebGPU maps asynchronously and cannot
-	// block). Kept in order and flushed once the data arrives.
-	LocalVector<DownloadBatch> deferred_downloads;
-	bool flushing_deferred_download = false;
-
-	struct Frame : DownloadBatch {
+	struct Frame {
 		// List in usage order, from last to free to first to free.
 		List<Buffer> buffers_to_dispose_of;
 		List<Texture> textures_to_dispose_of;
@@ -1823,6 +1790,17 @@ private:
 		List<ComputePipeline> compute_pipelines_to_dispose_of;
 		List<AccelerationStructure> acceleration_structures_to_dispose_of;
 		List<RaytracingPipeline> raytracing_pipelines_to_dispose_of;
+
+		// Pending asynchronous data transfer for buffers.
+		LocalVector<RDD::BufferID> download_buffer_staging_buffers;
+		LocalVector<RDD::BufferCopyRegion> download_buffer_copy_regions;
+		LocalVector<BufferGetDataRequest> download_buffer_get_data_requests;
+
+		// Pending asynchronous data transfer for textures.
+		LocalVector<RDD::BufferID> download_texture_staging_buffers;
+		LocalVector<RDD::BufferTextureCopyRegion> download_buffer_texture_copy_regions;
+		LocalVector<uint32_t> download_texture_mipmap_offsets;
+		LocalVector<TextureGetDataRequest> download_texture_get_data_requests;
 
 		// The command pool used by the command buffer.
 		RDD::CommandPoolID command_pool;
@@ -1901,9 +1879,6 @@ public:
 	void _end_frame();
 	void _execute_frame(bool p_present);
 	void _stall_for_frame(uint32_t p_frame);
-	bool _download_batch_ready(const DownloadBatch &p_batch);
-	void _download_batch_hold_blocks(const DownloadBatch &p_batch, bool p_hold);
-	void _download_batch_flush(DownloadBatch &p_batch, bool p_held = false);
 	void _stall_for_previous_frames();
 	void _flush_and_stall_for_all_frames(bool p_begin_frame = true);
 

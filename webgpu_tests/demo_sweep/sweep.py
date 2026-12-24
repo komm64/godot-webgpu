@@ -49,12 +49,26 @@ SAFARI_HOOK = """<script>
   const s = { gpu: [], js: [], log: [], frames: 0, rafCalls: 0, firstFrame: null };
   window.__sweep = s;
   s.stableFrames = 0;
-  window.__godotSweepPresent = () => {
+  // As in check.mjs: runs after the frame's last submission. Without JSPI the
+  // driver also reads buffers through a detached canvas, which is no present.
+  let acquired = false;
+  const present = () => {
+    acquired = false;
     const now = performance.now();
     if (s.firstFrame === null) s.firstFrame = now;
     s.frames++;
     if (now - s.firstFrame >= 1000) s.stableFrames++;
   };
+  if (typeof GPUCanvasContext !== 'undefined') {
+    const origGet = GPUCanvasContext.prototype.getCurrentTexture;
+    GPUCanvasContext.prototype.getCurrentTexture = function () {
+      if (!acquired && this.canvas.isConnected) {
+        acquired = true;
+        queueMicrotask(present);
+      }
+      return origGet.call(this);
+    };
+  }
   for (const level of ['log', 'info', 'warn', 'error']) {
     const orig = console[level];
     console[level] = function (...a) {
@@ -136,14 +150,14 @@ def discover_demos(demos_dir: Path, filters: list[str] | None) -> list[tuple[str
 
 
 # Demos that need Forward+ features the Mobile renderer lacks, so they fail the
-# same way with upstream Godot on Mobile (Web always renders with Mobile).
+# same way with upstream Godot on Mobile (the default of this sweep).
 FORWARD_PLUS_ONLY = {
     "compute/post_shader",  # Mobile's color buffer can't be a storage image.
 }
 
 
-def unsupported_reason(rel: str) -> str | None:
-    if rel in FORWARD_PLUS_ONLY:
+def unsupported_reason(rel: str, forward_plus: bool = False) -> str | None:
+    if rel in FORWARD_PLUS_ONLY and not forward_plus:
         return "needs Forward+ (fails on Mobile upstream too)"
     for prefix in UNSUPPORTED_PREFIXES:
         if rel.startswith(prefix):
@@ -432,8 +446,9 @@ def start_http_server(
 
 
 # Windows uses the real GPU. Linux CI runners have none, so Chrome renders with
-# Mesa's lavapipe (Vulkan on the CPU, package mesa-vulkan-drivers). Chrome's
-# bundled SwiftShader loses the WebGPU device when the page is composited.
+# its bundled SwiftShader (Vulkan on the CPU). It does not offer Mesa's lavapipe
+# to WebGPU. Dawn rounds SwiftShader's limits down to a tier with 16 sampled
+# textures per stage, too few for the 3D shaders, unless that is turned off.
 # macOS renders WebGPU through Metal and needs no flags.
 # SWEEP_GPU_FLAGS (space-separated) replaces them.
 if os.environ.get("SWEEP_GPU_FLAGS"):
@@ -443,7 +458,13 @@ elif sys.platform == "win32":
 elif sys.platform == "darwin":
     GPU_FLAGS = []
 else:
-    GPU_FLAGS = ["--enable-features=Vulkan", "--use-angle=vulkan", "--use-vulkan=native"]
+    GPU_FLAGS = [
+        "--enable-features=Vulkan",
+        "--use-vulkan=swiftshader",
+        "--use-angle=swiftshader",
+        "--use-webgpu-adapter=swiftshader",
+        "--disable-dawn-features=tiered_adapter_limits",
+    ]
 
 
 def launch_chrome(chrome_exe: str, cdp_port: int, profile_dir: Path) -> subprocess.Popen:
@@ -533,8 +554,6 @@ def map_check_json(data: dict, out_dir: Path) -> dict:
         "first_errors": list(data.get("first_errors") or [])[:5],
         "shot": shot_rel,
         "shot_source": data.get("shot_source"),
-        "perf": data.get("perf"),
-        "create": list(data.get("create") or []),
         "gpu_live": data.get("gpu_live"),
     }
 
@@ -581,8 +600,6 @@ def run_check(
             "js_errors": 1,
             "first_errors": [f"check.mjs timed out after {timeout_sec}s"],
             "shot": None,
-            "perf": None,
-            "create": [],
         }
 
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
@@ -595,8 +612,6 @@ def run_check(
             "js_errors": 1,
             "first_errors": [err],
             "shot": None,
-            "perf": None,
-            "create": [],
         }
 
     try:
@@ -609,8 +624,6 @@ def run_check(
             "js_errors": 1,
             "first_errors": [f"Invalid JSON from check.mjs: {exc}"],
             "shot": None,
-            "perf": None,
-            "create": [],
         }
 
     return map_check_json(data, out_dir)
@@ -658,8 +671,6 @@ def run_safari_check(
             "js_errors": 1,
             "first_errors": [f"check_safari.py timed out after {timeout_sec}s"],
             "shot": None,
-            "perf": None,
-            "create": [],
         }
 
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
@@ -672,8 +683,6 @@ def run_safari_check(
             "js_errors": 1,
             "first_errors": [err],
             "shot": None,
-            "perf": None,
-            "create": [],
         }
 
     try:
@@ -686,8 +695,6 @@ def run_safari_check(
             "js_errors": 1,
             "first_errors": [f"Invalid JSON from check_safari.py: {exc}"],
             "shot": None,
-            "perf": None,
-            "create": [],
         }
 
     return map_check_json(data, out_dir)
@@ -746,17 +753,6 @@ def md_escape(text: str) -> str:
     return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 
 
-def first_create_at_ms(item: dict) -> str:
-    create = item.get("create")
-    if not isinstance(create, list) or not create:
-        return "-"
-    first = create[0]
-    if not isinstance(first, str):
-        return "-"
-    match = re.search(r"\bat=(\d+(?:\.\d+)?)", first)
-    return match.group(1) if match else "-"
-
-
 def write_summary_md(out_dir: Path, results: list[dict], diffs: dict[str, dict] | None) -> None:
     def sort_key(item: dict) -> tuple:
         regressed = bool(diffs and diffs.get(item["name"], {}).get("status") == "regressed")
@@ -788,14 +784,14 @@ def write_summary_md(out_dir: Path, results: list[dict], diffs: dict[str, dict] 
 
     if diffs is not None:
         lines.append(
-            "| Demo | Compare | Regressions | Export | Presents (after 1s) | First Present (ms) | First Create (ms) | GPU Errors | JS Errors | Shot | First Errors |"
+            "| Demo | Compare | Regressions | Export | Presents (after 1s) | First Present (ms) | GPU Errors | JS Errors | Shot | First Errors |"
         )
-        lines.append("| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |")
+        lines.append("| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |")
     else:
         lines.append(
-            "| Demo | Export | Presents (after 1s) | First Present (ms) | First Create (ms) | GPU Errors | JS Errors | Shot | First Errors |"
+            "| Demo | Export | Presents (after 1s) | First Present (ms) | GPU Errors | JS Errors | Shot | First Errors |"
         )
-        lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |")
+        lines.append("| --- | --- | ---: | ---: | ---: | ---: | --- | --- |")
 
     for item in ordered:
         if item.get("skipped"):
@@ -803,7 +799,6 @@ def write_summary_md(out_dir: Path, results: list[dict], diffs: dict[str, dict] 
         else:
             exp = "ok" if item.get("export_ok") else f"fail ({item.get('export_rc', '?')})"
         ff = "-" if item.get("first_frame_ms") is None else str(item["first_frame_ms"])
-        fc = first_create_at_ms(item)
         label = item.get("shot_source") or "png"
         shot = f"[{label}]({item['shot']})" if item.get("shot") else "-"
         errs = "; ".join(md_escape(e) for e in (item.get("first_errors") or [])[:5]) or "-"
@@ -814,11 +809,11 @@ def write_summary_md(out_dir: Path, results: list[dict], diffs: dict[str, dict] 
             status = diff["status"].upper()
             reasons = md_escape(", ".join(diff["reasons"])) if diff["reasons"] else "-"
             lines.append(
-                f"| {md_escape(item['name'])} | {status} | {reasons} | {exp} | {item['frames']} ({item.get('stable_frames', 0)}) | {ff} | {fc} | {item['gpu_errors']} | {item['js_errors']} | {shot} | {errs} |"
+                f"| {md_escape(item['name'])} | {status} | {reasons} | {exp} | {item['frames']} ({item.get('stable_frames', 0)}) | {ff} | {item['gpu_errors']} | {item['js_errors']} | {shot} | {errs} |"
             )
         else:
             lines.append(
-                f"| {md_escape(item['name'])} | {exp} | {item['frames']} ({item.get('stable_frames', 0)}) | {ff} | {fc} | {item['gpu_errors']} | {item['js_errors']} | {shot} | {errs} |"
+                f"| {md_escape(item['name'])} | {exp} | {item['frames']} ({item.get('stable_frames', 0)}) | {ff} | {item['gpu_errors']} | {item['js_errors']} | {shot} | {errs} |"
             )
 
     (out_dir / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -927,7 +922,8 @@ def main(argv: list[str] | None = None) -> int:
 
     demos = discover_demos(demos_dir, args.filter)
     print(f"Discovered {len(demos)} demo(s) under {demos_dir}")
-    skipped = {name: unsupported_reason(rel) for name, rel, _ in demos if unsupported_reason(rel)}
+    reasons = {name: unsupported_reason(rel, args.fork_forward_plus) for name, rel, _ in demos}
+    skipped = {name: reason for name, reason in reasons.items() if reason}
     demos_to_export = [d for d in demos if d[0] not in skipped]
 
     if args.strict:
@@ -1012,8 +1008,6 @@ def main(argv: list[str] | None = None) -> int:
                         "first_errors": check["first_errors"],
                         "shot": check["shot"],
                         "shot_source": check.get("shot_source"),
-                        "perf": check.get("perf"),
-                        "create": check.get("create", []),
                         "gpu_live": check.get("gpu_live"),
                     }
                 )

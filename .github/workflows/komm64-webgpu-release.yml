@@ -1,7 +1,10 @@
 name: komm64 WebGPU Release
 
+# A pushed tag v*-webgpu* builds and publishes one release with all five
+# archives. Tags with -alpha, -beta or -rc become pre-releases, which GitHub
+# never shows as "Latest". A manual run builds and verifies, but never publishes.
+
 on:
-  # Every manual run verifies candidates only, even when launched on a tag.
   workflow_dispatch:
   push:
     tags:
@@ -16,62 +19,55 @@ concurrency:
 
 jobs:
   templates:
-    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    if: ${{ !github.event.deleted }}
     strategy:
       fail-fast: false
       matrix:
         threads: ['no', 'yes']
-        dlink: ['yes', 'no']
+        dlink: ['no', 'yes']
     uses: ./.github/workflows/komm64-webgpu-web-build.yml
     with:
-      release: true
-      target: template_release
       threads: ${{ matrix.threads }}
       dlink: ${{ matrix.dlink }}
 
   editor:
-    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    if: ${{ !github.event.deleted }}
     uses: ./.github/workflows/komm64-webgpu-editor-build.yml
-    with:
-      release: true
 
-  dry-run:
+  verify:
     needs: [templates, editor]
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.sha }}
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          pattern: webgpu-release-*
+          pattern: webgpu-*
           path: candidates
 
-      - name: Verify all five archives without publishing
+      - name: Verify all five archives and assemble the manifest
         run: |
           python3 .github/scripts/webgpu_release.py collect
           cat release/manifest.json
 
+      - uses: ./.github/actions/upload-artifact
+        with:
+          name: release
+          path: release/
+
   publish:
-    needs: [templates, editor]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && !github.event.deleted
+    needs: verify
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.sha }}
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          pattern: webgpu-release-*
-          path: candidates
-
-      - name: Verify all five archives and assemble the manifest
-        run: python3 .github/scripts/webgpu_release.py collect
+          name: release
+          path: release
 
       - name: Publish one complete release
         env:
@@ -80,4 +76,6 @@ jobs:
           # Recheck the remote tag after the builds, including annotated tags.
           git fetch --no-tags --depth=1 origin "$GITHUB_REF"
           test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
-          gh release create "$GITHUB_REF_NAME" release/* --verify-tag --generate-notes
+          prerelease=
+          case "$GITHUB_REF_NAME" in *-alpha*|*-beta*|*-rc*) prerelease=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" release/* --verify-tag --generate-notes $prerelease

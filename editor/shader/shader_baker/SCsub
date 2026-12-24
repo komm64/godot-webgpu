@@ -12,5 +12,5 @@ if env["d3d12"]:
 if env["metal"]:
     env.add_source_files(env.editor_sources, "shader_baker_export_plugin_platform_metal.cpp")
 
-# Every editor can bake WebGPU shaders for the web (drivers/webgpu builds the SPIR-V to WGSL part).
+# The web export comes from other platforms' editors, so every editor can bake for it.
 env.add_source_files(env.editor_sources, "shader_baker_export_plugin_platform_webgpu.cpp")

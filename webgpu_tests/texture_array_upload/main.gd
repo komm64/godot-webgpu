@@ -33,10 +33,11 @@ func _start() -> void:
 		return
 
 	_check("three tightly packed layers", rgba8, sampling, Vector2i(5, 3), 3, 1, 60)
-	_check("single-layer fallback", rgba8, sampling, Vector2i(5, 3), 1, 1, 60)
-	_check("multiple-mip fallback", rgba8, sampling, Vector2i(8, 4), 2, 2, 160)
+	_check("single layer", rgba8, sampling, Vector2i(5, 3), 1, 1, 60)
+	_check("multiple mips", rgba8, sampling, Vector2i(8, 4), 2, 2, 160)
 
-	# With no texture-formats-tier1, WebGPU promotes this to R32Float.
+	# With no texture-formats-tier1, WebGPU has no storage access to this format
+	# and the driver creates the texture without storage usage.
 	_check("R8 storage", RenderingDevice.DATA_FORMAT_R8_UNORM,
 			RenderingDevice.TEXTURE_USAGE_STORAGE_BIT, Vector2i(5, 3), 3, 1, 15, true)
 

@@ -2438,10 +2438,6 @@ void MaterialStorage::_update_queued_materials() {
 
 		if (material->data) {
 			uniforms_changed = material->data->update_parameters(material->params, material->uniform_dirty, material->texture_dirty);
-			if (material->data->waiting_for_shader) {
-				_material_queue_update(material, false, false); // Try again next frame.
-				continue;
-			}
 		}
 		material->texture_dirty = false;
 		material->uniform_dirty = false;
@@ -2545,22 +2541,10 @@ void MaterialStorage::material_set_param(RID p_material, const StringName &p_par
 	Material *material = material_owner.get_or_null(p_material);
 	ERR_FAIL_NULL(material);
 
-	ERR_FAIL_COND(p_value.get_type() == Variant::OBJECT); // Object not allowed.
-
-	const Variant *current = material->params.getptr(p_param);
-	// Arrays and dictionaries can be mutated through another shared reference,
-	// then reassigned to notify the renderer. Preserve that notification path.
-	if ((current == nullptr && p_value.get_type() == Variant::NIL) ||
-			(current != nullptr &&
-					p_value.get_type() != Variant::ARRAY &&
-					p_value.get_type() != Variant::DICTIONARY &&
-					*current == p_value)) {
-		return;
-	}
-
 	if (p_value.get_type() == Variant::NIL) {
 		material->params.erase(p_param);
 	} else {
+		ERR_FAIL_COND(p_value.get_type() == Variant::OBJECT); //object not allowed
 		material->params[p_param] = p_value;
 	}
 

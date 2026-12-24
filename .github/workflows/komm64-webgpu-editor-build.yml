@@ -1,28 +1,23 @@
 name: komm64 WebGPU Editor Build
 
-# Builds the Windows editor from this fork (manual dispatch, or a release tag).
-# Baked WebGPU shaders are keyed by the engine commit, so export with an editor
-# built from the same commit as the web template; a release tag attaches both.
+# Builds the Windows editor (manual dispatch, or called by the release). Baked
+# WebGPU shaders are keyed by the engine commit, so export with an editor built
+# from the same commit as the web template; a release attaches both.
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch, tag, or commit to build.
-        required: true
-        default: '4.7'
+        description: Branch, tag or commit to build. Empty builds the branch chosen above.
+        required: false
+        default: ''
   workflow_call:
-    inputs:
-      release:
-        description: Stage a release asset for the calling workflow.
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}|${{ github.event_name }}|${{ inputs.ref || github.ref_name }}
+  group: ${{ github.workflow }}|editor|${{ github.event_name }}|${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -46,9 +41,9 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
-          ref: ${{ !inputs.release && github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
       - name: Restore build cache
@@ -73,26 +68,11 @@ jobs:
           cache-name: komm64-webgpu-windows-editor
         continue-on-error: true
 
-      - name: Prepare artifact
-        run: |
-          Remove-Item bin/build_deps -Recurse -Force -ErrorAction SilentlyContinue
-          Remove-Item bin/* -Include *.exp,*.lib,*.pdb -Force
-
-      - name: Upload artifact
-        if: ${{ !inputs.release }}
-        uses: ./.github/actions/upload-artifact
-        with:
-          name: komm64-webgpu-windows-editor
-
-      - name: Stage release archive and build metadata
-        if: inputs.release
+      - name: Stage the archive with its build metadata
         run: python .github/scripts/webgpu_release.py stage editor
 
-      - name: Upload release candidate
-        if: inputs.release
-        uses: actions/upload-artifact@v4
+      - name: Upload artifact
+        uses: ./.github/actions/upload-artifact
         with:
-          name: webgpu-release-editor
+          name: webgpu-editor
           path: candidate/
-          if-no-files-found: error
-          compression-level: 0

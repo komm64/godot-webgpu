@@ -5,7 +5,7 @@ on:
     branches: ['4.7']
     paths:
       - '.github/workflows/webgpu_sweep_tests.yml'
-      - 'platform/web/js/libs/library_godot_os.js'
+      - 'platform/web/js/libs/library_godot_webgpu.js'
       - 'webgpu_tests/demo_sweep/**'
 
 permissions:

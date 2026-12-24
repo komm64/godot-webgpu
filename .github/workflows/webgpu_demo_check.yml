@@ -1,9 +1,10 @@
 name: WebGPU Demo Check
 
 # Exports representative godot-demo-projects with a template built from the
-# pull request and runs each in headless Chrome (Mesa lavapipe). Fails on export
-# failures, WebGPU or JS errors, a demo that never draws a frame, or GPU
-# buffers/textures/query sets that are freed without destroy() (live count grows).
+# pull request and runs each in headless Chrome (SwiftShader). Fails on export
+# failures, WebGPU or JS errors, a demo that never draws a frame, a fallback from
+# Forward+ to Mobile, or GPU buffers/textures/query sets that are freed without
+# destroy() (live count grows).
 
 on:
   pull_request:
@@ -12,6 +13,7 @@ on:
       - '.github/workflows/webgpu_demo_check.yml'
       - '.github/workflows/komm64-webgpu-web-build.yml'
       - 'drivers/webgpu/**'
+      - 'thirdparty/spirv-cross-wgsl/**'
       - 'servers/rendering/**'
       - 'platform/web/**'
       - 'misc/dist/html/**'
@@ -21,7 +23,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write # required by the reusable build workflow
+  contents: read
 
 concurrency:
   group: demo-check|${{ github.ref }}
@@ -35,9 +37,9 @@ jobs:
   build:
     uses: ./.github/workflows/komm64-webgpu-web-build.yml
     with:
-      target: template_release
       threads: 'no'
       dlink: 'no'
+      dry_run: true
 
   demos:
     needs: build
@@ -45,12 +47,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download template
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
-          name: komm64-webgpu-web-template_release-nodlink
+          name: webgpu-web-no-no
           path: template
 
       - name: Set up Node.js
@@ -60,7 +62,6 @@ jobs:
 
       - name: Download Godot editor and demos
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq mesa-vulkan-drivers > /dev/null
           curl -sSLo /tmp/godot.zip "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
           unzip -q /tmp/godot.zip -d /tmp/godot
           git init -q /tmp/demos
@@ -88,7 +89,7 @@ jobs:
 
       - name: Upload results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: demo-check
           path: |
@@ -99,7 +100,7 @@ jobs:
           retention-days: 14
 
   # Same sweep in Chrome on Metal (the macOS WebGPU backend). Covers the Apple
-  # GPU path that lavapipe cannot: Metal-specific validation errors and blank
+  # GPU path that SwiftShader cannot: Metal-specific validation errors and blank
   # frames show up only here.
   demos-macos:
     needs: build
@@ -107,12 +108,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download template
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
-          name: komm64-webgpu-web-template_release-nodlink
+          name: webgpu-web-no-no
           path: template
 
       - name: Set up Node.js

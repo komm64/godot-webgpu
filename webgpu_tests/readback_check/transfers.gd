@@ -147,8 +147,8 @@ func _record() -> void:
 		rd.compute_list_end()
 		_expect(target, _rgba(Color8(255, 64, 0), 16), "first dispatch, indirect=%s" % indirect)
 
-		# Each set owns a different sampled shadow of the same image. A new
-		# set must see the first write; switching back must see the second.
+		# Two sets with the same image. The other set must see the first
+		# write; switching back must see the second.
 		var other := _keep(rd.uniform_set_create([image], shader, 0))
 		compute = rd.compute_list_begin()
 		rd.compute_list_bind_compute_pipeline(compute, pipeline)
@@ -158,4 +158,4 @@ func _record() -> void:
 		rd.compute_list_bind_uniform_set(compute, uniforms, 0)
 		rd.compute_list_dispatch_indirect(compute, args, 0)
 		rd.compute_list_end()
-		_expect(target, _rgba(Color8(255, 192, 0), 16), "switch split sets, indirect first=%s" % indirect)
+		_expect(target, _rgba(Color8(255, 192, 0), 16), "switch sets, indirect first=%s" % indirect)

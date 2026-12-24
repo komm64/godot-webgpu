@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from shutil import copyfile
+from subprocess import check_output
 from zipfile import ZipFile
 
 HERE = Path(__file__).resolve().parent
@@ -61,7 +62,9 @@ def assemble(early, early_notices, release, candidate, demos, output):
     credits.mkdir()
     copyfile(HERE.parents[1] / 'LICENSE.txt', credits / 'godot.txt')
     repo = HERE.parents[1]
-    notices = [repo/'COPYRIGHT.txt', repo/'thirdparty/re-spirv/LICENSE',
+    # .17 contains libraries that the current driver and COPYRIGHT.txt no longer have.
+    release_copyright = check_output(['git', 'show', BUILDS['r17']['ref'] + ':COPYRIGHT.txt'], cwd=repo)
+    notices = [repo/'thirdparty/re-spirv/LICENSE',
                repo/'thirdparty/spirv-cross-wgsl/LICENSE',
                *sorted((repo/'thirdparty/spirv-cross-wgsl/LICENSES').glob('*.txt'))]
     (credits/'engine-notices.txt').write_bytes(
@@ -69,7 +72,8 @@ def assemble(early, early_notices, release, candidate, demos, output):
         b'SPIRV-Cross WGSL, Copyright 2026 Ludicon LLC. Apache-2.0 OR MIT.\n'
         b'SPIRV-Cross, Copyright 2015-2021 Arm Limited. Apache-2.0 OR MIT.\n'
         b'Godot engine notices and license terms follow.\n\n' + b'\n\n'.join(
-        str(path.relative_to(repo)).encode() + b'\n' + path.read_bytes() for path in notices))
+        [b'COPYRIGHT.txt\n' + release_copyright]
+        + [str(path.relative_to(repo)).encode() + b'\n' + path.read_bytes() for path in notices]))
     for name, expected in EARLY_NOTICE_SHAS.items():
         notice = early_notices / name
         check(notice, expected)

@@ -27,6 +27,7 @@
 #include <assert.h>
 #include <functional>
 #include <cmath>
+#include <set>
 #include <stdio.h>
 #include <string.h>
 
@@ -40,6 +41,19 @@ static inline uint32_t round_up(uint32_t value, uint32_t alignment)
 }
 
 static const char *const swizzle_components = "xyzw";
+
+// The storage buffers which stand in for images, see CompilerWGSL::is_buffer_image().
+static const struct
+{
+	const char *name;
+	const char *texel;
+	uint32_t texel_size;
+} buffer_image_layouts[] = {
+	{ "spvAtomicImageU32", "atomic<u32>", 4 },
+	{ "spvAtomicImageI32", "atomic<i32>", 4 },
+	{ "spvBufferImageU32", "u32", 4 },
+	{ "spvBufferImageVec2U", "vec2u", 8 },
+};
 
 string CompilerWGSL::compile()
 {
@@ -94,6 +108,9 @@ string CompilerWGSL::compile()
 	control_flow.strip_condition_parentheses = true;
 	// Switch cases never fall through in WGSL, reaching the end of a case exits the switch.
 	control_flow.unreachable_requires_switch_break = false;
+	// A function must not reach its end without returning a value, even when that end is unreachable.
+	control_flow.unreachable_requires_return = true;
+	control_flow.bounded_loops = true;
 
 	auto &execution = get_entry_point();
 	if (execution.model != ExecutionModelVertex && execution.model != ExecutionModelFragment &&
@@ -134,12 +151,21 @@ string CompilerWGSL::compile()
 	update_active_builtins();
 	analyze_image_and_sampler_usage();
 	analyze_atomics();
+	analyze_unread_images();
+	analyze_read_write_images();
 	if (wgsl_options.resolve_binding_conflicts)
 		resolve_binding_conflicts();
 	analyze_mutable_temporaries();
 	analyze_single_store_variables();
-	analyze_transient_16bit_integers();
+	analyze_16bit_integers();
+	analyze_workgroup_uniform_loads();
 	prepare_buffer_layouts();
+	analyze_active_resources();
+	if (!depth_alias_bindings.empty())
+		analyze_definitions();
+	ir.for_each_typed_id<SPIRFunction>([&](uint32_t, SPIRFunction &func) {
+		func.fixup_hooks_in.push_back([this, &func]() { emit_uniform_copies(func); });
+	});
 
 	uint32_t pass_count = 0;
 	do
@@ -150,6 +176,13 @@ string CompilerWGSL::compile()
 		buffer.reset();
 
 		pointer_parameters.clear();
+		resource_array_accesses.clear();
+		active_resource_override.clear();
+		depth_alias_conditions.clear();
+		private_arrays.clear();
+		private_types.clear();
+		used_local_names.clear();
+		local_variable_names.clear();
 		warnings.clear();
 
 		emit_header();
@@ -161,10 +194,12 @@ string CompilerWGSL::compile()
 			// so internal helpers are picked up too.
 			for (auto export_id : ir.library_exported_functions)
 				emit_function(get<SPIRFunction>(export_id), Bitset());
+			emit_private_arrays();
 		}
 		else
 		{
 			emit_function(get<SPIRFunction>(ir.default_entry_point), Bitset());
+			emit_private_arrays();
 			emit_entry_point_wrapper();
 		}
 
@@ -319,6 +354,39 @@ void CompilerWGSL::emit_header()
 
 void CompilerWGSL::emit_helper_functions()
 {
+	for (auto &function : bitcast_16bit_functions)
+		statement(function.second);
+	if (!bitcast_16bit_functions.empty())
+		statement("");
+
+	std::set<uint32_t> buffer_layouts;
+	for (auto *images : { &atomic_images, &read_write_images })
+		for (auto &id : *images)
+			if (is_resource_active(id))
+				buffer_layouts.insert(buffer_image_layout(id));
+	for (uint32_t layout : buffer_layouts)
+	{
+		statement("struct ", buffer_image_layouts[layout].name);
+		begin_scope();
+		statement("size : vec4u,");
+		statement("texels : array<", buffer_image_layouts[layout].texel, ">,");
+		end_scope();
+		statement("");
+	}
+	if (!buffer_layouts.empty())
+	{
+		// Out of bounds writes are discarded, and reads return zero.
+		statement("fn spvBufferImageTexel(size : vec4u, coord : vec3u, first_texel : u32, read_only : bool) -> u32");
+		begin_scope();
+		statement("if (any(coord >= size.xyz))");
+		begin_scope();
+		statement("return select(0u, 1u, read_only);");
+		end_scope();
+		statement("return first_texel + (coord.z * size.y + coord.y) * size.w + coord.x;");
+		end_scope();
+		statement("");
+	}
+
 	if (requires_non_finite_helper)
 	{
 		// WGSL rejects infinity and NaN in constant expressions, but function calls are evaluated at runtime.
@@ -927,7 +995,7 @@ string CompilerWGSL::type_to_glsl(const SPIRType &type, uint32_t id)
 
 	case SPIRType::Short:
 	case SPIRType::UShort:
-		if (lower_transient_16bit_integers)
+		if (lower_16bit_integers)
 		{
 			auto wide_type = type;
 			wide_type.basetype = type.basetype == SPIRType::Short ? SPIRType::Int : SPIRType::UInt;
@@ -1070,18 +1138,15 @@ string CompilerWGSL::image_format_to_wgsl(ImageFormat fmt) const
 		return "rg16sint";
 	case ImageFormatRg16f:
 		return "rg16float";
+	// WebGPU has no 16-bit normalized storage formats; the Godot driver backs
+	// these images with rgba16float textures.
 	case ImageFormatR16:
-		return "r16unorm";
 	case ImageFormatR16Snorm:
-		return "r16snorm";
 	case ImageFormatRg16:
-		return "rg16unorm";
 	case ImageFormatRg16Snorm:
-		return "rg16snorm";
 	case ImageFormatRgba16:
-		return "rgba16unorm";
 	case ImageFormatRgba16Snorm:
-		return "rgba16snorm";
+		return "rgba16float";
 	case ImageFormatRgb10A2:
 		return "rgb10a2unorm";
 	case ImageFormatRgb10a2ui:
@@ -1099,12 +1164,22 @@ string CompilerWGSL::image_access_to_wgsl(const SPIRType &, uint32_t id)
 	uint32_t var_id = var ? uint32_t(var->self) : id;
 	bool non_readable = has_decoration(var_id, DecorationNonReadable);
 	bool non_writable = has_decoration(var_id, DecorationNonWritable);
+	if (!non_writable && unread_images.count(var_id))
+		return "write"; // Only few formats support read_write.
 	if (non_readable && !non_writable)
 		return "write";
 	else if (non_writable && !non_readable)
 		return "read";
 	else
 		return "read_write";
+}
+
+bool CompilerWGSL::is_storage_image_type(const SPIRType &type, uint32_t id)
+{
+	if (type.image.sampled != 2 || type.image.dim == DimSubpassData)
+		return false;
+	return type.image.ms || type.image.dim == DimCube || !wgsl_options.read_only_storage_images_as_sampled ||
+	       image_access_to_wgsl(type, id) != "read";
 }
 
 string CompilerWGSL::image_type_glsl(const SPIRType &type, uint32_t id, bool)
@@ -1125,6 +1200,9 @@ string CompilerWGSL::image_type_glsl(const SPIRType &type, uint32_t id, bool)
 	case DimCube:
 		dim = "cube";
 		break;
+	case DimSubpassData:
+		dim = "2d";
+		break;
 	default:
 		SPIRV_CROSS_THROW("Image dimension is not supported in WGSL.");
 	}
@@ -1136,20 +1214,23 @@ string CompilerWGSL::image_type_glsl(const SPIRType &type, uint32_t id, bool)
 		dim += "_array";
 	}
 
-	if (type.image.sampled == 2)
+	if (is_storage_image_type(type, id))
 	{
 		if (type.image.ms)
 			SPIRV_CROSS_THROW("Multisampled storage textures are not supported in WGSL.");
 		if (type.image.dim == DimCube)
 			SPIRV_CROSS_THROW("Cube storage textures are not supported in WGSL.");
-		return join("texture_storage_", dim, "<", image_format_to_wgsl(type.image.format), ", ",
-		            image_access_to_wgsl(type, id), ">");
+		ImageFormat format = type.image.format;
+		if (format == ImageFormatUnknown && imagetype.basetype == SPIRType::Float)
+			format = wgsl_options.default_float_storage_image_format;
+		return join("texture_storage_", dim, "<", image_format_to_wgsl(format), ", ", image_access_to_wgsl(type, id),
+		            ">");
 	}
 
 	bool depth = is_depth_image(id);
 	if (type.image.ms)
 	{
-		if (type.image.dim != Dim2D || type.image.arrayed)
+		if ((type.image.dim != Dim2D && type.image.dim != DimSubpassData) || type.image.arrayed)
 			SPIRV_CROSS_THROW("Only non-arrayed 2D multisampled textures are supported in WGSL.");
 		return depth ? "texture_depth_multisampled_2d" :
 		               join("texture_multisampled_2d<", scalar_type_name(imagetype), ">");
@@ -1423,6 +1504,11 @@ string CompilerWGSL::bitcast_glsl_op(const SPIRType &out_type, const SPIRType &i
 {
 	if (out_type.basetype == in_type.basetype && out_type.width == in_type.width)
 		return "";
+	if (out_type.basetype == SPIRType::Short || out_type.basetype == SPIRType::UShort ||
+	    in_type.basetype == SPIRType::Short || in_type.basetype == SPIRType::UShort ||
+	    (out_type.vecsize != in_type.vecsize &&
+	     (out_type.basetype == SPIRType::Half || in_type.basetype == SPIRType::Half)))
+		return bitcast_16bit_function(out_type, in_type);
 	return join("bitcast<", type_to_glsl(out_type), ">");
 }
 
@@ -1522,6 +1608,7 @@ void CompilerWGSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 		add_function_overload(func);
 
 	// Avoid shadow declarations.
+	used_local_names.insert(begin(local_variable_names), end(local_variable_names));
 	local_variable_names = resource_names;
 
 	string decl = "fn ";
@@ -1542,6 +1629,15 @@ void CompilerWGSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 		auto &type = expression_type(arg.id);
 		string name = CompilerGLSL::to_name(arg.id);
 
+		const SPIRType &param_type = type.pointer ? get_pointee_type(type) : type;
+		if (!param_type.array.empty() &&
+		    (param_type.basetype == SPIRType::Image || param_type.basetype == SPIRType::SampledImage ||
+		     param_type.basetype == SPIRType::Sampler))
+		{
+			SPIRV_CROSS_THROW(join("Passing a texture/sampler array ('", name, "') as a function parameter in '",
+			                       to_name(func.self), "' is not supported in WGSL."));
+		}
+
 		if (is_pointer_parameter(arg))
 		{
 			pointer_parameters.insert(arg.id);
@@ -1555,6 +1651,13 @@ void CompilerWGSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 		}
 		else
 			arglist.push_back(join(name, " : ", type_to_glsl(type, arg.id)));
+
+		if (depth_aliases_used.count(arg.id))
+		{
+			string alias_name = join(name, "_float");
+			local_variable_names.insert(alias_name);
+			arglist.push_back(join(alias_name, " : ", depth_alias_type(type)));
+		}
 
 		// Hold a pointer to the parameter so we can invalidate the readonly field if needed.
 		auto *var = maybe_get<SPIRVariable>(arg.id);
@@ -1581,27 +1684,58 @@ string CompilerWGSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32
 	if (type.basetype == SPIRType::SampledImage)
 		return join(to_image_expression(id), ", ", to_sampler_expression(id));
 
+	auto *backing_var = maybe_get_backing_variable(id);
+	if (backing_var && is_buffer_image(backing_var->self))
+		SPIRV_CROSS_THROW("An image that is emitted as a buffer cannot be passed to a function.");
+
+	// A function which samples a depth image parameter without a comparison also takes its float alias.
+	string alias;
+	if (depth_aliases_used.count(arg.id))
+	{
+		uint32_t alias_var = depth_alias_variable(id);
+		if (!alias_var)
+			SPIRV_CROSS_THROW("A depth image without a float alias is passed to a function which samples it without a comparison.");
+		alias = join(", ", use_depth_alias(alias_var, depth_alias_conditions[arg.id]));
+	}
+
+	auto override_itr = active_resource_override.find(id);
+	if (override_itr != active_resource_override.end())
+		return override_itr->second + alias;
+
 	// Make sure that we use the name of the original variable, and not the parameter alias.
 	uint32_t name_id = id;
 	auto *var = maybe_get<SPIRVariable>(id);
 	if (var && var->basevariable)
 		name_id = var->basevariable;
-	return to_unpacked_expression(name_id);
+	return to_unpacked_expression(name_id) + alias;
 }
 
 string CompilerWGSL::to_image_expression(uint32_t id)
 {
 	auto *combined = maybe_get<SPIRCombinedImageSampler>(id);
-	return to_expression(combined ? uint32_t(combined->image) : id);
+	uint32_t img_id = combined ? uint32_t(combined->image) : id;
+	auto itr = active_resource_override.find(img_id);
+	if (itr != active_resource_override.end())
+		return itr->second;
+	return to_expression(img_id);
 }
 
 string CompilerWGSL::to_sampler_expression(uint32_t id)
 {
 	auto *combined = maybe_get<SPIRCombinedImageSampler>(id);
 	if (combined && combined->sampler)
+	{
+		auto itr = active_resource_override.find(uint32_t(combined->sampler));
+		if (itr != active_resource_override.end())
+			return itr->second;
 		return to_expression(combined->sampler);
+	}
 
 	uint32_t expr_id = combined ? uint32_t(combined->image) : id;
+	auto itr = active_resource_override.find(expr_id);
+	if (itr != active_resource_override.end())
+		return itr->second + "_sampler";
+
 	auto img_expr = to_expression(expr_id);
 	auto index = img_expr.find_first_of('[');
 	if (index == string::npos)
@@ -1655,6 +1789,7 @@ void CompilerWGSL::analyze_single_store_variables()
 	// and the variable never escapes, i.e. it is only read with OpLoad, either directly or through access chains.
 	single_store_variables.clear();
 	variable_call_arguments.clear();
+	uses_barriers = false;
 	for (auto &id : ir.ids)
 	{
 		if (id.get_type() != TypeFunction)
@@ -1686,6 +1821,11 @@ void CompilerWGSL::analyze_single_store_variables()
 				case OpLoad:
 					break;
 
+				case OpControlBarrier:
+				case OpMemoryBarrier:
+					uses_barriers = true;
+					break;
+
 				case OpAccessChain:
 				case OpInBoundsAccessChain:
 					if (uint32_t base = base_variable(ops[2]))
@@ -1699,10 +1839,12 @@ void CompilerWGSL::analyze_single_store_variables()
 				case OpFunctionCall:
 					for (uint32_t j = 3; j < i.length; j++)
 					{
+						uint32_t base = base_variable(ops[j]);
+						if (!base)
+							continue;
+						variable_call_arguments[base].push_back({ ops[2], j - 3 });
 						// Only whole variables can be passed by value, see to_func_call_arg().
-						if (store_counts.count(ops[j]))
-							variable_call_arguments[ops[j]].push_back({ ops[2], j - 3 });
-						else if (uint32_t base = base_variable(ops[j]))
+						if (base != ops[j])
 							escaped.insert(base);
 					}
 					break;
@@ -1740,21 +1882,112 @@ void CompilerWGSL::analyze_single_store_variables()
 
 bool CompilerWGSL::variable_can_be_let(uint32_t var_id) const
 {
-	if (!single_store_variables.count(var_id))
-		return false;
+	return single_store_variables.count(var_id) && !variable_is_passed_by_pointer(var_id);
+}
 
+bool CompilerWGSL::variable_is_passed_by_pointer(uint32_t var_id) const
+{
 	auto itr = variable_call_arguments.find(var_id);
 	if (itr == variable_call_arguments.end())
-		return true;
+		return false;
 
 	// Callees are emitted before their callers, so parameter write counts are known here.
 	for (auto &call : itr->second)
 	{
 		auto &callee = get<SPIRFunction>(call.first);
 		if (call.second >= callee.arguments.size() || is_pointer_parameter(callee.arguments[call.second]))
-			return false;
+			return true;
 	}
+	return false;
+}
+
+bool CompilerWGSL::type_contains_array(const SPIRType &type) const
+{
+	if (!type.array.empty())
+		return true;
+	for (auto &member : type.member_types)
+		if (type_contains_array(get<SPIRType>(member)))
+			return true;
+	return false;
+}
+
+uint64_t CompilerWGSL::private_memory_size()
+{
+	uint64_t total = uses_subpass_input ? 16 : 0; // gl_FragCoord may be declared without a SPIR-V variable.
+	for (uint32_t type_id : private_types)
+	{
+		// The elements are packed whatever stride the array type is decorated with.
+		uint64_t count = 1;
+		while (!get<SPIRType>(type_id).array.empty())
+		{
+			auto &type = get<SPIRType>(type_id);
+			count *= to_array_size_literal(type);
+			type_id = type.parent_type;
+		}
+		uint32_t align, size;
+		wgsl_layout(type_id, false, align, size);
+		if (lower_16bit_integers)
+		{
+			// At most twice as large, because 16-bit integers are carried in 32 bits.
+			align = max(align, 4u);
+			size *= 2;
+		}
+		total = (total + align - 1) / align * align + count * round_up(size, align);
+	}
+	return total;
+}
+
+// Whether the function local variable is, or can be, emitted as a private variable. The value it keeps between
+// calls is never read, since a variable without initializer is undefined until it is written.
+bool CompilerWGSL::make_array_private(const SPIRVariable &var)
+{
+	if (private_arrays.count(var.self))
+		return true;
+
+	// Private variables count as different in every invocation, so barriers and subgroup operations could not
+	// depend on them. Function parameters are pointers to the function address space.
+	uint32_t type_id = get_variable_data_type_id(var);
+	if (var.storage != StorageClassFunction || !type_contains_array(get<SPIRType>(type_id)) || uses_barriers ||
+	    requires_subgroups || variable_is_passed_by_pointer(var.self))
+		return false;
+
+	// All private variables of a shader together are limited to 8192 bytes.
+	private_types.push_back(type_id);
+	if (private_memory_size() > 8192)
+	{
+		private_types.pop_back();
+		return false;
+	}
+
+	// The name is unique in this function and at module scope, but functions emitted earlier may use it.
+	string name = to_name(var.self);
+	if (used_local_names.count(name))
+	{
+		update_name_cache(local_variable_names, used_local_names, name);
+		set_name(var.self, name);
+	}
+	resource_names.insert(name);
+	private_arrays.insert(var.self);
 	return true;
+}
+
+void CompilerWGSL::emit_private_arrays()
+{
+	// Declarations at module scope can follow their uses.
+	std::set<uint32_t> sorted(begin(private_arrays), end(private_arrays));
+	for (uint32_t id : sorted)
+		statement("var<private> ", to_name(id), " : ",
+		          type_to_glsl(get_variable_data_type(get<SPIRVariable>(id)), id), ";");
+	if (!sorted.empty())
+		statement("");
+}
+
+void CompilerWGSL::flush_variable_declaration(uint32_t id)
+{
+	auto *var = maybe_get<SPIRVariable>(id);
+	if (var && var->deferred_declaration && make_array_private(*var))
+		var->deferred_declaration = false;
+	CompilerGLSL::flush_variable_declaration(id);
 }
 
 string CompilerWGSL::declare_temporary(uint32_t result_type, uint32_t result_id)
@@ -1782,24 +2015,20 @@ bool CompilerWGSL::is_16bit_integer_type(uint32_t type_id) const
 	return type->basetype == SPIRType::Short || type->basetype == SPIRType::UShort;
 }
 
-void CompilerWGSL::analyze_transient_16bit_integers()
+void CompilerWGSL::analyze_16bit_integers()
 {
-	// WGSL has no 16-bit integers. Code which computes with them is rejected here, rather than when a 16-bit
-	// type name is emitted, since some expressions never emit their type and would silently be evaluated
-	// with 32 bits, without wrapping.
+	// WGSL has no 16-bit integers. They are carried in 32-bit integers which always hold the zero- or
+	// sign-extended value: operations which can leave the 16-bit range are followed by an extension, see
+	// emit_instruction(), and bitcasts go through helper functions, see bitcast_16bit_function().
 	//
-	// The exception is dxc's lowering of e.g. half(uint_value) to OpUConvert to a 16-bit integer, followed by
-	// OpConvertUToF. If every 16-bit integer value is produced by a conversion from a 32-bit integer and only
-	// consumed by int to float conversions, the 16-bit values can be represented exactly with 32-bit integers.
-	//
-	// Declaring the Int16 capability or 16-bit types without computing with them is fine.
-	lower_transient_16bit_integers = false;
-	unordered_set<uint32_t> values;
-
-	auto reject = [&](const SPIRFunction &func, const string &what) {
-		SPIRV_CROSS_THROW(join("16-bit integers are not supported in WGSL: function '", to_name(func.self), "' ", what,
-		                       ". Only truncations to 16 bits which are converted to floating point are supported."));
-	};
+	// Memory which is visible outside the shader has a fixed layout, so 16-bit integers are rejected there.
+	lower_16bit_integers = false;
+	ir.for_each_typed_id<SPIRType>([&](uint32_t, SPIRType &type) {
+		if (type.basetype == SPIRType::Short || type.basetype == SPIRType::UShort)
+			lower_16bit_integers = true;
+	});
+	if (!lower_16bit_integers)
+		return;
 
 	ir.for_each_typed_id<SPIRConstantOp>([&](uint32_t id, SPIRConstantOp &cop) {
 		if (is_16bit_integer_type(cop.basetype))
@@ -1807,73 +2036,390 @@ void CompilerWGSL::analyze_transient_16bit_integers()
 			                       " has a 16-bit integer type."));
 	});
 
+	function<bool(const SPIRType &)> contains_16bit_integer = [&](const SPIRType &type) {
+		if (type.basetype == SPIRType::Short || type.basetype == SPIRType::UShort)
+			return true;
+		for (auto &member : type.member_types)
+			if (contains_16bit_integer(this->get<SPIRType>(member)))
+				return true;
+		return false;
+	};
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable &var) {
+		if (var.storage != StorageClassFunction && var.storage != StorageClassPrivate &&
+		    var.storage != StorageClassWorkgroup && contains_16bit_integer(get_variable_data_type(var)))
+			SPIRV_CROSS_THROW(join("16-bit integers are not supported in WGSL: buffer or interface variable '",
+			                       to_name(id), "' contains them."));
+	});
+}
+
+void CompilerWGSL::analyze_workgroup_uniform_loads()
+{
+	workgroup_uniform_loads.clear();
+	if (get_execution_model() != ExecutionModelGLCompute)
+		return;
+
+	// The instructions a condition is traced through. The others make the condition different in every invocation, or
+	// do not depend on workgroup variables.
+	unordered_map<uint32_t, const Instruction *> definitions;
+	unordered_map<uint32_t, uint32_t> variable_values;
+	SmallVector<uint32_t> functions;
 	for (auto &id : ir.ids)
 	{
 		if (id.get_type() != TypeFunction)
 			continue;
-		auto &func = id.get<SPIRFunction>();
-		for (auto &arg : func.arguments)
-			if (is_16bit_integer_type(arg.type))
-				reject(func, join("has 16-bit integer parameter %", arg.id));
-		if (is_16bit_integer_type(func.return_type))
-			reject(func, "returns a 16-bit integer");
-
-		for (auto block_id : func.blocks)
+		functions.push_back(id.get<SPIRFunction>().self);
+		for (auto block_id : id.get<SPIRFunction>().blocks)
 		{
 			for (auto &i : get<SPIRBlock>(block_id).ops)
 			{
 				auto *ops = stream(i);
-				auto op = static_cast<Op>(i.op);
-				if (i.length < 2 || !is_16bit_integer_type(ops[0]))
-					continue;
-
-				if (op != OpUConvert && op != OpSConvert)
-					reject(func, join("computes 16-bit integer value %", ops[1], " (opcode ", uint32_t(op), ")"));
-				values.insert(ops[1]);
-			}
-		}
-	}
-
-	if (values.empty())
-		return;
-
-	for (auto &id : ir.ids)
-	{
-		if (id.get_type() != TypeFunction)
-			continue;
-		auto &func = id.get<SPIRFunction>();
-		for (auto block_id : func.blocks)
-		{
-			auto &block = get<SPIRBlock>(block_id);
-			for (auto &i : block.ops)
-			{
-				auto *ops = stream(i);
-				auto op = static_cast<Op>(i.op);
-				bool allowed_use = op == OpConvertUToF || op == OpConvertSToF;
-				bool produces_16bit = i.length >= 2 && is_16bit_integer_type(ops[0]);
-				for (uint32_t j = 0; j < i.length; j++)
+				switch (static_cast<Op>(i.op))
 				{
-					// Skip the result ID of the conversions which produce the 16-bit values.
-					if (j == 1 && produces_16bit)
-						continue;
-					if (values.count(ops[j]) && !(allowed_use && j == 2))
-						reject(func, join("uses 16-bit integer value %", ops[j], " (opcode ", uint32_t(op), ")"));
+				case OpStore:
+					if (single_store_variables.count(ops[0]))
+						variable_values[ops[0]] = ops[1];
+					break;
+
+				case OpLoad:
+				case OpAccessChain:
+				case OpInBoundsAccessChain:
+				case OpFunctionCall:
+				case OpCompositeExtract:
+				case OpCopyObject:
+				case OpBitcast:
+				case OpUConvert:
+				case OpSConvert:
+				case OpSNegate:
+				case OpIAdd:
+				case OpISub:
+				case OpIMul:
+				case OpUDiv:
+				case OpSDiv:
+				case OpUMod:
+				case OpSRem:
+				case OpSMod:
+				case OpShiftRightLogical:
+				case OpShiftRightArithmetic:
+				case OpShiftLeftLogical:
+				case OpBitwiseOr:
+				case OpBitwiseXor:
+				case OpBitwiseAnd:
+				case OpNot:
+				case OpAny:
+				case OpAll:
+				case OpLogicalEqual:
+				case OpLogicalNotEqual:
+				case OpLogicalOr:
+				case OpLogicalAnd:
+				case OpLogicalNot:
+				case OpSelect:
+				case OpIEqual:
+				case OpINotEqual:
+				case OpUGreaterThan:
+				case OpSGreaterThan:
+				case OpUGreaterThanEqual:
+				case OpSGreaterThanEqual:
+				case OpULessThan:
+				case OpSLessThan:
+				case OpULessThanEqual:
+				case OpSLessThanEqual:
+				case OpFOrdEqual:
+				case OpFOrdLessThan:
+				case OpFOrdGreaterThan:
+				case OpFOrdLessThanEqual:
+				case OpFOrdGreaterThanEqual:
+					definitions[ops[1]] = &i;
+					break;
+
+				default:
+					break;
 				}
 			}
-
-			// Values used as branch conditions, return values, etc.
-			if (values.count(block.condition) || values.count(block.return_value))
-				reject(func, "branches on or returns a 16-bit integer value");
 		}
 	}
 
-	lower_transient_16bit_integers = true;
+	// Whether the pointer refers to a workgroup variable, or to a part of it which is known at compile time.
+	auto is_workgroup_pointer = [&](uint32_t ptr) {
+		auto itr = definitions.find(ptr);
+		while (itr != end(definitions))
+		{
+			auto op = static_cast<Op>(itr->second->op);
+			if (op != OpAccessChain && op != OpInBoundsAccessChain)
+				return false;
+			auto *ops = stream(*itr->second);
+			for (uint32_t i = 3; i < itr->second->length; i++)
+				if (ir.ids[ops[i]].get_type() != TypeConstant)
+					return false;
+			ptr = ops[2];
+			itr = definitions.find(ptr);
+		}
+		auto *var = this->maybe_get<SPIRVariable>(ptr);
+		return var && var->storage == StorageClassWorkgroup;
+	};
+
+	auto trace_condition = [&](uint32_t condition) {
+		unordered_set<uint32_t> visited;
+		SmallVector<uint32_t> pending = { condition };
+		while (!pending.empty())
+		{
+			uint32_t id = pending.back();
+			pending.pop_back();
+			auto itr = definitions.find(id);
+			if (!visited.insert(id).second || itr == end(definitions))
+				continue;
+
+			auto *ops = stream(*itr->second);
+			switch (static_cast<Op>(itr->second->op))
+			{
+			case OpLoad:
+				if (is_workgroup_pointer(ops[2]))
+					workgroup_uniform_loads.insert(id);
+				else if (variable_values.count(ops[2]))
+					pending.push_back(variable_values[ops[2]]);
+				break;
+
+			case OpAccessChain:
+			case OpInBoundsAccessChain:
+				break;
+
+			case OpFunctionCall:
+				for (auto block_id : this->get<SPIRFunction>(ops[2]).blocks)
+				{
+					auto &block = this->get<SPIRBlock>(block_id);
+					if (block.terminator == SPIRBlock::Return)
+						pending.push_back(block.return_value);
+				}
+				break;
+
+			case OpCompositeExtract:
+				pending.push_back(ops[2]);
+				break;
+
+			default:
+				for (uint32_t i = 2; i < itr->second->length; i++)
+					pending.push_back(ops[i]);
+				break;
+			}
+		}
+	};
+
+	auto get_successors = [&](const SPIRBlock &block) {
+		SmallVector<uint32_t> successors;
+		if (block.terminator == SPIRBlock::Direct)
+			successors.push_back(block.next_block);
+		else if (block.terminator == SPIRBlock::Select)
+		{
+			successors.push_back(block.true_block);
+			successors.push_back(block.false_block);
+		}
+		else if (block.terminator == SPIRBlock::MultiSelect)
+		{
+			for (auto &c : get_case_list(block))
+				successors.push_back(c.block);
+			successors.push_back(block.default_block);
+		}
+		return successors;
+	};
+
+	// workgroupUniformLoad() is a barrier itself, and a function with a barrier is one for its callers,
+	// so repeat this until there are no new ones.
+	unordered_set<uint32_t> barrier_functions;
+	for (bool changed = true; changed;)
+	{
+		changed = false;
+		for (auto func_id : functions)
+		{
+			auto &func = get<SPIRFunction>(func_id);
+
+			// The blocks which all invocations of a workgroup have to reach together.
+			unordered_set<uint32_t> uniform_blocks;
+			for (auto block_id : func.blocks)
+			{
+				for (auto &i : get<SPIRBlock>(block_id).ops)
+				{
+					auto *ops = stream(i);
+					auto op = static_cast<Op>(i.op);
+					if ((op == OpControlBarrier && evaluate_constant_u32(ops[0]) == ScopeWorkgroup) ||
+					    (op == OpFunctionCall && barrier_functions.count(ops[2])) ||
+					    (op == OpLoad && workgroup_uniform_loads.count(ops[1])))
+						uniform_blocks.insert(block_id);
+				}
+			}
+			if (uniform_blocks.empty())
+				continue;
+			if (barrier_functions.insert(func_id).second)
+				changed = true;
+
+			SmallVector<uint32_t> pending;
+			for (auto block_id : uniform_blocks)
+				pending.push_back(block_id);
+			while (!pending.empty())
+			{
+				uint32_t target = pending.back();
+				pending.pop_back();
+
+				// The blocks from which the function can end without going through the target.
+				unordered_set<uint32_t> avoids_target;
+				for (bool found = true; found;)
+				{
+					found = false;
+					for (auto block_id : func.blocks)
+					{
+						if (block_id == target || avoids_target.count(block_id))
+							continue;
+						auto successors = get_successors(get<SPIRBlock>(block_id));
+						bool avoids = successors.empty();
+						for (auto successor : successors)
+							avoids = avoids || avoids_target.count(successor);
+						if (avoids)
+						{
+							avoids_target.insert(block_id);
+							found = true;
+						}
+					}
+				}
+
+				// A branch decides about the target if only some of its directions always lead there.
+				for (auto block_id : func.blocks)
+				{
+					auto &block = get<SPIRBlock>(block_id);
+					if (block.terminator != SPIRBlock::Select && block.terminator != SPIRBlock::MultiSelect)
+						continue;
+					if (block_id != target && !avoids_target.count(block_id))
+						continue;
+					bool leads_to_target = false;
+					for (auto successor : get_successors(block))
+						leads_to_target = leads_to_target || !avoids_target.count(successor);
+					if (!leads_to_target)
+						continue;
+
+					size_t load_count = workgroup_uniform_loads.size();
+					trace_condition(block.condition);
+					if (workgroup_uniform_loads.size() != load_count)
+						changed = true;
+					if (uniform_blocks.insert(block_id).second)
+						pending.push_back(block_id);
+				}
+			}
+		}
+	}
+}
+
+bool CompilerWGSL::leaves_16bit_range(Op opcode)
+{
+	switch (opcode)
+	{
+	case OpIAdd:
+	case OpISub:
+	case OpIMul:
+	case OpSNegate:
+	case OpNot:
+	case OpBitFieldInsert:
+	case OpShiftLeftLogical:
+		return true;
+	default:
+		return false;
+	}
+}
+
+string CompilerWGSL::bitcast_16bit_function(const SPIRType &out_type, const SPIRType &in_type)
+{
+	bool in_16bit = in_type.basetype == SPIRType::Short || in_type.basetype == SPIRType::UShort;
+	bool out_16bit = out_type.basetype == SPIRType::Short || out_type.basetype == SPIRType::UShort;
+	uint32_t in_bits = (in_16bit ? 16 : in_type.width) * in_type.vecsize;
+	uint32_t out_bits = (out_16bit ? 16 : out_type.width) * out_type.vecsize;
+
+	// The callers also cast between integers of different widths, which converts the value.
+	if (in_bits != out_bits)
+	{
+		if (in_type.vecsize != out_type.vecsize || in_type.basetype == SPIRType::Half ||
+		    out_type.basetype == SPIRType::Half || out_16bit)
+			SPIRV_CROSS_THROW("Unsupported bitcast of 16-bit integers in WGSL.");
+		return type_to_glsl(out_type);
+	}
+	if (in_type.width == 64 || out_type.width == 64)
+		SPIRV_CROSS_THROW("Bitcasts between 16-bit and 64-bit types are not supported in WGSL.");
+
+	static const char components[] = "xyzw";
+	uint32_t words = (in_bits + 31) / 32;
+	string words_type = words == 1 ? "u32" : "vec2<u32>";
+	auto word = [&](uint32_t index) { return words == 1 ? string("w") : join("w.", components[index]); };
+	auto component = [&](const SPIRType &type, uint32_t index) {
+		return type.vecsize == 1 ? string("v") : join("v.", components[index]);
+	};
+
+	// Pack the input into 32-bit words.
+	string pack;
+	if (in_16bit)
+	{
+		for (uint32_t i = 0; i < in_type.vecsize; i++)
+		{
+			if (i > 0)
+				pack += i == 2 ? ", " : " | ";
+			string value = join("(bitcast<u32>(", component(in_type, i), ") & 0xffffu)");
+			pack += i & 1 ? join("(", value, " << 16u)") : value;
+		}
+		if (words == 2)
+			pack = join("vec2<u32>(", pack, ")");
+	}
+	else if (in_type.basetype == SPIRType::Half)
+	{
+		for (uint32_t i = 0; i < in_type.vecsize; i += 2)
+		{
+			string pair = i + 1 < in_type.vecsize ? (i ? "v.zw" : "v.xy") : join(component(in_type, i), ", 0h");
+			pack += join(i ? ", " : "", "pack2x16float(vec2<f32>(vec2<f16>(", pair, ")))");
+		}
+		if (words == 2)
+			pack = join("vec2<u32>(", pack, ")");
+	}
+	else
+		pack = join("bitcast<", words_type, ">(v)");
+
+	// Unpack the words into the output.
+	string unpack;
+	if (out_16bit)
+	{
+		const char *scalar = out_type.basetype == SPIRType::Short ? "bitcast<i32>(" : "(";
+		for (uint32_t i = 0; i < out_type.vecsize; i++)
+			unpack += join(i ? ", " : "", "extractBits(", scalar, word(i / 2), "), ", (i & 1) * 16, "u, 16u)");
+		if (out_type.vecsize > 1)
+			unpack = join(type_to_glsl(out_type), "(", unpack, ")");
+	}
+	else if (out_type.basetype == SPIRType::Half)
+	{
+		unpack = words == 1 ? "unpack2x16float(w)" : "vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y))";
+		if (out_type.vecsize & 1)
+			unpack += out_type.vecsize == 1 ? ".x" : ".xyz";
+		unpack = join(type_to_glsl(out_type), "(", unpack, ")");
+	}
+	else
+		unpack = join("bitcast<", type_to_glsl(out_type), ">(w)");
+
+	auto type_name = [&](const SPIRType &type) {
+		string name = type.basetype == SPIRType::Short  ? "I16" :
+		              type.basetype == SPIRType::UShort ? "U16" :
+		              type.basetype == SPIRType::Half   ? "F16" :
+		              type.basetype == SPIRType::Int    ? "I32" :
+		              type.basetype == SPIRType::UInt   ? "U32" :
+		                                                  "F32";
+		return type.vecsize == 1 ? name : join(name, "x", type.vecsize);
+	};
+	string name = join("spv", type_name(out_type), "From", type_name(in_type));
+	string &body = bitcast_16bit_functions[name];
+	if (body.empty())
+	{
+		body = join("fn ", name, "(v : ", type_to_glsl(in_type), ") -> ", type_to_glsl(out_type), " { let w = ", pack,
+		            "; return ", unpack, "; }");
+		force_recompile();
+	}
+	return name;
 }
 
 void CompilerWGSL::analyze_atomics()
 {
 	atomic_members.clear();
 	atomic_variables.clear();
+	atomic_images.clear();
 
 	for (auto &id : ir.ids)
 	{
@@ -1910,12 +2456,132 @@ void CompilerWGSL::analyze_atomics()
 					mark_atomic_pointer(ops[2], static_cast<Op>(i.op));
 					break;
 
+				case OpImageTexelPointer:
+				{
+					auto *var = maybe_get<SPIRVariable>(ops[2]);
+					if (wgsl_options.unsupported_images_as_buffers && var && var->storage == StorageClassUniformConstant)
+						atomic_images.insert(ops[2]);
+					break;
+				}
+
 				default:
 					break;
 				}
 			}
 		}
 	}
+}
+
+// Collects the images that the shader does not read, whether or not it declares them as writeonly. Images passed to
+// functions count as read.
+void CompilerWGSL::analyze_unread_images()
+{
+	unread_images.clear();
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, const SPIRVariable &var) {
+		if (var.storage == StorageClassUniformConstant && this->get<SPIRType>(var.basetype).basetype == SPIRType::Image)
+			unread_images.insert(id);
+	});
+
+	// Block order need not follow dominance. Collect alias edges before resolving any reads.
+	unordered_map<uint32_t, uint32_t> sources;
+	auto is_alias = [](Op op) {
+		return op == OpLoad || op == OpCopyObject || op == OpAccessChain || op == OpInBoundsAccessChain;
+	};
+	if (unread_images.empty())
+		return;
+	ir.for_each_typed_id<SPIRBlock>([&](uint32_t, const SPIRBlock &block) {
+		for (auto &i : block.ops)
+		{
+			if (!is_alias(static_cast<Op>(i.op)))
+				continue;
+			auto *ops = stream(i);
+			if (this->get<SPIRType>(ops[0]).basetype == SPIRType::Image)
+				sources[ops[1]] = ops[2];
+		}
+	});
+	ir.for_each_typed_id<SPIRBlock>([&](uint32_t, const SPIRBlock &block) {
+		for (auto &i : block.ops)
+		{
+			auto op = static_cast<Op>(i.op);
+			if (is_alias(op) || op == OpImageWrite || op == OpImageQuerySize)
+				continue;
+			auto *ops = stream(i);
+			for (uint32_t j = 0; j < i.length; j++)
+			{
+				uint32_t id = ops[j];
+				while (sources.count(id))
+					id = sources.at(id);
+				unread_images.erase(id);
+			}
+		}
+	});
+}
+
+// Collects the images that the shader reads and writes in a format without read_write access. The other formats
+// without it are not emulated.
+void CompilerWGSL::analyze_read_write_images()
+{
+	read_write_images.clear();
+	if (!wgsl_options.unsupported_images_as_buffers)
+		return;
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, const SPIRVariable &var) {
+		auto &type = get_variable_data_type(var);
+		if (var.storage != StorageClassUniformConstant || type.basetype != SPIRType::Image || type.image.sampled != 2 ||
+		    is_buffer_image(id) || image_access_to_wgsl(type, id) != "read_write")
+			return;
+		switch (type.image.format)
+		{
+		case ImageFormatRg16f:
+		case ImageFormatRg32f:
+		case ImageFormatRg32i:
+		case ImageFormatRg32ui:
+			read_write_images.insert(id);
+			break;
+
+		default:
+			break;
+		}
+	});
+}
+
+bool CompilerWGSL::is_buffer_image(VariableID id) const
+{
+	return atomic_images.count(id) != 0 || read_write_images.count(id) != 0;
+}
+
+// Returns the index into buffer_image_layouts.
+uint32_t CompilerWGSL::buffer_image_layout(uint32_t var_id) const
+{
+	auto &type = get_variable_data_type(get<SPIRVariable>(var_id));
+	if (!type.array.empty() || type.image.ms)
+		SPIRV_CROSS_THROW("Images with atomic operations, or with reads and writes in this format, are only supported "
+		                  "in WGSL if they are single-sampled and not in an array.");
+	if (!atomic_images.count(var_id))
+		return type.image.format == ImageFormatRg16f ? 2 : 3;
+	auto basetype = get<SPIRType>(type.image.type).basetype;
+	if (basetype != SPIRType::Int && basetype != SPIRType::UInt)
+		SPIRV_CROSS_THROW("Image atomics are only supported in WGSL on 32-bit integer images.");
+	return basetype == SPIRType::Int ? 1 : 0;
+}
+
+// Returns the element of the storage buffer which holds a texel of an image.
+string CompilerWGSL::buffer_image_texel(uint32_t image_id, uint32_t coord_id, bool read_only)
+{
+	string image = to_image_expression(image_id);
+	auto coord_type = expression_type(coord_id);
+	string coord = to_unpacked_expression(coord_id);
+	// Negative coordinates become large, which is out of bounds as well.
+	if (coord_type.basetype != SPIRType::UInt)
+	{
+		auto unsigned_type = coord_type;
+		unsigned_type.basetype = SPIRType::UInt;
+		coord = bitcast_expression(unsigned_type, coord_type.basetype, coord);
+	}
+	if (coord_type.vecsize < 3)
+		coord = join("vec3u(", coord, coord_type.vecsize == 1 ? ", 0u, 0u)" : ", 0u)");
+	uint32_t texel_size = buffer_image_layouts[buffer_image_layout(maybe_get_backing_variable(image_id)->self)].texel_size;
+	return join(image, ".texels[spvBufferImageTexel(", image, ".size, ", coord, ", ",
+	            (buffer_image_texel_offset - 16) / texel_size, "u, ", read_only ? "true" : "false", ")]");
 }
 
 // Walks an access chain and returns the innermost struct member which contains the accessed element,
@@ -2652,6 +3318,7 @@ void CompilerWGSL::emit_constants_and_structs()
 			    type_is_opaque_value(type))
 				continue;
 			statement("var<private> ", to_name(undef.self), " : ", type_to_glsl(type), ";");
+			private_types.push_back(undef.basetype);
 			emitted = true;
 		}
 	}
@@ -2660,7 +3327,364 @@ void CompilerWGSL::emit_constants_and_structs()
 		statement("");
 }
 
-string CompilerWGSL::binding_attributes(uint32_t var_id, bool sampler_part)
+void CompilerWGSL::set_sampler_part_binding(VariableID id, uint32_t binding)
+{
+	sampler_part_bindings[id] = binding;
+}
+
+void CompilerWGSL::set_depth_alias_binding(VariableID id, uint32_t binding)
+{
+	depth_alias_bindings[id] = binding;
+}
+
+bool CompilerWGSL::is_depth_alias_used(VariableID id) const
+{
+	return depth_aliases_used.count(id) != 0;
+}
+
+uint32_t CompilerWGSL::depth_alias_variable(uint32_t img)
+{
+	auto *combined = maybe_get<SPIRCombinedImageSampler>(img);
+	uint32_t id = combined ? uint32_t(combined->image) : img;
+	auto *var = maybe_get_backing_variable(id);
+	// The callers of a function pass the alias along with a depth image, see to_func_call_arg().
+	if (!var || (!var->parameter && depth_alias_bindings.count(var->self) == 0))
+		return 0;
+	return var->self;
+}
+
+CompilerWGSL::DepthAliasCondition CompilerWGSL::get_depth_alias_condition(VariableID id) const
+{
+	DepthAliasCondition condition;
+	auto itr = depth_alias_conditions.find(id);
+	if (itr != depth_alias_conditions.end() && !itr->second.empty())
+	{
+		auto &bits = *itr->second.begin();
+		condition.source = bits.first.first;
+		condition.index = bits.first.second;
+		condition.mask = bits.second;
+	}
+	return condition;
+}
+
+void CompilerWGSL::analyze_definitions()
+{
+	ir.for_each_typed_id<SPIRBlock>([&](uint32_t id, SPIRBlock &block) {
+		for (auto &phi : block.phi_variables)
+			phi_blocks[phi.function_variable] = id;
+		for (auto &instruction : block.ops)
+		{
+			uint32_t result_type = 0, result_id = 0;
+			if (instruction_to_result_type(result_type, result_id, static_cast<Op>(instruction.op), stream(instruction),
+			                               instruction.length))
+				definitions[result_id] = &instruction;
+		}
+	});
+}
+
+// What holds if both a and b hold. One mask per value is enough.
+CompilerWGSL::NonZeroBits CompilerWGSL::conditions_of_both(NonZeroBits a, const NonZeroBits &b)
+{
+	a.insert(b.begin(), b.end());
+	return a;
+}
+
+// What holds if a or b holds.
+CompilerWGSL::NonZeroBits CompilerWGSL::conditions_of_either(const NonZeroBits &a, const NonZeroBits &b)
+{
+	NonZeroBits result;
+	for (auto &bits : a)
+	{
+		auto itr = b.find(bits.first);
+		if (itr != b.end())
+			result[bits.first] = bits.second | itr->second;
+	}
+	return result;
+}
+
+uint32_t CompilerWGSL::single_return_value(uint32_t func) const
+{
+	uint32_t value = 0;
+	for (auto block_id : get<SPIRFunction>(func).blocks)
+	{
+		auto &block = get<SPIRBlock>(block_id);
+		if (block.terminator != SPIRBlock::Return)
+			continue;
+		if (value)
+			return 0;
+		value = block.return_value;
+	}
+	return value;
+}
+
+// Whether the integer is ((source & mask) >> shift) of a specialization constant or a push constant.
+bool CompilerWGSL::find_source_bits(uint32_t id, SourceBits &bits, uint32_t depth) const
+{
+	auto is_word = [](const SPIRType &type) {
+		return (type.basetype == SPIRType::UInt || type.basetype == SPIRType::Int) && type.width == 32 &&
+		       type.vecsize == 1 && type.columns == 1 && type.array.empty();
+	};
+
+	if (depth == 0)
+		return false;
+
+	if (auto *constant = maybe_get<SPIRConstant>(id))
+	{
+		if (!constant->specialization || !has_decoration(id, DecorationSpecId) ||
+		    !is_word(get<SPIRType>(constant->constant_type)))
+			return false;
+		bits = { { DepthAliasCondition::SpecConstant, get_decoration(id, DecorationSpecId) }, ~0u, 0 };
+		return true;
+	}
+
+	auto itr = definitions.find(id);
+	if (itr == definitions.end())
+		return false;
+	auto *ops = stream(*itr->second);
+
+	switch (static_cast<Op>(itr->second->op))
+	{
+	case OpFunctionCall:
+	{
+		uint32_t value = single_return_value(ops[2]);
+		return value && find_source_bits(value, bits, depth - 1);
+	}
+
+	case OpShiftRightLogical:
+	case OpBitwiseAnd:
+	{
+		auto *operand = maybe_get<SPIRConstant>(ops[3]);
+		if (!operand || operand->specialization || !is_word(get<SPIRType>(operand->constant_type)) ||
+		    !find_source_bits(ops[2], bits, depth - 1))
+			return false;
+		if (itr->second->op == OpBitwiseAnd)
+			bits.mask &= operand->scalar() << bits.shift;
+		else if (operand->scalar() + bits.shift < 32)
+		{
+			bits.shift += operand->scalar();
+			bits.mask &= ~0u << bits.shift;
+		}
+		else
+			return false;
+		return true;
+	}
+
+	case OpLoad:
+	{
+		auto chain = definitions.find(ops[2]);
+		if (chain == definitions.end() || chain->second->op != OpAccessChain || chain->second->length != 4)
+			return false;
+		auto *chain_ops = stream(*chain->second);
+		auto *var = maybe_get<SPIRVariable>(chain_ops[2]);
+		if (!var || var->storage != StorageClassPushConstant)
+			return false;
+		auto &type = get_variable_data_type(*var);
+		uint32_t member = get<SPIRConstant>(chain_ops[3]).scalar();
+		if (type.basetype != SPIRType::Struct || !is_word(get<SPIRType>(type.member_types[member])))
+			return false;
+		bits = { { DepthAliasCondition::PushConstant, type_struct_member_offset(type, member) }, ~0u, 0 };
+		return true;
+	}
+
+	default:
+		return false;
+	}
+}
+
+// What holds if the boolean is true. Anything that is not understood adds no condition.
+CompilerWGSL::NonZeroBits CompilerWGSL::conditions_of_true(const CFG &cfg, uint32_t id, uint32_t depth) const
+{
+	if (depth == 0)
+		return {};
+
+	// A short-circuiting && or ||.
+	auto phi_itr = phi_blocks.find(id);
+	if (phi_itr != phi_blocks.end())
+	{
+		uint32_t dominator = cfg.get_immediate_dominator(phi_itr->second);
+		NonZeroBits result;
+		bool first = true;
+		for (auto &phi : get<SPIRBlock>(phi_itr->second).phi_variables)
+		{
+			if (phi.function_variable != id)
+				continue;
+			auto *constant = maybe_get<SPIRConstant>(phi.local_variable);
+			if (constant && !constant->specialization && constant->scalar() == 0)
+				continue;
+			auto conditions = conditions_of_both(conditions_of_true(cfg, phi.local_variable, depth - 1),
+			                                     conditions_of_block(cfg, phi.parent, dominator, depth - 1));
+			result = first ? conditions : conditions_of_either(result, conditions);
+			first = false;
+		}
+		return result;
+	}
+
+	auto itr = definitions.find(id);
+	if (itr == definitions.end())
+		return {};
+	auto *ops = stream(*itr->second);
+
+	switch (static_cast<Op>(itr->second->op))
+	{
+	case OpFunctionCall:
+	{
+		uint32_t value = single_return_value(ops[2]);
+		return value ? conditions_of_true(get_cfg_for_function(ops[2]), value, depth - 1) : NonZeroBits();
+	}
+
+	case OpLogicalAnd:
+		return conditions_of_both(conditions_of_true(cfg, ops[2], depth - 1), conditions_of_true(cfg, ops[3], depth - 1));
+
+	case OpLogicalOr:
+		return conditions_of_either(conditions_of_true(cfg, ops[2], depth - 1), conditions_of_true(cfg, ops[3], depth - 1));
+
+	case OpINotEqual:
+	{
+		auto *zero = maybe_get<SPIRConstant>(ops[3]);
+		SourceBits bits;
+		if (!zero || zero->specialization || zero->scalar() != 0 || !find_source_bits(ops[2], bits, depth - 1))
+			return {};
+		return { { bits.source, bits.mask } };
+	}
+
+	default:
+		return {};
+	}
+}
+
+// What holds in a block because of the branches that lead to it from a block that dominates it.
+CompilerWGSL::NonZeroBits CompilerWGSL::conditions_of_block(const CFG &cfg, uint32_t block, uint32_t from,
+                                                            uint32_t depth) const
+{
+	NonZeroBits result;
+	while (block != from)
+	{
+		uint32_t dominator = cfg.get_immediate_dominator(block);
+		if (dominator == 0 || dominator == block)
+			break;
+		auto &branch = get<SPIRBlock>(dominator);
+		if (branch.terminator == SPIRBlock::Select && branch.true_block == block && branch.false_block != block &&
+		    cfg.get_preceding_edges(block).size() == 1)
+			result = conditions_of_both(move(result), conditions_of_true(cfg, branch.condition, depth));
+		block = dominator;
+	}
+	return result;
+}
+
+string CompilerWGSL::use_depth_alias(uint32_t var, const NonZeroBits &conditions)
+{
+	if (depth_aliases_used.insert(var).second)
+		force_recompile();
+
+	NonZeroBits use = conditions;
+	if (current_emitting_block)
+		use = conditions_of_both(move(use), conditions_of_block(get_cfg_for_current_function(),
+		                                                        current_emitting_block->self, 0, 8));
+	auto itr = depth_alias_conditions.find(var);
+	if (itr == depth_alias_conditions.end())
+		depth_alias_conditions[var] = use;
+	else
+		itr->second = conditions_of_either(itr->second, use);
+
+	return join(to_name(var), "_float");
+}
+
+string CompilerWGSL::depth_alias_type(const SPIRType &type) const
+{
+	return join("texture_", type.image.dim == DimCube ? "cube" : "2d", type.image.arrayed ? "_array" : "", "<f32>");
+}
+
+bool CompilerWGSL::is_resource_active(VariableID id) const
+{
+	if (ir.is_library_module)
+		return true;
+	return active_resource_vars.count(id) != 0;
+}
+
+bool CompilerWGSL::is_resource_array_element_active(VariableID id, uint32_t element) const
+{
+	if (ir.is_library_module)
+		return true;
+	if (active_resource_vars.count(id) == 0)
+		return false;
+	auto itr = active_resource_array_elements.find(id);
+	if (itr == active_resource_array_elements.end())
+		return true;
+	return itr->second.count(element) != 0;
+}
+
+void CompilerWGSL::analyze_active_resources()
+{
+	active_resource_vars.clear();
+	active_resource_array_elements.clear();
+
+	if (ir.is_library_module)
+		return;
+
+	active_resource_vars = get_active_interface_variables();
+
+	struct ResourceArrayUsageHandler : OpcodeHandler
+	{
+		const CompilerWGSL &wgsl;
+		std::unordered_map<VariableID, std::unordered_set<uint32_t>> &elements;
+
+		ResourceArrayUsageHandler(CompilerWGSL &compiler_,
+		                          std::unordered_map<VariableID, std::unordered_set<uint32_t>> &elements_)
+		    : OpcodeHandler(compiler_)
+		    , wgsl(compiler_)
+		    , elements(elements_)
+		{
+		}
+
+		bool handle(Op opcode, const uint32_t *args, uint32_t length) override
+		{
+			if ((opcode == OpAccessChain || opcode == OpInBoundsAccessChain) && length >= 4)
+			{
+				uint32_t array_size = 0;
+				uint32_t var_id = args[2];
+				if (wgsl.is_resource_array_variable(var_id, array_size))
+				{
+					uint32_t idx_id = args[3];
+					auto &set = elements[VariableID(var_id)];
+					auto *c = wgsl.maybe_get<SPIRConstant>(idx_id);
+					if (c && !c->specialization)
+					{
+						uint32_t ci = c->scalar();
+						if (ci >= array_size)
+							ci = array_size - 1;
+						set.insert(ci);
+					}
+					else
+					{
+						for (uint32_t i = 0; i < array_size; i++)
+							set.insert(i);
+					}
+				}
+			}
+			return true;
+		}
+	};
+
+	ResourceArrayUsageHandler handler(*this, active_resource_array_elements);
+	traverse_all_reachable_opcodes(get<SPIRFunction>(ir.default_entry_point), handler);
+
+	for (VariableID var_id : active_resource_vars)
+	{
+		uint32_t array_size = 0;
+		if (is_resource_array_variable(var_id, array_size))
+		{
+			auto itr = active_resource_array_elements.find(var_id);
+			if (itr == active_resource_array_elements.end() || itr->second.empty())
+			{
+				auto &set = active_resource_array_elements[var_id];
+				for (uint32_t i = 0; i < array_size; i++)
+					set.insert(i);
+			}
+		}
+	}
+}
+
+string CompilerWGSL::binding_attributes(uint32_t var_id, bool sampler_part, uint32_t binding_offset)
 {
 	uint32_t group = get_decoration(var_id, DecorationDescriptorSet);
 	uint32_t binding = get_decoration(var_id, DecorationBinding);
@@ -2673,9 +3697,160 @@ string CompilerWGSL::binding_attributes(uint32_t var_id, bool sampler_part)
 			binding = itr->second;
 	}
 	else if (sampler_part)
-		binding += wgsl_options.combined_sampler_binding_offset;
+	{
+		auto itr = sampler_part_bindings.find(var_id);
+		if (itr != sampler_part_bindings.end())
+			binding = itr->second;
+		else
+			binding += wgsl_options.combined_sampler_binding_offset;
+	}
+
+	binding += binding_offset;
 
 	return join("@group(", group, ") @binding(", binding, ") ");
+}
+
+uint32_t CompilerWGSL::get_resource_array_size(const SPIRType &type, uint32_t var_id) const
+{
+	if (type.array.empty())
+		return 0;
+	if (type.array.size() > 1)
+		SPIRV_CROSS_THROW(join("Multidimensional arrays of textures or samplers ('", to_name(var_id),
+		                       "') are not supported in WGSL."));
+	uint32_t size = 0;
+	if (type.array_size_literal[0])
+	{
+		size = type.array[0];
+	}
+	else
+	{
+		auto *c = maybe_get<SPIRConstant>(type.array[0]);
+		if (!c || c->specialization)
+			SPIRV_CROSS_THROW(join("Specialization-constant-sized arrays of textures or samplers ('", to_name(var_id),
+			                       "') are not supported in WGSL."));
+		size = c->scalar();
+	}
+	if (size == 0)
+		SPIRV_CROSS_THROW(join("Runtime-sized arrays of textures or samplers ('", to_name(var_id),
+		                       "') are not supported in WGSL."));
+	return size;
+}
+
+bool CompilerWGSL::is_resource_array_variable(uint32_t var_id, uint32_t &array_size) const
+{
+	auto *var = maybe_get<SPIRVariable>(var_id);
+	if (!var || var->storage != StorageClassUniformConstant)
+		return false;
+	auto &type = get_variable_data_type(*var);
+	if (type.array.empty())
+		return false;
+	if (type.basetype != SPIRType::Image && type.basetype != SPIRType::SampledImage &&
+	    type.basetype != SPIRType::Sampler)
+		return false;
+	array_size = get_resource_array_size(type, var_id);
+	return true;
+}
+
+void CompilerWGSL::collect_dynamic_resource_accesses(uint32_t id, SmallVector<uint32_t> &out) const
+{
+	auto add_unique = [&](uint32_t rid)
+	{
+		if (resource_array_accesses.count(rid) == 0)
+			return;
+		if (find(out.begin(), out.end(), rid) == out.end())
+			out.push_back(rid);
+	};
+
+	if (auto *combined = maybe_get<SPIRCombinedImageSampler>(id))
+	{
+		add_unique(combined->image);
+		if (combined->sampler)
+			add_unique(combined->sampler);
+	}
+	else
+	{
+		add_unique(id);
+	}
+}
+
+void CompilerWGSL::emit_with_dynamic_resource_switch(uint32_t result_type_id, uint32_t result_id,
+                                                     const SmallVector<uint32_t> &resource_ids,
+                                                     const std::function<void(const std::string &)> &emit_case)
+{
+	SmallVector<uint32_t> dyn_ids;
+	for (auto rid : resource_ids)
+		collect_dynamic_resource_accesses(rid, dyn_ids);
+
+	if (dyn_ids.empty())
+	{
+		emit_case("");
+		return;
+	}
+
+	string lhs;
+	if (result_type_id != 0 && result_id != 0)
+	{
+		auto &result_type = get<SPIRType>(result_type_id);
+		if (result_type.basetype != SPIRType::Void)
+		{
+			if (!block_temporary_hoisting && current_continue_block && !hoisted_temporaries.count(result_id))
+			{
+				hoisted_temporaries.insert(result_id);
+				force_recompile();
+			}
+			add_local_variable_name(result_id);
+			lhs = to_name(result_id);
+			if (!hoisted_temporaries.count(result_id))
+				statement("var ", lhs, " : ", type_to_glsl(result_type), ";");
+		}
+	}
+
+	std::function<void(size_t)> emit_level = [&](size_t depth)
+	{
+		if (depth == dyn_ids.size())
+		{
+			emit_case(lhs);
+			return;
+		}
+
+		uint32_t dyn_id = dyn_ids[depth];
+		const ResourceArrayAccess access = resource_array_accesses.at(dyn_id);
+		string base_name = to_name(access.var_id);
+
+		if (access.array_size == 1)
+		{
+			active_resource_override[dyn_id] = join(base_name, "_0");
+			emit_level(depth + 1);
+			active_resource_override.erase(dyn_id);
+			return;
+		}
+
+		string idx_expr = access.index_expr;
+		auto &idx_type = expression_type(access.index_id);
+		if (idx_type.basetype != SPIRType::UInt)
+			idx_expr = join("u32(", idx_expr, ")");
+
+		statement("switch (", idx_expr, ")");
+		begin_scope();
+		for (uint32_t i = 0; i < access.array_size; i++)
+		{
+			if (i + 1 < access.array_size)
+				statement("case ", i, "u:");
+			else
+				statement("default:");
+			begin_scope();
+			active_resource_override[dyn_id] = join(base_name, "_", i);
+			emit_level(depth + 1);
+			end_scope();
+		}
+		active_resource_override.erase(dyn_id);
+		end_scope();
+	};
+
+	emit_level(0);
+
+	if (!lhs.empty())
+		set<SPIRExpression>(result_id, lhs, result_type_id, true);
 }
 
 void CompilerWGSL::resolve_binding_conflicts()
@@ -2783,6 +3958,134 @@ void CompilerWGSL::resolve_binding_conflicts()
 		(res.sampler_part ? resolved_sampler_bindings : resolved_bindings)[res.var_id] = res.binding;
 }
 
+bool CompilerWGSL::valid_uniform_layout(uint32_t type_id)
+{
+	auto &type = get<SPIRType>(type_id);
+	if (!type.array.empty())
+	{
+		if (!type.array_size_literal.back() || !type.array.back())
+			SPIRV_CROSS_THROW("WGSL uniform arrays require a fixed literal size.");
+		return get_decoration(type_id, DecorationArrayStride) % 16 == 0 && valid_uniform_layout(type.parent_type);
+	}
+
+	for (uint32_t i = 0; i < type.member_types.size(); i++)
+	{
+		uint32_t id = type.member_types[i];
+		auto &member = get<SPIRType>(id);
+		if (member.array.empty() && member.basetype != SPIRType::Struct)
+			continue;
+		uint32_t offset = get_member_decoration(type.self, i, DecorationOffset);
+		if (offset % 16 || !valid_uniform_layout(id))
+			return false;
+		if (member.array.empty() && i + 1 < type.member_types.size())
+		{
+			uint32_t align, size;
+			wgsl_layout(id, false, align, size);
+			if (get_member_decoration(type.self, i + 1, DecorationOffset) < offset + round_up(size, 16))
+				return false;
+		}
+	}
+	return true;
+}
+
+string CompilerWGSL::uniform_value(const string &raw, uint32_t type_id, uint32_t offset, bool transpose)
+{
+	auto &type = get<SPIRType>(type_id);
+	string args;
+	if (!type.array.empty())
+	{
+		if (!type.array_size_literal.back() || !type.array.back())
+			SPIRV_CROSS_THROW("Cannot reconstruct a WGSL uniform array without a fixed literal size.");
+		uint32_t align, size;
+		wgsl_layout(type.parent_type, transpose, align, size);
+		uint32_t stride = round_up(size, align);
+		for (uint32_t i = 0; i < type.array.back(); i++)
+			args += join(i ? ", " : "", uniform_value(raw, type.parent_type, offset + i * stride, transpose));
+	}
+	else if (type.basetype == SPIRType::Struct)
+	{
+		for (uint32_t i = 0; i < type.member_types.size(); i++)
+		{
+			uint32_t physical = get_extended_member_decoration(type.self, i, SPIRVCrossDecorationPhysicalTypeID);
+			uint32_t start = offset + get_member_decoration(type.self, i, DecorationOffset);
+			bool row_major = !physical && has_member_decoration(type.self, i, DecorationRowMajor);
+			args += join(i ? ", " : "",
+			             uniform_value(raw, physical ? physical : uint32_t(type.member_types[i]), start, row_major));
+		}
+	}
+	else
+	{
+		if (type.width != 32 || (type.basetype != SPIRType::Float && type.basetype != SPIRType::Int &&
+		                         type.basetype != SPIRType::UInt))
+			SPIRV_CROSS_THROW("Raw WGSL uniforms require f32, i32 or u32 components.");
+
+		auto column = type;
+		if (transpose && column.columns > 1)
+			swap(column.columns, column.vecsize);
+		uint32_t count = column.columns;
+		column.columns = 1;
+		uint32_t stride = column.vecsize == 3 ? 16 : column.vecsize * 4;
+		for (uint32_t i = 0; i < count; i++, offset += stride)
+		{
+			string value = join(raw, "[", offset / 16, "]");
+			if (column.vecsize < 4)
+				value += "." + string("xyzw").substr(offset % 16 / 4, column.vecsize);
+			if (column.basetype != SPIRType::UInt)
+				value = join("bitcast<", type_to_glsl(column), ">(", value, ")");
+			if (count == 1)
+				return value;
+			args += join(i ? ", " : "", value);
+		}
+	}
+	return join(declared_type_to_wgsl(type_id, transpose), "(", args, ")");
+}
+
+void CompilerWGSL::emit_uniform_block(const SPIRVariable &var, const string &attributes)
+{
+	auto &type = get<SPIRType>(var.basetype);
+	string name = to_name(var.self);
+	string decl = type_to_glsl(type, var.self);
+	if (valid_uniform_layout(type.self))
+	{
+		statement(attributes, "var<uniform> ", name, " : ", decl, ";");
+		return;
+	}
+
+	// Preserve the host layout without requiring uniform_buffer_standard_layout.
+	uint32_t align, size;
+	wgsl_layout(type.self, false, align, size);
+	string raw = name + "_raw", load = name + "_load";
+	for (auto *unique : { &raw, &load })
+	{
+		ParsedIR::sanitize_underscores(*unique);
+		update_name_cache(resource_names, block_names, *unique);
+	}
+	statement(attributes, "var<uniform> ", raw, " : array<vec4<u32>, ", round_up(size, 16) / 16, ">;");
+	statement("fn ", load, "() -> ", decl);
+	begin_scope();
+	statement("return ", uniform_value(raw, type.self, 0, false), ";");
+	end_scope();
+	uniform_loads[var.self] = load;
+}
+
+// A private copy of a uniform would not count as uniform, so barriers could not depend on it. A local one does.
+void CompilerWGSL::emit_uniform_copies(const SPIRFunction &func)
+{
+	std::set<uint32_t> used;
+	for (auto &block : func.blocks)
+	{
+		for (auto &i : get<SPIRBlock>(block).ops)
+		{
+			auto *ops = stream(i);
+			for (uint32_t j = 0; j < i.length; j++)
+				if (uniform_loads.count(ops[j]))
+					used.insert(ops[j]);
+		}
+	}
+	for (uint32_t id : used)
+		statement("var ", to_name(id), " = ", uniform_loads[id], "();");
+}
+
 void CompilerWGSL::emit_buffer_block(const SPIRVariable &var)
 {
 	auto &type = get<SPIRType>(var.basetype);
@@ -2802,7 +4105,10 @@ void CompilerWGSL::emit_buffer_block(const SPIRVariable &var)
 		space = readonly ? "storage, read" : "storage, read_write";
 	}
 	else
-		space = "uniform";
+	{
+		emit_uniform_block(var, binding_attributes(var.self));
+		return;
+	}
 
 	statement(binding_attributes(var.self), "var<", space, "> ", to_name(var.self), " : ",
 	          type_to_glsl(type, var.self), ";");
@@ -2810,7 +4116,6 @@ void CompilerWGSL::emit_buffer_block(const SPIRVariable &var)
 
 void CompilerWGSL::emit_push_constant_block(const SPIRVariable &var)
 {
-	auto &type = get<SPIRType>(var.basetype);
 	add_resource_name(var.self);
 
 	uint32_t group = wgsl_options.push_constant_group;
@@ -2820,18 +4125,51 @@ void CompilerWGSL::emit_push_constant_block(const SPIRVariable &var)
 	if (has_decoration(var.self, DecorationBinding))
 		binding = get_decoration(var.self, DecorationBinding);
 
-	statement("@group(", group, ") @binding(", binding, ") var<uniform> ", to_name(var.self), " : ",
-	          type_to_glsl(type, var.self), ";");
+	emit_uniform_block(var, join("@group(", group, ") @binding(", binding, ") "));
 }
 
 void CompilerWGSL::emit_uniform(const SPIRVariable &var)
 {
 	auto &type = get<SPIRType>(var.basetype);
-	if (!type.array.empty())
-		SPIRV_CROSS_THROW("Arrays of textures and samplers are not supported in WGSL.");
-
 	add_resource_name(var.self);
 	auto name = to_name(var.self);
+
+	if (!type.array.empty())
+	{
+		uint32_t count = get_resource_array_size(type, var.self);
+		auto &elem_type = get<SPIRType>(get_variable_data_type(var).parent_type);
+		for (uint32_t i = 0; i < count; i++)
+		{
+			if (wgsl_options.omit_unused_resources && !ir.is_library_module &&
+			    !is_resource_array_element_active(var.self, i))
+				continue;
+			string elem_name = join(name, "_", i);
+			resource_names.insert(elem_name);
+			switch (type.basetype)
+			{
+			case SPIRType::SampledImage:
+			{
+				statement(binding_attributes(var.self, false, i), "var ", elem_name, " : ",
+				          type_to_glsl(elem_type, var.self), ";");
+				string samp_name = join(elem_name, "_sampler");
+				resource_names.insert(samp_name);
+				statement(binding_attributes(var.self, true, i), "var ", samp_name, " : ",
+				          is_comparison_sampler(var.self) ? "sampler_comparison" : "sampler", ";");
+				break;
+			}
+
+			case SPIRType::Image:
+			case SPIRType::Sampler:
+				statement(binding_attributes(var.self, false, i), "var ", elem_name, " : ",
+				          type_to_glsl(elem_type, var.self), ";");
+				break;
+
+			default:
+				SPIRV_CROSS_THROW("Uniform type is not supported in WGSL.");
+			}
+		}
+		return;
+	}
 
 	switch (type.basetype)
 	{
@@ -2843,7 +4181,20 @@ void CompilerWGSL::emit_uniform(const SPIRVariable &var)
 
 	case SPIRType::Image:
 	case SPIRType::Sampler:
+		if (is_buffer_image(var.self))
+		{
+			statement(binding_attributes(var.self), "var<storage, read_write> ", name, " : ",
+			          buffer_image_layouts[buffer_image_layout(var.self)].name, ";");
+			break;
+		}
 		statement(binding_attributes(var.self), "var ", name, " : ", type_to_glsl(type, var.self), ";");
+		if (depth_aliases_used.count(var.self))
+		{
+			string alias_name = join(name, "_float");
+			resource_names.insert(alias_name);
+			statement("@group(", get_decoration(var.self, DecorationDescriptorSet), ") @binding(",
+			          depth_alias_bindings[var.self], ") var ", alias_name, " : ", depth_alias_type(type), ";");
+		}
 		break;
 
 	default:
@@ -2853,6 +4204,7 @@ void CompilerWGSL::emit_uniform(const SPIRVariable &var)
 
 void CompilerWGSL::emit_resources()
 {
+	uniform_loads.clear();
 	auto &execution = get_entry_point();
 
 	replace_illegal_names();
@@ -2860,6 +4212,8 @@ void CompilerWGSL::emit_resources()
 	emit_constants_and_structs();
 
 	bool emitted = false;
+
+	const bool filter_unused = wgsl_options.omit_unused_resources && !ir.is_library_module;
 
 	// Output UBOs and SSBOs
 	ir.for_each_typed_id<SPIRVariable>(
@@ -2874,6 +4228,8 @@ void CompilerWGSL::emit_resources()
 		    if (var.storage != StorageClassFunction && type.pointer && is_block_storage && !is_hidden_variable(var) &&
 		        has_block_flags)
 		    {
+			    if (filter_unused && !is_resource_active(var.self))
+				    return;
 			    emit_buffer_block(var);
 			    emitted = true;
 		    }
@@ -2887,6 +4243,8 @@ void CompilerWGSL::emit_resources()
 		    if (var.storage != StorageClassFunction && type.pointer && type.storage == StorageClassPushConstant &&
 		        !is_hidden_variable(var))
 		    {
+			    if (filter_unused && !is_resource_active(var.self))
+				    return;
 			    emit_push_constant_block(var);
 			    emitted = true;
 		    }
@@ -2900,6 +4258,8 @@ void CompilerWGSL::emit_resources()
 		    if (var.storage != StorageClassFunction && !is_builtin_variable(var) && !var.remapped_variable &&
 		        type.pointer && type.storage == StorageClassUniformConstant && !is_hidden_variable(var))
 		    {
+			    if (filter_unused && !is_resource_active(var.self))
+				    return;
 			    emit_uniform(var);
 			    emitted = true;
 		    }
@@ -2930,8 +4290,20 @@ void CompilerWGSL::emit_resources()
 			    if (builtin == BuiltInClipDistance)
 				    clip_distance_count =
 				        get_variable_data_type(var).array.empty() ? 1 : get_variable_data_type(var).array.back();
+			    string init;
+			    if (builtin == BuiltInPointCoord)
+				    init = " = vec2f(0.5)";
+			    else if (builtin == BuiltInViewIndex && var.storage == StorageClassInput)
+			    {
+				    // The driver renders a multiview pass once per view, with a pipeline that sets this.
+				    statement("@id(65535) override godot_view_index : u32 = 0u;");
+				    init = join(" = ", type_to_glsl(get_variable_data_type(var)), "(godot_view_index)");
+			    }
+			    else if (builtin == BuiltInSubgroupSize && wgsl_options.emulate_subgroups)
+				    init = " = 1u";
 			    statement("var<private> ", builtin_to_glsl(builtin, var.storage), " : ",
-			              type_to_glsl(get_variable_data_type(var)), ";");
+			              type_to_glsl(get_variable_data_type(var)), init, ";");
+			    private_types.push_back(get_variable_data_type_id(var));
 			    emitted = true;
 		    }
 		    else if (is_builtin_type(get_variable_data_type(var)))
@@ -2951,6 +4323,7 @@ void CompilerWGSL::emit_resources()
 					    clip_distance_count = member_type.array.empty() ? 1 : member_type.array.back();
 				    statement("var<private> ", builtin_to_glsl(builtin, var.storage), " : ", type_to_glsl(member_type),
 				              ";");
+				    private_types.push_back(block_type.member_types[i]);
 				    emitted = true;
 			    }
 		    }
@@ -2959,9 +4332,22 @@ void CompilerWGSL::emit_resources()
 			    add_resource_name(var.self);
 			    statement("var<private> ", to_name(var.self), " : ",
 			              type_to_glsl(get_variable_data_type(var), var.self), ";");
+			    private_types.push_back(get_variable_data_type_id(var));
 			    emitted = true;
 		    }
 	    });
+
+	// Subpass inputs require @builtin(position) (gl_FragCoord) in fragment shaders.
+	if (uses_subpass_input && execution.model == ExecutionModelFragment)
+	{
+		uint32_t fragcoord_key = (uint32_t(StorageClassInput) << 16) | uint32_t(BuiltInFragCoord);
+		if (!emitted_builtins.count(fragcoord_key))
+		{
+			emitted_builtins.insert(fragcoord_key);
+			statement("var<private> ", builtin_to_glsl(BuiltInFragCoord, StorageClassInput), " : vec4f;");
+			emitted = true;
+		}
+	}
 
 	// Global variables.
 	for (auto global : global_variables)
@@ -2977,6 +4363,8 @@ void CompilerWGSL::emit_resources()
 
 			add_resource_name(var.self);
 			statement(variable_decl(var), ";");
+			if (var.storage == StorageClassPrivate)
+				private_types.push_back(get_variable_data_type_id(var));
 			emitted = true;
 		}
 	}
@@ -3078,6 +4466,15 @@ void CompilerWGSL::add_stage_io_builtin(SmallVector<StageIOMember> &members, Bui
 		}
 		if (builtin == BuiltInPosition && storage == StorageClassInput)
 			return;
+		// Points are always one pixel in WGSL, so gl_PointCoord is the pixel center (see the private variable).
+		if (builtin == BuiltInPointCoord && storage == StorageClassInput)
+			return;
+		// WGSL has no multiview; the private variable reads the godot_view_index override instead.
+		if (builtin == BuiltInViewIndex && storage == StorageClassInput)
+			return;
+		// WGSL does not run side effects (or report anything) for helper invocations, so the private variable is false.
+		if (builtin == BuiltInHelperInvocation && storage == StorageClassInput)
+			return;
 		if (builtin == BuiltInClipDistance)
 		{
 			warn(WGSL_WARNING_IGNORED_BUILTIN,
@@ -3091,7 +4488,12 @@ void CompilerWGSL::add_stage_io_builtin(SmallVector<StageIOMember> &members, Bui
 	if (builtin == BuiltInClipDistance)
 		require_enable(requires_clip_distances);
 	if (builtin == BuiltInSubgroupSize || builtin == BuiltInSubgroupLocalInvocationId)
+	{
+		// The private variables already have the values of a single invocation subgroup.
+		if (wgsl_options.emulate_subgroups)
+			return;
 		require_enable(requires_subgroups);
+	}
 
 	(void)execution;
 	auto &type = get<SPIRType>(type_id);
@@ -3217,6 +4619,25 @@ void CompilerWGSL::emit_entry_point_wrapper()
 		}
 	}
 
+	if (execution.model == ExecutionModelFragment && uses_subpass_input)
+	{
+		bool has_position = false;
+		for (auto &m : inputs)
+			if (m.attributes.find("@builtin(position)") != string::npos)
+				has_position = true;
+		if (!has_position)
+		{
+			StageIOMember member;
+			member.name = builtin_to_glsl(BuiltInFragCoord, StorageClassInput);
+			member.lhs = member.name;
+			member.type_id = 0;
+			member.wgsl_type = "vec4f";
+			member.attributes = "@builtin(position) ";
+			member.sort_key = 0x10000 + uint32_t(BuiltInFragCoord);
+			inputs.push_back(std::move(member));
+		}
+	}
+
 	if (!inputs.empty())
 	{
 		statement("struct SPIRV_Cross_Input");
@@ -3276,10 +4697,13 @@ void CompilerWGSL::emit_entry_point_wrapper()
 
 	for (auto &m : inputs)
 	{
-		auto &type = get<SPIRType>(m.type_id);
 		string value = join("stage_input.", m.name);
-		if (type_to_glsl(type) != m.wgsl_type)
-			value = join(type_to_glsl(type), "(", value, ")");
+		if (m.type_id != 0)
+		{
+			auto &type = get<SPIRType>(m.type_id);
+			if (type_to_glsl(type) != m.wgsl_type)
+				value = join(type_to_glsl(type), "(", value, ")");
+		}
 		statement(m.lhs, " = ", value, ";");
 	}
 
@@ -3358,7 +4782,7 @@ string CompilerWGSL::to_function_name(const TextureFunctionNameArguments &args)
 		return args.has_dref ? "textureGatherCompare" : "textureGather";
 	if (args.has_dref)
 		return (args.lod || args.has_grad || !implicit_lod) ? "textureSampleCompareLevel" : "textureSampleCompare";
-	if (args.has_grad)
+	if (args.has_grad || !resource_gradient_prefix.empty())
 		return "textureSampleGrad";
 	if (args.lod)
 		return "textureSampleLevel";
@@ -3391,6 +4815,15 @@ string CompilerWGSL::to_function_args(const TextureFunctionArguments &args, bool
 	uint32_t img = args.base.img;
 	bool implicit_lod = implicit_lod_allowed();
 	bool depth = is_depth_texture(img);
+
+	// A depth image sampled without a comparison reads its float alias, if the caller provided one.
+	uint32_t depth_alias_var = 0;
+	if (depth && !args.dref && !args.base.is_fetch)
+	{
+		depth_alias_var = depth_alias_variable(img);
+		if (depth_alias_var)
+			depth = false;
+	}
 
 	uint32_t dims = 2;
 	switch (imgtype.image.dim)
@@ -3452,7 +4885,7 @@ string CompilerWGSL::to_function_args(const TextureFunctionArguments &args, bool
 			arglist.push_back("0");
 	}
 
-	arglist.push_back(to_image_expression(img));
+	arglist.push_back(depth_alias_var ? use_depth_alias(depth_alias_var, {}) : to_image_expression(img));
 	arglist.push_back(to_sampler_expression(img));
 
 	// Coordinates.
@@ -3491,6 +4924,11 @@ string CompilerWGSL::to_function_args(const TextureFunctionArguments &args, bool
 	else if (args.base.is_gather)
 	{
 		// Nothing more.
+	}
+	else if (!resource_gradient_prefix.empty())
+	{
+		arglist.push_back(resource_gradient_prefix + "x");
+		arglist.push_back(resource_gradient_prefix + "y");
 	}
 	else if (args.grad_x && args.grad_y)
 	{
@@ -3541,62 +4979,88 @@ void CompilerWGSL::emit_image_query(const Instruction &instruction)
 	uint32_t img = ops[2];
 	auto &result_type = get<SPIRType>(result_type_id);
 	auto &type = expression_type(img);
-	string img_expr = to_image_expression(img);
 
 	auto scalar_type = result_type;
 	scalar_type.vecsize = 1;
 	string scalar = type_to_glsl(scalar_type);
 
-	string expr;
-	switch (opcode)
+	string lod_expr;
+	if (opcode == OpImageQuerySizeLod)
+		lod_expr = to_unpacked_expression(ops[3]);
+
+	auto build_query_expr = [&]() -> string
 	{
-	case OpImageQuerySizeLod:
-	case OpImageQuerySize:
-	{
-		uint32_t dims = 2;
-		switch (type.image.dim)
+		string img_expr = to_image_expression(img);
+		auto *var = maybe_get_backing_variable(img);
+		if (var && is_buffer_image(var->self))
 		{
-		case Dim1D:
-			dims = 1;
-			break;
-		case Dim3D:
-			dims = 3;
-			break;
-		default:
-			dims = 2;
-			break;
+			if (opcode != OpImageQuerySize)
+				SPIRV_CROSS_THROW("Unsupported image query.");
+			return join(type_to_glsl(result_type), "(", img_expr, ".size",
+			            result_type.vecsize == 3 ? ".xyz" : result_type.vecsize == 2 ? ".xy" : ".x", ")");
 		}
 
-		string dim_expr;
+		switch (opcode)
+		{
+		case OpImageQuerySizeLod:
+		case OpImageQuerySize:
+		{
+			uint32_t dims = 2;
+			switch (type.image.dim)
+			{
+			case Dim1D:
+				dims = 1;
+				break;
+			case Dim3D:
+				dims = 3;
+				break;
+			default:
+				dims = 2;
+				break;
+			}
+
+			string dim_expr;
+			if (opcode == OpImageQuerySizeLod)
+				dim_expr = join("textureDimensions(", img_expr, ", ", lod_expr, ")");
+			else
+				dim_expr = join("textureDimensions(", img_expr, ")");
+
+			auto dim_type = result_type;
+			dim_type.vecsize = dims;
+			dim_expr = join(type_to_glsl(dim_type), "(", dim_expr, ")");
+
+			if (type.image.arrayed)
+				return join(type_to_glsl(result_type), "(", dim_expr, ", ", scalar, "(textureNumLayers(", img_expr,
+				            ")))");
+			return dim_expr;
+		}
+
+		case OpImageQueryLevels:
+			return join(scalar, "(textureNumLevels(", img_expr, "))");
+
+		case OpImageQuerySamples:
+			return join(scalar, "(textureNumSamples(", img_expr, "))");
+
+		default:
+			SPIRV_CROSS_THROW("Unsupported image query.");
+		}
+	};
+
+	SmallVector<uint32_t> dyn_ids;
+	collect_dynamic_resource_accesses(img, dyn_ids);
+	if (!dyn_ids.empty())
+	{
+		emit_with_dynamic_resource_switch(result_type_id, id, { img }, [&](const string &lhs)
+		{
+			statement(lhs, " = ", build_query_expr(), ";");
+		});
 		if (opcode == OpImageQuerySizeLod)
-			dim_expr = join("textureDimensions(", img_expr, ", ", to_unpacked_expression(ops[3]), ")");
-		else
-			dim_expr = join("textureDimensions(", img_expr, ")");
-
-		auto dim_type = result_type;
-		dim_type.vecsize = dims;
-		dim_expr = join(type_to_glsl(dim_type), "(", dim_expr, ")");
-
-		if (type.image.arrayed)
-			expr = join(type_to_glsl(result_type), "(", dim_expr, ", ", scalar, "(textureNumLayers(", img_expr, ")))");
-		else
-			expr = dim_expr;
-		break;
+			inherit_expression_dependencies(id, ops[3]);
 	}
-
-	case OpImageQueryLevels:
-		expr = join(scalar, "(textureNumLevels(", img_expr, "))");
-		break;
-
-	case OpImageQuerySamples:
-		expr = join(scalar, "(textureNumSamples(", img_expr, "))");
-		break;
-
-	default:
-		SPIRV_CROSS_THROW("Unsupported image query.");
+	else
+	{
+		emit_op(result_type_id, id, build_query_expr(), true);
 	}
-
-	emit_op(result_type_id, id, expr, true);
 }
 
 void CompilerWGSL::emit_atomic_op(const Instruction &instruction)
@@ -3663,8 +5127,7 @@ void CompilerWGSL::emit_atomic_op(const Instruction &instruction)
 		auto new_value = join(is_min ? "min(" : "max(", bitcast_expression(op_type, ptr_type.basetype, old_value),
 		                      ", ", bitcast_expression(op_type, ptr_type.basetype, value_expr(ops[5])), ")");
 		statement(old_value, " = atomicLoad(", ptr_expr, ");");
-		statement("loop");
-		begin_scope();
+		begin_while_loop("");
 		statement("let ", exchange, " = atomicCompareExchangeWeak(", ptr_expr, ", ", old_value, ", ",
 		          bitcast_expression(ptr_type, op_type.basetype, new_value), ");");
 		statement("if (", exchange, ".exchanged)");
@@ -3810,6 +5273,79 @@ void CompilerWGSL::cast_to_variable_store(uint32_t, string &, const SPIRType &)
 {
 }
 
+void CompilerWGSL::emit_single_invocation_subgroup_op(const Instruction &i)
+{
+	const uint32_t *ops = stream(i);
+	auto op = static_cast<Op>(i.op);
+	uint32_t result_type = ops[0];
+	uint32_t id = ops[1];
+
+	auto emit_value = [&](uint32_t value)
+	{
+		emit_op(result_type, id, to_unpacked_expression(value), should_forward(value));
+		inherit_expression_dependencies(id, value);
+	};
+
+	switch (op)
+	{
+	case OpGroupNonUniformElect:
+		emit_op(result_type, id, "true", true);
+		break;
+
+	case OpGroupNonUniformAll:
+	case OpGroupNonUniformAny:
+	case OpGroupNonUniformBroadcast:
+	case OpGroupNonUniformBroadcastFirst:
+	case OpGroupNonUniformShuffle:
+	case OpGroupNonUniformShuffleXor:
+	case OpGroupNonUniformShuffleUp:
+	case OpGroupNonUniformShuffleDown:
+		emit_value(ops[3]);
+		break;
+
+	case OpGroupNonUniformBallot:
+		emit_op(result_type, id, join("vec4u(select(0u, 1u, ", to_unpacked_expression(ops[3]), "), 0u, 0u, 0u)"),
+		        should_forward(ops[3]));
+		inherit_expression_dependencies(id, ops[3]);
+		break;
+
+	case OpGroupNonUniformBallotBitCount:
+		if (static_cast<GroupOperation>(ops[3]) == GroupOperationExclusiveScan)
+			emit_op(result_type, id, "0u", true);
+		else
+		{
+			emit_op(result_type, id, join("(", to_enclosed_expression(ops[4]), ".x & 1u)"), should_forward(ops[4]));
+			inherit_expression_dependencies(id, ops[4]);
+		}
+		break;
+
+	case OpGroupNonUniformIAdd:
+	case OpGroupNonUniformFAdd:
+	case OpGroupNonUniformIMul:
+	case OpGroupNonUniformFMul:
+	case OpGroupNonUniformSMin:
+	case OpGroupNonUniformUMin:
+	case OpGroupNonUniformFMin:
+	case OpGroupNonUniformSMax:
+	case OpGroupNonUniformUMax:
+	case OpGroupNonUniformFMax:
+	case OpGroupNonUniformBitwiseAnd:
+	case OpGroupNonUniformBitwiseOr:
+	case OpGroupNonUniformBitwiseXor:
+	case OpGroupNonUniformLogicalAnd:
+	case OpGroupNonUniformLogicalOr:
+	case OpGroupNonUniformLogicalXor:
+		if (static_cast<GroupOperation>(ops[3]) != GroupOperationReduce &&
+		    static_cast<GroupOperation>(ops[3]) != GroupOperationInclusiveScan)
+			SPIRV_CROSS_THROW("Exclusive subgroup scans are not supported with emulated subgroups in WGSL.");
+		emit_value(ops[4]);
+		break;
+
+	default:
+		SPIRV_CROSS_THROW("Subgroup operation is not supported with emulated subgroups in WGSL.");
+	}
+}
+
 void CompilerWGSL::emit_subgroup_op(const Instruction &i)
 {
 	const uint32_t *ops = stream(i);
@@ -3819,6 +5355,12 @@ void CompilerWGSL::emit_subgroup_op(const Instruction &i)
 
 	if (evaluate_constant_u32(ops[2]) != ScopeSubgroup)
 		SPIRV_CROSS_THROW("Only subgroup scope is supported in WGSL.");
+
+	if (wgsl_options.emulate_subgroups)
+	{
+		emit_single_invocation_subgroup_op(i);
+		return;
+	}
 
 	require_enable(requires_subgroups);
 
@@ -4043,7 +5585,8 @@ void CompilerWGSL::emit_bitfield_op(const Instruction &instruction)
 	case OpBitFieldSExtract:
 	case OpBitFieldUExtract:
 	{
-		auto input_type = opcode == OpBitFieldSExtract ? SPIRType::Int : SPIRType::UInt;
+		auto input_type = opcode == OpBitFieldSExtract ? to_signed_basetype(out_type.width) :
+		                                                to_unsigned_basetype(out_type.width);
 		auto &base_type = expression_type(ops[2]);
 		string base = to_unpacked_expression(ops[2]);
 		if (base_type.basetype != input_type)
@@ -4066,6 +5609,8 @@ void CompilerWGSL::emit_bitfield_op(const Instruction &instruction)
 	case OpBitReverse:
 	{
 		auto &in_type = expression_type(ops[2]);
+		if (is_16bit_integer_type(in_type.self))
+			SPIRV_CROSS_THROW("Counting or reversing the bits of 16-bit integers is not supported in WGSL.");
 		expr = join(opcode == OpBitCount ? "countOneBits(" : "reverseBits(", to_unpacked_expression(ops[2]), ")");
 		if (out_type.basetype != in_type.basetype)
 			expr = bitcast_expression(out_type, in_type.basetype, expr);
@@ -4117,7 +5662,7 @@ string CompilerWGSL::constant_op_expression(const SPIRConstantOp &cop)
 
 bool CompilerWGSL::emit_complex_bitcast(uint32_t, uint32_t, uint32_t)
 {
-	// WGSL bitcast<T>() handles all bitcasts between types of the same size, e.g. u32 <-> vec2<f16>.
+	// Let bitcast_glsl_op select the portable helper for component count changes.
 	return false;
 }
 
@@ -4137,7 +5682,7 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
 	{
 		// WGSL has no unary minus for unsigned integers, so negate by subtracting from zero, which wraps.
 		auto &input_type = expression_type(ops[2]);
-		if (input_type.basetype != SPIRType::UInt)
+		if (input_type.basetype != SPIRType::UInt && input_type.basetype != SPIRType::UShort)
 		{
 			CompilerGLSL::emit_instruction(instruction);
 			break;
@@ -4159,17 +5704,90 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
 		break;
 	}
 
+	case OpAccessChain:
+	case OpInBoundsAccessChain:
+	{
+		uint32_t array_size = 0;
+		if (instruction.length >= 4 && is_resource_array_variable(ops[2], array_size))
+		{
+			uint32_t result_type = ops[0];
+			uint32_t result_id = ops[1];
+			uint32_t var_id = ops[2];
+			uint32_t idx_id = ops[3];
+
+			auto *c = maybe_get<SPIRConstant>(idx_id);
+			if (c && !c->specialization)
+			{
+				uint32_t ci = c->scalar();
+				if (ci >= array_size)
+					ci = array_size - 1;
+				auto &e = set<SPIRExpression>(result_id, join(to_name(var_id), "_", ci), result_type, true);
+				e.loaded_from = var_id;
+				e.access_chain = true;
+			}
+			else
+			{
+				ResourceArrayAccess access;
+				access.var_id = var_id;
+				access.index_id = idx_id;
+				access.index_expr = to_unpacked_expression(idx_id);
+				access.array_size = array_size;
+				resource_array_accesses[result_id] = std::move(access);
+
+				auto &e = set<SPIRExpression>(result_id, join(to_name(var_id), "_0"), result_type, true);
+				e.loaded_from = var_id;
+				e.access_chain = true;
+				inherit_expression_dependencies(result_id, idx_id);
+			}
+			break;
+		}
+		CompilerGLSL::emit_instruction(instruction);
+		break;
+	}
+
+	case OpCopyObject:
+	{
+		auto itr = resource_array_accesses.find(ops[2]);
+		if (itr != resource_array_accesses.end())
+		{
+			ResourceArrayAccess access = itr->second;
+			resource_array_accesses[ops[1]] = access;
+			auto &e = set<SPIRExpression>(ops[1], to_expression(ops[2]), ops[0], true);
+			e.loaded_from = access.var_id;
+			break;
+		}
+		CompilerGLSL::emit_instruction(instruction);
+		break;
+	}
+
 	case OpLoad:
 	{
+		auto res_itr = resource_array_accesses.find(ops[2]);
+		if (res_itr != resource_array_accesses.end())
+		{
+			ResourceArrayAccess access = res_itr->second;
+			resource_array_accesses[ops[1]] = access;
+			auto &e = set<SPIRExpression>(ops[1], to_expression(ops[2]), ops[0], true);
+			e.loaded_from = access.var_id;
+			break;
+		}
 		// The value would be declared without a type, so type_to_glsl() does not see it.
 		if (is_override_sized_array(get<SPIRType>(ops[0])))
 			SPIRV_CROSS_THROW(override_sized_array_error);
-		if (is_atomic_pointer(ops[2]))
+		bool workgroup_uniform = workgroup_uniform_loads.count(ops[1]) != 0;
+		if (workgroup_uniform)
+		{
+			// This is a barrier too, see OpControlBarrier.
+			assert(current_emitting_block);
+			flush_control_dependent_expressions(current_emitting_block->self);
+			flush_all_active_variables();
+		}
+		if (workgroup_uniform || is_atomic_pointer(ops[2]))
 		{
 			uint32_t result_type = ops[0];
 			uint32_t id = ops[1];
 			forced_temporaries.insert(id);
-			auto expr = join("atomicLoad(&", to_expression(ops[2]), ")");
+			auto expr = join(workgroup_uniform ? "workgroupUniformLoad(&" : "atomicLoad(&", to_expression(ops[2]), ")");
 			auto basetype = atomic_basetype(ops[2]);
 			auto &out_type = get<SPIRType>(result_type);
 			if (out_type.basetype != basetype)
@@ -4335,7 +5953,7 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
 	case OpSConvert:
 	{
 		auto &out_type = get<SPIRType>(ops[0]);
-		if (lower_transient_16bit_integers && out_type.width == 16)
+		if (is_16bit_integer_type(ops[0]))
 		{
 			// Truncate to 16 bits (sign-extending for SConvert), but keep the value in a 32-bit integer.
 			auto &in_type = expression_type(ops[2]);
@@ -4360,6 +5978,20 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
 				shift_type.basetype = SPIRType::UInt;
 				expr = join("(", value, " << ", splat(shift_type, "16u"), ") >> ", splat(shift_type, "16u"));
 			}
+			auto narrow = opcode == OpUConvert ? SPIRType::UShort : SPIRType::Short;
+			expr = bitcast_expression(out_type, narrow, expr);
+			emit_op(ops[0], ops[1], expr, should_forward(ops[2]));
+			inherit_expression_dependencies(ops[1], ops[2]);
+			break;
+		}
+		if (out_type.width == 32 && is_16bit_integer_type(expression_type(ops[2]).self))
+		{
+			// Interpret the source at its original width before widening the container.
+			auto source = expression_type(ops[2]);
+			auto narrow = source.basetype;
+			source.basetype = opcode == OpUConvert ? SPIRType::UShort : SPIRType::Short;
+			auto expr = bitcast_expression(source, narrow, to_unpacked_expression(ops[2]));
+			expr = bitcast_expression(out_type, opcode == OpUConvert ? SPIRType::UInt : SPIRType::Int, expr);
 			emit_op(ops[0], ops[1], expr, should_forward(ops[2]));
 			inherit_expression_dependencies(ops[1], ops[2]);
 			break;
@@ -4426,50 +6058,43 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
 		break;
 
 	case OpDPdx:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "dpdx");
-		register_control_dependent_expression(ops[1]);
-		require_enable(uses_implicit_derivatives);
-		break;
 	case OpDPdy:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "dpdy");
-		register_control_dependent_expression(ops[1]);
-		require_enable(uses_implicit_derivatives);
-		break;
 	case OpFwidth:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "fwidth");
-		register_control_dependent_expression(ops[1]);
-		require_enable(uses_implicit_derivatives);
-		break;
 	case OpDPdxFine:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "dpdxFine");
-		register_control_dependent_expression(ops[1]);
-		require_enable(uses_implicit_derivatives);
-		break;
 	case OpDPdyFine:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "dpdyFine");
-		register_control_dependent_expression(ops[1]);
-		require_enable(uses_implicit_derivatives);
-		break;
 	case OpFwidthFine:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "fwidthFine");
-		register_control_dependent_expression(ops[1]);
-		require_enable(uses_implicit_derivatives);
-		break;
 	case OpDPdxCoarse:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "dpdxCoarse");
-		register_control_dependent_expression(ops[1]);
-		require_enable(uses_implicit_derivatives);
-		break;
 	case OpDPdyCoarse:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "dpdyCoarse");
-		register_control_dependent_expression(ops[1]);
-		require_enable(uses_implicit_derivatives);
-		break;
 	case OpFwidthCoarse:
-		emit_unary_func_op(ops[0], ops[1], ops[2], "fwidthCoarse");
+	{
+		const char *func = opcode == OpDPdx       ? "dpdx" :
+		                   opcode == OpDPdy       ? "dpdy" :
+		                   opcode == OpFwidth     ? "fwidth" :
+		                   opcode == OpDPdxFine   ? "dpdxFine" :
+		                   opcode == OpDPdyFine   ? "dpdyFine" :
+		                   opcode == OpFwidthFine ? "fwidthFine" :
+		                   opcode == OpDPdxCoarse ? "dpdxCoarse" :
+		                   opcode == OpDPdyCoarse ? "dpdyCoarse" :
+		                                            "fwidthCoarse";
+		auto &type = get<SPIRType>(ops[0]);
+		if (type.basetype == SPIRType::Half)
+		{
+			// WGSL derivatives take only f32.
+			SPIRType f32_type = type;
+			f32_type.basetype = SPIRType::Float;
+			f32_type.width = 32;
+			bool forward = should_forward(ops[2]);
+			emit_op(ops[0], ops[1],
+			        join(type_to_glsl(type), "(", func, "(", type_to_glsl(f32_type), "(", to_unpacked_expression(ops[2]), ")))"),
+			        forward);
+			inherit_expression_dependencies(ops[1], ops[2]);
+		}
+		else
+			emit_unary_func_op(ops[0], ops[1], ops[2], func);
 		register_control_dependent_expression(ops[1]);
 		require_enable(uses_implicit_derivatives);
 		break;
+	}
 
 	case OpQuantizeToF16:
 		emit_unary_func_op(ops[0], ops[1], ops[2], "quantizeToF16");
@@ -4552,10 +6177,164 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
 		emit_atomic_op(instruction);
 		break;
 
+	case OpFunctionCall:
+	{
+		uint32_t result_type = ops[0];
+		uint32_t id = ops[1];
+		uint32_t func = ops[2];
+		const uint32_t *arg = &ops[3];
+		uint32_t arg_count = instruction.length - 3;
+
+		SmallVector<uint32_t> call_res_ids;
+		for (uint32_t i = 0; i < arg_count; i++)
+			collect_dynamic_resource_accesses(arg[i], call_res_ids);
+
+		if (call_res_ids.empty())
+		{
+			CompilerGLSL::emit_instruction(instruction);
+			break;
+		}
+
+		auto &callee = get<SPIRFunction>(func);
+		auto &return_type = get<SPIRType>(callee.return_type);
+		bool pure = function_is_pure(callee);
+		bool control_dependent = function_is_control_dependent(callee);
+
+		for (uint32_t i = 0; i < arg_count; i++)
+		{
+			if (callee.arguments[i].write_count)
+				register_call_out_argument(arg[i]);
+			flush_variable_declaration(arg[i]);
+		}
+		if (!pure)
+			register_impure_function_call();
+
+		SmallVector<uint32_t> arg_ids;
+		for (uint32_t i = 0; i < arg_count; i++)
+			arg_ids.push_back(arg[i]);
+
+		emit_with_dynamic_resource_switch(
+		    return_type.basetype != SPIRType::Void ? result_type : 0,
+		    return_type.basetype != SPIRType::Void ? id : 0, arg_ids, [&](const string &lhs)
+		    {
+			    SmallVector<string> arglist;
+			    for (uint32_t i = 0; i < arg_count; i++)
+			    {
+				    if (skip_argument(arg[i]))
+					    continue;
+				    arglist.push_back(to_func_call_arg(callee.arguments[i], arg[i]));
+			    }
+			    string funexpr = join(to_name(func), "(", merge(arglist), ")");
+			    if (!lhs.empty())
+				    statement(lhs, " = ", funexpr, ";");
+			    else
+				    statement(funexpr, ";");
+		    });
+
+		if (return_type.basetype != SPIRType::Void)
+		{
+			for (uint32_t i = 0; i < arg_count; i++)
+				inherit_expression_dependencies(id, arg[i]);
+			if (control_dependent)
+				register_control_dependent_expression(id);
+		}
+		break;
+	}
+
+	case OpImageSampleExplicitLod:
+	case OpImageSampleProjExplicitLod:
+	case OpImageSampleDrefExplicitLod:
+	case OpImageSampleProjDrefExplicitLod:
+	case OpImageSampleImplicitLod:
+	case OpImageSampleProjImplicitLod:
+	case OpImageSampleDrefImplicitLod:
+	case OpImageSampleProjDrefImplicitLod:
+	case OpImageFetch:
+	case OpImageGather:
+	case OpImageDrefGather:
+	{
+		uint32_t result_type = ops[0];
+		uint32_t id = ops[1];
+		uint32_t img = ops[2];
+
+		SmallVector<uint32_t> dyn_ids;
+		collect_dynamic_resource_accesses(img, dyn_ids);
+		if (dyn_ids.empty())
+		{
+			CompilerGLSL::emit_instruction(instruction);
+			break;
+		}
+
+		// Derivatives must be evaluated before lanes diverge on the resource index.
+		if ((opcode == OpImageSampleImplicitLod || opcode == OpImageSampleProjImplicitLod) &&
+		    get_execution_model() == ExecutionModelFragment && (!is_depth_texture(img) || depth_alias_variable(img)) &&
+		    std::any_of(dyn_ids.begin(), dyn_ids.end(), [&](uint32_t rid) {
+			    return resource_array_accesses.at(rid).array_size > 1;
+		    }))
+		{
+			auto &image = get<SPIRType>(expression_type(img).self).image;
+			if (image.dim != Dim1D)
+			{
+				uint32_t dims = image.dim == Dim2D ? 2 : 3;
+				auto size = expression_type(ops[3]).vecsize;
+				string coord = to_enclosed_unpacked_expression(ops[3]);
+				string uv = component_expression(coord, size, 0, dims);
+				if (opcode == OpImageSampleProjImplicitLod)
+					uv = join(uv, " / ", component_expression(coord, size, dims, 1));
+				string scale;
+				if (length >= 6 && (ops[4] & ImageOperandsBiasMask))
+					scale = join(" * exp2(", to_unpacked_expression(ops[5]), ")");
+				resource_gradient_prefix = join("_", id, "_grad_");
+				statement("let ", resource_gradient_prefix, "x = dpdx(", uv, ")", scale, ";");
+				statement("let ", resource_gradient_prefix, "y = dpdy(", uv, ")", scale, ";");
+			}
+		}
+
+		SmallVector<uint32_t> inherited_expressions;
+		emit_with_dynamic_resource_switch(result_type, id, { img }, [&](const string &lhs)
+		{
+			bool forward = false;
+			SmallVector<uint32_t> case_inherited;
+			string expr = to_texture_op(instruction, false, &forward, case_inherited);
+			if (inherited_expressions.empty())
+				inherited_expressions = std::move(case_inherited);
+			statement(lhs, " = ", expr, ";");
+		});
+		resource_gradient_prefix.clear();
+
+		for (auto &inherit : inherited_expressions)
+			inherit_expression_dependencies(id, inherit);
+
+		switch (opcode)
+		{
+		case OpImageSampleDrefImplicitLod:
+		case OpImageSampleImplicitLod:
+		case OpImageSampleProjImplicitLod:
+		case OpImageSampleProjDrefImplicitLod:
+			register_control_dependent_expression(id);
+			break;
+		default:
+			break;
+		}
+		break;
+	}
+
 	case OpImage:
 	{
 		uint32_t result_type = ops[0];
 		uint32_t id = ops[1];
+		uint32_t src_id = ops[2];
+		if (auto *combined = maybe_get<SPIRCombinedImageSampler>(src_id))
+			src_id = combined->image;
+		auto res_itr = resource_array_accesses.find(src_id);
+		if (res_itr != resource_array_accesses.end())
+		{
+			ResourceArrayAccess access = res_itr->second;
+			resource_array_accesses[id] = access;
+			auto &e = set<SPIRExpression>(id, to_image_expression(ops[2]), result_type, true);
+			e.loaded_from = access.var_id;
+			break;
+		}
 		auto &e = emit_op(result_type, id, to_image_expression(ops[2]), true, true);
 		auto *var = maybe_get_backing_variable(ops[2]);
 		e.loaded_from = var ? var->self : ID(0);
@@ -4569,21 +6348,105 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
 		uint32_t img = ops[2];
 		uint32_t coord = ops[3];
 		auto &type = expression_type(img);
-		auto &coord_type = expression_type(coord);
-		uint32_t dims = type.image.dim == Dim1D ? 1 : (type.image.dim == Dim3D ? 3 : 2);
-		string coord_expr = to_enclosed_unpacked_expression(coord);
-		string expr = join("textureLoad(", to_image_expression(img), ", ",
-		                   component_expression(coord_expr, coord_type.vecsize, 0, dims));
-		if (type.image.arrayed)
-			expr += join(", ", component_expression(coord_expr, coord_type.vecsize, dims, 1));
-		if (type.image.sampled != 2)
-			expr += ", 0";
-		expr += ")";
 		auto &out_type = get<SPIRType>(result_type);
-		if (out_type.vecsize < 4)
-			expr = join(expr, ".", string(swizzle_components, out_type.vecsize));
-		emit_op(result_type, id, expr, false);
+		uint32_t sample_id = 0;
+		if (instruction.length >= 6)
+		{
+			uint32_t flags = ops[4];
+			uint32_t opt_idx = 5;
+			auto skip_opt = [&](uint32_t mask, uint32_t words)
+			{
+				if ((flags & mask) && opt_idx + words <= instruction.length)
+					opt_idx += words;
+			};
+			skip_opt(ImageOperandsBiasMask, 1);
+			skip_opt(ImageOperandsLodMask, 1);
+			skip_opt(ImageOperandsGradMask, 2);
+			skip_opt(ImageOperandsConstOffsetMask, 1);
+			skip_opt(ImageOperandsOffsetMask, 1);
+			skip_opt(ImageOperandsConstOffsetsMask, 1);
+			if ((flags & ImageOperandsSampleMask) && opt_idx < instruction.length)
+				sample_id = ops[opt_idx++];
+		}
+
+		if (type.image.dim == DimSubpassData)
+			require_enable(uses_subpass_input);
+
+		auto *image_var = maybe_get_backing_variable(img);
+		if (image_var && is_buffer_image(image_var->self))
+		{
+			bool is_atomic = atomic_images.count(image_var->self) != 0;
+			string expr = buffer_image_texel(img, coord, true);
+			if (!is_atomic)
+			{
+				if (type.image.format == ImageFormatRg16f)
+					expr = join("unpack2x16float(", expr, ")");
+				else if (type.image.format != ImageFormatRg32ui)
+					expr = join("bitcast<", type.image.format == ImageFormatRg32f ? "vec2f" : "vec2i", ">(", expr, ")");
+				auto texel_type = out_type;
+				texel_type.vecsize = 4;
+				expr = component_expression(join(type_to_glsl(texel_type), "(", expr, ", 0, 1)"), 4, 0, out_type.vecsize);
+			}
+			else
+				expr = join("atomicLoad(&", expr, ")");
+			if (is_atomic && out_type.vecsize > 1)
+			{
+				expr = join(type_to_glsl(out_type), "(", expr);
+				for (uint32_t i = 1; i < out_type.vecsize; i++)
+					expr += i == 3 ? ", 1" : ", 0";
+				expr += ")";
+			}
+			emit_op(result_type, id, expr, false);
+			inherit_expression_dependencies(id, coord);
+			break;
+		}
+
+		auto build_read_expr = [&]() -> string
+		{
+			string expr;
+			if (type.image.dim == DimSubpassData)
+			{
+				string pos_expr =
+				    join("vec2<i32>(floor(", builtin_to_glsl(BuiltInFragCoord, StorageClassInput), ".xy))");
+				if (!expression_is_constant_null(coord))
+					pos_expr = join(pos_expr, " + vec2<i32>(", to_unpacked_expression(coord), ")");
+				string last_arg = type.image.ms ? (sample_id ? to_unpacked_expression(sample_id) : "0") : "0";
+				expr = join("textureLoad(", to_image_expression(img), ", ", pos_expr, ", ", last_arg, ")");
+			}
+			else
+			{
+				auto &coord_type = expression_type(coord);
+				uint32_t dims = type.image.dim == Dim1D ? 1 : (type.image.dim == Dim3D ? 3 : 2);
+				string coord_expr = to_enclosed_unpacked_expression(coord);
+				expr = join("textureLoad(", to_image_expression(img), ", ",
+				            component_expression(coord_expr, coord_type.vecsize, 0, dims));
+				if (type.image.arrayed)
+					expr += join(", ", component_expression(coord_expr, coord_type.vecsize, dims, 1));
+				if (!is_storage_image_type(type, img))
+					expr += ", 0";
+				expr += ")";
+			}
+			if (out_type.vecsize < 4)
+				expr = join(expr, ".", string(swizzle_components, out_type.vecsize));
+			return expr;
+		};
+
+		SmallVector<uint32_t> dyn_ids;
+		collect_dynamic_resource_accesses(img, dyn_ids);
+		if (!dyn_ids.empty())
+		{
+			emit_with_dynamic_resource_switch(result_type, id, { img }, [&](const string &lhs)
+			{
+				statement(lhs, " = ", build_read_expr(), ";");
+			});
+		}
+		else
+		{
+			emit_op(result_type, id, build_read_expr(), false);
+		}
 		inherit_expression_dependencies(id, coord);
+		if (sample_id)
+			inherit_expression_dependencies(id, sample_id);
 		break;
 	}
 
@@ -4595,12 +6458,27 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
 		auto &type = expression_type(img);
 		auto &coord_type = expression_type(coord);
 		auto &value_type = expression_type(value);
+		auto *image_var = maybe_get_backing_variable(img);
+		if (image_var && is_buffer_image(image_var->self))
+		{
+			bool is_atomic = atomic_images.count(image_var->self) != 0;
+			string texel = buffer_image_texel(img, coord, false);
+			string expr = component_expression(to_enclosed_unpacked_expression(value), value_type.vecsize, 0, is_atomic ? 1 : 2);
+			if (is_atomic)
+				statement("atomicStore(&", texel, ", ", expr, ");");
+			else if (type.image.format == ImageFormatRg32ui)
+				statement(texel, " = ", expr, ";");
+			else
+				statement(texel, " = ", type.image.format == ImageFormatRg16f ? "pack2x16float(" : "bitcast<vec2u>(", expr, ");");
+			register_write(img);
+			break;
+		}
+
 		uint32_t dims = type.image.dim == Dim1D ? 1 : (type.image.dim == Dim3D ? 3 : 2);
 		string coord_expr = to_enclosed_unpacked_expression(coord);
-		string expr = join("textureStore(", to_image_expression(img), ", ",
-		                   component_expression(coord_expr, coord_type.vecsize, 0, dims));
-		if (type.image.arrayed)
-			expr += join(", ", component_expression(coord_expr, coord_type.vecsize, dims, 1));
+		string coords = component_expression(coord_expr, coord_type.vecsize, 0, dims);
+		string layer =
+		    type.image.arrayed ? join(", ", component_expression(coord_expr, coord_type.vecsize, dims, 1)) : "";
 
 		string value_expr = to_unpacked_expression(value);
 		if (value_type.vecsize < 4)
@@ -4614,8 +6492,11 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
 				value_expr += join(", ", zero);
 			value_expr += join(", ", one, ")");
 		}
-		expr += join(", ", value_expr, ");");
-		statement(expr);
+
+		emit_with_dynamic_resource_switch(0, 0, { img }, [&](const string &)
+		{
+			statement("textureStore(", to_image_expression(img), ", ", coords, layer, ", ", value_expr, ");");
+		});
 		register_write(img);
 		break;
 	}
@@ -4631,7 +6512,14 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
 		SPIRV_CROSS_THROW("textureQueryLod is not supported in WGSL.");
 
 	case OpImageTexelPointer:
-		SPIRV_CROSS_THROW("Image atomics are not supported in WGSL.");
+	{
+		if (!is_buffer_image(ops[2]))
+			SPIRV_CROSS_THROW("Image atomics are not supported in WGSL.");
+		auto &e = set<SPIRExpression>(ops[1], buffer_image_texel(ops[2], ops[3], false), ops[0], true);
+		e.loaded_from = ops[2];
+		inherit_expression_dependencies(ops[1], ops[3]);
+		break;
+	}
 
 	case OpUMulExtended:
 	case OpSMulExtended:
@@ -4669,11 +6557,18 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
 		SPIRV_CROSS_THROW("Shader clocks are not supported in WGSL.");
 
 	case OpIsHelperInvocationEXT:
-		SPIRV_CROSS_THROW("Helper invocation queries are not supported in WGSL.");
+		emit_op(ops[0], ops[1], "false", true);
+		break;
 
 	default:
 		CompilerGLSL::emit_instruction(instruction);
 		break;
+	}
+
+	if (lower_16bit_integers && leaves_16bit_range(opcode) && is_16bit_integer_type(ops[0]))
+	{
+		auto &e = get<SPIRExpression>(ops[1]);
+		e.expression = join("extractBits(", e.expression, ", 0u, 16u)");
 	}
 }
 

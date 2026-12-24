@@ -30,450 +30,981 @@
 
 #pragma once
 
-#ifdef WEBGPU_ENABLED
-
-#include "webgpu_objects.h"
-
-#include "servers/rendering/rendering_device_driver.h"
+#include "core/os/mutex.h"
+#include "core/os/thread.h"
 #include "core/templates/hash_map.h"
+#include "core/templates/local_vector.h"
+#include "drivers/webgpu/rendering_shader_container_webgpu.h"
+#include "drivers/webgpu/webgpu_command_list.h"
+#include "servers/rendering/rendering_device_driver.h"
 
 #include <webgpu/webgpu.h>
 
+#include <string>
+#include <string_view>
+
 class RenderingContextDriverWebGPU;
-class RenderingShaderContainerFormatWebGPU;
+
+// Pops the innermost error scope and prints its error, if any, once the
+// browser reports it.
+void webgpu_pop_error_scope(WGPUDevice p_device, const String &p_context_name);
+
+// WebGPU only has 1x and 4x multisampling. Every other MSAA count (2x, 8x, ...)
+// becomes 4x, so textures, render passes and pipelines always agree and RD's
+// resolve attachments stay valid.
+inline uint32_t webgpu_sample_count(RenderingDeviceCommons::TextureSamples p_samples) {
+	return p_samples == RenderingDeviceCommons::TEXTURE_SAMPLES_1 ? 1U : 4U;
+}
 
 class RenderingDeviceDriverWebGPU : public RenderingDeviceDriver {
-	RenderingContextDriverWebGPU *context_driver = nullptr;
-	WGPUDevice device = nullptr;
-	WGPUQueue queue = nullptr;
-
-	uint32_t frame_count = 1;
-	uint32_t frame_index = 0;
-	uint32_t frames_drawn = 0;
-
-	// Per-frame performance counters (logged once per second via EM_ASM).
-	struct PerfCounters {
-		uint32_t draw_calls = 0;
-		uint32_t set_bind_group_calls = 0;
-		uint32_t push_constant_writes = 0;
-		uint32_t push_constant_skipped = 0;
-		uint32_t render_passes = 0;
-		uint32_t bind_group_cache_misses = 0;
-		uint32_t set_pipeline_calls = 0;
-		uint32_t set_vertex_buffer_calls = 0;
-		uint32_t gap_bind_group_calls = 0;
-		uint32_t first_instance_draws = 0;
-		uint32_t ring_overflows = 0;
-		uint32_t depth_copies = 0;
-		uint32_t bind_groups_created = 0;
-		double last_log_time = 0;
-		uint32_t frames_since_log = 0;
-		void reset() {
-			draw_calls = 0;
-			set_bind_group_calls = 0;
-			push_constant_writes = 0;
-			push_constant_skipped = 0;
-			render_passes = 0;
-			bind_group_cache_misses = 0;
-			set_pipeline_calls = 0;
-			set_vertex_buffer_calls = 0;
-			gap_bind_group_calls = 0;
-			first_instance_draws = 0;
-			ring_overflows = 0;
-			depth_copies = 0;
-			bind_groups_created = 0;
-		}
-	} perf;
-
-	Capabilities capabilities;
-	MultiviewCapabilities multiview_capabilities;
-	FragmentShadingRateCapabilities fsr_capabilities;
-	FragmentDensityMapCapabilities fdm_capabilities;
-	WGPULimits device_limits = WGPU_LIMITS_INIT;
-	bool timestamp_supported = false;
-	bool has_texture_formats_tier1 = false;
-	bool has_texture_formats_tier2 = false;
-	bool has_texture_component_swizzle = false;
-	bool has_rw_storage_textures = false; // WGSL language feature readonly_and_readwrite_storage_textures
-
-	struct RWShadowCopyTarget {
-		WGTexture *source = nullptr;
-		WGPUTexture shadow = nullptr;
+public:
+	struct WorkDoneContext {
+		RenderingDeviceDriverWebGPU *driver = nullptr;
+		uint64_t generation = 0;
 	};
 
-	// Only render shadows require eager copies on uploads and compute writes.
-	// A source handle can have several views; a post-dispatch copy must match
-	// the view that was written. Compute sets snapshot their own views on use.
-	HashMap<WGPUTexture, LocalVector<RWShadowCopyTarget>> rw_shadow_copy_map;
+	static void _on_work_done(WGPUQueueWorkDoneStatus p_status, WorkDoneContext *p_ctx);
 
-	// Float copies of depth textures bound to float texture slots (a texture2D
-	// or sampler2D reading a depth buffer: the Mobile depth of field, user
-	// shaders with DEPTH_TEXTURE). WebGPU cannot sample depth as float, so
-	// such a slot reads an R32Float copy (R16Float without float32-filterable)
-	// that is redrawn before the next pass after the depth texture changed.
-	struct DepthFloatCopy {
+private:
+	void _pipeline_free(PipelineID p_pipeline);
+	void _uniform_set_free(UniformSetID p_uniform_set);
+	void _shader_free(ShaderID p_shader);
+	void _set_object_name(ObjectType p_type, ID p_driver_id, const String &p_name);
+	void _texture_free(TextureID p_texture);
+	void _buffer_free(BufferID p_buffer);
+
+#ifdef THREADS_ENABLED
+	struct DeviceOp {
+		virtual void run() = 0;
+		virtual ~DeviceOp() = default;
+	};
+	BinaryMutex device_ops_mutex;
+	LocalVector<DeviceOp *> device_ops;
+	SafeFlag device_ops_pending;
+	uint32_t device_scopes = 0; // Main thread only.
+	static void _flush_all_device_ops();
+	void _queue_device_op(DeviceOp *p_op);
+	void _device_ops_flush();
+
+	// Workers that queue uploads faster than the main thread sends them wait in fence_wait(),
+	// or loading while the main thread is busy could fill the heap with staging data.
+	static constexpr uint64_t MAX_QUEUED_UPLOAD_BYTES = 64 * 1024 * 1024;
+	// The wait ends anyway after this time: the main thread may be unable to help. Then no
+	// upload waits until the queue is drained, or each would lose this time.
+	static constexpr uint64_t MAX_UPLOAD_WAIT_USEC = 1000 * 1000;
+	SafeNumeric<uint64_t> queued_upload_bytes;
+	SafeFlag upload_wait_timed_out;
+	void _wait_for_queued_uploads();
+	static void _upload_flush_requested(void *);
+#endif
+
+	// Held while the main thread works with the device, also when it suspends there. A blocked main
+	// thread can run the operations of a waiting worker at any lock, even one inside the allocator,
+	// and they must not run in the middle of other device work. Does nothing on workers.
+	struct DeviceScope {
+#ifdef THREADS_ENABLED
+		RenderingDeviceDriverWebGPU *driver;
+		explicit DeviceScope(RenderingDeviceDriverWebGPU *p_driver, bool p_flush = true) :
+				driver(Thread::is_main_thread() ? p_driver : nullptr) {
+			if (driver) {
+				if (p_flush) {
+					driver->_device_ops_flush();
+				}
+				driver->device_scopes++;
+			}
+		}
+		~DeviceScope() {
+			if (driver) {
+				driver->device_scopes--;
+			}
+		}
+#else
+		explicit DeviceScope(RenderingDeviceDriverWebGPU *, bool = true) {}
+#endif
+	};
+
+	template <typename F>
+	void _on_device(F &&p_op) {
+#ifdef THREADS_ENABLED
+		if (!Thread::is_main_thread()) {
+			struct Op final : DeviceOp {
+				F op;
+				explicit Op(F &&p_func) : op(std::move(p_func)) {}
+				void run() override { op(); }
+			};
+			_queue_device_op(memnew(Op(std::move(p_op))));
+			return;
+		}
+#endif
+		DeviceScope scope(this);
+		p_op();
+	}
+
+	struct Fence {
+		bool detached = false;
+		uint64_t generation = 0;
+	};
+
+	struct PendingSubmission {
+		uint64_t generation = 0;
+		WGPUFuture future = {};
+		WorkDoneContext *context = nullptr;
+	};
+
+	struct DeviceFeatures {
+		bool shader_f16 = false;
+		bool float32_filterable = false;
+		bool float32_blendable = false;
+		bool rg11b10ufloat_renderable = false;
+		bool bgra8unorm_storage = false;
+		bool depth32float_stencil8 = false;
+		bool texture_compression_bc = false;
+		bool texture_compression_etc2 = false;
+		bool texture_compression_astc = false;
+		bool timestamp_query = false;
+		bool indirect_first_instance = false;
+		bool depth_clip_control = false;
+		bool subgroups = false;
+		bool component_swizzle = false; // "texture-component-swizzle", applied through library_godot_webgpu.js.
+		bool formats_tier1 = false; // "texture-formats-tier1": storage for 8/16-bit one- and two-channel formats.
+		bool formats_tier2 = false; // "texture-formats-tier2": reads and writes in one shader for more formats.
+	};
+
+	struct RetiredResource {
+		enum Kind {
+			KIND_BUFFER,
+			KIND_TEXTURE,
+			KIND_TEXTURE_VIEW,
+			KIND_SAMPLER,
+			KIND_SHADER_MODULE,
+			KIND_BIND_GROUP_LAYOUT,
+			KIND_PIPELINE_LAYOUT,
+			KIND_BIND_GROUP,
+			KIND_RENDER_PIPELINE,
+			KIND_COMPUTE_PIPELINE,
+		};
+
+		uint64_t generation = 0;
+		Kind kind = KIND_BUFFER;
+		void *handle = nullptr;
+	};
+
+	struct SwapChain;
+
+	static constexpr uint32_t MAX_BUFFER_SLICES = 4; // buffer_get_dynamic_offsets() has 2 bits per buffer.
+
+	struct ReadbackContext;
+	struct Buffer {
+		WGPUBuffer gpu = nullptr;
+		uint64_t size = 0;
+		uint64_t alloc_size = 0;
+		BitField<BufferUsageBits> usage = {};
+		uint8_t *cpu = nullptr;
+		uint32_t slice_count = 1;
+		uint32_t slice = 0;
+		uint64_t slice_stride = 0;
+		// Bytes to upload from the start of each slice. WebGPU buffers start zeroed, so only mapped slices need it.
+		uint64_t dirty_size[MAX_BUFFER_SLICES] = {};
+		bool slice_flushed = false; // The current slice was flushed since it was mapped.
+		DataFormat texel_format = DATA_FORMAT_MAX;
+		uint64_t last_use_generation = 0;
+		// Download buffer: what the GPU wrote is copied back into `cpu`, see _resolve_readbacks()
+		// and, without JSPI, _start_readbacks().
+		bool readback = false;
+		ReadbackContext *running_readback = nullptr; // Only without JSPI.
+#ifdef DEBUG_ENABLED
+		uint64_t last_frame_mapped = UINT64_MAX;
+#endif
+
+		_FORCE_INLINE_ bool is_dynamic() const {
+			return usage.has_flag(BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT);
+		}
+	};
+
+	struct SampledCopy;
+	struct Texture {
+		SampledCopy *sampled_copy = nullptr;
+		WGPUTexture tex = nullptr;
+		WGPUTextureView view = nullptr;
+		WGPUTextureView depth_view = nullptr; // Depth aspect of a depth-stencil view, for sampling.
+		WGPUTextureView flat_view = nullptr; // First layer of a 2D array view, for shaders that declare a 2D texture.
+		LocalVector<WGPUTextureView> layer_views; // Single-layer attachment views for emulated multiview, made on first use.
+		Texture *owner = nullptr;
+		TextureFormat format;
+		WGPUTextureFormat wgpu_format = WGPUTextureFormat_Undefined;
+		DataFormat view_format = DATA_FORMAT_MAX;
+		WGPUTextureViewDimension view_dim = WGPUTextureViewDimension_Undefined;
+		uint32_t base_mip = 0;
+		uint32_t mip_count = 1;
+		uint32_t base_layer = 0;
+		uint32_t layer_count = 1;
+		char swizzle[5] = {};
+		WGPUTextureUsage usage = WGPUTextureUsage_None;
+		bool swizzled_copy = false; // Shaders read a sampled copy with the swizzle applied.
+		bool copy_if_transparent = false; // They do so only if the owner has transparent texels.
+		bool transparent_texels = false; // Owners only, see _bc1_has_transparent_texels().
+		bool needs_shader_swizzle = false;
+		bool is_swap_chain_image = false;
+		SwapChain *swap_chain = nullptr;
+		LocalVector<WGPUTextureFormat> view_formats;
+		uint64_t alloc_size = 0;
+		uint64_t last_use_generation = 0;
+		uint64_t replay_batch = 0; // See _record_texture_used_in_batch().
+
+		_FORCE_INLINE_ bool reads_swizzled_copy() const {
+			return swizzled_copy && (!copy_if_transparent || (owner ? owner : this)->transparent_texels);
+		}
+	};
+
+	struct Sampler {
+		WGPUSampler sampler = nullptr;
+		uint64_t last_use_generation = 0;
+	};
+
+	struct LayoutHasher {
+		static uint32_t hash(const Vector<uint64_t> &p_key) {
+			return hash_murmur3_buffer(p_key.ptr(), p_key.size() * sizeof(uint64_t));
+		}
+	};
+	struct SharedLayout {
+		WGPUBindGroupLayout layout = nullptr;
+		uint32_t users = 0;
+	};
+	HashMap<Vector<uint64_t>, SharedLayout, LayoutHasher> shared_layouts;
+	struct SharedPipelineLayout {
+		WGPUPipelineLayout layout = nullptr;
+		uint32_t users = 0;
+	};
+	HashMap<Vector<uint64_t>, SharedPipelineLayout, LayoutHasher> shared_pipeline_layouts; // By bind group layouts.
+
+	struct Shader {
+		String source_name;
+		String name;
+		WGPUShaderModule modules[SHADER_STAGE_MAX] = {}; // See _shader_get_module().
+		Ref<RenderingShaderContainerWebGPU> source;
+		LocalVector<WGPUBindGroupLayout> bind_group_layouts;
+		LocalVector<Vector<uint64_t>> layout_keys;
+		WGPUPipelineLayout pipeline_layout = nullptr; // See _shader_get_pipeline_layout().
+		RenderingShaderContainerWebGPU::WebGPUShaderManifest manifest;
+		LocalVector<LocalVector<bool>> binding_has_dynamic_offset;
+		// Per group, a bitset of texture and sampler bindings that no stage uses. They are
+		// left out of the layout, so bind groups for it must leave them out too.
+		LocalVector<LocalVector<uint64_t>> omitted_bindings;
+		// Per group, a bitset of texture bindings whose layout entry is (unfilterable) float.
+		// A depth texture bound there is replaced by its float copy.
+		LocalVector<LocalVector<uint64_t>> float_texture_bindings;
+		// Float aliases of depth textures that are only read under a condition.
+		struct ConditionalAlias {
+			uint32_t group = 0;
+			uint32_t binding = 0;
+			WebGPUCondition condition;
+		};
+		LocalVector<ConditionalAlias> conditional_aliases; // At most 32. Others count as always read.
+		// Per group, a bitset of texture bindings declared 2D. Other APIs read the first layer of a
+		// 2D array view bound there; WebGPU rejects it, so the driver binds a view of that layer.
+		LocalVector<LocalVector<uint64_t>> flat_texture_bindings;
+		// Without native swizzles: per group, bitsets of the texture bindings that can read a swizzled
+		// copy and of the storage images whose writes outdate one.
+		LocalVector<LocalVector<uint64_t>> swizzled_texture_bindings;
+		LocalVector<LocalVector<uint64_t>> writable_image_bindings;
+		// Per group, a bitset of storage images that are buffers in the shader, and a mask of the
+		// groups that have any. Their layout entry is a storage buffer (see BufferImage).
+		LocalVector<LocalVector<uint64_t>> buffer_image_bindings;
+		uint32_t buffer_image_group_mask = 0;
+		// Storage images of a compute shader. Other APIs write them with the format of the bound
+		// view; WebGPU wants the declared format, so a pipeline has a variant per set of formats
+		// (see Pipeline::StorageVariant).
+		struct StorageTexture {
+			uint32_t group = 0;
+			uint32_t uniform = 0; // Index in the group's list in the manifest.
+			uint32_t binding = 0;
+			uint32_t count = 0;
+			DataFormat format = DATA_FORMAT_MAX;
+		};
+		LocalVector<StorageTexture> storage_textures;
+		bool push_constant_dynamic_offset = false;
+		bool push_constant_shared_with_set = false;
+		uint32_t push_constant_size = 0;
+		uint32_t push_constant_group = UINT32_MAX;
+		uint32_t empty_bind_group_mask = 0;
+		uint32_t compute_local_size[3] = {};
+		uint64_t vertex_input_mask = 0;
+		uint32_t fragment_output_mask = 0;
+		BitField<ShaderStage> stages_bits = {};
+		bool is_compute = false;
+		LocalVector<ShaderSpecializationConstant> specialization_constants;
+		// IDs of the specialization constants that the WGSL declares as u32 overrides. RD's INT
+		// type covers both int and uint, and WebGPU rejects a negative value for a u32 override.
+		LocalVector<uint32_t> unsigned_constant_ids;
+		Vector<ImmutableSampler> immutable_samplers;
+
+		struct PushBindGroupEntry {
+			uint64_t ring_id = 0;
+			WGPUBindGroup bind_group = nullptr;
+			uint64_t last_use_generation = 0;
+		};
+		LocalVector<PushBindGroupEntry> push_bind_groups;
+
+		uint64_t last_use_generation = 0;
+	};
+
+	struct UniformSet {
+		struct Binding {
+			UniformType type = UNIFORM_TYPE_MAX;
+			uint32_t rd_binding = 0;
+			uint32_t wgpu_binding = 0;
+			uint32_t binding_count = 0;
+			uint32_t depth_alias_binding = UINT32_MAX; // Float alias of a depth texture (see the README).
+			bool has_dynamic_offset = false;
+			bool writable = false;
+			Buffer *buffer = nullptr;
+			uint32_t texture_offset = 0;
+			uint32_t texture_count = 0;
+			uint32_t sampler_offset = 0;
+			uint32_t sampler_count = 0;
+		};
+
+		struct CachedBindGroup {
+			WGPUBindGroup bind_group = nullptr;
+			WGPUBindGroupLayout layout = nullptr; // Referenced: its address must not be reused while it is the key.
+			uint32_t frame_slice = 0;
+			LocalVector<uint64_t> resource_key;
+			uint64_t last_use_generation = 0;
+			uint64_t lru_stamp = 0;
+		};
+
+		// A binding that may need a sampled copy, float aliases included.
+		struct CopiedBinding {
+			uint32_t binding = 0;
+			Texture *texture = nullptr;
+		};
+
+		Shader *shader = nullptr;
+		uint32_t set_index = 0;
+		LocalVector<Binding> bindings;
+		LocalVector<CopiedBinding> copied_bindings;
+		LocalVector<Texture *> textures;
+		LocalVector<Sampler *> samplers;
+		LocalVector<Buffer *> dynamic_buffers;
+		LocalVector<Buffer *> owned_buffers; // Stand-ins for a buffer bound to two writable slots.
+		LocalVector<CachedBindGroup> cached_groups;
+		uint64_t cache_lru_counter = 0;
+		uint64_t resources_marked_batch = 0;
+		uint64_t last_use_generation = 0;
+	};
+
+	struct PushBindingInfo {
+		bool enabled = false;
+		uint32_t binding = 0;
+		WGPUBuffer buffer = nullptr;
+		uint64_t ring_id = 0;
+		uint32_t offset = 0;
+		uint32_t size = 0;
+		bool dynamic_offset = true;
+	};
+
+	WGPUBindGroup _uniform_set_get_bind_group(UniformSet *p_set, const Shader *p_shader, uint32_t p_group, const LocalVector<uint32_t> &p_dynamic_slices, const PushBindingInfo *p_push = nullptr, bool *r_retire_after_submit = nullptr);
+	WGPUBindGroup _get_empty_bind_group();
+
+	struct VertexFormat {
+		struct Binding {
+			uint32_t binding = 0;
+			uint64_t stride = 0;
+			WGPUVertexStepMode step_mode = WGPUVertexStepMode_Vertex;
+			LocalVector<WGPUVertexAttribute> attributes;
+		};
+		LocalVector<Binding> bindings;
+	};
+
+	// WebGPU has no multiview: the translator reads gl_ViewIndex from this override and
+	// the driver replays a multiview pass once per view.
+	static constexpr uint32_t VIEW_INDEX_CONSTANT_ID = 65535;
+	static constexpr uint32_t MAX_EMULATED_VIEWS = 4;
+
+	struct Pipeline {
+		bool is_compute = false;
+		bool is_strip = false;
+		bool enable_stencil = false;
+		bool has_static_blend_constant = false;
+		uint32_t stencil_reference = 0;
+		uint32_t sample_count = 1;
+		Color blend_constant;
+		Shader *shader = nullptr;
+		uint32_t unread_alias_mask = 0; // Shader::conditional_aliases that the specialization constants turn off.
+		WGPUComputePipeline compute_pipeline = nullptr;
+		bool compute_requested = false;
+		WGPURenderPipeline render_pipeline_undefined = nullptr;
+		WGPURenderPipeline render_pipeline_u16 = nullptr;
+		WGPURenderPipeline render_pipeline_u32 = nullptr;
+		bool u16_requested = false;
+		bool u32_requested = false;
+
+		// Immutable inputs, kept until the pipeline exists: a frame that can't wait creates it again.
+		// Strips keep them for their index format variants, created on first use.
+		struct RenderDesc {
+			WGPUShaderModule vert_module = nullptr;
+			WGPUShaderModule frag_module = nullptr;
+			WGPUPipelineLayout pipeline_layout = nullptr;
+			WGPUPrimitiveTopology topology = WGPUPrimitiveTopology_TriangleList;
+			WGPUFrontFace front_face = WGPUFrontFace_CW;
+			WGPUCullMode cull_mode = WGPUCullMode_None;
+			bool unclipped_depth = false;
+			uint32_t sample_count = 1;
+			uint32_t sample_mask = 0xFFFFFFFFU;
+			bool alpha_to_coverage = false;
+			bool has_depth_stencil = false;
+			WGPUDepthStencilState depth_stencil = WGPU_DEPTH_STENCIL_STATE_INIT;
+			LocalVector<VertexFormat::Binding> vertex_bindings;
+			LocalVector<WGPUColorTargetState> color_targets;
+			LocalVector<WGPUBlendState> blend_states;
+			LocalVector<bool> color_target_has_blend;
+			LocalVector<PipelineSpecializationConstant> spec_constants;
+			LocalVector<ShaderSpecializationConstant> shader_spec_constants;
+			LocalVector<uint32_t> unsigned_constant_ids;
+		};
+		RenderDesc *render_desc = nullptr;
+		// Multiview emulation: the same pipeline with the view index override set to 1, 2, ...
+		Pipeline *next_view = nullptr;
+
+		// Compute only: the same pipeline for bound storage image formats other than the declared
+		// ones, one per Shader::StorageTexture. A failed variant is kept without a pipeline.
+		struct StorageVariant {
+			LocalVector<DataFormat> formats;
+			Pipeline *pipeline = nullptr;
+		};
+		LocalVector<StorageVariant> storage_variants;
+		LocalVector<PipelineSpecializationConstant> specialization_constants;
+
+		uint64_t last_use_generation = 0;
+	};
+
+	// One create*PipelineAsync call, queued or in flight. Once started it is owned by
+	// its callback, which publishes the handle unless the pipeline or driver is gone.
+	struct PipelineJob {
+		RenderingDeviceDriverWebGPU *driver = nullptr;
+		Pipeline *pipeline = nullptr;
+		WGPURenderPipeline *render_slot = nullptr;
+		WGPUIndexFormat strip_index_format = WGPUIndexFormat_Undefined;
+		String label;
+		uint32_t program_hash = 0; // Render only: the shader modules and their constants.
+		bool started = false;
+		bool awaited = false;
+	};
+
+	struct PushConstantRing {
+		WGPUBuffer gpu = nullptr;
+		uint64_t ring_id = 0;
+		uint64_t capacity = 0;
+		uint64_t submit_start = 0;
+		uint64_t cursor = 0;
+		uint64_t last_use_generation = 0;
+		LocalVector<uint8_t> staging;
+	};
+
+	struct ClearPipelineKey {
+		static constexpr uint32_t MAX_COLOR_TARGETS = 8;
+		uint32_t color_count = 0;
+		WGPUTextureFormat color_formats[MAX_COLOR_TARGETS] = {};
+		uint8_t color_write_mask = 0;
+		WGPUTextureFormat depth_stencil_format = WGPUTextureFormat_Undefined;
+		uint32_t sample_count = 1;
+		bool clear_depth = false;
+		bool clear_stencil = false;
+
+		bool operator==(const ClearPipelineKey &p_other) const {
+			if (color_count != p_other.color_count ||
+					color_write_mask != p_other.color_write_mask ||
+					depth_stencil_format != p_other.depth_stencil_format ||
+					sample_count != p_other.sample_count ||
+					clear_depth != p_other.clear_depth ||
+					clear_stencil != p_other.clear_stencil) {
+				return false;
+			}
+			for (uint32_t i = 0; i < color_count; i++) {
+				if (color_formats[i] != p_other.color_formats[i]) {
+					return false;
+				}
+			}
+			return true;
+		}
+	};
+
+	struct ClearPipelineEntry {
+		ClearPipelineKey key;
+		WGPURenderPipeline pipeline = nullptr;
+	};
+
+	struct ClearBindGroupEntry {
+		uint64_t ring_id = 0;
+		WGPUBindGroup bind_group = nullptr;
+		uint64_t last_use_generation = 0;
+	};
+
+	struct CommandPool {
+		CommandBufferType type = COMMAND_BUFFER_TYPE_PRIMARY;
+		LocalVector<WebGPUCommandList *> buffers;
+	};
+
+	struct RenderPass {
+		struct InitialClear {
+			Subpass target;
+			bool resolve_only = false;
+		};
+		LocalVector<LocalVector<InitialClear>> initial_clears;
+		LocalVector<Attachment> attachments;
+		LocalVector<Subpass> subpasses;
+		LocalVector<uint32_t> first_use_subpass;
+		LocalVector<uint32_t> last_use_subpass;
+		uint32_t view_count = 1;
+	};
+
+	struct Framebuffer {
+		LocalVector<Texture *> attachments;
+		uint32_t width = 0;
+		uint32_t height = 0;
+		uint32_t layers = 1;
+		// WebGPU requires an attachment. A subpass without any draws into this target,
+		// which nothing writes. Its sample count has to match the pipelines used.
+		WGPUTexture unused_target = nullptr;
+		WGPUTextureView unused_target_view = nullptr;
+		uint32_t unused_target_samples = 1;
+		uint64_t unused_target_last_use_generation = 0;
+	};
+	static constexpr WGPUTextureFormat UNUSED_TARGET_FORMAT = WGPUTextureFormat_R8Unorm;
+
+	struct SwapChain {
+		RenderingContextDriver::SurfaceID surface_id = 0;
+		WGPUSurface wgpu_surface = nullptr;
+		WGPUTextureFormat sdr_format = WGPUTextureFormat_Undefined;
+		bool hdr_supported = false;
+		WGPUTextureFormat wgpu_format = WGPUTextureFormat_Undefined;
+		DataFormat data_format = DATA_FORMAT_MAX;
+		uint32_t width = 0;
+		uint32_t height = 0;
+		bool configured = false;
+		bool configuration_pending = false;
+		RenderPassID render_pass;
+		FramebufferID framebuffer;
+		Texture *placeholder_texture = nullptr;
+	};
+
+	struct UploadedRange {
+		Buffer *buffer = nullptr;
+		uint64_t start = 0;
+		uint64_t end = 0;
+	};
+
+	struct AcquiredSwapChain {
+		SwapChain *swap_chain = nullptr;
 		WGPUTexture texture = nullptr;
 		WGPUTextureView view = nullptr;
-		WGPUBindGroup bind_group = nullptr;
-		bool dirty = true;
 	};
-	HashMap<WGPUTexture, DepthFloatCopy> depth_float_copies; // Keyed by the depth texture's view_source.
-	WGPUBindGroupLayout depth_copy_bgl = nullptr;
-	WGPURenderPipeline depth_copy_pipeline = nullptr;
-	WGPUTextureView _depth_float_copy_view(WGTexture *p_tex);
-	void _create_sampled_view(WGTexture *p_tex, const WGPUTextureViewDescriptor &p_desc, const TextureView &p_view);
-	static Error _texture_convert_upload(const WGTexture &p_texture,
-			const uint8_t *p_src, uint32_t p_src_pitch,
-			uint8_t *p_dst, uint32_t p_dst_pitch,
-			uint32_t p_width, uint32_t p_height);
-	void _mark_depth_float_copies_dirty(WGCommandBuffer *p_cmd);
-	void _refresh_depth_float_copies(WGCommandBuffer *p_cmd, WGPUTexture p_keep_dirty = nullptr);
-	static WGPUTexture _subpass_depth_texture(const WGRenderPass *p_render_pass, const WGFramebuffer *p_framebuffer, uint32_t p_subpass);
-	void _free_depth_float_copy(WGPUTexture p_handle);
-	bool float32_filterable_supported = false;
-	bool float32_blendable_supported = false;
-	// Optional texture-compression features (BC, ETC2, ASTC). Requested by the JS
-	// shell at device creation; the driver must only report the corresponding
-	// DataFormats as supported when the feature is actually enabled, otherwise
-	// texture creation will fail at runtime.
-	bool has_texture_compression_bc = false;
-	bool has_texture_compression_etc2 = false;
-	bool has_texture_compression_astc = false;
 
-	RenderingShaderContainerFormatWebGPU *shader_container_format = nullptr;
+	// The buffer that stands in for a storage image (see README, section 6).
+	struct BufferImage {
+		Texture *source = nullptr;
+		WGPUBuffer buffer = nullptr;
+		uint64_t size = 0;
+		uint32_t bytes_per_row = 0;
+		WGPUExtent3D extent = {};
+		bool in_buffer = false; // The buffer holds the current contents, not the texture.
+	};
 
-	// --- Push Constant Emulation ---
-	// Ring buffer for push constant data. Each slot is 256-byte aligned.
-	WGPUBuffer push_constant_ring_buffer = nullptr;
-	static constexpr uint32_t PUSH_CONSTANT_RING_SIZE = 512 * 1024; // 512KB = 2048 draw calls at 256B/slot
-	static constexpr uint32_t PUSH_CONSTANT_SLOT_ALIGNMENT = 256;
-	// Binding slot used for the PC ring buffer inside group 3.
-	// Must match the binding used in spirv_preprocess::convert_push_constants_to_uniforms().
-	// Chosen high enough to avoid collision with split combined-sampler bindings
-	// (original binding N → sampler@N*2, image@N*2+1; max original ~20 → max split ~41).
-	static constexpr uint32_t PUSH_CONSTANT_RING_BINDING = 120;
-	// Bytes of the buffers and owning textures Godot has created (get_total_memory_used).
-	uint64_t memory_used = 0;
-	// Nearest sampler a group gets when its shaders sample a depth texture with a
-	// filtering sampler (see _split_depth_samplers).
-	static constexpr uint32_t DEPTH_NEAREST_SAMPLER_BINDING = 121;
-	uint32_t push_constant_ring_offset = 0;
+	struct StagingWrite {
+		Buffer *buffer = nullptr;
+		uint64_t offset = 0;
+		LocalVector<uint8_t> bytes;
+	};
+	uint64_t _copy_layout(const Texture *p_tex, const BufferTextureCopyRegion &p_region, WGPUTextureAspect p_aspect, WGPUTexelCopyBufferInfo &r_info, WGPUExtent3D &r_size) const;
+	Error _execute(VectorView<CommandBufferID> p_cmd_buffers, Fence *p_fence, bool p_present, const LocalVector<StagingWrite> *p_writes);
 
-	// CPU-side shadow of the ring buffer for batched writes.
-	// Accumulated during command recording, flushed once before queue submit.
-	uint8_t push_constant_shadow[PUSH_CONSTANT_RING_SIZE] = {};
-	uint32_t push_constant_shadow_dirty_start = UINT32_MAX;
-	uint32_t push_constant_shadow_dirty_end = 0;
+	// Device-thread draw and dispatch preparation is synchronous and non-recursive.
+	LocalVector<uint64_t> resource_key_scratch;
+	LocalVector<uint32_t> dynamic_offset_scratch;
 
-	// Universal push constant bind group layout: group N, binding PUSH_CONSTANT_RING_BINDING,
-	// ReadOnlyStorage buffer with hasDynamicOffset=true. Created once at initialize().
-	// All shaders use var<storage, read> for the PC ring buffer — var<uniform> would require
-	// std140 layout which is incompatible with push constant structs containing arrays.
-	WGPUBindGroupLayout push_constant_bind_group_layout = nullptr;
-	// Bind group backed by the ring buffer (reused every frame with dynamic offsets).
-	WGPUBindGroup push_constant_bind_group = nullptr;
+	struct ReplayState {
+		const LocalVector<StagingWrite> *writes = nullptr; // A worker's transfer, which already uploaded its sources.
+		static constexpr uint32_t MAX_BIND_GROUPS = 4;
 
-	// Empty bind group for filling pipeline layout gaps.
-	// Firefox/wgpu requires ALL bind group slots to be set before draw calls.
+		struct BoundGroup {
+			WGPUBindGroup group = nullptr;
+			uint32_t count = 0;
+			uint32_t offsets[8] = {};
+
+			bool update(WGPUBindGroup p_group, uint32_t p_count, const uint32_t *p_offsets);
+		};
+		WGPUColor bound_blend_constant = {};
+		uint32_t bound_stencil_reference = 0;
+		BoundGroup render_groups[MAX_BIND_GROUPS];
+		BoundGroup compute_groups[MAX_BIND_GROUPS];
+
+		struct BoundUniformSetSlot {
+			UniformSet *set = nullptr;
+			LocalVector<uint32_t> dynamic_slices;
+		};
+
+		const WebGPUCommandList *cmd_list = nullptr;
+		uint32_t cmd_index = 0; // The command being replayed.
+		WGPUQueue queue = nullptr;
+		WGPUCommandEncoder encoder = nullptr;
+		WGPURenderPassEncoder pass_encoder = nullptr;
+		WGPUComputePassEncoder compute_encoder = nullptr;
+		const RenderPass *render_pass = nullptr;
+		Framebuffer *framebuffer = nullptr;
+		uint32_t subpass_index = 0;
+		uint32_t view_index = 0;
+		Rect2i render_area;
+		struct BufferBinding {
+			WGPUBuffer buffer = nullptr;
+			uint64_t offset = 0;
+			uint64_t size = 0;
+		};
+		static constexpr uint32_t MAX_VERTEX_BUFFERS = 32;
+		BufferBinding vertices[MAX_VERTEX_BUFFERS];
+		uint32_t vertex_count = 0;
+		BufferBinding index;
+		WGPUColor blend_constant = {};
+		Rect2i current_viewport;
+		Rect2i current_scissor;
+		bool has_viewport = false;
+		bool has_scissor = false;
+		bool has_blend_constants = false;
+		uint32_t stencil_reference = 0;
+		bool has_stencil_reference = false;
+		bool skip_render_pass = false;
+		bool subpass_depth_read_only = false;
+		bool subpass_stencil_read_only = false;
+
+		Pipeline *render_pipeline = nullptr;
+		WGPURenderPipeline active_wgpu_render_pipeline = nullptr;
+		bool render_pipeline_dirty = false;
+
+		Pipeline *compute_pipeline = nullptr;
+		WGPUComputePipeline active_wgpu_compute_pipeline = nullptr;
+		bool compute_pipeline_dirty = false;
+
+		WGPUIndexFormat index_format = WGPUIndexFormat_Undefined;
+
+		BoundUniformSetSlot render_sets[MAX_BIND_GROUPS];
+		uint32_t render_sets_dirty_mask = 0xFFFFFFFFU;
+
+		BoundUniformSetSlot compute_sets[MAX_BIND_GROUPS];
+		uint32_t compute_sets_dirty_mask = 0xFFFFFFFFU;
+
+		LocalVector<BufferImage *> buffer_images; // In use by the current render or compute pass.
+
+		LocalVector<uint8_t> push_constants_data;
+		bool push_constants_dirty = false;
+		Shader *last_push_shader = nullptr;
+		WGPUBuffer last_push_buffer = nullptr;
+		uint64_t last_push_ring_id = 0;
+		uint32_t last_push_offset = 0;
+	};
+
+	RenderingContextDriverWebGPU *context_driver = nullptr;
+	WGPUInstance instance = nullptr;
+	WGPUAdapter adapter = nullptr;
+	WGPUDevice device = nullptr;
+	WGPUSurface surface = nullptr;
+
+	WGPULimits limits = WGPU_LIMITS_INIT;
+	DeviceFeatures features;
+	uint32_t frame_count = 2;
+	uint64_t total_memory_used = 0;
+
+	uint64_t submitted_generation = 0;
+	uint64_t registered_generation = 0;
+	uint64_t completed_generation = 0;
+	uint64_t awaited_generation = 0; // The fence_wait() in progress, 0 if none.
+	uint64_t held_generation = 0; // The next frame starts after this one, 0 if it need not wait.
+	bool has_jspi = true;
+	bool device_lost = false;
+	LocalVector<PendingSubmission> pending_submissions;
+	LocalVector<PipelineJob *> pipeline_jobs;
+	uint32_t awaited_pipeline_jobs = 0;
+	uint32_t started_pipeline_jobs = 0;
+	uint32_t max_background_pipeline_jobs = 0;
+	LocalVector<RetiredResource> retire_list;
+	LocalVector<Buffer *> persistent_buffers;
+
+	// GPU writes into download buffers, recorded at replay and copied back to
+	// their CPU shadows by the next fence_wait.
+	struct PendingReadback {
+		Buffer *buffer = nullptr;
+		uint64_t begin = 0;
+		uint64_t end = 0;
+		uint64_t generation = 0; // Of the submission that writes the range.
+	};
+	LocalVector<PendingReadback> pending_readbacks;
+	uint32_t encoder_readback_start = 0;
+	// A read-back in progress, owned by the callback of its map.
+	struct ReadbackContext {
+		Buffer *buffer = nullptr; // Null once nobody wants the data.
+		uint64_t begin = 0;
+		uint64_t end = 0;
+		WGPUBuffer mapped = nullptr; // Holds a copy of the range.
+	};
+	LocalVector<PendingReadback> _take_readbacks(uint64_t p_generation);
+	void _start_readbacks();
+	static void _drop_readback(Buffer *p_buffer);
+	static void _on_readback_mapped(WGPUMapAsyncStatus p_status, ReadbackContext *p_ctx);
+	void _warn_indirect_first_instance() const;
+	void _queue_readback(Buffer *p_buffer, uint64_t p_offset, uint64_t p_size);
+	Error _resolve_readbacks(uint64_t p_generation);
+
+	// Reusable per-submission scratch storage (no per-frame heap allocation beyond growth).
+	LocalVector<UploadedRange> replay_uploaded_ranges;
+	LocalVector<UploadedRange> prewritten_ranges;
+	LocalVector<Buffer *> gpu_written_buffers;
+	// Commands of the current encoder that touched a texture set its replay_batch to this; a new
+	// encoder starts a new batch.
+	uint64_t replay_batch = 1;
+	LocalVector<AcquiredSwapChain> replay_acquired_swap_chains;
+	LocalVector<RenderPassClearValue> replay_clear_values;
+	LocalVector<WGPURenderPassColorAttachment> replay_color_attachments;
+	LocalVector<AttachmentClear> replay_area_clears; // Clears of a pass whose render area is smaller than its attachments.
+	LocalVector<uint8_t> replay_clear_scratch;
+
+	uint32_t frame_queue_size = 2;
+
+	// Push constant uniform rings (one per frame slot).
+	LocalVector<PushConstantRing> push_rings;
+	uint32_t current_frame_slot = 0;
+	uint64_t next_push_ring_id = 1;
+
+	// Shared empty bind group for gap/empty bind group layouts.
 	WGPUBindGroupLayout empty_bind_group_layout = nullptr;
 	WGPUBindGroup empty_bind_group = nullptr;
 
-	// Scratch buffer and unpack pipeline for cross-format texture copies
-	// (e.g., RenderingDevice's shared_fallback refreshing RGB9E5Ufloat or
-	// R4G4B4A4_UNORM_PACK16 sampled copies from R32Uint storage textures).
-	WGPUBuffer reinterpret_copy_buffer = nullptr;
-	uint64_t reinterpret_copy_buffer_size = 0;
-	// Zero-initialized GPU buffer for in-order zero clears of non-attachment textures.
-	WGPUBuffer clear_zero_buffer = nullptr;
-	uint64_t clear_zero_buffer_size = 0;
-	WGPUBindGroupLayout r4g4b4a4_unpack_bgl = nullptr;
-	WGPUComputePipeline r4g4b4a4_unpack_pipeline = nullptr;
-	void _unpack_r4g4b4a4_copy(WGCommandBuffer *p_cmd, WGTexture *p_src, WGTexture *p_dst, const TextureCopyRegion &p_region, const WGPUExtent3D &p_extent);
+	// Internal CLEAR_ATTACHMENTS draw pipeline cache.
+	WGPUBindGroupLayout clear_bind_group_layout = nullptr;
+	WGPUShaderModule empty_fragment = nullptr;
+	WGPUPipelineLayout clear_pipeline_layout = nullptr;
+	LocalVector<ClearPipelineEntry> clear_pipelines;
+	LocalVector<ClearBindGroupEntry> clear_bind_groups;
 
-	// WebGPU render passes and pipelines need an attachment; RD allows none
-	// (Forward+'s cluster render rasterizes into storage buffers only). Such
-	// passes get this R8 target, which pipelines without targets don't write.
-	WGPUTexture empty_pass_texture = nullptr;
-	WGPUTextureView empty_pass_view = nullptr;
-	uint32_t empty_pass_width = 0;
-	uint32_t empty_pass_height = 0;
-
-	// Clears of a render area smaller than the attachments, drawn as a
-	// triangle (a WebGPU loadOp clear always covers the whole attachment).
-	struct AreaClear {
-		uint32_t color_mask = 0;
-		WGPUColor colors[8] = {};
-		bool depth = false;
-		bool stencil = false;
-		float depth_value = 1.0f;
-		uint32_t stencil_value = 0;
+	// Copies that shaders sample instead of a depth texture in a float slot, or of a texture whose
+	// swizzle the device can't apply (see README, section 6).
+	struct CopyPipeline { // An empty swizzle copies depth.
+		WGPUTextureFormat format;
+		bool is_3d;
+		char swizzle[5];
+		WGPUBindGroupLayout layout;
+		WGPURenderPipeline pipeline;
 	};
-	static constexpr uint32_t AREA_CLEAR_DATA_SIZE = 9 * 16; // 8 colors + depth
-	static constexpr uint32_t AREA_CLEAR_SLOT_SIZE = 256; // minUniformBufferOffsetAlignment
-	static constexpr uint32_t AREA_CLEAR_SLOTS = 256;
-	WGPUBindGroupLayout area_clear_bgl = nullptr;
-	WGPUPipelineLayout area_clear_layout = nullptr;
-	WGPUBuffer area_clear_buffer = nullptr;
-	WGPUBindGroup area_clear_bind_group = nullptr;
-	uint32_t area_clear_slot = 0;
-	HashMap<String, WGPURenderPipeline> area_clear_pipelines;
-	void _clear_render_area(WGCommandBuffer *p_cmd, const LocalVector<WGPUTextureFormat> &p_color_formats, WGPUTextureFormat p_ds_format, uint32_t p_samples, const Rect2i &p_rect, const AreaClear &p_clear);
+	LocalVector<CopyPipeline> copy_pipelines;
+	uint32_t storage_copy_count = 0; // Copies whose source a storage image may write.
+	struct SampledCopy {
+		Texture *source = nullptr;
+		WGPUTexture tex = nullptr;
+		WGPUTextureView view = nullptr;
+		WGPUTextureView flat_view = nullptr;
+		WGPURenderPipeline pipeline = nullptr;
+		LocalVector<WGPUTextureView> layer_targets;
+		LocalVector<WGPUBindGroup> layer_bind_groups;
+		bool dirty = true;
+	};
+	LocalVector<SampledCopy *> sampled_copies;
+	LocalVector<SampledCopy *> pending_sampled_copies; // To fill before the next pass.
+	LocalVector<uint8_t> replay_scan_push_constants;
+	struct SampledPlaceholderView {
+		WGPUTextureViewDimension dimension;
+		WGPUTextureView view;
+	};
+	WGPUTexture sampled_placeholder[2] = {}; // 2D and 3D.
+	LocalVector<SampledPlaceholderView> sampled_placeholder_views;
+	LocalVector<BufferImage *> buffer_images;
+	CopyPipeline *_copy_pipeline_get(WGPUTextureFormat p_format, bool p_is_3d, const char *p_swizzle);
+	struct UnpackPipeline {
+		DataFormat format;
+		bool is_3d;
+		bool pack;
+		WGPUComputePipeline pipeline;
+	};
+	LocalVector<UnpackPipeline> unpack_pipelines;
+	WGPUComputePipeline byte_copy_pipeline = nullptr;
 
-	// --- Fallback Textures ---
-	// Small float texture used when a depth-format fallback texture is bound
-	// to a BGL entry that expects Float sample type (depth textures can't be
-	// sampled as Float in WebGPU, unlike Vulkan).
-	WGPUTexture fallback_float_texture = nullptr;
-	WGPUTextureView fallback_float_texture_view = nullptr;
-	// Cube variant (6 layers) for BGL entries expecting TextureViewDimension::Cube.
-	WGPUTexture fallback_cube_texture = nullptr;
-	WGPUTextureView fallback_cube_texture_view = nullptr;
-	// Multisampled (4x) variant for BGL entries expecting multisampled=true,
-	// bound when the texture in that slot isn't multisampled.
-	WGPUTexture fallback_ms_texture = nullptr;
-	WGPUTextureView fallback_ms_texture_view = nullptr;
-	// Lazy 1x1 sampled fallbacks keyed by (format << 8 | view_dimension) for
-	// integer, depth, 3D, or array slots when a bound texture is incompatible.
-	HashMap<uint64_t, WGPUTexture> fallback_sampled_textures;
-	HashMap<uint64_t, WGPUTextureView> fallback_sampled_views;
-	WGPUTextureView _get_fallback_sampled_view(WGPUTextureSampleType p_sample_type, WGPUTextureViewDimension p_dimension);
-	bool _is_fallback_sampled_view(WGPUTextureView p_view) const;
+	Error _submit_and_signal(Fence *p_fence, WGPUCommandBuffer p_cmd_buf = nullptr);
+	void _register_work_done(uint64_t p_generation);
+	void _ensure_retirement_progress();
+	void _prune_completed_submissions(WorkDoneContext *p_fired_ctx);
 
-	// --- Aliasing Stub Buffer ---
-	// Substituted for the second writable storage buffer binding when two
-	// bindings in the same uniform set alias the same WGPUBuffer. WebGPU
-	// forbids two writable storage bindings overlapping the same buffer in
-	// a single dispatch (Vulkan allows it via barriers). The shader writes
-	// to this throwaway buffer instead of triggering a validation error.
-	WGPUBuffer aliasing_stub_buffer = nullptr;
-	static constexpr uint64_t ALIASING_STUB_BUFFER_SIZE = 65536; // 64KB — large enough for any sub-emitter emission buffer
+	template <typename T>
+	_FORCE_INLINE_ void _mark_used(T *p_obj) {
+		if (p_obj) {
+			p_obj->last_use_generation = submitted_generation + 1;
+		}
+	}
 
-	// --- Dummy Samplers for BGL Rebinding ---
-	// When a bind group must be re-created with a different BGL (e.g., because
-	// the original BGL has a Comparison sampler but the target has Filtering),
-	// these dummy samplers are used as substitutes.
-	WGPUSampler dummy_filtering_sampler = nullptr;
-	WGPUSampler dummy_comparison_sampler = nullptr;
-	// Substituted in uniform_set_create() (not just BGL rebinding) whenever the shader's own
-	// BGL marks a sampler binding NonFiltering -- see webgpu_notes/TASKS.md Task 8.9. WebGPU
-	// requires the bound WGPUSampler's actual filter modes to be Nearest there (most GPUs can't
-	// linearly filter depth formats), but Godot has no NonFiltering concept and just binds
-	// whichever regular (usually linear-filtering) sampler RID the material/uniform set asked
-	// for -- there is no "correct" Godot-level sampler to defer to here, so a dedicated nearest
-	// sampler is used unconditionally for any binding the shader-side scan determined needs it.
-	WGPUSampler dummy_nonfiltering_sampler = nullptr;
-	// Samplers created with a compare op. A binding's sampler type can differ
-	// from the sampler RD passes (a comparison sampler where the shader does
-	// plain sampling, or the reverse); _sampler_for_binding() swaps in a dummy.
-	HashSet<WGPUSampler> comparison_samplers;
-	WGPUSampler _sampler_for_binding(WGPUSampler p_sampler, WGPUSamplerBindingType p_type) const;
-	static WGPUSamplerBindingType _layout_sampler_type(const WGShader *p_shader, uint32_t p_set, uint32_t p_binding);
-	// 1x1 storage textures bound to image bindings that no shader stage uses
-	// (visibility None). Their layout format is only a placeholder, since the
-	// WGSL no longer declares them, so the real texture may not match it.
-	// One per binding as well, since a writable storage texture cannot be bound twice in a bind group.
-	HashMap<uint64_t, WGPUTexture> unused_storage_textures;
-	HashMap<uint64_t, WGPUTextureView> unused_storage_views;
-	bool _shader_build(WGShader *p_shader, const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers);
-	bool _shader_ensure_built(WGShader *p_shader);
-	WGPUTextureView _get_unused_storage_view(uint32_t p_binding, WGPUTextureFormat p_format, WGPUTextureViewDimension p_dimension);
-	// The placeholder view to bind for p_texture at (p_set, p_binding) of p_shader, or nullptr if the binding is used.
-	WGPUTextureView _unused_storage_substitute(const WGShader *p_shader, uint32_t p_set, uint32_t p_binding, const WGTexture *p_texture);
+	void _mark_texture_used(Texture *p_tex);
+	void _record_texture_used_in_batch(Texture *p_tex);
+	bool _is_texture_used_in_batch(Texture *p_tex) const;
+	Error _flush_and_reopen_encoder(ReplayState &r_state);
+	static bool _get_upload_range(Buffer *p_buf, uint64_t p_offset, uint64_t p_size, UploadedRange &r_range);
+	static void _write_upload_range(WGPUQueue p_queue, const UploadedRange &p_range);
+	void _prewrite_copy_sources(WGPUQueue p_queue, VectorView<CommandBufferID> p_cmd_buffers);
+	Error _upload_cpu_buffer_range(ReplayState &r_state, Buffer *p_buf, uint64_t p_offset, uint64_t p_size);
+	void _upload_dirty_persistent_buffers(WGPUQueue p_queue);
+	WGPUTextureView _acquire_swap_chain_view(SwapChain *p_swap_chain);
+	void _release_acquired_swap_chains();
+	WGPUTextureFormat _swap_chain_wanted_format(const SwapChain *p_swap_chain) const;
+	void _swap_chain_configure(SwapChain *p_swap_chain);
+	Error _swap_chain_set_format(SwapChain *p_swap_chain, WGPUTextureFormat p_format);
+	void _swap_chain_free_targets(SwapChain *p_swap_chain);
+	WGPUTextureView _create_layer_view(const Texture *p_tex, uint32_t p_layer, uint32_t p_mip_count, bool p_sampled) const;
+	WGPUTextureView _attachment_view(Texture *p_tex, const ReplayState &p_state);
+	static bool _subpass_has_attachments(const RenderPass &p_render_pass, const Subpass &p_subpass);
+	WGPUTextureView _framebuffer_get_unused_target(Framebuffer *p_framebuffer);
+	void _framebuffer_free_unused_target(Framebuffer *p_framebuffer);
+	void _begin_attachment_pass(ReplayState &r_state, const Subpass &p_subpass, const Rect2i &p_area, const AttachmentClear *p_clear_overrides, uint32_t p_clear_override_count, bool p_initial_clear);
+	void _begin_subpass(ReplayState &r_state, const AttachmentClear *p_clear_overrides, uint32_t p_clear_override_count);
+	void _end_subpass(ReplayState &r_state);
+	void _end_compute_pass(ReplayState &r_state);
+	static void _pipeline_job_finish(PipelineJob *p_job, WGPURenderPipeline p_render, WGPUComputePipeline p_compute, WGPUCreatePipelineAsyncStatus p_status, WGPUStringView p_message);
+	void _pipeline_job_queue(Pipeline *p_pipeline, const String &p_label, WGPURenderPipeline *p_render_slot = nullptr, WGPUIndexFormat p_strip_index_format = WGPUIndexFormat_Undefined);
+	void _pipeline_job_start(PipelineJob *p_job);
+	void _render_pipeline_job_start(PipelineJob *p_job, bool p_synchronous = false);
+	void _compute_pipeline_job_start(PipelineJob *p_job, bool p_synchronous = false);
+	bool _pipeline_job_program_in_flight(const PipelineJob *p_job) const;
+	void _pipeline_jobs_pump();
+	void _pipeline_requests_flush();
+	static void _render_desc_free(Pipeline *p_pipeline);
+	static uint32_t _storage_texel_size(WGPUTextureFormat p_format);
+	bool _storage_access_native(WGPUTextureFormat p_format, WGPUStorageTextureAccess p_access) const;
+	bool _shader_create_module(Shader *p_shader, ShaderStage p_stage, std::string_view p_wgsl, std::string &r_code);
+	WGPUShaderModule _shader_get_module(Shader *p_shader, ShaderStage p_stage);
+	void _shader_release_layouts(Shader *p_shader);
+	bool _shader_create_layouts(Shader *p_shader);
+	WGPUPipelineLayout _shader_get_pipeline_layout(Shader *p_shader);
+	Shader *_shader_create_storage_variant(const Shader *p_shader, VectorView<DataFormat> p_formats);
+	Pipeline *_compute_pipeline_for_sets(Pipeline *p_pipeline, const ReplayState::BoundUniformSetSlot *p_sets);
+	void _pipeline_await(const Pipeline *p_pipeline);
+	void _wait_for_used_pipelines(VectorView<CommandBufferID> p_cmd_buffers);
+	WGPURenderPipeline _render_pipeline_get_variant(Pipeline *p_pipeline, WGPUIndexFormat p_strip_index_format);
+	void _push_ring_init();
+	void _push_ring_shutdown();
+	bool _push_ring_allocate(ReplayState &r_state, uint32_t p_slice_bytes, const uint8_t *p_data, uint32_t p_data_bytes, WGPUBuffer &r_buffer, uint64_t &r_ring_id, uint32_t &r_offset);
+	void _push_ring_flush(WGPUQueue p_queue);
+	WGPUBindGroup _shader_get_push_bind_group(Shader *p_shader, WGPUBuffer p_buffer, uint64_t p_ring_id, uint32_t p_offset, bool &r_retire_after_submit);
+	Error _upload_uniform_set_buffers(ReplayState &r_state, UniformSet *p_set);
+	void _apply_viewport(ReplayState &r_state);
+	void _apply_scissor(ReplayState &r_state);
+	void _apply_vertex_buffer(ReplayState &r_state, uint32_t p_slot);
+	void _apply_index_buffer(ReplayState &r_state);
+	void _set_blend_constant(ReplayState &r_state, const WGPUColor &p_color);
+	void _set_stencil_reference(ReplayState &r_state, uint32_t p_reference);
+	void _set_render_bind_group(ReplayState &r_state, uint32_t p_group, WGPUBindGroup p_bind_group, uint32_t p_count, const uint32_t *p_offsets);
+	void _set_compute_bind_group(ReplayState &r_state, uint32_t p_group, WGPUBindGroup p_bind_group, uint32_t p_count, const uint32_t *p_offsets);
+	bool _prepare_render_draw(ReplayState &r_state, bool p_indexed);
+	bool _prepare_compute_dispatch(ReplayState &r_state);
+	void _replay_clear_attachments(ReplayState &r_state, const AttachmentClear *p_clears, uint32_t p_clear_count, const Rect2i *p_rects, uint32_t p_rect_count, const Subpass *p_target = nullptr);
+	void _clear_pipelines_shutdown();
+	SampledCopy *_sampled_copy_get(Texture *p_tex);
+	WGPUTextureView _sampled_placeholder_view(WGPUTextureViewDimension p_dimension);
+	static uint32_t _unread_alias_mask(const Shader *p_shader, VectorView<PipelineSpecializationConstant> p_constants);
+	void _request_sampled_copies(const Pipeline *p_pipeline, const UniformSet *const *p_sets, const LocalVector<uint8_t> &p_push_constants);
+	Error _copy_buffer_bytes(ReplayState &r_state, Buffer *p_src, uint64_t p_src_offset, Buffer *p_dst, uint64_t p_dst_offset, uint64_t p_size);
+	void _convert_texture_copy(WGPUCommandEncoder p_encoder, const WGPUTexelCopyBufferInfo &p_buffer, const Texture *p_texture, const WGPUTexelCopyTextureInfo &p_info, const WGPUExtent3D &p_size, bool p_pack, uint64_t p_copy_bytes);
+	void _mark_sampled_copies_dirty(const Texture *p_tex);
+	void _fill_sampled_copies(ReplayState &r_state);
+	void _scan_subpass(ReplayState &r_state);
+	void _free_sampled_copy(Texture *p_tex);
+	void _sampled_copies_shutdown();
+	BufferImage *_buffer_image_get(Texture *p_tex);
+	void _buffer_images_collect(ReplayState &r_state, const Shader *p_shader, const UniformSet *const *p_sets);
+	void _buffer_images_copy(ReplayState &r_state, bool p_to_buffer);
+	void _free_buffer_image(Texture *p_tex);
+	Error _replay_command_buffer(ReplayState &r_state, const WebGPUCommandList &p_cmd_list);
 
-	// --- BGL Rebinding Helper ---
-	WGPUBindGroup _get_compatible_bind_group(WGUniformSet *p_us, WGShader *p_target_shader, uint32_t p_set_idx);
-	void _copy_texture_to_rw_shadow(WGCommandBuffer *p_cmd_buf, const WGTexture *p_source, WGPUTexture p_shadow);
-	void _restore_compute_pass_after_encoder_break(WGCommandBuffer *p_cmd_buf, WGPipelineWrapper *p_pipeline);
-	void _sync_rw_storage_texture_shadows_for_compute_dispatch(WGCommandBuffer *p_cmd_buf, bool p_before);
-	WGPUBuffer _ensure_atomic_image_buffer(WGTexture *p_tex);
-	void _sync_atomic_image_buffers_for_compute_dispatch(WGCommandBuffer *p_cmd_buf, bool p_to_texture);
+	static void _destroy_and_release(RetiredResource::Kind p_kind, void *p_handle);
+	void _retire_resource(RetiredResource::Kind p_kind, void *p_handle, uint64_t p_last_use_generation);
+	void _drain_retire_list(bool p_force = false);
 
-	// --- Pixel Format Mapping ---
-	// TODO: Move to dedicated pixel_formats_webgpu.h/cpp when ready.
+	WGPUTextureFormat _format_to_wgpu(DataFormat p_format) const;
+	static DataFormat _wgpu_format_to_rd(WGPUTextureFormat p_format);
+	static bool _wgpu_format_has_depth(WGPUTextureFormat p_format);
+	static bool _wgpu_format_has_stencil(WGPUTextureFormat p_format);
+	static bool _encode_clear_color_pixel(DataFormat p_format, const Color &p_color, uint8_t r_pixel[16], uint32_t &r_pixel_size);
+	// Channel layout of a texel whose RD format has no WebGPU equivalent.
+	struct UnpackedFormat {
+		DataFormat format;
+		uint32_t bits[4];
+		uint32_t shift[4];
+		bool is_signed;
+	};
+	static const UnpackedFormat *_get_unpacked_format(DataFormat p_format);
+	bool _is_format_supported(DataFormat p_format) const;
+	static bool _are_formats_view_compatible(WGPUTextureFormat p_a, WGPUTextureFormat p_b);
+	static WGPUTextureAspect _default_aspect_for_format(DataFormat p_format);
+	static bool _resolve_swizzle(const TextureView &p_view, TextureSwizzle r_swizzle[4]);
+	TextureID _create_shared_view(Texture *p_shared, WGPUTextureViewDescriptor p_desc);
+	void _set_view_swizzle(Texture *p_tex, const TextureView &p_view) const;
+	bool _upload_has_transparent_texels(const ReplayState &r_state, const Buffer *p_src, const WGPUTexelCopyBufferLayout &p_layout, const WGPUExtent3D &p_size) const;
+	uint64_t _compute_texture_size(const TextureFormat &p_format) const;
 
-	// --- Internal Helpers ---
-	void _check_capabilities();
-	WGPUTextureFormat _data_format_to_wgpu(DataFormat p_format) const;
-	DataFormat _wgpu_to_data_format(WGPUTextureFormat p_format) const;
-	static WGPUVertexFormat _data_format_to_wgpu_vertex(DataFormat p_format);
-	// Promotes R8/RG8/R16/RG16 formats to their 32-bit equivalents when a texture
-	// or render target needs STORAGE usage (base WebGPU does not support those as
-	// storage texel formats). With texture-formats-tier1, these formats are valid
-	// storage formats natively and promotion is skipped.
-	WGPUTextureFormat _promote_storage_format(WGPUTextureFormat p_format) const;
-	// Whether a read_write storage binding of this format is valid on this device.
-	bool _storage_format_supports_read_write(const char *p_wgsl_format, size_t p_len) const;
-	bool _wgsl_read_write_storage_supported(const char *p_wgsl) const;
-	WGPUBufferUsage _buffer_usage_to_wgpu(BitField<BufferUsageBits> p_usage) const;
-	WGPUTextureUsage _texture_usage_to_wgpu(BitField<TextureUsageBits> p_usage) const;
-	WGPUTextureDimension _texture_type_to_dimension(TextureType p_type) const;
-	WGPUTextureViewDimension _texture_type_to_view_dimension(TextureType p_type) const;
+	RenderingShaderContainerFormatWebGPU shader_container_format;
 
-	void _flush_push_constants(WGCommandBuffer *p_cmd_buf, WGShader *p_shader);
-	void _add_empty_pass_target(LocalVector<WGPURenderPassColorAttachment> &r_color_attachments, bool p_has_depth_stencil, const WGFramebuffer *p_fb);
-	// Creates a pipeline whose creation was deferred (see WGPipelineWrapper::Deferred).
-	_FORCE_INLINE_ bool _pipeline_ensure_built(WGPipelineWrapper *p_pipeline) { return p_pipeline->deferred ? _pipeline_build(p_pipeline) : !p_pipeline->build_failed; }
-	bool _pipeline_build(WGPipelineWrapper *p_pipeline);
-	bool _prepare_render_draw(WGCommandBuffer *p_cmd, bool p_indexed);
-	bool _render_pipeline_build(WGPipelineWrapper *p_pipeline, VertexFormatID p_vertex_format, RenderPrimitive p_render_primitive, const PipelineRasterizationState &p_rasterization_state, const PipelineMultisampleState &p_multisample_state, const PipelineDepthStencilState &p_depth_stencil_state, const PipelineColorBlendState &p_blend_state, VectorView<int32_t> p_color_attachments, RenderPassID p_render_pass, uint32_t p_render_subpass, VectorView<PipelineSpecializationConstant> p_specialization_constants, bool p_async = false);
-	void _pipeline_request_async(WGPipelineWrapper *p_pipeline);
-	void _pipeline_bump_async_priority(WGPipelineWrapper *p_pipeline);
-	static void _pipeline_pump_async();
-	void _render_pipeline_create_async(WGPipelineWrapper *p_pipeline, const WGPURenderPipelineDescriptor &p_desc, WGPURenderPipeline *r_handle);
-	static void _render_pipeline_created(WGPUCreatePipelineAsyncStatus p_status, WGPURenderPipeline p_handle, WGPUStringView p_message, void *p_userdata1, void *p_userdata2);
-	void _compute_pipeline_create_async(WGPipelineWrapper *p_pipeline, const WGPUComputePipelineDescriptor &p_desc);
-	static void _compute_pipeline_created(WGPUCreatePipelineAsyncStatus p_status, WGPUComputePipeline p_handle, WGPUStringView p_message, void *p_userdata1, void *p_userdata2);
-	bool _compute_pipeline_build(WGPipelineWrapper *p_pipeline, VectorView<PipelineSpecializationConstant> p_specialization_constants, bool p_async = false);
-	// True between acquiring a swap chain texture and presenting it. The browser
-	// destroys the canvas texture when a frame is composited while it is held
-	// (using it in a submit afterwards is a validation error), so the main loop
-	// must not suspend on a pipeline promise in between: it compiles synchronously.
-	bool _swapchain_texture_held = false;
-	// True from a swap chain (re)configure until its first present: the canvas is
-	// blank meanwhile, so the main loop must not suspend either.
-	bool _swapchain_unpresented = true;
-	WGPUShaderModule _create_module_with_spec_constants(const PackedByteArray &p_spirv, VectorView<PipelineSpecializationConstant> p_constants, ShaderStage p_stage, const WGShader *p_shader);
+	MultiviewCapabilities multiview_capabilities;
+	FragmentShadingRateCapabilities fsr_capabilities;
+	FragmentDensityMapCapabilities fdm_capabilities;
+	Capabilities capabilities;
 
 public:
-	RenderingDeviceDriverWebGPU(RenderingContextDriverWebGPU *p_context_driver);
-	virtual ~RenderingDeviceDriverWebGPU() override;
+	/*****************/
+	/**** GENERIC ****/
+	/*****************/
 
-	// -----------------------------------------------------------------------
-	// GENERIC
-	// -----------------------------------------------------------------------
-
-	/// Initialize the WebGPU driver: import the device from JS, create push
-	/// constant ring buffer, bind group layouts, fallback textures, and samplers.
 	virtual Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override final;
 
-	// -----------------------------------------------------------------------
-	// BUFFERS
-	// -----------------------------------------------------------------------
+	/*****************/
+	/**** BUFFERS ****/
+	/*****************/
 
-	/// Create a GPU buffer. WebGPU sizes are 4-byte aligned internally.
 	virtual BufferID buffer_create(uint64_t p_size, BitField<BufferUsageBits> p_usage, MemoryAllocationType p_allocation_type, uint64_t p_frames_drawn) override final;
-	/// Create a GPU buffer with initial data using mappedAtCreation (zero staging overhead).
-	virtual BufferID buffer_create_with_data(uint64_t p_size, BitField<BufferUsageBits> p_usage, MemoryAllocationType p_allocation_type, const uint8_t *p_data, uint64_t p_data_size) override final;
-	/// Stub — WebGPU has no texel buffer views. Always returns true.
 	virtual bool buffer_set_texel_format(BufferID p_buffer, DataFormat p_format) override final;
-	/// Release a GPU buffer and its shadow CPU memory.
 	virtual void buffer_free(BufferID p_buffer) override final;
-	/// Return the aligned allocation size of a buffer.
 	virtual uint64_t buffer_get_allocation_size(BufferID p_buffer) override final;
-	/// Map a buffer for CPU access. Uses a shadow CPU buffer since WebGPU
-	/// buffer mapping is async. For readback buffers, the shadow is populated
-	/// by async wgpuBufferMapAsync callbacks between frames.
 	virtual uint8_t *buffer_map(BufferID p_buffer) override final;
-	/// Unmap a buffer. If the shadow was modified, writes data to the GPU buffer.
 	virtual void buffer_unmap(BufferID p_buffer) override final;
-	/// Persistent map for streaming uploads — returns shadow CPU buffer.
 	virtual uint8_t *buffer_persistent_map_advance(BufferID p_buffer, uint64_t p_frames_drawn) override final;
-	/// Return dynamic offsets for buffers. Stub — returns 0.
 	virtual uint64_t buffer_get_dynamic_offsets(Span<BufferID> p_buffers) override final;
-	/// Flush a buffer's shadow CPU data to the GPU via wgpuQueueWriteBuffer.
-	virtual void buffer_flush(BufferID p_buffer, uint32_t p_used_size = UINT32_MAX) override final;
-	// Upload a shadow range, skipping the wgpuQueueWriteBuffer when the bytes are
-	// byte-identical to the last upload for this buffer (redundant-upload skip).
-	void _buffer_flush_range(WGBuffer *p_buf, uint64_t p_offset, uint64_t p_size);
-	/// Direct queue write bypassing staging buffers (for skeleton/bone updates).
-	virtual void buffer_write_direct(BufferID p_buffer, uint64_t p_offset, uint64_t p_size, const void *p_data) override final;
-	/// WebGPU: initiate async buffer map so it completes by next frame.
-	virtual void buffer_initiate_async_map(BufferID p_buffer) override final;
-	virtual bool buffer_map_ready(BufferID p_buffer) override final;
-	virtual bool buffer_map_is_async() const override final { return true; }
-	virtual uint32_t texture_get_gpu_pixel_size(TextureID p_texture) override final;
-	virtual void texture_readback_convert(TextureID p_texture,
-			const uint8_t *p_src, uint32_t p_src_pitch,
-			uint8_t *p_dst, uint32_t p_dst_pitch,
-			uint32_t p_width, uint32_t p_height) override final;
-	virtual void texture_upload_convert(TextureID p_texture,
-			const uint8_t *p_src, uint32_t p_src_pitch,
-			uint8_t *p_dst, uint32_t p_dst_pitch,
-			uint32_t p_width, uint32_t p_height) override final;
-	/// Stub — WebGPU has no buffer device addresses. Returns 0.
+	virtual void buffer_flush(BufferID p_buffer, uint32_t p_used_size) override final;
 	virtual uint64_t buffer_get_device_address(BufferID p_buffer) override final;
-	/// WebGPU-specific: direct buffer readback using persistent staging buffer cache.
-	/// First call returns zeros (1-frame latency), subsequent calls return previous frame's data.
-	/// Bypasses the default staging buffer path which can't handle WebGPU's async-only map.
-	virtual bool buffer_get_data_direct(BufferID p_buffer, uint64_t p_offset, uint64_t p_size, Vector<uint8_t> &r_data) override final;
 
-	/// Persistent readback entry for async buffer/texture map operations.
-	/// Heap-allocated so that pointers remain stable across HashMap rehashes
-	/// and can safely be passed to async WebGPU map callbacks.
-	struct ReadbackEntry {
-		WGPUBuffer staging = nullptr;   ///< Persistent staging buffer (CopyDst | MapRead).
-		uint8_t *shadow = nullptr;      ///< CPU-side shadow buffer.
-		uint64_t size = 0;              ///< Buffer size in bytes.
-		bool map_complete = false;      ///< Set by async map callback.
-		bool map_pending = false;       ///< True while mapAsync is in flight (not yet completed).
-		bool has_data = false;          ///< True after first successful readback.
-		bool cancelled = false;         ///< Source freed while map pending; callback will clean up.
-	};
-	// Waits (JSPI) for a texture readback map; true when its data is ready.
-	bool _readback_wait(ReadbackEntry *p_entry);
+	/*****************/
+	/**** TEXTURE ****/
+	/*****************/
 
-	HashMap<uint64_t, ReadbackEntry *> _readback_cache; ///< Keyed by source buffer/texture pointer.
-	/// Async map callback — copies GPU data to shadow buffer.
-	static void _readback_map_cb(WGPUMapAsyncStatus p_status, WGPUStringView p_message, void *p_userdata1, void *p_userdata2);
-
-	// -----------------------------------------------------------------------
-	// TEXTURES
-	// -----------------------------------------------------------------------
-
-	/// Create a GPU texture. Formats mapped via pixel_formats_webgpu.h.
-	/// 3-component formats (RGB8, etc.) are promoted to RGBA equivalents.
 	virtual TextureID texture_create(const TextureFormat &p_format, const TextureView &p_view) override final;
-	virtual Error texture_try_initialize(TextureID p_texture, VectorView<Vector<uint8_t>> p_layers) override final;
-	/// Imports a browser GPUTexture registered in globalThis.GodotWebGPUExternalTextures.
-	/// p_native_texture is the integer key used by that JavaScript Map.
 	virtual TextureID texture_create_from_extension(uint64_t p_native_texture, TextureType p_type, DataFormat p_format, uint32_t p_array_layers, bool p_depth_stencil, uint32_t p_mipmaps) override final;
-	/// Create a shared texture view from an existing texture.
 	virtual TextureID texture_create_shared(TextureID p_original_texture, const TextureView &p_view) override final;
-	/// Create a shared texture view for a specific slice (layer/mipmap range).
 	virtual TextureID texture_create_shared_from_slice(TextureID p_original_texture, const TextureView &p_view, TextureSliceType p_slice_type, uint32_t p_layer, uint32_t p_layers, uint32_t p_mipmap, uint32_t p_mipmaps) override final;
-	/// Release a texture and its default view.
 	virtual void texture_free(TextureID p_texture) override final;
-	/// Return the GPU allocation size of a texture.
 	virtual uint64_t texture_get_allocation_size(TextureID p_texture) override final;
-	/// Get the copyable layout (row pitch, size) for a texture subresource.
-	/// WebGPU requires 256-byte row alignment for buffer↔texture copies.
 	virtual void texture_get_copyable_layout(TextureID p_texture, const TextureSubresource &p_subresource, TextureCopyableLayout *r_layout) override final;
-	virtual bool supports_input_attachments() const override final { return false; }
-	virtual bool requires_texture_source_fallback() const override final { return true; }
-	/// Read texture data back to CPU. Uses same persistent readback cache as buffer_get_data_direct.
-	/// Returns zeros on first call (1-frame latency), valid data on subsequent calls.
 	virtual Vector<uint8_t> texture_get_data(TextureID p_texture, uint32_t p_layer) override final;
-	/// Query which texture usage bits are supported for a given format.
 	virtual BitField<TextureUsageBits> texture_get_usages_supported_by_format(DataFormat p_format, bool p_cpu_readable) override final;
-	/// Check if a texture can create a shared view with a different format.
 	virtual bool texture_can_make_shared_with_format(TextureID p_texture, DataFormat p_format, bool &r_raw_reinterpretation) override final;
 
-	// -----------------------------------------------------------------------
-	// SAMPLERS
-	// -----------------------------------------------------------------------
+	/*****************/
+	/**** SAMPLER ****/
+	/*****************/
 
-	/// Create a sampler with the specified filter, address, LOD, and compare modes.
 	virtual SamplerID sampler_create(const SamplerState &p_state) override final;
-	/// Release a sampler.
 	virtual void sampler_free(SamplerID p_sampler) override final;
-	/// Check if a format supports the specified filter mode.
 	virtual bool sampler_is_format_supported_for_filter(DataFormat p_format, SamplerFilter p_filter) override final;
 
-	// -----------------------------------------------------------------------
-	// VERTEX FORMAT
-	// -----------------------------------------------------------------------
+	/**********************/
+	/**** VERTEX ARRAY ****/
+	/**********************/
 
-	/// Create a vertex format descriptor from vertex attributes and bindings.
 	virtual VertexFormatID vertex_format_create(Span<VertexAttribute> p_vertex_attribs, const VertexAttributeBindingsMap &p_vertex_bindings) override final;
-	/// Release a vertex format descriptor.
 	virtual void vertex_format_free(VertexFormatID p_vertex_format) override final;
 
-	// -----------------------------------------------------------------------
-	// BARRIERS
-	// -----------------------------------------------------------------------
+	/******************/
+	/**** BARRIERS ****/
+	/******************/
 
-	/// No-op — WebGPU handles synchronization automatically via the command encoder.
-	/// Cross-pass barriers are handled by automatic encoder splitting.
 	virtual void command_pipeline_barrier(
 			CommandBufferID p_cmd_buffer,
 			BitField<PipelineStageBits> p_src_stages,
@@ -483,233 +1014,160 @@ public:
 			VectorView<TextureBarrier> p_texture_barriers,
 			VectorView<AccelerationStructureBarrier> p_acceleration_structure_barriers) override final;
 
-	// -----------------------------------------------------------------------
-	// FENCES
-	// -----------------------------------------------------------------------
+	/****************/
+	/**** FENCES ****/
+	/****************/
 
-	/// Create a fence for GPU→CPU synchronization.
 	virtual FenceID fence_create() override final;
-	/// Wait for a fence to be signaled. Processes pending WebGPU callbacks.
 	virtual Error fence_wait(FenceID p_fence) override final;
-	/// Release a fence.
 	virtual void fence_free(FenceID p_fence) override final;
 
-	// -----------------------------------------------------------------------
-	// SEMAPHORES
-	// -----------------------------------------------------------------------
+	/********************/
+	/**** SEMAPHORES ****/
+	/********************/
 
-	/// Create a semaphore. Stub — WebGPU has no explicit semaphores.
 	virtual SemaphoreID semaphore_create() override final;
-	/// Release a semaphore.
 	virtual void semaphore_free(SemaphoreID p_semaphore) override final;
 
-	// -----------------------------------------------------------------------
-	// COMMAND BUFFERS
-	// -----------------------------------------------------------------------
+	/*************************/
+	/**** COMMAND BUFFERS ****/
+	/*************************/
 
-	/// Return the single command queue family (WebGPU has one universal queue).
-	virtual CommandQueueFamilyID command_queue_family_get(BitField<CommandQueueFamilyBits> p_cmd_queue_family_bits, RenderingContextDriver::SurfaceID p_surface = 0) override final;
-	/// Create a command queue wrapper.
-	virtual CommandQueueID command_queue_create(CommandQueueFamilyID p_cmd_queue_family, bool p_identify_as_main_queue = false) override final;
-	/// Submit command buffers to the GPU queue and present swap chains.
+	// ----- QUEUE FAMILY -----
+
+	virtual CommandQueueFamilyID command_queue_family_get(BitField<CommandQueueFamilyBits> p_cmd_queue_family_bits, RenderingContextDriver::SurfaceID p_surface) override final;
+
+	// ----- QUEUE -----
+
+	virtual CommandQueueID command_queue_create(CommandQueueFamilyID p_cmd_queue_family, bool p_identify_as_main_queue) override final;
 	virtual Error command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) override final;
-	/// Release a command queue.
 	virtual void command_queue_free(CommandQueueID p_cmd_queue) override final;
 
-	/// Create a command pool. Stub — WebGPU doesn't have command pools.
+	// ----- POOL -----
+
 	virtual CommandPoolID command_pool_create(CommandQueueFamilyID p_cmd_queue_family, CommandBufferType p_cmd_buffer_type) override final;
-	/// Reset a command pool. Returns true on success.
 	virtual bool command_pool_reset(CommandPoolID p_cmd_pool) override final;
-	/// Release a command pool.
 	virtual void command_pool_free(CommandPoolID p_cmd_pool) override final;
 
-	/// Create a command buffer with a fresh WGPUCommandEncoder.
+	// ----- BUFFER -----
+
 	virtual CommandBufferID command_buffer_create(CommandPoolID p_cmd_pool) override final;
-	/// Begin recording commands into a command buffer.
 	virtual bool command_buffer_begin(CommandBufferID p_cmd_buffer) override final;
-	/// Begin a secondary command buffer. Stub — WebGPU has no secondary command buffers.
 	virtual bool command_buffer_begin_secondary(CommandBufferID p_cmd_buffer, RenderPassID p_render_pass, uint32_t p_subpass, FramebufferID p_framebuffer) override final;
-	/// End recording and finish the command encoder.
 	virtual void command_buffer_end(CommandBufferID p_cmd_buffer) override final;
-	/// Execute secondary command buffers. No-op — WebGPU has no secondary command buffers.
 	virtual void command_buffer_execute_secondary(CommandBufferID p_cmd_buffer, VectorView<CommandBufferID> p_secondary_cmd_buffers) override final;
 
-	// -----------------------------------------------------------------------
-	// SWAP CHAIN
-	// -----------------------------------------------------------------------
+	/********************/
+	/**** SWAP CHAIN ****/
+	/********************/
 
-	/// Create a swap chain for a browser canvas surface.
 	virtual SwapChainID swap_chain_create(RenderingContextDriver::SurfaceID p_surface) override final;
-	/// Resize the swap chain. Configures the WGPUSurface with the new dimensions.
 	virtual Error swap_chain_resize(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, uint32_t p_desired_framebuffer_count) override final;
-	/// Acquire the next framebuffer from the swap chain for rendering.
 	virtual FramebufferID swap_chain_acquire_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, bool &r_resize_required) override final;
-	/// Get the render pass associated with a swap chain.
 	virtual RenderPassID swap_chain_get_render_pass(SwapChainID p_swap_chain) override final;
-	/// Get the pixel format of a swap chain (always BGRA8Unorm for WebGPU).
 	virtual DataFormat swap_chain_get_format(SwapChainID p_swap_chain) override final;
-	/// Get the color space of a swap chain (always sRGB nonlinear for a browser canvas).
 	virtual ColorSpace swap_chain_get_color_space(SwapChainID p_swap_chain) override final;
-	/// Whether the swap chain supports HDR output. Not supported by this driver.
 	virtual bool swap_chain_get_hdr_output_supported(SwapChainID p_swap_chain) override final;
-	/// Release a swap chain and its associated render pass.
 	virtual void swap_chain_free(SwapChainID p_swap_chain) override final;
 
-	// -----------------------------------------------------------------------
-	// RAY TRACING (UNSUPPORTED)
-	// -----------------------------------------------------------------------
-	// WebGPU has no ray tracing API. RenderingDevice gates all of these behind
-	// has_feature(SUPPORTS_RAYTRACING_PIPELINE)/has_feature(SUPPORTS_RAY_QUERY),
-	// both of which this driver reports as false, so these should never be called
-	// in practice. They exist only to satisfy the RenderingDeviceDriver interface.
-	// -----------------------------------------------------------------------
+	/*********************/
+	/**** FRAMEBUFFER ****/
+	/*********************/
 
-	virtual AccelerationStructureID blas_create(VectorView<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags) override final;
-	virtual AccelerationStructureID tlas_create(uint32_t p_max_instance_count, BitField<AccelerationStructureFlagBits> p_flags) override final;
-	virtual void acceleration_structure_instance_write(uint8_t *r_driver_instance, const AccelerationStructureInstance &p_instance) override final;
-	virtual void acceleration_structure_free(AccelerationStructureID p_acceleration_structure) override final;
-	virtual uint32_t acceleration_structure_get_scratch_size_bytes(AccelerationStructureID p_acceleration_structure) override final;
-	virtual RaytracingPipelineID raytracing_pipeline_create(VectorView<PipelineShader> p_shaders, VectorView<uint32_t> p_raygen_shader_indices, VectorView<uint32_t> p_miss_shader_indices, VectorView<HitGroup> p_hit_groups, uint32_t p_max_trace_recursion_depth, ShaderID p_layout_defining_shader) override final;
-	virtual void raytracing_pipeline_free(RaytracingPipelineID p_pipeline) override final;
-	virtual bool raytracing_pipeline_get_shader_group_handles(RaytracingPipelineID p_pipeline, uint32_t p_group_index_offset, VectorView<uint32_t> p_group_indices, uint8_t *r_data, uint32_t p_data_stride_bytes) override final;
-	virtual void command_build_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer) override final;
-	virtual void command_build_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count) override final;
-	virtual void command_bind_raytracing_pipeline(CommandBufferID p_cmd_buffer, RaytracingPipelineID p_pipeline) override final;
-	virtual void command_bind_raytracing_uniform_set(CommandBufferID p_cmd_buffer, UniformSetID p_uniform_set, ShaderID p_shader, uint32_t p_set_index) override final;
-	virtual void command_trace_rays(CommandBufferID p_cmd_buffer, const ShaderBindingTable &p_raygen_sbt, const ShaderBindingTable &p_miss_sbt, const ShaderBindingTable &p_hit_sbt, uint32_t p_width, uint32_t p_height, uint32_t p_depth) override final;
-
-	// -----------------------------------------------------------------------
-	// FRAMEBUFFER
-	// -----------------------------------------------------------------------
-
-	/// Create a framebuffer from a set of texture attachments.
 	virtual FramebufferID framebuffer_create(RenderPassID p_render_pass, VectorView<TextureID> p_attachments, uint32_t p_width, uint32_t p_height) override final;
-	/// Release a framebuffer.
 	virtual void framebuffer_free(FramebufferID p_framebuffer) override final;
 
-	// -----------------------------------------------------------------------
-	// SHADER
-	// -----------------------------------------------------------------------
+	/****************/
+	/**** SHADER ****/
+	/****************/
 
-	/// Create a shader from a container (SPIR-V). Translates SPIR-V → WGSL via Tint
-	/// at runtime, splits combined image-samplers, and remaps push constants to storage buffer.
 	virtual ShaderID shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) override final;
-	/// Get the layout hash for a shader (used for pipeline cache keying).
-	virtual uint32_t shader_get_layout_hash(ShaderID p_shader) override final;
-	/// Release a shader and all its resources (modules, layouts, bind groups).
 	virtual void shader_free(ShaderID p_shader) override final;
-	/// Release shader modules but keep the shader object alive (for pipeline reuse).
 	virtual void shader_destroy_modules(ShaderID p_shader) override final;
 
-	// -----------------------------------------------------------------------
-	// UNIFORM SET
-	// -----------------------------------------------------------------------
+	/*********************/
+	/**** UNIFORM SET ****/
+	/*********************/
 
-	/// Create a uniform set (bind group) from a list of bound uniforms.
-	/// Handles combined image-sampler splitting and BGL compatibility adaptation.
 	virtual UniformSetID uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) override final;
-	/// Release a uniform set and its cached rebind variants.
 	virtual void uniform_set_free(UniformSetID p_uniform_set) override final;
-	/// Get dynamic offsets for uniform sets. Returns 0 (not used in WebGPU).
+	virtual bool uniform_sets_have_linear_pools() const override final;
 	virtual uint32_t uniform_sets_get_dynamic_offsets(VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count) const override final;
-	/// Prepare a uniform set for use with a specific shader. Adapts bind group
-	/// layout if the target shader uses a different BGL than the source.
+
+	// ----- COMMANDS -----
+
 	virtual void command_uniform_set_prepare_for_use(CommandBufferID p_cmd_buffer, UniformSetID p_uniform_set, ShaderID p_shader, uint32_t p_set_index) override final;
 
-	// -----------------------------------------------------------------------
-	// TRANSFER
-	// -----------------------------------------------------------------------
+	/******************/
+	/**** TRANSFER ****/
+	/******************/
 
-	/// Clear a buffer region to zero. Size is rounded up to 4-byte alignment.
 	virtual void command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) override final;
-	/// Copy data between GPU buffers. Handles shadow buffer fallback for CPU staging.
 	virtual void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) override final;
-	/// Copy data between GPU textures.
 	virtual void command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) override final;
-	/// Stub — MSAA resolve is handled via render pass resolve targets.
 	virtual void command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) override final;
-	/// Clear a color texture to a solid color via a single-attachment render pass.
 	virtual void command_clear_color_texture(CommandBufferID p_cmd_buffer, TextureID p_texture, TextureLayout p_texture_layout, const Color &p_color, const TextureSubresourceRange &p_subresources) override final;
-	/// Clear a depth/stencil texture via a depth-only render pass.
 	virtual void command_clear_depth_stencil_texture(CommandBufferID p_cmd_buffer, TextureID p_texture, TextureLayout p_texture_layout, float p_depth, uint8_t p_stencil, const TextureSubresourceRange &p_subresources) override final;
-	/// Copy data from a buffer to a texture.
 	virtual void command_copy_buffer_to_texture(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<BufferTextureCopyRegion> p_regions) override final;
-	/// Copy data from a texture to a buffer.
 	virtual void command_copy_texture_to_buffer(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, BufferID p_dst_buffer, VectorView<BufferTextureCopyRegion> p_regions) override final;
 
-	// -----------------------------------------------------------------------
-	// PIPELINE
-	// -----------------------------------------------------------------------
+	/******************/
+	/**** PIPELINE ****/
+	/******************/
 
-	/// Release a render or compute pipeline.
 	virtual void pipeline_free(PipelineID p_pipeline) override final;
-	/// Write push constant data. Emulated via a ring buffer (WebGPU has no push constants).
+
+	// ----- BINDING -----
+
 	virtual void command_bind_push_constants(CommandBufferID p_cmd_buffer, ShaderID p_shader, uint32_t p_first_index, VectorView<uint32_t> p_data) override final;
-	/// Stub — WebGPU has no pipeline cache. Returns true.
+
+	// ----- CACHE -----
+
 	virtual bool pipeline_cache_create(const Vector<uint8_t> &p_data) override final;
-	/// Stub — no pipeline cache to free.
 	virtual void pipeline_cache_free() override final;
-	/// Stub — returns 0 (no pipeline cache).
 	virtual size_t pipeline_cache_query_size() override final;
-	/// Stub — returns empty vector (no pipeline cache).
 	virtual Vector<uint8_t> pipeline_cache_serialize() override final;
 
-	// -----------------------------------------------------------------------
-	// RENDERING
-	// -----------------------------------------------------------------------
+	/*******************/
+	/**** RENDERING ****/
+	/*******************/
 
-	/// Create a render pass descriptor from attachments and subpasses.
+	// ----- SUBPASS -----
+
 	virtual RenderPassID render_pass_create(VectorView<Attachment> p_attachments, VectorView<Subpass> p_subpasses, VectorView<SubpassDependency> p_subpass_dependencies, uint32_t p_view_count, AttachmentReference p_fragment_density_map_attachment) override final;
-	/// Release a render pass descriptor.
 	virtual void render_pass_free(RenderPassID p_render_pass) override final;
 
-	/// Begin a render pass. Handles automatic command encoder splitting when
-	/// a texture transitions from write (previous pass) to read (this pass).
+	// ----- COMMANDS -----
+
 	virtual void command_begin_render_pass(CommandBufferID p_cmd_buffer, RenderPassID p_render_pass, FramebufferID p_framebuffer, CommandBufferType p_cmd_buffer_type, const Rect2i &p_rect, VectorView<RenderPassClearValue> p_clear_values) override final;
-	/// End the current render pass.
 	virtual void command_end_render_pass(CommandBufferID p_cmd_buffer) override final;
-	/// Transition to the next subpass within a render pass.
 	virtual void command_next_render_subpass(CommandBufferID p_cmd_buffer, CommandBufferType p_cmd_buffer_type) override final;
-	/// Set viewport(s) for the current render pass.
 	virtual void command_render_set_viewport(CommandBufferID p_cmd_buffer, VectorView<Rect2i> p_viewports) override final;
-	/// Set scissor rect(s) for the current render pass.
 	virtual void command_render_set_scissor(CommandBufferID p_cmd_buffer, VectorView<Rect2i> p_scissors) override final;
-	/// Stub — WebGPU has no mid-pass clear operation.
 	virtual void command_render_clear_attachments(CommandBufferID p_cmd_buffer, VectorView<AttachmentClear> p_attachment_clears, VectorView<Rect2i> p_rects) override final;
 
-	/// Bind a render pipeline for subsequent draw calls.
+	// Binding.
 	virtual void command_bind_render_pipeline(CommandBufferID p_cmd_buffer, PipelineID p_pipeline) override final;
-	/// Bind uniform sets (bind groups) for a render pipeline. Handles BGL
-	/// compatibility adaptation and push constant group merging.
 	virtual void command_bind_render_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) override final;
 
-	/// Issue a non-indexed draw call.
+	// Drawing.
 	virtual void command_render_draw(CommandBufferID p_cmd_buffer, uint32_t p_vertex_count, uint32_t p_instance_count, uint32_t p_base_vertex, uint32_t p_first_instance) override final;
-	/// Issue an indexed draw call.
 	virtual void command_render_draw_indexed(CommandBufferID p_cmd_buffer, uint32_t p_index_count, uint32_t p_instance_count, uint32_t p_first_index, int32_t p_vertex_offset, uint32_t p_first_instance) override final;
-	/// Issue an indirect indexed draw call.
 	virtual void command_render_draw_indexed_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) override final;
-	/// Issue an indirect indexed draw call with draw count from a buffer.
-	/// Falls back to max_draw_count (async count readback not yet implemented).
 	virtual void command_render_draw_indexed_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) override final;
-	/// Issue an indirect non-indexed draw call.
 	virtual void command_render_draw_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) override final;
-	/// Issue an indirect non-indexed draw call with draw count from a buffer.
 	virtual void command_render_draw_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) override final;
 
-	/// Bind vertex buffers for the current render pass.
+	// Buffer binding.
 	virtual void command_render_bind_vertex_buffers(CommandBufferID p_cmd_buffer, uint32_t p_binding_count, const BufferID *p_buffers, const uint64_t *p_offsets, uint64_t p_dynamic_offsets) override final;
-	/// Bind an index buffer for the current render pass.
 	virtual void command_render_bind_index_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, IndexBufferFormat p_format, uint64_t p_offset) override final;
 
-	/// Set blend constants for the current render pass.
+	// Dynamic state.
 	virtual void command_render_set_blend_constants(CommandBufferID p_cmd_buffer, const Color &p_constants) override final;
-	/// Set line width. Stub — WebGPU only supports 1.0 line width.
 	virtual void command_render_set_line_width(CommandBufferID p_cmd_buffer, float p_width) override final;
 
-	/// Create a render pipeline. Handles SPIR-V → WGSL translation for specialization
-	/// constants and alpha-strip for BGRA8Unorm swap chain compatibility.
-	virtual bool render_pipeline_is_ready(PipelineID p_pipeline) override final;
+	// ----- PIPELINE -----
+
 	virtual PipelineID render_pipeline_create(
 			ShaderID p_shader,
 			VertexFormatID p_vertex_format,
@@ -723,96 +1181,110 @@ public:
 			RenderPassID p_render_pass,
 			uint32_t p_render_subpass,
 			VectorView<PipelineSpecializationConstant> p_specialization_constants) override final;
+	virtual bool render_pipeline_is_ready(PipelineID p_pipeline) override final;
 
-	// -----------------------------------------------------------------------
-	// COMPUTE
-	// -----------------------------------------------------------------------
+	/*****************/
+	/**** COMPUTE ****/
+	/*****************/
 
-	/// Bind a compute pipeline. Ends any active render pass and begins a compute pass.
+	// ----- COMMANDS -----
+
+	// Binding.
 	virtual void command_bind_compute_pipeline(CommandBufferID p_cmd_buffer, PipelineID p_pipeline) override final;
-	/// Bind uniform sets (bind groups) for a compute pipeline.
 	virtual void command_bind_compute_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) override final;
-	/// Dispatch compute workgroups.
+
+	// Dispatching.
 	virtual void command_compute_dispatch(CommandBufferID p_cmd_buffer, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) override final;
-	/// Dispatch compute workgroups with parameters from a GPU buffer.
 	virtual void command_compute_dispatch_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset) override final;
-	/// Create a compute pipeline with optional specialization constants.
+
+	// ----- PIPELINE -----
+
 	virtual PipelineID compute_pipeline_create(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_specialization_constants) override final;
 
-	// -----------------------------------------------------------------------
-	// QUERIES
-	// -----------------------------------------------------------------------
+	/********************/
+	/**** RAYTRACING ****/
+	/********************/
 
-	/// Create a timestamp query pool. Falls back to a dummy pool if the
-	/// timestamp-query feature is not available in the browser.
+	// ----- ACCELERATION STRUCTURE -----
+
+	virtual AccelerationStructureID blas_create(VectorView<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags) override final;
+	virtual AccelerationStructureID tlas_create(uint32_t p_max_instance_count, BitField<AccelerationStructureFlagBits> p_flags) override final;
+	virtual void acceleration_structure_instance_write(uint8_t *r_driver_instance, const AccelerationStructureInstance &p_instance) override final;
+	virtual void acceleration_structure_free(AccelerationStructureID p_acceleration_structure) override final;
+	virtual uint32_t acceleration_structure_get_scratch_size_bytes(AccelerationStructureID p_acceleration_structure) override final;
+
+	// ----- PIPELINE -----
+
+	virtual RaytracingPipelineID raytracing_pipeline_create(VectorView<PipelineShader> p_shaders, VectorView<uint32_t> p_raygen_shader_indices, VectorView<uint32_t> p_miss_shader_indices, VectorView<HitGroup> p_hit_groups, uint32_t p_max_trace_recursion_depth, ShaderID p_layout_defining_shader) override final;
+	virtual void raytracing_pipeline_free(RaytracingPipelineID p_pipeline) override final;
+	virtual bool raytracing_pipeline_get_shader_group_handles(RaytracingPipelineID p_pipeline, uint32_t p_group_index_offset, VectorView<uint32_t> p_group_indices, uint8_t *r_data, uint32_t p_data_stride_bytes) override final;
+
+	// ----- COMMANDS -----
+
+	virtual void command_build_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer) override final;
+	virtual void command_build_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count) override final;
+	virtual void command_bind_raytracing_pipeline(CommandBufferID p_cmd_buffer, RaytracingPipelineID p_pipeline) override final;
+	virtual void command_bind_raytracing_uniform_set(CommandBufferID p_cmd_buffer, UniformSetID p_uniform_set, ShaderID p_shader, uint32_t p_set_index) override final;
+	virtual void command_trace_rays(CommandBufferID p_cmd_buffer, const ShaderBindingTable &p_raygen_sbt, const ShaderBindingTable &p_miss_sbt, const ShaderBindingTable &p_hit_sbt, uint32_t p_width, uint32_t p_height, uint32_t p_depth) override final;
+
+	/*****************/
+	/**** QUERIES ****/
+	/*****************/
+
+	// ----- TIMESTAMP -----
+
+	// Basic.
 	virtual QueryPoolID timestamp_query_pool_create(uint32_t p_query_count) override final;
-	/// Release a timestamp query pool and its GPU resources.
 	virtual void timestamp_query_pool_free(QueryPoolID p_pool_id) override final;
-	/// Get timestamp query results. Data is populated asynchronously via
-	/// wgpuBufferMapAsync callbacks between frames.
 	virtual void timestamp_query_pool_get_results(QueryPoolID p_pool_id, uint32_t p_query_count, uint64_t *r_results) override final;
-	/// Convert a raw timestamp query result to nanoseconds.
 	virtual uint64_t timestamp_query_result_to_time(uint64_t p_result) override final;
-	/// Reset a timestamp query pool (no-op — WebGPU resets on use).
+
+	// Commands.
 	virtual void command_timestamp_query_pool_reset(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_query_count) override final;
-	/// Write a timestamp to a query pool at the given index.
 	virtual void command_timestamp_write(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_index) override final;
 
-	// -----------------------------------------------------------------------
-	// LABELS & DEBUG
-	// -----------------------------------------------------------------------
+	/****************/
+	/**** LABELS ****/
+	/****************/
 
-	/// Begin a debug label group. No-op — WebGPU has no debug label API.
 	virtual void command_begin_label(CommandBufferID p_cmd_buffer, const char *p_label_name, const Color &p_color) override final;
-	/// End a debug label group. No-op.
 	virtual void command_end_label(CommandBufferID p_cmd_buffer) override final;
-	/// Insert a breadcrumb for GPU crash debugging. No-op.
+
+	/****************/
+	/**** DEBUG *****/
+	/****************/
+
 	virtual void command_insert_breadcrumb(CommandBufferID p_cmd_buffer, uint32_t p_data) override final;
 
-	// -----------------------------------------------------------------------
-	// SUBMISSION
-	// -----------------------------------------------------------------------
+	/********************/
+	/**** SUBMISSION ****/
+	/********************/
 
-	/// Begin a new frame segment. Resets performance counters and push constant ring offset.
 	virtual void begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) override final;
-	/// End a frame segment. Flushes accumulated push constant data to the GPU.
 	virtual void end_segment() override final;
 
-	// -----------------------------------------------------------------------
-	// MISC
-	// -----------------------------------------------------------------------
+	/**************/
+	/**** MISC ****/
+	/**************/
 
-	/// Set a debug name on a GPU resource. Stub — resource labeling not yet implemented.
 	virtual void set_object_name(ObjectType p_type, ID p_driver_id, const String &p_name) override final;
-	/// Get a native handle for a resource. Returns 0 (no native handles in WebGPU/WASM).
 	virtual uint64_t get_resource_native_handle(DriverResource p_type, ID p_driver_id) override final;
-	/// Get total GPU memory used. Returns 0 (not tracked in WebGPU).
 	virtual uint64_t get_total_memory_used() override final;
-	/// Get lazily-allocated GPU memory. Returns 0 (not applicable to WebGPU).
 	virtual uint64_t get_lazily_memory_used() override final;
-	/// Query a device limit (max texture size, max uniform buffer size, etc.).
 	virtual uint64_t limit_get(Limit p_limit) override final;
-	/// Query an API trait (e.g., texture data row pitch step).
 	virtual uint64_t api_trait_get(ApiTrait p_trait) override final;
-	virtual DriverWorkarounds get_driver_workarounds() const override final;
-	/// Check if a feature is supported (multiview, VRS, etc.).
 	virtual bool has_feature(Features p_feature) override final;
-	/// Get multiview capabilities. Not supported in WebGPU.
 	virtual const MultiviewCapabilities &get_multiview_capabilities() override final;
-	/// Get fragment shading rate capabilities. Not supported in WebGPU.
 	virtual const FragmentShadingRateCapabilities &get_fragment_shading_rate_capabilities() override final;
-	/// Get fragment density map capabilities. Not supported in WebGPU.
 	virtual const FragmentDensityMapCapabilities &get_fragment_density_map_capabilities() override final;
-	/// Return "WebGPU" as the API name.
 	virtual String get_api_name() const override final;
-	/// Return "1.0" as the API version.
 	virtual String get_api_version() const override final;
-	/// Return a unique identifier for pipeline cache (empty — no cache in WebGPU).
 	virtual String get_pipeline_cache_uuid() const override final;
-	/// Get device capabilities (limits, features, format support).
 	virtual const Capabilities &get_capabilities() const override final;
-	/// Get the shader container format (SPIR-V with WebGPU-specific metadata).
 	virtual const RenderingShaderContainerFormat &get_shader_container_format() const override final;
-};
 
-#endif // WEBGPU_ENABLED
+	/******************/
+
+	RenderingDeviceDriverWebGPU(RenderingContextDriverWebGPU *p_context_driver);
+	virtual ~RenderingDeviceDriverWebGPU() override;
+};

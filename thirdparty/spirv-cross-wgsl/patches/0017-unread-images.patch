@@ -1,0 +1,96 @@
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+index 7d1841d..50c2cd3 100644
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -136,6 +136,7 @@ string CompilerWGSL::compile()
+ 	update_active_builtins();
+ 	analyze_image_and_sampler_usage();
+ 	analyze_atomics();
++	analyze_unread_images();
+ 	if (wgsl_options.resolve_binding_conflicts)
+ 		resolve_binding_conflicts();
+ 	analyze_mutable_temporaries();
+@@ -1138,6 +1139,8 @@ string CompilerWGSL::image_access_to_wgsl(const SPIRType &, uint32_t id)
+ 	uint32_t var_id = var ? uint32_t(var->self) : id;
+ 	bool non_readable = has_decoration(var_id, DecorationNonReadable);
+ 	bool non_writable = has_decoration(var_id, DecorationNonWritable);
++	if (!non_writable && unread_images.count(var_id))
++		return "write"; // Only few formats support read_write.
+ 	if (non_readable && !non_writable)
+ 		return "write";
+ 	else if (non_writable && !non_readable)
+@@ -2327,6 +2330,54 @@ void CompilerWGSL::analyze_atomics()
+ 	}
+ }
+ 
++// Collects the images that the shader does not read, whether or not it declares them as writeonly. Images passed to
++// functions count as read.
++void CompilerWGSL::analyze_unread_images()
++{
++	unread_images.clear();
++	ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, const SPIRVariable &var) {
++		if (var.storage == StorageClassUniformConstant && this->get<SPIRType>(var.basetype).basetype == SPIRType::Image)
++			unread_images.insert(id);
++	});
++
++	unordered_map<uint32_t, uint32_t> images; // Loaded values and access chains to their variable.
++	auto image_of = [&](uint32_t id) {
++		auto itr = images.find(id);
++		return itr != images.end() ? itr->second : id;
++	};
++	ir.for_each_typed_id<SPIRBlock>([&](uint32_t, const SPIRBlock &block) {
++		for (auto &i : block.ops)
++		{
++			auto *ops = stream(i);
++			switch (static_cast<Op>(i.op))
++			{
++			case OpLoad:
++			case OpCopyObject:
++			case OpAccessChain:
++			case OpInBoundsAccessChain:
++				if (unread_images.count(image_of(ops[2])))
++					images[ops[1]] = image_of(ops[2]);
++				break;
++
++			case OpImageWrite:
++			case OpImageQuerySize:
++				break;
++
++			default:
++				for (uint32_t j = 0; j < i.length; j++)
++				{
++					auto itr = images.find(ops[j]);
++					if (itr != images.end())
++						unread_images.erase(itr->second);
++					else
++						unread_images.erase(ops[j]);
++				}
++				break;
++			}
++		}
++	});
++}
++
+ bool CompilerWGSL::is_buffer_image(VariableID id) const
+ {
+ 	return atomic_images.count(id) != 0;
+diff --git a/spirv_wgsl.hpp b/spirv_wgsl.hpp
+index d18cdb7..6cab422 100644
+--- a/spirv_wgsl.hpp
++++ b/spirv_wgsl.hpp
+@@ -308,6 +308,7 @@ private:
+ 	SPIRType::BaseType atomic_basetype(uint32_t ptr_id);
+ 	SPIRType::BaseType atomic_target_basetype(uint64_t key, SPIRType::BaseType basetype) const;
+ 	void analyze_atomics();
++	void analyze_unread_images();
+ 	std::string buffer_image_type(uint32_t var_id) const;
+ 	std::string buffer_image_texel(uint32_t image_id, uint32_t coord_id, bool read_only);
+ 	void analyze_mutable_temporaries();
+@@ -345,6 +346,7 @@ private:
+ 	std::unordered_set<uint32_t> atomic_variables;
+ 	// Images accessed with atomic operations.
+ 	std::unordered_set<uint32_t> atomic_images;
++	std::unordered_set<uint32_t> unread_images;
+ 
+ 	// Results of loads from workgroup variables which decide whether a barrier is reached. They are emitted as
+ 	// workgroupUniformLoad(), because WGSL considers a plain load to be different in every invocation.

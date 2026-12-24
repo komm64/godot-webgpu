@@ -267,11 +267,22 @@ def configure(env: "SConsEnvironment"):
         env.Append(LINKFLAGS=["-sGL_ENABLE_GET_PROC_ADDRESS=0"])
 
     if env["webgpu"]:
+        # The first version with the emdawnwebgpu port.
+        if cc_semver < (4, 0, 10):
+            print_error("The minimum Emscripten version to build with WebGPU is 4.0.10, detected: %s.%s.%s" % cc_semver)
+            sys.exit(255)
         env.AppendUnique(CPPDEFINES=["WEBGPU_ENABLED", "RD_ENABLED"])
-        # Emscripten 4.0.10+ uses the emdawnwebgpu port; -sUSE_WEBGPU=1 was removed in 5.0.
         # Pass --use-port=emdawnwebgpu to both CCFLAGS (for headers) and LINKFLAGS (for JS glue).
+        # The port defaults to -O0 with assertions. That emits its class RefCounted, and the linker
+        # merges the constructor with that of Godot's RefCounted. -O2 inlines it.
         env.Append(CCFLAGS=["--use-port=emdawnwebgpu"])
-        env.Append(LINKFLAGS=["--use-port=emdawnwebgpu"])
+        env.Append(LINKFLAGS=["--use-port=emdawnwebgpu:opt_level=2"])
+        # JSPI: emscripten wraps main() with WebAssembly.promising(); the frame loop in
+        # library_godot_webgpu.js wraps each frame itself (README section 5).
+        env.Append(LINKFLAGS=["-sJSPI=1"])
+        if env["proxy_to_pthread"]:
+            print_warning("WebGPU support requires proxy_to_pthread=no, disabling proxy to pthread.")
+            env["proxy_to_pthread"] = False
 
     if env["javascript_eval"]:
         env.Append(CPPDEFINES=["JAVASCRIPT_EVAL_ENABLED"])
@@ -338,11 +349,6 @@ def configure(env: "SConsEnvironment"):
     # when using WebAssembly (in comparison to asm.js) and works well for
     # us since we don't know requirements at compile-time.
     env.Append(LINKFLAGS=["-sALLOW_MEMORY_GROWTH=1"])
-
-    # Ensure malloc returns NULL on failure instead of aborting. Emscripten
-    # sets this automatically when ALLOW_MEMORY_GROWTH=1, but being explicit
-    # prevents regressions if the default ever changes and documents intent.
-    env.Append(LINKFLAGS=["-sABORTING_MALLOC=0"])
 
     # Do not call main immediately when the support code is ready.
     env.Append(LINKFLAGS=["-sINVOKE_RUN=0"])

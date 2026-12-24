@@ -7,6 +7,10 @@ did not ship a non-dlink variant. Its dynamic side module is included in
 the measured download and cache. This is a separate static dashboard: no changes to engine code,
 regular exports, existing CI sweeps, saves or other sites' storage.
 
+All three builds contain earlier WebGPU drivers. The driver now in
+`drivers/webgpu/` is not part of the comparison. Adding a build changes the
+launcher, so it needs a new pack and a new pages.sha256.
+
 ## What is timed?
 
 - Pick 3D Platformer, Dodge the Creeps, Control Gallery or Squash the Creeps.
@@ -39,7 +43,8 @@ regular exports, existing CI sweeps, saves or other sites' storage.
 
 ## Reproduce the static site privately
 
-Use Python 3.10+ and Node 22+ at the repository root. The input B archive
+Use Python 3.10+ and Node 22+ at the repository root, in a clone that has the
+.17 commit (the builder reads its COPYRIGHT.txt with git). The input B archive
 contains non-public material. **Never upload it**. Only the reviewed static
 artifact can be published after authorization.
 

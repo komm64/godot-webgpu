@@ -105,7 +105,6 @@ private:
 	void _compile_version_start(Version *p_version, int p_group);
 	void _compile_version_end(Version *p_version, int p_group);
 	void _compile_ensure_finished(Version *p_version);
-	void _compile_version_start_if_dirty(Version *p_version);
 	void _allocate_placeholders(Version *p_version, int p_group);
 
 	RID_Owner<Version, true> version_owner;
@@ -205,7 +204,16 @@ public:
 
 		MutexLock lock(*version->mutex);
 
-		_compile_version_start_if_dirty(version);
+		if (version->dirty) {
+			_initialize_version(version);
+			for (int i = 0; i < group_enabled.size(); i++) {
+				if (!group_enabled[i]) {
+					_allocate_placeholders(version, i);
+					continue;
+				}
+				_compile_version_start(version, i);
+			}
+		}
 
 		uint32_t group = variant_to_group[p_variant];
 		if (version->group_compilation_tasks[group] != 0) {
@@ -219,13 +227,6 @@ public:
 		return version->variants[p_variant];
 	}
 
-	// Starts compiling the version if needed; false while the group of p_variant is still compiling,
-	// so version_get_shader() would wait, or when the compilation failed.
-	bool version_is_compiled(RID p_version, int p_variant);
-
-	// Starts compiling the version if needed; true while a worker thread compiles it.
-	bool version_is_compiling(RID p_version);
-
 	bool version_is_valid(RID p_version);
 
 	bool version_free(RID p_version);
@@ -233,7 +234,6 @@ public:
 	// Enable/disable variants for things that you know won't be used at engine initialization time .
 	void set_variant_enabled(int p_variant, bool p_enabled);
 	bool is_variant_enabled(int p_variant) const;
-	bool is_ubershader_variant(int p_variant) const;
 	int64_t get_variant_count() const;
 	int get_variant_to_group(int p_variant) const;
 
@@ -259,8 +259,7 @@ public:
 	static void set_shader_cache_save_compressed_zstd(bool p_enable);
 	static void set_shader_cache_save_debug(bool p_enable);
 
-	// p_format, when set, picks the GLSL and SPIR-V versions instead of the running driver (the shader baker targets another driver).
-	static Vector<RD::ShaderStageSPIRVData> compile_stages(const Vector<String> &p_stage_sources, const Vector<uint64_t> &p_dynamic_buffers, const RenderingShaderContainerFormat *p_format = nullptr);
+	static Vector<RD::ShaderStageSPIRVData> compile_stages(const Vector<String> &p_stage_sources, const Vector<uint64_t> &p_dynamic_buffers);
 	static PackedByteArray save_shader_cache_bytes(const LocalVector<int> &p_variants, const Vector<Vector<uint8_t>> &p_variant_data);
 
 	Vector<String> version_build_variant_stage_sources(RID p_version, int p_variant);

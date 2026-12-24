@@ -86,7 +86,6 @@
 			<description>
 				Asynchronous version of [method buffer_get_data]. RenderingDevice will call [param callback] in a certain amount of frames with the data the buffer had at the time of the request.
 				[b]Note:[/b] At the moment, the delay corresponds to the amount of frames specified by [member ProjectSettings.rendering/rendering_device/vsync/frame_queue_size].
-				On WebGPU, a pending map may take additional frames. If this method returns [constant @GlobalScope.ERR_BUSY], no callback was queued for this request. Retry on a later frame, not in a loop. The retry reads the data at the new request time. [constant @GlobalScope.ERR_OUT_OF_MEMORY] indicates that the request does not fit the staging pool.
 				[b]Note:[/b] Downloading large buffers can have a prohibitive cost for real-time even when using the asynchronous method due to hardware bandwidth limitations. When dealing with large resources, you can adjust settings such as [member ProjectSettings.rendering/rendering_device/staging_buffer/block_size_kb] to improve the transfer speed at the cost of extra memory.
 				[codeblock]
 				func _buffer_get_data_callback(array):
@@ -1197,7 +1196,6 @@
 			<description>
 				Asynchronous version of [method texture_get_data]. RenderingDevice will call [param callback] in a certain amount of frames with the data the texture had at the time of the request.
 				[b]Note:[/b] At the moment, the delay corresponds to the amount of frames specified by [member ProjectSettings.rendering/rendering_device/vsync/frame_queue_size].
-				On WebGPU, a pending map may take additional frames. If this method returns [constant @GlobalScope.ERR_BUSY], no callback was queued for this request. Retry on a later frame, not in a loop. The retry reads the data at the new request time. [constant @GlobalScope.ERR_OUT_OF_MEMORY] indicates that the request does not fit the staging pool.
 				[b]Note:[/b] Downloading large textures can have a prohibitive cost for real-time even when using the asynchronous method due to hardware bandwidth limitations. When dealing with large resources, you can adjust settings such as [member ProjectSettings.rendering/rendering_device/staging_buffer/texture_download_region_size_px] and [member ProjectSettings.rendering/rendering_device/staging_buffer/block_size_kb] to improve the transfer speed at the cost of extra memory.
 				[codeblock]
 				func _texture_get_data_callback(array):

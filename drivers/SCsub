@@ -65,7 +65,7 @@ if env["webgpu"]:
         Exit(255)
     SConscript("webgpu/SCsub")
 elif env.editor_build:
-    # Editors bake WebGPU shaders for web exports (SPIR-V to WGSL only, no driver).
+    # Only what the shader baker needs.
     SConscript("webgpu/SCsub")
 
 # Input drivers

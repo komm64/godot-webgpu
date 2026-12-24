@@ -39,13 +39,13 @@
 #include <emscripten.h>
 #include <emscripten/html5.h>
 
-#ifdef WEBGPU_ENABLED
-#include "servers/rendering/rendering_device.h"
-#endif
-
 class InputEvent;
 class InputEventWithModifiers;
 class NativeMenu;
+#ifdef WEBGPU_ENABLED
+class RenderingContextDriver;
+class RenderingDevice;
+#endif
 
 class DisplayServerWeb : public DisplayServer {
 	GDSOFTCLASS(DisplayServerWeb, DisplayServer);
@@ -70,6 +70,19 @@ private:
 #ifdef WEBGPU_ENABLED
 	RenderingContextDriver *rendering_context = nullptr;
 	RenderingDevice *rendering_device = nullptr;
+
+	// The browser does not tell how bright the screen is. These apply while the user sets no value.
+	static constexpr float HDR_AUTO_REFERENCE_LUMINANCE = 203.0f;
+	static constexpr float HDR_AUTO_MAX_LUMINANCE = 1000.0f;
+	bool hdr_output_requested = false;
+	float hdr_output_reference_luminance = -1.0f; // Negative for automatic.
+	float hdr_output_max_luminance = -1.0f;
+
+	Error _init_webgpu(DisplayServerEnums::VSyncMode p_vsync_mode);
+	bool _is_hdr_canvas_supported() const;
+	void _update_hdr_output();
+	WASM_EXPORT static void hdr_screen_change_callback();
+	static void _hdr_screen_change_callback();
 #endif
 
 	HashMap<int64_t, CharString> utterance_ids;
@@ -139,7 +152,7 @@ private:
 	WASM_EXPORT static int mouse_wheel_callback(int p_delta_mode, double p_delta_x, double p_delta_y);
 	static int _mouse_wheel_callback(int p_delta_mode, double p_delta_x, double p_delta_y);
 	WASM_EXPORT static void touch_callback(int p_type, int p_count);
-	static void _touch_callback(int p_type, int p_count);
+	static void _touch_callback(int p_type, const PackedFloat64Array &p_touches);
 	WASM_EXPORT static void key_callback(int p_pressed, int p_repeat, int p_modifiers);
 	static void _key_callback(const String &p_key_event_code, const String &p_key_event_key, int p_pressed, int p_repeat, int p_modifiers);
 	WASM_EXPORT static void vk_input_text_callback(const char *p_text, int p_cursor);
@@ -292,6 +305,23 @@ public:
 
 	virtual void window_set_vsync_mode(DisplayServerEnums::VSyncMode p_vsync_mode, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {}
 	virtual DisplayServerEnums::VSyncMode window_get_vsync_mode(DisplayServerEnums::WindowID p_vsync_mode) const override;
+
+#ifdef WEBGPU_ENABLED
+	virtual bool window_is_hdr_output_supported(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override;
+	virtual void window_request_hdr_output(const bool p_enable, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override;
+	virtual bool window_is_hdr_output_requested(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override;
+	virtual bool window_is_hdr_output_enabled(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override;
+
+	virtual void window_set_hdr_output_reference_luminance(const float p_reference_luminance, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override;
+	virtual float window_get_hdr_output_reference_luminance(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override;
+	virtual float window_get_hdr_output_current_reference_luminance(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override;
+
+	virtual void window_set_hdr_output_max_luminance(const float p_max_luminance, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override;
+	virtual float window_get_hdr_output_max_luminance(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override;
+	virtual float window_get_hdr_output_current_max_luminance(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override;
+
+	virtual float window_get_output_max_linear_value(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override;
+#endif
 
 	// events
 	virtual void process_events() override;

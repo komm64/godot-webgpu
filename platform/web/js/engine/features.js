@@ -85,7 +85,7 @@ const Features = {
 		if (usesWebGPU) {
 			// Creating a WebGL context to test for it takes a few hundred milliseconds.
 			if (typeof navigator === 'undefined' || !navigator.gpu) {
-				missing.push('WebGPU (try Chrome, Edge, or Firefox)');
+				missing.push('WebGPU - Check web browser version and hardware support');
 			}
 		} else if (!Features.isWebGLAvailable(2)) {
 			missing.push('WebGL2 - Check web browser configuration and hardware support');

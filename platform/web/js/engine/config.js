@@ -114,6 +114,27 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		 */
 		serviceWorker: '',
 		/**
+		 * The rendering driver to use (e.g. ``'webgpu'`` or ``'opengl3'``).
+		 *
+		 * @memberof EngineConfig
+		 * @default
+		 * @type {string}
+		 */
+		renderingDriver: '',
+		/**
+		 * A ``GPUDevice`` to use instead of requesting one, see :js:meth:`Engine.requestWebGPUDevice`.
+		 *
+		 * @memberof EngineConfig
+		 * @default
+		 * @type {?Object}
+		 */
+		preinitializedWebGPUDevice: null,
+		/**
+		 * @ignore
+		 * @type {?Object}
+		 */
+		webgpuAdapterInfo: null,
+		/**
 		 * @ignore
 		 * @type {Array.<string>}
 		 */
@@ -128,29 +149,6 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		 * @type {Array.<string>}
 		 */
 		gdextensionLibs: [],
-		/**
-		 * The rendering driver to use. Set by Godot export based on project settings.
-		 *
-		 * ``'webgpu'`` will automatically request a WebGPU device before engine init.
-		 *
-		 * ``'opengl3'`` (or empty) uses WebGL 2.0.
-		 *
-		 * @memberof EngineConfig
-		 * @default
-		 * @type {string}
-		 */
-		renderingDriver: '',
-		/**
-		 * A pre-initialized WebGPU device to pass to the Emscripten module.
-		 * Required for WebGPU rendering. Must be set before engine init.
-		 * If not provided and ``renderingDriver`` is ``'webgpu'``, one will be
-		 * requested automatically.
-		 *
-		 * @memberof EngineConfig
-		 * @default
-		 * @type {?GPUDevice}
-		 */
-		preinitializedWebGPUDevice: null,
 		/**
 		 * @ignore
 		 * @type {Array.<string>}
@@ -290,9 +288,10 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		this.experimentalVK = parse('experimentalVK', this.experimentalVK);
 		this.focusCanvas = parse('focusCanvas', this.focusCanvas);
 		this.serviceWorker = parse('serviceWorker', this.serviceWorker);
-		this.gdextensionLibs = parse('gdextensionLibs', this.gdextensionLibs);
 		this.renderingDriver = parse('renderingDriver', this.renderingDriver);
 		this.preinitializedWebGPUDevice = parse('preinitializedWebGPUDevice', this.preinitializedWebGPUDevice);
+		this.webgpuAdapterInfo = parse('webgpuAdapterInfo', this.webgpuAdapterInfo);
+		this.gdextensionLibs = parse('gdextensionLibs', this.gdextensionLibs);
 		this.fileSizes = parse('fileSizes', this.fileSizes);
 		this.emscriptenPoolSize = parse('emscriptenPoolSize', this.emscriptenPoolSize);
 		this.godotPoolSize = parse('godotPoolSize', this.godotPoolSize);
@@ -317,34 +316,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 			'noExitRuntime': false,
 			'dynamicLibraries': [`${loadPath}.side.wasm`].concat(this.gdextensionLibs),
 			'emscriptenPoolSize': this.emscriptenPoolSize,
-			// WebGPU: pass pre-initialized device if provided (for emscripten_webgpu_get_device()).
-			...(this.preinitializedWebGPUDevice ? { 'preinitializedWebGPUDevice': this.preinitializedWebGPUDevice } : {}),
 			'instantiateWasm': function (imports, onSuccess) {
-				// JSPI: the engine waits on promises where the browser supports it.
-				// Emscripten minifies the module and import names in production builds
-				// without dynamic linking ('env' becomes a one-letter module), so look
-				// for the tagged function instead of assuming the 'env' module.
-				// GOT.mem/GOT.func only exist with dynamic linking. They are proxies
-				// that record a GOT entry on every property read, which would make
-				// Emscripten resolve every import symbol, so leave them alone.
-				if (typeof (WebAssembly.Suspending) === 'function' && typeof (WebAssembly.promising) === 'function') {
-					for (const moduleName in imports) {
-						if (moduleName === 'GOT.mem' || moduleName === 'GOT.func') {
-							continue;
-						}
-						const module = imports[moduleName];
-						if (!module) {
-							continue;
-						}
-						for (const importName in module) {
-							const wait = module[importName];
-							if (typeof (wait) === 'function' && wait['godotJspiWait']) {
-								wait['godotSuspending'] = true;
-								module[importName] = new WebAssembly.Suspending(wait);
-							}
-						}
-					}
-				}
 				function done(result) {
 					onSuccess(result['instance'], result['module']);
 				}

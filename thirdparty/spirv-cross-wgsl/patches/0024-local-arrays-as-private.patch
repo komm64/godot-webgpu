@@ -1,0 +1,278 @@
+diff --git a/spirv_glsl.hpp b/spirv_glsl.hpp
+index 8a1905f788f..0d5e41f8017 100644
+--- a/spirv_glsl.hpp
++++ b/spirv_glsl.hpp
+@@ -725,7 +725,7 @@ protected:
+ 	void branch_to_continue(BlockID from, BlockID to);
+ 	void branch(BlockID from, uint32_t cond, BlockID true_block, BlockID false_block);
+ 	void flush_phi(BlockID from, BlockID to);
+-	void flush_variable_declaration(uint32_t id);
++	virtual void flush_variable_declaration(uint32_t id);
+ 	void flush_undeclared_variables(SPIRBlock &block);
+ 	void emit_variable_temporary_copies(const SPIRVariable &var);
+ 
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+index 6bf94ce09cf..f297117b00c 100644
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -179,6 +179,10 @@ string CompilerWGSL::compile()
+ 		resource_array_accesses.clear();
+ 		active_resource_override.clear();
+ 		depth_alias_conditions.clear();
++		private_arrays.clear();
++		private_types.clear();
++		used_local_names.clear();
++		local_variable_names.clear();
+ 		warnings.clear();
+ 
+ 		emit_header();
+@@ -190,10 +194,12 @@ string CompilerWGSL::compile()
+ 			// so internal helpers are picked up too.
+ 			for (auto export_id : ir.library_exported_functions)
+ 				emit_function(get<SPIRFunction>(export_id), Bitset());
++			emit_private_arrays();
+ 		}
+ 		else
+ 		{
+ 			emit_function(get<SPIRFunction>(ir.default_entry_point), Bitset());
++			emit_private_arrays();
+ 			emit_entry_point_wrapper();
+ 		}
+ 
+@@ -1602,6 +1608,7 @@ void CompilerWGSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
+ 		add_function_overload(func);
+ 
+ 	// Avoid shadow declarations.
++	used_local_names.insert(begin(local_variable_names), end(local_variable_names));
+ 	local_variable_names = resource_names;
+ 
+ 	string decl = "fn ";
+@@ -1782,6 +1789,7 @@ void CompilerWGSL::analyze_single_store_variables()
+ 	// and the variable never escapes, i.e. it is only read with OpLoad, either directly or through access chains.
+ 	single_store_variables.clear();
+ 	variable_call_arguments.clear();
++	uses_barriers = false;
+ 	for (auto &id : ir.ids)
+ 	{
+ 		if (id.get_type() != TypeFunction)
+@@ -1813,6 +1821,11 @@ void CompilerWGSL::analyze_single_store_variables()
+ 				case OpLoad:
+ 					break;
+ 
++				case OpControlBarrier:
++				case OpMemoryBarrier:
++					uses_barriers = true;
++					break;
++
+ 				case OpAccessChain:
+ 				case OpInBoundsAccessChain:
+ 					if (uint32_t base = base_variable(ops[2]))
+@@ -1826,10 +1839,12 @@ void CompilerWGSL::analyze_single_store_variables()
+ 				case OpFunctionCall:
+ 					for (uint32_t j = 3; j < i.length; j++)
+ 					{
++						uint32_t base = base_variable(ops[j]);
++						if (!base)
++							continue;
++						variable_call_arguments[base].push_back({ ops[2], j - 3 });
+ 						// Only whole variables can be passed by value, see to_func_call_arg().
+-						if (store_counts.count(ops[j]))
+-							variable_call_arguments[ops[j]].push_back({ ops[2], j - 3 });
+-						else if (uint32_t base = base_variable(ops[j]))
++						if (base != ops[j])
+ 							escaped.insert(base);
+ 					}
+ 					break;
+@@ -1867,23 +1882,114 @@ void CompilerWGSL::analyze_single_store_variables()
+ 
+ bool CompilerWGSL::variable_can_be_let(uint32_t var_id) const
+ {
+-	if (!single_store_variables.count(var_id))
+-		return false;
++	return single_store_variables.count(var_id) && !variable_is_passed_by_pointer(var_id);
++}
+ 
++bool CompilerWGSL::variable_is_passed_by_pointer(uint32_t var_id) const
++{
+ 	auto itr = variable_call_arguments.find(var_id);
+ 	if (itr == variable_call_arguments.end())
+-		return true;
++		return false;
+ 
+ 	// Callees are emitted before their callers, so parameter write counts are known here.
+ 	for (auto &call : itr->second)
+ 	{
+ 		auto &callee = get<SPIRFunction>(call.first);
+ 		if (call.second >= callee.arguments.size() || is_pointer_parameter(callee.arguments[call.second]))
+-			return false;
++			return true;
+ 	}
++	return false;
++}
++
++bool CompilerWGSL::type_contains_array(const SPIRType &type) const
++{
++	if (!type.array.empty())
++		return true;
++	for (auto &member : type.member_types)
++		if (type_contains_array(get<SPIRType>(member)))
++			return true;
++	return false;
++}
++
++uint64_t CompilerWGSL::private_memory_size()
++{
++	uint64_t total = uses_subpass_input ? 16 : 0; // gl_FragCoord may be declared without a SPIR-V variable.
++	for (uint32_t type_id : private_types)
++	{
++		// The elements are packed whatever stride the array type is decorated with.
++		uint64_t count = 1;
++		while (!get<SPIRType>(type_id).array.empty())
++		{
++			auto &type = get<SPIRType>(type_id);
++			count *= to_array_size_literal(type);
++			type_id = type.parent_type;
++		}
++		uint32_t align, size;
++		wgsl_layout(type_id, false, align, size);
++		if (lower_16bit_integers)
++		{
++			// At most twice as large, because 16-bit integers are carried in 32 bits.
++			align = max(align, 4u);
++			size *= 2;
++		}
++		total = (total + align - 1) / align * align + count * round_up(size, align);
++	}
++	return total;
++}
++
++// Whether the function local variable is, or can be, emitted as a private variable. The value it keeps between
++// calls is never read, since a variable without initializer is undefined until it is written.
++bool CompilerWGSL::make_array_private(const SPIRVariable &var)
++{
++	if (private_arrays.count(var.self))
++		return true;
++
++	// Private variables count as different in every invocation, so barriers and subgroup operations could not
++	// depend on them. Function parameters are pointers to the function address space.
++	uint32_t type_id = get_variable_data_type_id(var);
++	if (var.storage != StorageClassFunction || !type_contains_array(get<SPIRType>(type_id)) || uses_barriers ||
++	    requires_subgroups || variable_is_passed_by_pointer(var.self))
++		return false;
++
++	// All private variables of a shader together are limited to 8192 bytes.
++	private_types.push_back(type_id);
++	if (private_memory_size() > 8192)
++	{
++		private_types.pop_back();
++		return false;
++	}
++
++	// The name is unique in this function and at module scope, but functions emitted earlier may use it.
++	string name = to_name(var.self);
++	if (used_local_names.count(name))
++	{
++		update_name_cache(local_variable_names, used_local_names, name);
++		set_name(var.self, name);
++	}
++	resource_names.insert(name);
++	private_arrays.insert(var.self);
+ 	return true;
+ }
+ 
++void CompilerWGSL::emit_private_arrays()
++{
++	// Declarations at module scope can follow their uses.
++	std::set<uint32_t> sorted(begin(private_arrays), end(private_arrays));
++	for (uint32_t id : sorted)
++		statement("var<private> ", to_name(id), " : ",
++		          type_to_glsl(get_variable_data_type(get<SPIRVariable>(id)), id), ";");
++	if (!sorted.empty())
++		statement("");
++}
++
++void CompilerWGSL::flush_variable_declaration(uint32_t id)
++{
++	auto *var = maybe_get<SPIRVariable>(id);
++	if (var && var->deferred_declaration && make_array_private(*var))
++		var->deferred_declaration = false;
++	CompilerGLSL::flush_variable_declaration(id);
++}
++
+ string CompilerWGSL::declare_temporary(uint32_t result_type, uint32_t result_id)
+ {
+ 	// Temporaries declared in continue blocks are hoisted to the loop header, and hoisted temporaries
+@@ -3212,6 +3318,7 @@ void CompilerWGSL::emit_constants_and_structs()
+ 			    type_is_opaque_value(type))
+ 				continue;
+ 			statement("var<private> ", to_name(undef.self), " : ", type_to_glsl(type), ";");
++			private_types.push_back(undef.basetype);
+ 			emitted = true;
+ 		}
+ 	}
+@@ -4196,6 +4303,7 @@ void CompilerWGSL::emit_resources()
+ 				    init = " = 1u";
+ 			    statement("var<private> ", builtin_to_glsl(builtin, var.storage), " : ",
+ 			              type_to_glsl(get_variable_data_type(var)), init, ";");
++			    private_types.push_back(get_variable_data_type_id(var));
+ 			    emitted = true;
+ 		    }
+ 		    else if (is_builtin_type(get_variable_data_type(var)))
+@@ -4215,6 +4323,7 @@ void CompilerWGSL::emit_resources()
+ 					    clip_distance_count = member_type.array.empty() ? 1 : member_type.array.back();
+ 				    statement("var<private> ", builtin_to_glsl(builtin, var.storage), " : ", type_to_glsl(member_type),
+ 				              ";");
++				    private_types.push_back(block_type.member_types[i]);
+ 				    emitted = true;
+ 			    }
+ 		    }
+@@ -4223,6 +4332,7 @@ void CompilerWGSL::emit_resources()
+ 			    add_resource_name(var.self);
+ 			    statement("var<private> ", to_name(var.self), " : ",
+ 			              type_to_glsl(get_variable_data_type(var), var.self), ";");
++			    private_types.push_back(get_variable_data_type_id(var));
+ 			    emitted = true;
+ 		    }
+ 	    });
+@@ -4253,6 +4363,8 @@ void CompilerWGSL::emit_resources()
+ 
+ 			add_resource_name(var.self);
+ 			statement(variable_decl(var), ";");
++			if (var.storage == StorageClassPrivate)
++				private_types.push_back(get_variable_data_type_id(var));
+ 			emitted = true;
+ 		}
+ 	}
+diff --git a/spirv_wgsl.hpp b/spirv_wgsl.hpp
+index 9ecc77e15fb..458ffc8caf1 100644
+--- a/spirv_wgsl.hpp
++++ b/spirv_wgsl.hpp
+@@ -250,6 +250,7 @@ protected:
+ 	std::string convert_row_major_matrix(std::string exp_str, const SPIRType &exp_type, uint32_t physical_type_id,
+ 	                                     bool is_packed, bool relaxed) override;
+ 	void emit_store_statement(uint32_t lhs_expression, uint32_t rhs_expression) override;
++	void flush_variable_declaration(uint32_t id) override;
+ 	std::string declare_temporary(uint32_t result_type, uint32_t result_id) override;
+ 	std::string convert_half_to_string(const SPIRConstant &value, uint32_t col, uint32_t row) override;
+ 	std::string convert_float_to_string(const SPIRConstant &value, uint32_t col, uint32_t row) override;
+@@ -387,8 +388,20 @@ private:
+ 	// resolved at emission time, since parameter write counts are computed while emitting the callee.
+ 	std::unordered_set<uint32_t> single_store_variables;
+ 	std::unordered_map<uint32_t, SmallVector<std::pair<uint32_t, uint32_t>>> variable_call_arguments;
++	bool variable_is_passed_by_pointer(uint32_t var_id) const;
+ 	bool variable_can_be_let(uint32_t var_id) const;
+ 
++	// Firefox reads wrong values from function local arrays which are written element by element on some Intel
++	// GPUs, so they are emitted as private variables where possible, see make_array_private().
++	std::unordered_set<uint32_t> private_arrays;
++	SmallVector<uint32_t> private_types; // The types of all private variables.
++	std::unordered_set<std::string> used_local_names; // Names in the functions emitted so far.
++	bool uses_barriers = false;
++	bool type_contains_array(const SPIRType &type) const;
++	uint64_t private_memory_size();
++	bool make_array_private(const SPIRVariable &var);
++	void emit_private_arrays();
++
+ 	bool requires_inverse_2x2 = false;
+ 	bool requires_inverse_3x3 = false;
+ 	bool requires_inverse_4x4 = false;

@@ -699,8 +699,13 @@ FSR2Effect::FSR2Effect() {
 
 	{
 		Pass &pass = device.passes[FFX_FSR2_PASS_COMPUTE_LUMINANCE_PYRAMID];
+		String luminance_pyramid_defines = general_defines;
+		if (!(RD::get_singleton()->limit_get(RD::LIMIT_SUBGROUP_OPERATIONS) & RD::SUBGROUP_QUAD_BIT)) {
+			luminance_pyramid_defines += "\n#define SPD_NO_WAVE_OPERATIONS 1\n";
+		}
+
 		pass.shader = &shaders.compute_luminance_pyramid;
-		pass.shader->initialize(modes_single, general_defines);
+		pass.shader->initialize(modes_single, luminance_pyramid_defines);
 		pass.shader_version = pass.shader->version_create();
 
 		pass.sampled_bindings = {

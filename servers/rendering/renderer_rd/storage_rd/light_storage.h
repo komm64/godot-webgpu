@@ -57,10 +57,6 @@ private:
 	static LightStorage *singleton;
 	uint32_t max_cluster_elements = 512;
 
-	// WebGPU optimization: force dual-paraboloid shadows for omni lights
-	// to avoid expensive cubemap encoder overhead (6 passes + 2 copies per light).
-	bool force_omni_dual_paraboloid = false;
-
 	/* LIGHT */
 	struct Light {
 		RSE::LightType type;
@@ -467,6 +463,7 @@ private:
 	/* PIPELINE HINTS */
 
 	bool shadow_cubemaps_used = false;
+	bool reflection_probes_used = false;
 	bool shadow_dual_paraboloid_used = false;
 
 public:
@@ -534,8 +531,6 @@ public:
 	virtual bool light_area_get_normalize_energy(RID p_light) const override;
 	virtual void light_area_set_texture(RID p_light, RID p_texture) override;
 	virtual RID light_area_get_texture(RID p_light) const override;
-
-	bool is_force_omni_dual_paraboloid() const { return force_omni_dual_paraboloid; }
 
 	virtual RSE::LightType light_get_type(RID p_light) const override {
 		const Light *light = light_owner.get_or_null(p_light);
@@ -946,7 +941,6 @@ public:
 	virtual bool reflection_probe_has_atlas_index(RID p_instance) override;
 	virtual void reflection_probe_release_atlas_index(RID p_instance) override;
 	virtual bool reflection_probe_instance_needs_redraw(RID p_instance) override;
-	void reflection_probe_instance_mark_dirty(RID p_instance);
 	virtual bool reflection_probe_instance_has_reflection(RID p_instance) override;
 	virtual bool reflection_probe_instance_begin_render(RID p_instance, RID p_reflection_atlas) override;
 	virtual bool reflection_probe_instance_end_render(RID p_instance, RID p_reflection_atlas) override;
@@ -1205,6 +1199,7 @@ public:
 	/* PIPELINE HINTS */
 
 	bool get_shadow_cubemaps_used() const;
+	bool get_reflection_probes_used() const;
 	bool get_shadow_dual_paraboloid_used() const;
 };
 

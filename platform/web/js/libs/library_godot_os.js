@@ -57,7 +57,6 @@ const GodotConfig = {
 	$GodotConfig__deps: ['$GodotRuntime'],
 	$GodotConfig: {
 		canvas: null,
-		canvas_attribute: null,
 		locale: 'en',
 		canvas_resize_policy: 2, // Adaptive
 		virtual_keyboard: false,
@@ -84,10 +83,6 @@ const GodotConfig = {
 			return Module['locateFile'](file);
 		},
 		clear: function () {
-			if (GodotConfig.canvas_attribute) {
-				GodotConfig.canvas.removeAttribute(GodotConfig.canvas_attribute);
-				GodotConfig.canvas_attribute = null;
-			}
 			GodotConfig.canvas = null;
 			GodotConfig.locale = 'en';
 			GodotConfig.canvas_resize_policy = 2;
@@ -101,22 +96,7 @@ const GodotConfig = {
 	godot_js_config_canvas_id_get__proxy: 'sync',
 	godot_js_config_canvas_id_get__sig: 'vii',
 	godot_js_config_canvas_id_get: function (p_ptr, p_ptr_max) {
-		const canvas = GodotConfig.canvas;
-		// Keep ordinary selectors intact. A custom shell can also supply an
-		// unnamed canvas or an ID which cannot be used as a short CSS selector.
-		if (/^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(canvas.id) && canvas.id.length + 1 < p_ptr_max && document.getElementById(canvas.id) === canvas) {
-			GodotRuntime.stringToHeap(`#${canvas.id}`, p_ptr, p_ptr_max);
-			return;
-		}
-		if (!GodotConfig.canvas_attribute) {
-			let index = 0;
-			while (document.querySelector(`[data-godot-canvas-${index}]`)) {
-				index++;
-			}
-			GodotConfig.canvas_attribute = `data-godot-canvas-${index}`;
-			canvas.setAttribute(GodotConfig.canvas_attribute, '');
-		}
-		GodotRuntime.stringToHeap(`[${GodotConfig.canvas_attribute}]`, p_ptr, p_ptr_max);
+		GodotRuntime.stringToHeap(`#${GodotConfig.canvas.id}`, p_ptr, p_ptr_max);
 	},
 
 	godot_js_config_locale_get__proxy: 'sync',
@@ -506,178 +486,3 @@ const GodotPWA = {
 
 autoAddDeps(GodotPWA, '$GodotPWA');
 mergeInto(LibraryManager.library, GodotPWA);
-
-/*
- * Opt-in boot trace (?webgpu_diag) for diagnosing startup canvas geometry
- * changes during JSPI waits. Inactive unless ?webgpu_diag is in location.search.
- */
-const GodotBootTrace = {
-	$GodotBootTrace__deps: ['$GodotConfig'],
-	$GodotBootTrace: {
-		_enabled: null,
-		_started: false,
-		active: false,
-		inWait: false,
-		startTime: 0,
-		frames: 0,
-		_lastGeom: null,
-		_pendingSite: 0,
-		_pendingArg: 0,
-		_stats: null,
-		_sites: ['UNKNOWN', 'PIPELINE_WAIT', 'READBACK_WAIT', 'PIPELINE_SYNC_BUILD', 'PRESENT'],
-
-		isEnabled: function () {
-			if (GodotBootTrace._enabled === null) {
-				GodotBootTrace._enabled = typeof location !== 'undefined' && /[?&]webgpu_diag(=|&|$)/.test(location.search);
-				if (GodotBootTrace._enabled) {
-					GodotBootTrace.start();
-				}
-			}
-			return GodotBootTrace._enabled;
-		},
-
-		start: function () {
-			if (GodotBootTrace._started || !GodotBootTrace.isEnabled()) {
-				return;
-			}
-			GodotBootTrace._started = true;
-			GodotBootTrace.active = true;
-			GodotBootTrace.startTime = performance.now();
-			GodotBootTrace.frames = 0;
-			GodotBootTrace._stats = {
-				totalWaits: 0, totalWaitMs: 0, maxWaitMs: 0, sites: {},
-				syncFallbacks: 0, presents: 0, firstPresentMs: null, geomChanges: 0, geomChangesInWait: 0,
-			};
-			if (typeof window !== 'undefined') {
-				window.__godotBootTrace = { entries: [], summary: null };
-			}
-			GodotBootTrace.snapshot();
-			requestAnimationFrame(GodotBootTrace._tick);
-		},
-
-		_push: function (entry, line) {
-			if (typeof window !== 'undefined' && window.__godotBootTrace) {
-				window.__godotBootTrace.entries.push(entry);
-			}
-			console.log(line);
-		},
-
-		snapshot: function () {
-			if (!GodotBootTrace.active) {
-				return;
-			}
-			const c = GodotConfig.canvas;
-			let geom = 'canvas=null';
-			if (c) {
-				const r = c.getBoundingClientRect();
-				geom = `rect=${r.x.toFixed(1)},${r.y.toFixed(1)},${r.width.toFixed(1)}x${r.height.toFixed(1)} buf=${c.width}x${c.height} css=${c.style.width || '-'}/${c.style.height || '-'}`;
-			}
-			const w = typeof window !== 'undefined' ? window : null;
-			geom += ` dpr=${(w && w.devicePixelRatio) || 1} win=${w ? w.innerWidth : 0}x${w ? w.innerHeight : 0}`;
-			const vv = w && w.visualViewport;
-			if (vv) {
-				geom += ` vv=${vv.width.toFixed(1)}x${vv.height.toFixed(1)}@${vv.scale.toFixed(2)}+${vv.offsetLeft.toFixed(1)},${vv.offsetTop.toFixed(1)}`;
-			}
-			if (geom === GodotBootTrace._lastGeom) {
-				return;
-			}
-			GodotBootTrace._lastGeom = geom;
-			GodotBootTrace._stats.geomChanges++;
-			const inWait = GodotBootTrace.inWait ? 1 : 0;
-			if (inWait) {
-				GodotBootTrace._stats.geomChangesInWait++;
-			}
-			const t = (performance.now() - GodotBootTrace.startTime).toFixed(1);
-			GodotBootTrace._push({ t: +t, kind: 'geom', geom: geom, inWait: inWait }, `[BOOT-TRACE] t=${t} geom ${geom} inWait=${inWait}`);
-		},
-
-		recordWait: function (t0, t1, site, arg) {
-			if (!GodotBootTrace.active) {
-				return;
-			}
-			const dur = t1 - t0;
-			const name = GodotBootTrace._sites[site] || 'UNKNOWN';
-			const type = site === 1 ? (arg === 1 ? 'compute' : 'render') : '-';
-			const s = GodotBootTrace._stats;
-			s.totalWaits++;
-			s.totalWaitMs += dur;
-			s.maxWaitMs = Math.max(s.maxWaitMs, dur);
-			s.sites[name] = (s.sites[name] || 0) + 1;
-			const t = (t1 - GodotBootTrace.startTime).toFixed(1);
-			const durStr = dur.toFixed(1);
-			GodotBootTrace._push({ t: +t, kind: 'wait', site: name, type: type, dur: +durStr }, `[BOOT-TRACE] t=${t} wait site=${name} type=${type} dur=${durStr}`);
-		},
-
-		note: function (site, arg) {
-			if (!GodotBootTrace.active) {
-				return;
-			}
-			if (site === 1 || site === 2) {
-				GodotBootTrace._pendingSite = site;
-				GodotBootTrace._pendingArg = arg;
-				return;
-			}
-			const s = GodotBootTrace._stats;
-			const name = GodotBootTrace._sites[site] || 'UNKNOWN';
-			s.sites[name] = (s.sites[name] || 0) + 1;
-			if (site === 3) {
-				s.syncFallbacks++;
-				const type = (arg & 1) ? 'compute' : 'render';
-				const flags = [arg & 4 ? 'held' : '', arg & 8 ? 'unpresented' : '', arg & 16 ? 'resize' : ''].filter(Boolean).join(',') || 'none';
-				const t = (performance.now() - GodotBootTrace.startTime).toFixed(1);
-				GodotBootTrace._push({ t: +t, kind: 'sync_build', type: type, flags: flags }, `[BOOT-TRACE] t=${t} sync_build type=${type} flags=${flags}`);
-			} else if (site === 4 && ++s.presents === 1) {
-				const t = (performance.now() - GodotBootTrace.startTime).toFixed(1);
-				s.firstPresentMs = +t;
-				GodotBootTrace._push({ t: +t, kind: 'first_present' }, `[BOOT-TRACE] t=${t} first_present`);
-			}
-		},
-
-		_tick: function () {
-			if (!GodotBootTrace.active) {
-				return;
-			}
-			GodotBootTrace.snapshot();
-			GodotBootTrace.frames++;
-			if (performance.now() - GodotBootTrace.startTime >= 30000 || GodotBootTrace.frames >= 600) {
-				GodotBootTrace.stop();
-				return;
-			}
-			requestAnimationFrame(GodotBootTrace._tick);
-		},
-
-		stop: function () {
-			if (!GodotBootTrace.active) {
-				return;
-			}
-			GodotBootTrace.active = false;
-			const s = GodotBootTrace._stats;
-			s.durationMs = +(performance.now() - GodotBootTrace.startTime).toFixed(1);
-			s.frames = GodotBootTrace.frames;
-			s.totalWaitMs = +s.totalWaitMs.toFixed(1);
-			s.maxWaitMs = +s.maxWaitMs.toFixed(1);
-			if (typeof window !== 'undefined' && window.__godotBootTrace) {
-				window.__godotBootTrace.summary = s;
-			}
-			console.log(`[BOOT-TRACE] summary ${JSON.stringify(s)}`);
-		},
-	},
-
-	godot_js_boot_trace_enabled__sig: 'i',
-	godot_js_boot_trace_enabled: function () {
-		// The sweep installs its probe before the engine starts. Unlike
-		// ?webgpu_diag it only needs presents, even after trace collection stops.
-		return GodotBootTrace.isEnabled() || typeof globalThis['__godotSweepPresent'] === 'function' ? 1 : 0;
-	},
-
-	godot_js_boot_trace_note__sig: 'vii',
-	godot_js_boot_trace_note: function (p_site, p_arg) {
-		if (p_site === 4 && typeof globalThis['__godotSweepPresent'] === 'function') { // WEB_BOOT_TRACE_PRESENT
-			globalThis['__godotSweepPresent']();
-		}
-		GodotBootTrace.note(p_site, p_arg);
-	},
-};
-
-autoAddDeps(GodotBootTrace, '$GodotBootTrace');
-mergeInto(LibraryManager.library, GodotBootTrace);

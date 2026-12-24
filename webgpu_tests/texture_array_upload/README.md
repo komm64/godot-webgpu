@@ -3,11 +3,11 @@
 Run this project in a window with a native RenderingDevice renderer, or export it
 with the WebGPU template and run it in the browser. Look for
 `Texture array upload check: passed` in the console. The test checks the
-unaligned row pitch, layer order, single-layer and multilevel fallbacks, and
+unaligned row pitch, layer order, a single layer, multiple mip levels, and
 optional storage and block-compressed formats by comparing readback bytes.
 An unsupported optional format is reported as skipped, not as a pass for that
-format. R8 storage tests the promoted format only on devices without
-`texture-formats-tier1`.
+format. On devices without `texture-formats-tier1` the driver creates the R8
+storage texture without storage usage.
 
 BC1 runs in a separate batch. A validation error in a compressed copy can
 invalidate an entire command buffer, so a failure in that batch must not
@@ -35,4 +35,5 @@ full project separately. Alternate fresh launches of the fork and the PR
 on the same machine, renderer and build settings. For the native comparison,
 also run upstream. Report the adapter, sample count, median and spread;
 do not compare software results to hardware results. A WebGPU trace should
-show one `GPUQueue.writeTexture` for the 32 layers.
+show the layers written to staging buffers with `GPUQueue.writeBuffer`, and
+one `copyBufferToTexture` per layer.

@@ -29,7 +29,7 @@ const Engine = (function () {
 	function Engine(initConfig) { // eslint-disable-line no-shadow
 		this.config = new InternalConfig(initConfig);
 		this.rtenv = null;
-		this.deviceReady = Promise.resolve();
+		this.gpuPromise = null;
 	}
 
 	/**
@@ -44,13 +44,7 @@ const Engine = (function () {
 	Engine.load = function (basePath, size) {
 		if (loadPromise == null) {
 			loadPath = basePath;
-			const request = preloader.loadPromise(`${loadPath}.wasm`, size, true);
-			loadPromise = request;
-			request.catch(function () {
-				if (loadPromise === request) {
-					Engine.unload();
-				}
-			});
+			loadPromise = preloader.loadPromise(`${loadPath}.wasm`, size, true);
 			requestAnimationFrame(preloader.animateProgress);
 		}
 		return loadPromise;
@@ -67,34 +61,86 @@ const Engine = (function () {
 		loadPromise = null;
 	};
 
-	// Both entry points call this from a promise continuation after init().
-	// Keep the automatic pack and its arguments local to this launch, even if
-	// configuration, a file copy or callMain throws and the caller retries.
-	function startRuntime(me, pack = null) {
-		if (!me.rtenv) {
-			throw new Error('The engine must be initialized before it can be started');
+	/**
+	 * Request a WebGPU device with the adapter's full limits and features.
+	 *
+	 * @returns {Promise<{device: Object, adapterInfo: Object}>} A Promise resolving to the device and adapter info.
+	 *
+	 * @function Engine.requestWebGPUDevice
+	 */
+	Engine.requestWebGPUDevice = function () {
+		if (typeof navigator === 'undefined' || !navigator.gpu) {
+			return Promise.reject(new Error('WebGPU is not available in this browser.'));
 		}
-		const config = me.config.getGodotConfig(function () {
-			me.rtenv = null;
+		return navigator.gpu.requestAdapter().then(function (adapter) {
+			if (!adapter) {
+				return Promise.reject(new Error('WebGPU is not available in this browser.'));
+			}
+			const requiredLimits = {};
+			if (adapter.limits) {
+				const proto = Object.getPrototypeOf(adapter.limits);
+				const keys = (proto && proto !== Object.prototype) ? Object.getOwnPropertyNames(proto) : Object.keys(adapter.limits);
+				for (let i = 0; i < keys.length; i++) {
+					const key = keys[i];
+					if (key === 'constructor') {
+						continue;
+					}
+					const val = adapter.limits[key];
+					if (typeof val === 'number') {
+						requiredLimits[key] = val;
+					}
+				}
+			}
+			const requiredFeatures = adapter.features ? Array.from(adapter.features) : [];
+			const info = adapter.info || {};
+			const adapterInfo = {
+				'vendor': info.vendor || '',
+				'architecture': info.architecture || '',
+				'device': info.device || '',
+				'description': info.description || '',
+			};
+			return adapter.requestDevice({
+				requiredFeatures: requiredFeatures,
+				requiredLimits: requiredLimits,
+			}).then(function (device) {
+				device.lost.then(function (lostInfo) {
+					console.error('WebGPU device lost:', lostInfo.reason, lostInfo.message); // eslint-disable-line no-console
+				});
+				device.addEventListener('uncapturederror', function (e) {
+					console.error('WebGPU error:', e.error.message); // eslint-disable-line no-console
+				});
+				return {
+					device: device,
+					adapterInfo: adapterInfo,
+				};
+			});
 		});
-		me.rtenv['initConfig'](config);
+	};
 
-		if (me.config.gdextensionLibs.length > 0 && !me.rtenv['loadDynamicLibrary']) {
-			throw new Error('GDExtension libraries are not supported by this engine version. '
-				+ 'Enable "Extensions Support" for your export preset and/or build your custom template with "dlink_enabled=yes".');
+	// Requests the device once per instance when the WebGPU driver is selected.
+	function requestGPU(engine) {
+		if (engine.config.renderingDriver !== 'webgpu') {
+			return Promise.resolve();
 		}
-		for (const file of preloader.preloadedFiles) {
-			me.rtenv['copyToFS'](file.path, file.buffer);
+		if (engine.config.preinitializedWebGPUDevice) {
+			return Promise.resolve();
 		}
-		preloader.preloadedFiles.length = 0;
-		if (pack) {
-			me.rtenv['copyToFS'](pack.path, pack.buffer);
+		if (!engine.gpuPromise) {
+			// Ask again after a failure or a lost device, so that start() can be retried.
+			const reset = function () {
+				engine.config.preinitializedWebGPUDevice = null;
+				engine.gpuPromise = null;
+			};
+			engine.gpuPromise = Engine.requestWebGPUDevice().then(function (result) {
+				engine.config.preinitializedWebGPUDevice = result.device;
+				engine.config.webgpuAdapterInfo = result.adapterInfo;
+				result.device.lost.then(reset);
+			}).catch(function (err) {
+				reset();
+				throw err;
+			});
 		}
-		// Emscripten's callMain() prepends the program name in place.
-		const args = pack ? ['--main-pack', pack.path].concat(me.config.args) : me.config.args.slice();
-		me.rtenv['callMain'](args);
-		initPromise = null;
-		me.installServiceWorker();
+		return engine.gpuPromise;
 	}
 
 	/**
@@ -107,7 +153,6 @@ const Engine = (function () {
 			/**
 			 * Initialize the engine instance. Optionally, pass the base path to the engine to load it,
 			 * if it hasn't been loaded yet. See :js:meth:`Engine.load`.
-			 * After an initialization failure, retry with a base path to fetch a fresh module.
 			 *
 			 * @param {string=} basePath Base path of the engine to load.
 			 * @return {Promise} A ``Promise`` that resolves once the engine is loaded and initialized.
@@ -116,58 +161,36 @@ const Engine = (function () {
 				if (initPromise) {
 					return initPromise;
 				}
-				if (!basePath && !loadPromise) {
-					return Promise.reject(new Error('A base path must be provided when calling `init` and the engine is not loaded.'));
-				}
-
-				const me = this;
-				preloader.setProgressFunc(me.config.onProgress);
-
-				// The device must be available when Emscripten creates the module,
-				// including when a custom shell calls init() before start() or startGame().
-				if (me.config.renderingDriver === 'webgpu' && !me.config.preinitializedWebGPUDevice) {
-					me.deviceReady = Engine.requestWebGPUDevice().then(function (device) {
-						me.config.preinitializedWebGPUDevice = device;
-					});
-				} else {
-					me.deviceReady = Promise.resolve();
-				}
-
-				// Preserve explicit Engine.load() calls, but don't start new downloads
-				// on unsupported devices. Observe both promises immediately.
-				let request = loadPromise;
-				let ownsRequest = false;
-				const loaded = request || me.deviceReady.then(function () {
-					// The caller may have loaded the engine while we waited for the device.
-					ownsRequest = loadPromise == null;
-					request = Engine.load(basePath, me.config.fileSizes[`${basePath}.wasm`]);
-					return request;
-				});
-				initPromise = Promise.all([loaded, me.deviceReady]).then(function (results) {
-					const cloned = new Response(results[0].clone().body, { 'headers': [['content-type', 'application/wasm']] });
-					// Older Emscripten (Mono) modules are thenables. Don't chain
-					// their return value or resolve a promise with the module itself.
-					return new Promise(function (resolve, reject) {
-						const config = me.config.getModuleConfig(loadPath, cloned, reject);
-						Godot(config).then(function (module) {
-							Promise.resolve().then(function () {
-								return module['initFS'](me.config.persistentPaths);
-							}).then(function () {
-								me.rtenv = module;
-								if (me.config.unloadAfterInit && loadPromise === request) {
-									Engine.unload();
-								}
-								resolve();
-							}).catch(reject);
-						}, reject);
-					});
-				}).catch(function (err) {
-					if (ownsRequest && loadPromise === request) {
-						Engine.unload();
+				if (loadPromise == null) {
+					if (!basePath) {
+						initPromise = Promise.reject(new Error('A base path must be provided when calling `init` and the engine is not loaded.'));
+						return initPromise;
 					}
-					initPromise = null;
-					throw err;
-				});
+					Engine.load(basePath, this.config.fileSizes[`${basePath}.wasm`]);
+				}
+				const me = this;
+				function doInit(promise) {
+					// Care! Promise chaining is bogus with old emscripten versions.
+					// This caused a regression with the Mono build (which uses an older emscripten version).
+					// Make sure to test that when refactoring.
+					return new Promise(function (resolve, reject) {
+						promise.then(function (response) {
+							const cloned = new Response(response.clone().body, { 'headers': [['content-type', 'application/wasm']] });
+							Godot(me.config.getModuleConfig(loadPath, cloned, reject)).then(function (module) {
+								const paths = me.config.persistentPaths;
+								module['initFS'](paths).then(function (err) {
+									me.rtenv = module;
+									if (me.config.unloadAfterInit) {
+										Engine.unload();
+									}
+									resolve();
+								});
+							}).catch(reject);
+						}).catch(reject);
+					});
+				}
+				preloader.setProgressFunc(this.config.onProgress);
+				initPromise = doInit(loadPromise);
 				return initPromise;
 			},
 
@@ -206,8 +229,44 @@ const Engine = (function () {
 			start: function (override) {
 				this.config.update(override);
 				const me = this;
-				return me.init().then(function () {
-					startRuntime(me);
+				// The device request runs alongside the engine download.
+				return Promise.all([requestGPU(me), me.init()]).then(function () {
+					if (!me.rtenv) {
+						return Promise.reject(new Error('The engine must be initialized before it can be started'));
+					}
+
+					let config = {};
+					try {
+						config = me.config.getGodotConfig(function () {
+							me.rtenv = null;
+						});
+					} catch (e) {
+						return Promise.reject(e);
+					}
+					// Godot configuration.
+					me.rtenv['initConfig'](config);
+
+					// Preload GDExtension libraries.
+					if (me.config.gdextensionLibs.length > 0 && !me.rtenv['loadDynamicLibrary']) {
+						return Promise.reject(new Error('GDExtension libraries are not supported by this engine version. '
+							+ 'Enable "Extensions Support" for your export preset and/or build your custom template with "dlink_enabled=yes".'));
+					}
+					return new Promise(function (resolve, reject) {
+						for (const file of preloader.preloadedFiles) {
+							me.rtenv['copyToFS'](file.path, file.buffer);
+						}
+						preloader.preloadedFiles.length = 0; // Clear memory
+						// Read by RenderingContextDriverWebGPU::initialize().
+						me.rtenv['preinitializedWebGPUDevice'] = me.config.preinitializedWebGPUDevice;
+						me.rtenv['webgpuAdapterInfo'] = me.config.webgpuAdapterInfo;
+						// Under JSPI (-sJSPI=1), callMain wraps main() via WebAssembly.promising()
+						// and returns a Promise; await it before treating startup as complete.
+						Promise.resolve(me.rtenv['callMain'](me.config.args)).then(function () {
+							initPromise = null;
+							me.installServiceWorker();
+							resolve();
+						}, reject);
+					});
 				});
 			},
 
@@ -226,15 +285,18 @@ const Engine = (function () {
 			 */
 			startGame: function (override) {
 				this.config.update(override);
+				// Add main-pack argument.
 				const exe = this.config.executable;
 				const pack = this.config.mainPack || `${exe}.pck`;
+				this.config.args = ['--main-pack', pack].concat(this.config.args);
+				// Start and init with execName as loadPath if not inited.
 				const me = this;
-				const initialized = me.init(exe);
-				const packed = me.deviceReady.then(function () {
-					return preloader.loadPromise(pack, me.config.fileSizes[pack]);
-				});
-				return Promise.all([initialized, packed]).then(function (results) {
-					startRuntime(me, { path: pack, buffer: results[1] });
+				return Promise.all([
+					requestGPU(me),
+					me.init(exe),
+					me.preloadFile(pack, pack),
+				]).then(function () {
+					return me.start.apply(me);
 				});
 			},
 
@@ -294,123 +356,6 @@ const Engine = (function () {
 		Engine.prototype['unload'] = Engine.unload;
 		return new Engine(initConfig);
 	}
-
-	/**
-	 * Request a WebGPU device from the browser. Returns a Promise that resolves
-	 * to a ``GPUDevice``, or rejects if WebGPU is not available.
-	 *
-	 * This is called automatically by :js:meth:`init <Engine.prototype.init>`
-	 * when ``renderingDriver`` is ``'webgpu'``.
-	 *
-	 * @param {Object=} adapterOptions Optional ``GPURequestAdapterOptions``.
-	 * @param {Object=} deviceDescriptor Optional ``GPUDeviceDescriptor``.
-	 * @returns {Promise<GPUDevice>} A promise resolving to the GPU device.
-	 *
-	 * @function Engine.requestWebGPUDevice
-	 */
-	Engine.requestWebGPUDevice = function (adapterOptions, deviceDescriptor) {
-		if (typeof navigator === 'undefined' || !navigator.gpu) {
-			return Promise.reject(new Error(
-				'WebGPU is not supported in this browser.\n'
-				+ 'Try using a recent version of Chrome, Edge, or Firefox.'
-			));
-		}
-		return navigator.gpu.requestAdapter(adapterOptions || {
-			powerPreference: 'high-performance',
-		}).then(function (adapter) {
-			if (!adapter) {
-				return Promise.reject(new Error(
-					'WebGPU adapter not found. Your GPU may not support WebGPU.'
-				));
-			}
-			const desc = deviceDescriptor || {
-				requiredFeatures: [],
-			};
-			// Request timestamp-query if available.
-			if (adapter.features.has('timestamp-query')) {
-				desc.requiredFeatures = (desc.requiredFeatures || []).concat(['timestamp-query']);
-			}
-			// Request optional texture format tiers used by Godot (r16snorm, rg16snorm, etc.).
-			var optionalFeatures = [
-				'readonly-and-readwrite-storage-textures',
-				'texture-formats-tier1',
-				'texture-formats-tier2',
-				'float32-filterable',
-				'float32-blendable',
-				'rg11b10ufloat-renderable',
-				'clip-distances',
-				'dual-source-blending',
-				// Texture compression families — without these, Godot's DXT5/ETC2/ASTC
-				// assets get decompressed on the CPU to RGBA8, which triggers a warning
-				// and wastes VRAM. The driver only reports the formats as supported
-				// when the corresponding feature is actually enabled here.
-				'texture-compression-bc',
-				'texture-compression-etc2',
-				'texture-compression-astc',
-				// 3D textures in these formats (Texture3D imports) need the
-				// sliced-3d features on top of the base ones.
-				'texture-compression-bc-sliced-3d',
-				'texture-compression-astc-sliced-3d',
-				// View swizzles: opaque render targets read with alpha 1, L8/LA8
-				// images broadcast R.
-				'texture-component-swizzle',
-				// D32_SFLOAT_S8_UINT (Forward+ picks it for depth with stencil).
-				'depth32float-stencil8',
-			];
-			for (var i = 0; i < optionalFeatures.length; i++) {
-				if (adapter.features.has(optionalFeatures[i])) {
-					desc.requiredFeatures = (desc.requiredFeatures || []).concat([optionalFeatures[i]]);
-				}
-			}
-			// Request higher limits that Godot's renderer needs.
-			// The adapter may support more than the default; request what it offers.
-			var adapterLimits = adapter.limits || {};
-			desc.requiredLimits = desc.requiredLimits || {};
-			var limitsToMax = [
-				'maxStorageBuffersPerShaderStage',
-				'maxStorageBufferBindingSize',
-				'maxBufferSize',
-				'maxUniformBufferBindingSize',
-				'maxUniformBuffersPerShaderStage',
-				'maxSampledTexturesPerShaderStage',
-				'maxSamplersPerShaderStage',
-				'maxColorAttachments',
-				'maxColorAttachmentBytesPerSample',
-				'maxBindGroups',
-				// Shaders with more than the default 16 varyings (e.g. 3D materials
-				// on the Mobile renderer) fail to compile without this.
-				'maxInterStageShaderVariables',
-				'maxVertexAttributes',
-				'maxStorageTexturesPerShaderStage',
-				'maxComputeWorkgroupStorageSize',
-				'maxComputeInvocationsPerWorkgroup',
-			];
-			for (var li = 0; li < limitsToMax.length; li++) {
-				var key = limitsToMax[li];
-				if (adapterLimits[key] !== undefined) {
-					desc.requiredLimits[key] = adapterLimits[key];
-				}
-			}
-			return adapter.requestDevice(desc).then(function (device) {
-				// Monitor device loss (non-blocking — just log).
-				device.lost.then(function (info) {
-					const reason = info.reason || 'unknown';
-					const msg = info.message || '';
-					console.error(`[Godot] WebGPU device lost (reason: ${reason}): ${msg}`);
-				});
-				device.addEventListener('uncapturederror', function (event) {
-					// Include the full error message — `event.error` alone only
-					// serializes to the constructor name ("GPUValidationError"),
-					// hiding the detail. `.message` contains the Dawn error text.
-					const err = event.error;
-					const kind = (err && err.constructor && err.constructor.name) || 'UnknownError';
-					const msg = (err && err.message) ? err.message : String(err);
-					console.error(`[Godot] WebGPU uncaptured error: ${kind}: ${msg}`);
-				});
-				return device;
-			});
-		});
-	};
 
 	// Closure compiler exported static methods.
 	SafeEngine['load'] = Engine.load;

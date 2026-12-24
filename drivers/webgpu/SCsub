@@ -3,312 +3,69 @@ from misc.utility.scons_hints import *
 
 Import("env")
 
-import wgsl_precompile
-
 env_webgpu = env.Clone()
 
-# =============================================================================
-# Thirdparty: SPIRV-Tools (used by spirv_preprocess optimizer passes)
-# =============================================================================
+# Thirdparty source files: spirv-cross-wgsl (SPIR-V -> WGSL translator).
 
-spirv_tools_dir = "#thirdparty/spirv-tools/"
-spirv_headers_dir = "#thirdparty/spirv-headers/"
-
-spirv_tools_sources = [
-    # Core library
-    "source/assembly_grammar.cpp",
-    "source/binary.cpp",
-    "source/diagnostic.cpp",
-    "source/disassemble.cpp",
-    "source/ext_inst.cpp",
-    "source/extensions.cpp",
-    "source/libspirv.cpp",
-    "source/name_mapper.cpp",
-    "source/opcode.cpp",
-    "source/operand.cpp",
-    "source/parsed_operand.cpp",
-    "source/print.cpp",
-    "source/software_version.cpp",
-    "source/spirv_endian.cpp",
-    "source/spirv_optimizer_options.cpp",
-    "source/spirv_target_env.cpp",
-    "source/spirv_validator_options.cpp",
-    "source/table.cpp",
-    "source/table2.cpp",
-    "source/text.cpp",
-    "source/text_handler.cpp",
-    "source/to_string.cpp",
-    # Utilities
-    "source/util/bit_vector.cpp",
-    "source/util/parse_number.cpp",
-    "source/util/string_utils.cpp",
-    "source/util/timer.cpp",
-    # Optimizer (used by spirv_preprocess for inline_opaque_functions, etc.)
-    "source/opt/aggressive_dead_code_elim_pass.cpp",
-    "source/opt/amd_ext_to_khr.cpp",
-    "source/opt/analyze_live_input_pass.cpp",
-    "source/opt/basic_block.cpp",
-    "source/opt/block_merge_pass.cpp",
-    "source/opt/block_merge_util.cpp",
-    "source/opt/build_module.cpp",
-    "source/opt/canonicalize_ids_pass.cpp",
-    "source/opt/ccp_pass.cpp",
-    "source/opt/cfg.cpp",
-    "source/opt/cfg_cleanup_pass.cpp",
-    "source/opt/code_sink.cpp",
-    "source/opt/combine_access_chains.cpp",
-    "source/opt/compact_ids_pass.cpp",
-    "source/opt/composite.cpp",
-    "source/opt/const_folding_rules.cpp",
-    "source/opt/constants.cpp",
-    "source/opt/control_dependence.cpp",
-    "source/opt/convert_to_half_pass.cpp",
-    "source/opt/convert_to_sampled_image_pass.cpp",
-    "source/opt/copy_prop_arrays.cpp",
-    "source/opt/dataflow.cpp",
-    "source/opt/dead_branch_elim_pass.cpp",
-    "source/opt/dead_insert_elim_pass.cpp",
-    "source/opt/dead_variable_elimination.cpp",
-    "source/opt/debug_info_manager.cpp",
-    "source/opt/decoration_manager.cpp",
-    "source/opt/def_use_manager.cpp",
-    "source/opt/desc_sroa.cpp",
-    "source/opt/desc_sroa_util.cpp",
-    "source/opt/dominator_analysis.cpp",
-    "source/opt/dominator_tree.cpp",
-    "source/opt/eliminate_dead_constant_pass.cpp",
-    "source/opt/eliminate_dead_functions_pass.cpp",
-    "source/opt/eliminate_dead_functions_util.cpp",
-    "source/opt/eliminate_dead_io_components_pass.cpp",
-    "source/opt/eliminate_dead_members_pass.cpp",
-    "source/opt/eliminate_dead_output_stores_pass.cpp",
-    "source/opt/feature_manager.cpp",
-    "source/opt/fix_func_call_arguments.cpp",
-    "source/opt/fix_storage_class.cpp",
-    "source/opt/flatten_decoration_pass.cpp",
-    "source/opt/fold.cpp",
-    "source/opt/fold_spec_constant_op_and_composite_pass.cpp",
-    "source/opt/folding_rules.cpp",
-    "source/opt/freeze_spec_constant_value_pass.cpp",
-    "source/opt/function.cpp",
-    "source/opt/graph.cpp",
-    "source/opt/graphics_robust_access_pass.cpp",
-    "source/opt/if_conversion.cpp",
-    "source/opt/inline_exhaustive_pass.cpp",
-    "source/opt/inline_opaque_pass.cpp",
-    "source/opt/inline_pass.cpp",
-    "source/opt/instruction.cpp",
-    "source/opt/instruction_list.cpp",
-    "source/opt/interface_var_sroa.cpp",
-    "source/opt/interp_fixup_pass.cpp",
-    "source/opt/invocation_interlock_placement_pass.cpp",
-    "source/opt/ir_context.cpp",
-    "source/opt/ir_loader.cpp",
-    "source/opt/legalize_multidim_array_pass.cpp",
-    "source/opt/licm_pass.cpp",
-    "source/opt/liveness.cpp",
-    "source/opt/local_access_chain_convert_pass.cpp",
-    "source/opt/local_redundancy_elimination.cpp",
-    "source/opt/local_single_block_elim_pass.cpp",
-    "source/opt/local_single_store_elim_pass.cpp",
-    "source/opt/loop_dependence.cpp",
-    "source/opt/loop_dependence_helpers.cpp",
-    "source/opt/loop_descriptor.cpp",
-    "source/opt/loop_fission.cpp",
-    "source/opt/loop_fusion.cpp",
-    "source/opt/loop_fusion_pass.cpp",
-    "source/opt/loop_peeling.cpp",
-    "source/opt/loop_unroller.cpp",
-    "source/opt/loop_unswitch_pass.cpp",
-    "source/opt/loop_utils.cpp",
-    "source/opt/mem_pass.cpp",
-    "source/opt/merge_return_pass.cpp",
-    "source/opt/modify_maximal_reconvergence.cpp",
-    "source/opt/module.cpp",
-    "source/opt/opextinst_forward_ref_fixup_pass.cpp",
-    "source/opt/optimizer.cpp",
-    "source/opt/pass.cpp",
-    "source/opt/pass_manager.cpp",
-    "source/opt/private_to_local_pass.cpp",
-    "source/opt/propagator.cpp",
-    "source/opt/reduce_load_size.cpp",
-    "source/opt/redundancy_elimination.cpp",
-    "source/opt/register_pressure.cpp",
-    "source/opt/relax_float_ops_pass.cpp",
-    "source/opt/remove_dontinline_pass.cpp",
-    "source/opt/remove_duplicates_pass.cpp",
-    "source/opt/remove_unused_interface_variables_pass.cpp",
-    "source/opt/replace_desc_array_access_using_var_index.cpp",
-    "source/opt/replace_invalid_opc.cpp",
-    "source/opt/resolve_binding_conflicts_pass.cpp",
-    "source/opt/scalar_analysis.cpp",
-    "source/opt/scalar_analysis_simplification.cpp",
-    "source/opt/scalar_replacement_pass.cpp",
-    "source/opt/set_spec_constant_default_value_pass.cpp",
-    "source/opt/simplification_pass.cpp",
-    "source/opt/split_combined_image_sampler_pass.cpp",
-    "source/opt/spread_volatile_semantics.cpp",
-    "source/opt/ssa_rewrite_pass.cpp",
-    "source/opt/strength_reduction_pass.cpp",
-    "source/opt/strip_debug_info_pass.cpp",
-    "source/opt/strip_nonsemantic_info_pass.cpp",
-    "source/opt/struct_cfg_analysis.cpp",
-    "source/opt/struct_packing_pass.cpp",
-    "source/opt/switch_descriptorset_pass.cpp",
-    "source/opt/trim_capabilities_pass.cpp",
-    "source/opt/type_manager.cpp",
-    "source/opt/types.cpp",
-    "source/opt/unify_const_pass.cpp",
-    "source/opt/upgrade_memory_model.cpp",
-    "source/opt/value_number_table.cpp",
-    "source/opt/vector_dce.cpp",
-    "source/opt/workaround1209.cpp",
-    "source/opt/wrap_opkill.cpp",
-    # Validator (required by optimizer)
-    "source/val/basic_block.cpp",
-    "source/val/construct.cpp",
-    "source/val/function.cpp",
-    "source/val/instruction.cpp",
-    "source/val/validate.cpp",
-    "source/val/validate_adjacency.cpp",
-    "source/val/validate_annotation.cpp",
-    "source/val/validate_arithmetics.cpp",
-    "source/val/validate_atomics.cpp",
-    "source/val/validate_barriers.cpp",
-    "source/val/validate_bitwise.cpp",
-    "source/val/validate_builtins.cpp",
-    "source/val/validate_capability.cpp",
-    "source/val/validate_cfg.cpp",
-    "source/val/validate_composites.cpp",
-    "source/val/validate_constants.cpp",
-    "source/val/validate_conversion.cpp",
-    "source/val/validate_debug.cpp",
-    "source/val/validate_decorations.cpp",
-    "source/val/validate_derivatives.cpp",
-    "source/val/validate_dot_product.cpp",
-    "source/val/validate_execution_limitations.cpp",
-    "source/val/validate_extensions.cpp",
-    "source/val/validate_function.cpp",
-    "source/val/validate_graph.cpp",
-    "source/val/validate_group.cpp",
-    "source/val/validate_id.cpp",
-    "source/val/validate_image.cpp",
-    "source/val/validate_instruction.cpp",
-    "source/val/validate_interfaces.cpp",
-    "source/val/validate_invalid_type.cpp",
-    "source/val/validate_layout.cpp",
-    "source/val/validate_literals.cpp",
-    "source/val/validate_logical_pointers.cpp",
-    "source/val/validate_logicals.cpp",
-    "source/val/validate_memory.cpp",
-    "source/val/validate_memory_semantics.cpp",
-    "source/val/validate_mesh_shading.cpp",
-    "source/val/validate_misc.cpp",
-    "source/val/validate_mode_setting.cpp",
-    "source/val/validate_non_uniform.cpp",
-    "source/val/validate_pipe.cpp",
-    "source/val/validate_primitives.cpp",
-    "source/val/validate_ray_query.cpp",
-    "source/val/validate_ray_tracing.cpp",
-    "source/val/validate_ray_tracing_reorder.cpp",
-    "source/val/validate_scopes.cpp",
-    "source/val/validate_small_type_uses.cpp",
-    "source/val/validate_tensor.cpp",
-    "source/val/validate_tensor_layout.cpp",
-    "source/val/validate_type.cpp",
-    "source/val/validation_state.cpp",
+thirdparty_dir = "#thirdparty/spirv-cross-wgsl/"
+thirdparty_sources = [
+    "spirv_cfg.cpp",
+    "spirv_cross.cpp",
+    "spirv_cross_parsed_ir.cpp",
+    "spirv_glsl.cpp",
+    "spirv_parser.cpp",
+    "spirv_wgsl.cpp",
 ]
+thirdparty_sources = [thirdparty_dir + f for f in thirdparty_sources]
 
-spirv_tools_sources = [spirv_tools_dir + f for f in spirv_tools_sources]
-
-env_spirv_tools = env_webgpu.Clone()
-env_spirv_tools.disable_warnings()
-env_spirv_tools.Prepend(
-    CPPPATH=[
-        spirv_tools_dir,  # For "source/..." includes used by SPIRV-Tools internally.
-        spirv_tools_dir + "source/",
-        spirv_tools_dir + "include/",
-        spirv_tools_dir + "generated/",
-        spirv_headers_dir + "include/",
-        spirv_headers_dir + "include/spirv/unified1/",  # For bare "DebugInfo.h" / "OpenCLDebugInfo100.h" includes.
-    ]
-)
-
-spirv_tools_obj = []
-env_spirv_tools.add_source_files(spirv_tools_obj, spirv_tools_sources)
-
-# =============================================================================
-# Thirdparty: spirv-cross-wgsl (SPIR-V -> WGSL translator)
-# =============================================================================
-
-# spirv-cross throws exceptions (caught by the wrapper), so these files are
-# built with exceptions enabled even though the rest of Godot is not.
+# spirv-cross-wgsl throws exceptions (caught in spirv_to_wgsl.cpp), so build
+# it and spirv_to_wgsl.cpp in a cloned environment with exceptions enabled, and
+# in its own namespace so it does not clash with thirdparty/spirv-cross (Metal).
 env_spirv_cross = env_webgpu.Clone()
-env_spirv_cross.disable_warnings()
+env_spirv_cross.Prepend(CPPPATH=[thirdparty_dir])
 env_spirv_cross.Append(CPPDEFINES=[("SPIRV_CROSS_NAMESPACE_OVERRIDE", "spirv_cross_wgsl")])
-env_spirv_cross.Append(CXXFLAGS=["/std:c++17" if env.msvc else "-std=c++17"])
+
 if env.msvc:
+    env_spirv_cross["CPPDEFINES"] = [
+        d for d in env_spirv_cross["CPPDEFINES"] if d != ("_HAS_EXCEPTIONS", 0) and d != "_HAS_EXCEPTIONS"
+    ]
     env_spirv_cross.Append(CXXFLAGS=["/EHsc"])
-    env_spirv_cross["CPPDEFINES"] = [d for d in env_spirv_cross["CPPDEFINES"] if d != ("_HAS_EXCEPTIONS", 0)]
 else:
     env_spirv_cross["CXXFLAGS"] = [f for f in env_spirv_cross["CXXFLAGS"] if f != "-fno-exceptions"]
     if env["platform"] == "web":
-        # Wasm exceptions for these files only; the link needs the flag too
-        # so that a throw inside spirv-cross reaches the wrapper's catch.
+        # Wasm exceptions for the translator files; the link needs the flag too
+        # so that a throw inside spirv-cross-wgsl reaches spirv_to_wgsl's catch.
         env_spirv_cross.Append(CCFLAGS=["-fwasm-exceptions"])
-        env.Append(LINKFLAGS=["-fwasm-exceptions"])
+        env.AppendUnique(LINKFLAGS=["-fwasm-exceptions"])
     else:
         env_spirv_cross.Append(CXXFLAGS=["-fexceptions"])
 
-spirv_cross_obj = []
-env_spirv_cross.add_source_files(spirv_cross_obj, Glob("#thirdparty/spirv-cross-wgsl/*.cpp"))
-env_spirv_cross.add_source_files(spirv_cross_obj, ["#drivers/webgpu/spirv_cross_wgsl_wrapper.cpp"])
+thirdparty_obj = []
+env_thirdparty = env_spirv_cross.Clone()
+env_thirdparty.disable_warnings()
+env_thirdparty.add_source_files(thirdparty_obj, thirdparty_sources)
+env.drivers_sources += thirdparty_obj
 
-# =============================================================================
-# WebGPU driver sources
-# =============================================================================
+# Translator entry point (the only file that includes spirv-cross-wgsl).
+translator_obj = []
+env_spirv_cross.add_source_files(translator_obj, ["spirv_to_wgsl.cpp"])
+env.drivers_sources += translator_obj
 
-if not env["webgpu"]:
-    # Editor without the driver: only what the shader baker needs to turn
-    # SPIR-V into WGSL inside WebGPU shader containers.
-    env_webgpu.Prepend(CPPPATH=[spirv_tools_dir + "include/", spirv_headers_dir + "include/"])
-    env_webgpu.Append(CPPDEFINES=["WEBGPU_BAKE_WGSL"])
-    env_webgpu.add_source_files(
-        env.drivers_sources,
-        [
-            "#drivers/webgpu/spirv_preprocess.cpp",
-            "#drivers/webgpu/spirv_to_wgsl.cpp",
-            "#drivers/webgpu/rendering_shader_container_webgpu.cpp",
-        ],
-    )
-    env.drivers_sources += spirv_tools_obj
-    env.drivers_sources += spirv_cross_obj
-    Return()
+# Needed to force rebuilding the translator when the thirdparty library is updated.
+env.Depends(translator_obj, thirdparty_obj)
 
-# Driver sources only need SPIRV-Tools/Headers for spirv_preprocess; they
-# never include spirv-cross headers directly (that goes through spirv_cross_wgsl_wrapper.h).
-env_webgpu.Prepend(
-    CPPPATH=[
-        spirv_tools_dir + "include/",
-        spirv_headers_dir + "include/",
+# Driver source files (normal environment without exceptions).
+# Without the driver (editor shader baker), only the shader container and translator are built.
+driver_sources = [
+    "rendering_shader_container_webgpu.cpp",
+]
+if env["webgpu"]:
+    driver_sources += [
+        "rendering_context_driver_webgpu.cpp",
+        "rendering_device_driver_webgpu.cpp",
+        "rendering_device_driver_webgpu_pipeline.cpp",
+        "rendering_device_driver_webgpu_shader.cpp",
+        "webgpu_command_list.cpp",
+        "wgsl_storage_images.cpp",
     ]
-)
-
-# Exclude the translator wrapper from the driver glob — it is compiled
-# above in its own environment with exceptions enabled.
-webgpu_sources = Glob("#drivers/webgpu/*.cpp")
-webgpu_sources = [f for f in webgpu_sources if "spirv_cross_wgsl_wrapper" not in str(f)]
-env_webgpu.add_source_files(env.drivers_sources, webgpu_sources)
-
-# Add thirdparty objects to the driver.
-env.drivers_sources += spirv_tools_obj
-env.drivers_sources += spirv_cross_obj
-
-# Generate precompiled SPIR-V → WGSL lookup table at build time.
-# The generated header is #included by rendering_device_driver_webgpu.cpp.
-compiled_table = env.CommandNoCache(
-    "#drivers/webgpu/wgsl_precompiled.gen.h",
-    "#drivers/webgpu/wgsl_precompile.py",
-    env.Run(wgsl_precompile.build_wgsl_precompiled),
-)
-env.Depends(compiled_table, wgsl_precompile.precompile_inputs(env))
+env_webgpu.add_source_files(env.drivers_sources, driver_sources)

@@ -183,7 +183,6 @@
 
 #ifdef VULKAN_ENABLED
 #include "editor/shader/shader_baker/shader_baker_export_plugin_platform_vulkan.h"
-#include "editor/shader/shader_baker/shader_baker_export_plugin_platform_webgpu.h"
 #endif
 
 #ifdef D3D12_ENABLED
@@ -193,6 +192,8 @@
 #ifdef METAL_ENABLED
 #include "editor/shader/shader_baker/shader_baker_export_plugin_platform_metal.h"
 #endif
+
+#include "editor/shader/shader_baker/shader_baker_export_plugin_platform_webgpu.h"
 
 #ifndef PHYSICS_2D_DISABLED
 #include "servers/physics_2d/physics_server_2d.h"

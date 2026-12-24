@@ -1,1 +1,0 @@
-# Fixtures spirv-cross-wgsl cannot translate: <fixture.spv> <one-line reason>

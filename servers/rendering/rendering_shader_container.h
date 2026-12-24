@@ -291,16 +291,6 @@ public:
 		uint32_t code_decompressed_size = 0;
 	};
 
-	// Provenance belongs to this load, not to the serialized payload. A runtime
-	// container saved today can be a user-cache hit in a future session.
-	enum class BytecodeSource : uint8_t {
-		UNSPECIFIED,
-		RUNTIME,
-		USER_CACHE,
-		RESOURCE_CACHE,
-	};
-	BytecodeSource bytecode_source = BytecodeSource::UNSPECIFIED;
-
 	CharString shader_name;
 	Vector<Shader> shaders;
 
@@ -321,6 +311,4 @@ public:
 	virtual Ref<RenderingShaderContainer> create_container() const = 0;
 	virtual ShaderLanguageVersion get_shader_language_version() const = 0;
 	virtual ShaderSpirvVersion get_shader_spirv_version() const = 0;
-	// Target policy for the baker, independent of the editor's active device.
-	virtual bool bake_ubershaders() const { return true; }
 };

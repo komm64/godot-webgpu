@@ -31,10 +31,9 @@
 #include "webmidi_driver.h"
 
 #include "godot_midi.h"
+#include "web_callback.h"
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
 #include "core/object/callable_mp.h"
-#endif
 
 MIDIDriverWebMidi *MIDIDriverWebMidi::get_singleton() {
 	return static_cast<MIDIDriverWebMidi *>(MIDIDriver::get_singleton());
@@ -62,12 +61,10 @@ void MIDIDriverWebMidi::set_input_names_callback(int p_size, const char **p_inpu
 	for (int i = 0; i < p_size; i++) {
 		input_names.append(String::utf8(p_input_names[i]));
 	}
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(MIDIDriverWebMidi::_set_input_names_callback).call_deferred(input_names);
 		return;
 	}
-#endif
 
 	_set_input_names_callback(input_names);
 }
@@ -86,12 +83,10 @@ void MIDIDriverWebMidi::on_midi_message(int p_device_index, int p_status, const 
 	for (int i = 0; i < p_data_len; i++) {
 		data_ptr[i] = p_data[i];
 	}
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(MIDIDriverWebMidi::_on_midi_message).call_deferred(p_device_index, p_status, data, p_data_len);
 		return;
 	}
-#endif
 	_on_midi_message(p_device_index, p_status, data, p_data_len);
 }
 

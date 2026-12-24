@@ -57,8 +57,6 @@ extern int godot_js_os_thread_pool_size_get();
 extern int godot_js_os_has_feature(const char *p_ftr);
 extern int godot_js_pwa_cb(void (*p_callback)());
 extern int godot_js_pwa_update();
-extern int godot_js_boot_trace_enabled();
-extern void godot_js_boot_trace_note(int p_site, int p_arg);
 
 // Input
 extern void godot_js_input_mouse_button_cb(int (*p_callback)(int p_pressed, int p_button, double p_x, double p_y, int p_modifiers));
@@ -112,6 +110,7 @@ extern int godot_js_display_fullscreen_exit();
 extern void godot_js_display_window_title_set(const char *p_text);
 extern void godot_js_display_window_icon_set(const uint8_t *p_ptr, int p_len);
 extern int godot_js_display_has_webgl(int p_version);
+extern int godot_js_display_screen_is_hdr();
 
 // Display clipboard
 extern int godot_js_display_clipboard_set(const char *p_text);
@@ -129,6 +128,7 @@ extern int godot_js_display_cursor_is_locked();
 extern void godot_js_display_fullscreen_cb(void (*p_callback)(int p_fullscreen));
 extern void godot_js_display_window_blur_cb(void (*p_callback)());
 extern void godot_js_display_notification_cb(void (*p_callback)(int p_notification), int p_enter, int p_exit, int p_in, int p_out);
+extern void godot_js_display_screen_hdr_cb(void (*p_callback)());
 
 // Display Virtual Keyboard
 extern int godot_js_display_vk_available();
@@ -136,6 +136,13 @@ extern int godot_js_display_tts_available();
 extern void godot_js_display_vk_cb(void (*p_input)(const char *p_text, int p_cursor));
 extern void godot_js_display_vk_show(const char *p_text, int p_type, int p_start, int p_end);
 extern void godot_js_display_vk_hide();
+
+#ifdef WEBGPU_ENABLED
+// WebGPU
+extern int godot_js_webgpu_is_suspended();
+extern int godot_js_webgpu_has_hdr_canvas();
+extern void godot_js_webgpu_loop_start(void (*p_callback)());
+#endif
 
 #ifdef __cplusplus
 }

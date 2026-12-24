@@ -61,7 +61,6 @@ public:
 
 private:
 	String path_to_file;
-	uint32_t source_fingerprint = 0;
 	mutable RID texture;
 	Image::Format format = Image::FORMAT_L8;
 	int w = 0;

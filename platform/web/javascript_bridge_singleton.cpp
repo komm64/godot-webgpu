@@ -31,12 +31,11 @@
 #include "api/javascript_bridge_singleton.h"
 
 #include "os_web.h"
+#include "web_callback.h"
+
+#include "core/object/callable_mp.h"
 
 #include <emscripten.h>
-
-#ifdef PROXY_TO_PTHREAD_ENABLED
-#include "core/object/callable_mp.h"
-#endif
 
 extern "C" {
 extern void godot_js_os_download_buffer(const uint8_t *p_buf, int p_buf_size, const char *p_name, const char *p_mime);
@@ -275,12 +274,10 @@ void JavaScriptObjectImpl::callback(void *p_ref, int p_args_id, int p_argc) {
 	}
 	Variant arg = arg_arr;
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(JavaScriptObjectImpl::_callback).call_deferred(obj, arg);
 		return;
 	}
-#endif
 
 	_callback(obj, arg);
 }

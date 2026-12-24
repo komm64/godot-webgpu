@@ -1,64 +1,47 @@
 name: komm64 WebGPU Web Build
 
-# Builds the WebGPU web export template (manual dispatch, or a release tag).
+# Builds the WebGPU web export template (manual dispatch, or called by the release
+# and the demo check).
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch, tag, or commit to build.
-        required: true
-        default: '4.7'
+        description: Branch, tag or commit to build. Empty builds the branch chosen above.
+        required: false
+        default: ''
       target:
         description: Web export template target.
         required: true
         type: choice
-        default: template_debug
-        options:
-          - template_debug
-          - template_release
-      disable_3d:
-        description: Strip the 3D renderer (disable_3d=yes). For 2D-only web apps (pixtube); removes the scene_forward shader whose 9-10 SSBOs exceed WebGPU's limit-8 on Mac/Firefox. Default no keeps the shared template unchanged.
-        required: false
-        type: choice
-        default: 'no'
-        options:
-          - 'no'
-          - 'yes'
+        default: template_release
+        options: [template_release, template_debug]
       threads:
-        description: Build with threads (threads=yes), e.g. for apps whose GDExtensions use threads.
+        description: Build with threads (the page then needs COOP/COEP headers).
         required: false
         type: choice
         default: 'no'
-        options:
-          - 'no'
-          - 'yes'
+        options: ['no', 'yes']
       dlink:
-        description: Build with dlink_enabled=yes (GDExtension support). Apps without web GDExtensions can use no for a smaller, faster-starting wasm.
+        description: Build with dlink_enabled=yes (GDExtension support). Without it the wasm is smaller and starts faster.
         required: false
         type: choice
-        default: 'yes'
-        options:
-          - 'yes'
-          - 'no'
+        default: 'no'
+        options: ['no', 'yes']
       extra_scons:
-        description: Extra SCons arguments, e.g. linkflags=--profiling-funcs to keep wasm function names for profiling.
+        description: Extra SCons arguments, e.g. linkflags=--profiling-funcs to keep wasm function names, or disable_3d=yes.
         required: false
         default: ''
-  # Used by the demo check and by the tagged release matrix.
   workflow_call:
     inputs:
-      target:
-        type: string
-        default: template_release
       threads:
         type: string
         default: 'no'
       dlink:
         type: string
-        default: 'yes'
-      release:
-        description: Stage a release asset for the calling workflow.
+        default: 'no'
+      dry_run:
+        description: Label the archive as a dry run, as a manual run does. Pull requests need it.
         type: boolean
         default: false
 
@@ -66,26 +49,22 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}|${{ github.event_name }}|${{ github.ref_name }}|${{ inputs.ref || '' }}|${{ inputs.target || '' }}|${{ inputs.threads || '' }}|${{ inputs.dlink || '' }}
+  group: ${{ github.workflow }}|web|${{ github.event_name }}|${{ inputs.ref || github.ref }}|${{ inputs.target }}|${{ inputs.threads }}|${{ inputs.dlink }}
   cancel-in-progress: true
 
-# dev_mode / production はターゲット別 (SCONS_FLAGS で付与):
-#   template_debug   → dev_mode=yes (アサーション込み、iPad 調査用)
-#   template_release → production=yes (最適化 + アサーション無し)
-# 旧構成は release にも dev_mode=yes が入っており、配布 wasm が
-# デバッグビルド (48MB & 低速) になっていた (pixtube 2026-07-10 発覚)
 env:
   EM_VERSION: 4.0.11
   BUILD_PLATFORM: web
-  BUILD_TARGET: ${{ inputs.target }}
+  BUILD_TARGET: ${{ inputs.target || 'template_release' }}
+  VARIANT: web-${{ inputs.threads }}-${{ inputs.dlink }}
   SCONS_FLAGS: >-
     tests=no
     debug_symbols=no
     webgpu=yes
     opengl3=no
-    ${{ inputs.target == 'template_release' && 'production=yes' || 'dev_mode=yes' }}
+    ${{ inputs.target == 'template_debug' && 'dev_mode=yes' || 'production=yes' }}
     threads=${{ inputs.threads }} dlink_enabled=${{ inputs.dlink }}
-    ${{ inputs.disable_3d == 'yes' && 'disable_3d=yes' || '' }} ${{ inputs.extra_scons }}
+    ${{ inputs.extra_scons }}
 
 jobs:
   webgpu-web-template:
@@ -94,14 +73,22 @@ jobs:
     name: WebGPU web template (threads=${{ inputs.threads }}, dlink=${{ inputs.dlink }})
 
     steps:
+      - name: Check the extra SCons arguments
+        if: inputs.extra_scons
+        env:
+          EXTRA: ${{ inputs.extra_scons }} # Ends up in a shell command of the build action.
+        run: |
+          allowed='^[A-Za-z0-9_=.,:/ -]+$'
+          [[ "$EXTRA" =~ $allowed ]]
+
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
-          ref: ${{ !inputs.release && github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
       - name: Set up Emscripten
-        uses: mymindstorm/setup-emsdk@v14
+        uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
         with:
           version: ${{ env.EM_VERSION }}
           no-cache: true
@@ -109,23 +96,10 @@ jobs:
       - name: Verify Emscripten setup
         run: emcc -v
 
-      # The precompiled WGSL table is keyed by a hash of the SPIR-V bytes, so it
-      # only matches at runtime when built with the same glslang the engine
-      # bundles (thirdparty/glslang), not a distro package.
-      - name: Build glslangValidator matching thirdparty/glslang (WGSL precompile)
-        run: |
-          rev=$(awk '/^## glslang/{f=1} f&&/^- Version:/{if (match($0,/[0-9a-f]{40}/)) print substr($0,RSTART,RLENGTH); exit}' thirdparty/README.md)
-          echo "glslang $rev"
-          git init -q /tmp/glslang && git -C /tmp/glslang fetch -q --depth 1 https://github.com/KhronosGroup/glslang.git "$rev" && git -C /tmp/glslang checkout -q FETCH_HEAD
-          cmake -S /tmp/glslang -B /tmp/glslang/build -DCMAKE_BUILD_TYPE=Release -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF -DBUILD_EXTERNAL=OFF > /dev/null
-          cmake --build /tmp/glslang/build --target glslang-standalone -j"$(nproc)" > /dev/null
-          sudo install /tmp/glslang/build/StandAlone/glslang /usr/local/bin/glslangValidator
-          glslangValidator --version | head -3
-
       - name: Restore build cache
         uses: ./.github/actions/godot-cache-restore
         with:
-          cache-name: komm64-webgpu-web-template${{ inputs.dlink == 'no' && '-nodlink' || '' }}
+          cache-name: komm64-webgpu-${{ env.VARIANT }}
         continue-on-error: true
 
       - name: Setup Python and SCons
@@ -141,36 +115,19 @@ jobs:
       - name: Save build cache
         uses: ./.github/actions/godot-cache-save
         with:
-          cache-name: komm64-webgpu-web-template${{ inputs.dlink == 'no' && '-nodlink' || '' }}
+          cache-name: komm64-webgpu-${{ env.VARIANT }}
         continue-on-error: true
 
+      - name: Stage the archive with its build metadata
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          # The script accepts only tag pushes and manual runs.
+          if [ "$DRY_RUN" = true ]; then export GITHUB_EVENT_NAME=workflow_dispatch; fi
+          python .github/scripts/webgpu_release.py stage "$VARIANT"
+
       - name: Upload artifact
-        if: ${{ !inputs.release }}
         uses: ./.github/actions/upload-artifact
         with:
-          name: komm64-webgpu-web-${{ inputs.target }}${{ inputs.threads == 'yes' && '-threads' || '' }}${{ inputs.dlink == 'no' && '-nodlink' || '' }}
-          path: bin/godot.web.${{ inputs.target }}.wasm32*.zip
-
-      - name: Upload symbol maps (if any)
-        if: ${{ !inputs.release }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: komm64-webgpu-web-symbols
-          path: bin/**/*.symbols
-          if-no-files-found: ignore
-          include-hidden-files: true
-
-      - name: Stage release archive and build metadata
-        if: inputs.release
-        env:
-          VARIANT: web-${{ inputs.threads }}-${{ inputs.dlink }}
-        run: python .github/scripts/webgpu_release.py stage "$VARIANT"
-
-      - name: Upload release candidate
-        if: inputs.release
-        uses: actions/upload-artifact@v4
-        with:
-          name: webgpu-release-web-${{ inputs.threads }}-${{ inputs.dlink }}
+          name: webgpu-${{ env.VARIANT }}${{ inputs.target == 'template_debug' && '-debug' || '' }}
           path: candidate/
-          if-no-files-found: error
-          compression-level: 0

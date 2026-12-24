@@ -30,10 +30,12 @@ Key options:
 - `--bake`: Enable `shader_baker/enabled=true` in the Web export preset and export with `--rendering-method mobile` (without `--headless`, since shader baking needs a rendering device). Requires an editor built from the same commit as the template (this fork's editor, not stock Godot).
 - `--repeat <N>`: Visit each exported demo `N` times in the same browser profile to measure warm caches (default `1`). When `N > 1`, entries are named `<name>#<visit>` (`0..N-1`) and screenshots `shots/<name>_<visit>.png`.
 - `--seconds <N>`: Run time per demo after its first frame, before capturing metrics and screenshot (default `15`).
-- `--max-seconds <N>`: Longest wait for a demo that is still loading or compiling shaders and has not drawn a frame (default `120`). Pipeline creation is synchronous, so a demo with many materials can take about a minute to draw on a low-end GPU.
+- `--max-seconds <N>`: Longest wait for a demo that is still loading or compiling shaders and has not drawn a frame (default `120`). The first frame waits until every pipeline it uses is compiled, so a demo with many materials can take a while to draw on a low-end or software GPU.
 - `--chrome <path>`: Chrome executable (Windows default: `C:/Program Files/Google/Chrome/Application/chrome.exe`).
 - `--browser {chrome,safari}`: Which browser runs the demos (default `chrome`).
 - `--webdriver-port <port>`: Port of a running `safaridriver` for `--browser safari` (default `4444`).
+
+`SWEEP_GPU_FLAGS` (space-separated) replaces the GPU flags passed to Chrome. On Linux the default is Chrome's software GPU (SwiftShader), also on a machine with a real GPU.
 
 ## Safari
 
@@ -56,8 +58,8 @@ Written under `--out`:
 - `work/<name>/`: Temporary patched copy of each demo (`project.godot` + `export_presets.cfg`).
 - `web/<name>/index.html`: Exported WebGPU build with `"renderingDriver":"webgpu"` patched into `GODOT_CONFIG` (except in the fork smoke lane).
 - `shots/<name>.png`: Screenshot captured after `--seconds` (`shots/<name>_<visit>.png` when `--repeat > 1`).
-- `results.json`: Per-demo JSON records (`name`, `export_ok`, `export_rc`, `first_frame_ms`, `frames`, `stable_frames`, `gpu_errors`, `js_errors`, `env_errors`, `warnings`, `first_errors`, `shot`, `perf`, `create`, plus `export_log` on export failure). `create` holds every `[PERF] create` console line emitted by the driver.
-- `summary.md`: Markdown summary table sorted with failures (and regressions) first, including `First Create (ms)` (`at=<ms>` from the first `create` line, or `-` when absent).
+- `results.json`: Per-demo JSON records (`name`, `export_ok`, `export_rc`, `first_frame_ms`, `frames`, `stable_frames`, `gpu_errors`, `js_errors`, `env_errors`, `warnings`, `first_errors`, `shot`, `shot_source`, `gpu_live`, plus `export_log` on export failure).
+- `summary.md`: Markdown summary table sorted with failures (and regressions) first.
 
 ### Chrome screenshot sources
 
@@ -67,9 +69,10 @@ Written under `--out`:
 - `warm`: one early present at least 200 ms after the first, not a warm-cache visit.
 - `compositor`: a browser screenshot when the GPU image was unavailable. This can be black on headless Linux.
 
-Chrome holds the next animation frame back while more than two presented frames
-are unfinished on the GPU. Without this a software GPU queues frames faster than
-it draws them, and the final readback waits behind all of them.
+The sweep holds the next animation frame back while more than two presented
+frames are unfinished on the GPU, because the final readback waits behind all of
+them. The engine already waits at `frame_queue_size` frames (2 by default), so
+this only affects projects that raise it.
 
 Chrome records the first-present time before the two bounded backup captures.
 They can still affect throughput; this is a correctness sweep, not a benchmark.
@@ -82,6 +85,8 @@ screenshots manually; `--compare` checks counts and exports, not pixels.
 
 - `gpu_errors`: WebGPU uncaptured errors (validation, out of memory).
 - `js_errors`: console errors and exceptions, such as Godot `ERROR:` lines.
+  Also the warning `Defaulting to Mobile renderer`: the page asked for Forward+,
+  but the adapter offers fewer than 48 sampled textures per stage.
 - `env_errors`: errors from the headless page, not the engine: 404s, CDP
   timeouts while the page is busy, and
   pointer lock, media or MIDI permission errors. Not counted as failures.
@@ -102,7 +107,7 @@ Exits with code `1` if any demo regressed (or, with `--strict`, failed), or `0` 
 
 ## CI
 
-`.github/workflows/webgpu_demo_check.yml` runs on pull requests to `4.7` that touch the renderer, the WebGPU driver, or the web platform. It builds a nothreads template without dlink, exports a representative selection and local checks with the stock Godot editor of the same version, and runs them in headless Chrome on Mesa's lavapipe (Vulkan on the CPU) with `--strict`. The summary is shown on the run page, and screenshots are uploaded as an artifact.
+`.github/workflows/webgpu_demo_check.yml` runs on pull requests to `4.7` that touch the renderer, the WebGPU driver, or the web platform. It builds a nothreads template without dlink, exports a representative selection and local checks with the stock Godot editor of the same version, and runs them in headless Chrome on its bundled SwiftShader (Vulkan on the CPU) with `--strict`. Chrome does not offer Mesa's lavapipe to WebGPU, and gives SwiftShader too few textures per stage for the 3D shaders unless `--disable-dawn-features=tiered_adapter_limits` is set. The summary is shown on the run page, and screenshots are uploaded as an artifact.
 
 One more job, `demos-macos`, runs a smaller demo set in Chrome on Metal on `macos-latest`.
 
@@ -118,4 +123,4 @@ python3 webgpu_tests/demo_sweep/sweep.py --fork-forward-plus \
   --out /tmp/forward-plus --filter 3d/squash_the_creeps --max-seconds 240
 ```
 
-Both browsers require a template with the sweep present hook. Earlier templates cannot report presents and will time out. `first_frame_ms` is navigation to the first engine swapchain present, not compositor latency. `frames` counts these presents and `stable_frames` counts the subset at least one second after the first. Neither substitutes for image validation. Run `python3 webgpu_tests/demo_sweep/test_sweep.py` for browser-free regression probes (requires Node.js).
+The probes need no hook in the template. They count a present when the engine has acquired the canvas texture and submitted the frame. `first_frame_ms` is navigation to the first such present, not compositor latency. `frames` counts these presents and `stable_frames` counts the subset at least one second after the first. Neither substitutes for image validation. Run `python3 webgpu_tests/demo_sweep/test_sweep.py` for browser-free regression probes (requires Node.js).

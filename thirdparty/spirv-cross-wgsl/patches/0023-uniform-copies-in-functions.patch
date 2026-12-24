@@ -1,0 +1,89 @@
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+index 11b8a6c0dd2..6bf94ce09cf 100644
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -163,6 +163,9 @@ string CompilerWGSL::compile()
+ 	analyze_active_resources();
+ 	if (!depth_alias_bindings.empty())
+ 		analyze_definitions();
++	ir.for_each_typed_id<SPIRFunction>([&](uint32_t, SPIRFunction &func) {
++		func.fixup_hooks_in.push_back([this, &func]() { emit_uniform_copies(func); });
++	});
+ 
+ 	uint32_t pass_count = 0;
+ 	do
+@@ -3944,12 +3947,36 @@ void CompilerWGSL::emit_uniform_block(const SPIRVariable &var, const string &att
+ 	// Preserve the host layout without requiring uniform_buffer_standard_layout.
+ 	uint32_t align, size;
+ 	wgsl_layout(type.self, false, align, size);
+-	string raw = name + "_raw";
+-	ParsedIR::sanitize_underscores(raw);
+-	update_name_cache(resource_names, block_names, raw);
++	string raw = name + "_raw", load = name + "_load";
++	for (auto *unique : { &raw, &load })
++	{
++		ParsedIR::sanitize_underscores(*unique);
++		update_name_cache(resource_names, block_names, *unique);
++	}
+ 	statement(attributes, "var<uniform> ", raw, " : array<vec4<u32>, ", round_up(size, 16) / 16, ">;");
+-	statement("var<private> ", name, " : ", decl, ";");
+-	uniform_initializers.push_back(join(name, " = ", uniform_value(raw, type.self, 0, false), ";"));
++	statement("fn ", load, "() -> ", decl);
++	begin_scope();
++	statement("return ", uniform_value(raw, type.self, 0, false), ";");
++	end_scope();
++	uniform_loads[var.self] = load;
++}
++
++// A private copy of a uniform would not count as uniform, so barriers could not depend on it. A local one does.
++void CompilerWGSL::emit_uniform_copies(const SPIRFunction &func)
++{
++	std::set<uint32_t> used;
++	for (auto &block : func.blocks)
++	{
++		for (auto &i : get<SPIRBlock>(block).ops)
++		{
++			auto *ops = stream(i);
++			for (uint32_t j = 0; j < i.length; j++)
++				if (uniform_loads.count(ops[j]))
++					used.insert(ops[j]);
++		}
++	}
++	for (uint32_t id : used)
++		statement("var ", to_name(id), " = ", uniform_loads[id], "();");
+ }
+ 
+ void CompilerWGSL::emit_buffer_block(const SPIRVariable &var)
+@@ -4070,7 +4097,7 @@ void CompilerWGSL::emit_uniform(const SPIRVariable &var)
+ 
+ void CompilerWGSL::emit_resources()
+ {
+-	uniform_initializers.clear();
++	uniform_loads.clear();
+ 	auto &execution = get_entry_point();
+ 
+ 	replace_illegal_names();
+@@ -4556,9 +4583,6 @@ void CompilerWGSL::emit_entry_point_wrapper()
+ 	statement(decl);
+ 	begin_scope();
+ 
+-	for (auto &init : uniform_initializers)
+-		statement(init);
+-
+ 	for (auto &m : inputs)
+ 	{
+ 		string value = join("stage_input.", m.name);
+diff --git a/spirv_wgsl.hpp b/spirv_wgsl.hpp
+index ee005b73c5e..9ecc77e15fb 100644
+--- a/spirv_wgsl.hpp
++++ b/spirv_wgsl.hpp
+@@ -236,7 +236,8 @@ protected:
+ 	bool valid_uniform_layout(uint32_t type_id);
+ 	std::string uniform_value(const std::string &raw, uint32_t type_id, uint32_t offset, bool transpose);
+ 	void emit_uniform_block(const SPIRVariable &var, const std::string &attributes);
+-	SmallVector<std::string> uniform_initializers;
++	void emit_uniform_copies(const SPIRFunction &func);
++	std::unordered_map<uint32_t, std::string> uniform_loads; // Functions that read a uniform with a raw host layout.
+ 	void emit_push_constant_block(const SPIRVariable &var) override;
+ 	void emit_uniform(const SPIRVariable &var) override;
+ 	void replace_illegal_names() override;

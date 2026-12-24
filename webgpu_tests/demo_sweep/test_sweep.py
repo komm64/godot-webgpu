@@ -70,7 +70,7 @@ const performance = { now: () => now };
 const GPUTextureUsage = { RENDER_ATTACHMENT: 1, COPY_SRC: 2 };
 const GPUBufferUsage = { COPY_DST: 4, MAP_READ: 8 }, GPUMapMode = { READ: 1 };
 const texture = { width: 8, height: 1, format: 'rgba8unorm' };
-class GPUCanvasContext { configure() {} getCurrentTexture() { return texture; } }
+class GPUCanvasContext { canvas = { isConnected: true }; configure() {} getCurrentTexture() { return texture; } }
 class GPUQueue { submit() {} }
 let copies = 0, destroyed = 0, complete, fail;
 const device = {
@@ -92,23 +92,23 @@ const requestAnimationFrame = () => {};
 (async () => {
     const ctx = new GPUCanvasContext();
     ctx.configure({ device });
-    ctx.getCurrentTexture();
     const s = window.__sweep;
-    window.__godotSweepPresent();
+    const present = async () => { ctx.getCurrentTexture(); device.queue.submit([]); await Promise.resolve(); };
+    await present();
     complete();
     await new Promise(setImmediate);
     assert.equal(s.backup.first.png, 'png'); // Static scenes may never present again.
     assert.equal(JSON.stringify(s).includes('png'), false);
     now = 210;
-    window.__godotSweepPresent();
+    await present();
     const completeWarm = complete;
     s.grabWanted = true;
+    ctx.getCurrentTexture();
     device.queue.submit([]);
     device.queue.submit([]);
     assert.equal(copies, 2); // Mid-frame submissions are not presents.
-    window.__godotSweepPresent();
     await Promise.resolve();
-    for (let i = 0; i < 20; i++) window.__godotSweepPresent();
+    for (let i = 0; i < 20; i++) await present();
     assert.equal(copies, 3); // A slow map is still in flight.
     complete();
     await new Promise(setImmediate);
@@ -120,8 +120,7 @@ const requestAnimationFrame = () => {};
     assert.equal(s.backup.warm.source, 'warm');
     assert.equal(destroyed, 3);
     s.grabWanted = true;
-    window.__godotSweepPresent();
-    await Promise.resolve();
+    await present();
     fail(new Error('map failed'));
     await new Promise(setImmediate);
     assert.match(s.canvas.error, /map failed/);
@@ -139,29 +138,36 @@ const window = globalThis, navigator = {}, performance = { now: () => 0 };
 let native = new Map(), nextNative = 1;
 window.requestAnimationFrame = (cb) => { native.set(nextNative, cb); return nextNative++; };
 window.cancelAnimationFrame = (id) => native.delete(id);
-const vsync = () => { const due = native; native = new Map(); for (const cb of due.values()) cb(0); };
+const vsync = async () => {
+    const due = native; native = new Map();
+    for (const cb of due.values()) { cb(0); await Promise.resolve(); }
+};
+class GPUCanvasContext { canvas = { isConnected: true }; configure() {} getCurrentTexture() { return {}; } }
+const GPUTextureUsage = {};
 """ + probe + """
 (async () => {
     const finish = [];
     const s = window.__sweep;
-    s.device = { queue: { onSubmittedWorkDone: () => new Promise((resolve) => finish.push(resolve)) } };
+    const ctx = new GPUCanvasContext();
+    // This device cannot copy the screenshots, which does not matter here.
+    ctx.configure({ device: { queue: { onSubmittedWorkDone: () => new Promise((resolve) => finish.push(resolve)) } } });
     let frames = 0;
-    const frame = () => { frames++; window.__godotSweepPresent(); window.requestAnimationFrame(frame); };
+    const frame = () => { frames++; ctx.getCurrentTexture(); window.requestAnimationFrame(frame); };
     window.requestAnimationFrame(frame);
-    for (let i = 0; i < 10; i++) vsync();
+    for (let i = 0; i < 10; i++) await vsync();
     assert.equal(frames, 3);
     finish.shift()();
     await new Promise(setImmediate);
-    for (let i = 0; i < 10; i++) vsync();
+    for (let i = 0; i < 10; i++) await vsync();
     assert.equal(frames, 4);
     // Cancelling still works after the callback has been held back.
     let called = false;
     const id = window.requestAnimationFrame(() => { called = true; });
-    vsync();
+    await vsync();
     window.cancelAnimationFrame(id);
     while (finish.length) finish.shift()();
     await new Promise(setImmediate);
-    vsync();
+    await vsync();
     assert.equal(called, false);
     assert.equal(frames, 5);
 })().catch(e => { console.error(e); process.exitCode = 1; });
@@ -175,9 +181,23 @@ const vsync = () => { const due = native; native = new Map(); for (const cb of d
         sweep.write_summary_md(self.root, [dict(result, name="still", export_ok=True)], None)
         self.assertIn("[first](shot.png)", (self.root / "summary.md").read_text())
 
+    def test_forward_plus_fallback_is_an_error(self):
+        runner = Path(__file__).with_name("check.mjs").read_text()
+        code = runner[runner.index("const WARNING_RE ="):runner.index("// A leak:")] + """
+const assert = require('node:assert/strict');
+const fallback = 'WARNING: Platform supports less than 48 textures per stage which is less than required by the '
+    + 'Clustered renderer. Defaulting to Mobile renderer.';
+const out = classify([fallback, '   at: RendererCompositorRD (renderer_compositor_rd.cpp:378)', 'WARNING: other',
+    'WebGPU error: invalid', 'WebGPU device lost: unknown gone']);
+assert.deepEqual(out, { errors: [fallback, 'WebGPU device lost: unknown gone'], warnings: ['WARNING: other'],
+    env: [], gpu: ['WebGPU error: invalid'] });
+"""
+        subprocess.run(["node", "-e", code], check=True)
+
     def test_navigation_to_present(self):
+        # Runs the engine's own frame loop, so that the probes keep fitting it.
         root = Path(__file__).resolve().parents[2]
-        js = (root / "platform/web/js/libs/library_godot_os.js").read_text()
+        js = (root / "platform/web/js/libs/library_godot_webgpu.js").read_text()
         runner = Path(__file__).with_name("check.mjs").read_text()
         chrome = runner.split("const INIT_SCRIPT = `", 1)[1].split("`;", 1)[0]
         safari = sweep.SAFARI_HOOK.split("<script>")[1].split("</script>")[0]
@@ -190,25 +210,50 @@ window.addEventListener = () => {};
 window.requestAnimationFrame = cb => callbacks.push(cb);
 let now = 10;
 const performance = { now: () => now };
-""" + probe + js[js.index("const GodotBootTrace ="):js.index("autoAddDeps(GodotBootTrace")] + """
-const lib = GodotBootTrace;
-lib.isEnabled = () => false;
-lib.note = () => {};
-assert.equal(lib.godot_js_boot_trace_enabled(), 1);
-for (let i = 0; i < 120; i++) {
-    window.requestAnimationFrame(() => {});
-    callbacks.shift()(now);
-    now += 16;
+const GPUTextureUsage = {};
+class GPUCanvasContext {
+    constructor(isConnected) { this.canvas = { isConnected }; }
+    configure() {}
+    getCurrentTexture() { return {}; }
 }
-lib.godot_js_boot_trace_note(3, 0);
-assert.equal(window.__sweep.frames, 0);
-assert.equal(window.__sweep.firstFrame, null);
-lib.godot_js_boot_trace_note(4, 0);
-assert.equal(window.__sweep.firstFrame, now);
-now += 1100;
-lib.godot_js_boot_trace_note(4, 0);
-assert.equal(window.__sweep.frames, 2);
-assert.equal(window.__sweep.stableFrames, 1);
+const runtimeKeepalivePush = () => {};
+""" + probe + js[js.index("const GodotWebGPU ="):js.index("autoAddDeps(GodotWebGPU")] + """
+const lib = Object.assign(GodotWebGPU, GodotWebGPU.$GodotWebGPU);
+const s = window.__sweep;
+const canvas = new GPUCanvasContext(true), reader = new GPUCanvasContext(false);
+let draw = () => {};
+const tick = async () => {
+    now += 16;
+    callbacks.shift()?.(now);
+    await new Promise(setImmediate);
+};
+(async () => {
+    lib.getRawFunc = (frame) => frame;
+    lib.godot_js_webgpu_loop_start(() => draw());
+    for (let i = 0; i < 120; i++) await tick();
+    draw = () => reader.getCurrentTexture(); // Reading a buffer back is no present.
+    await tick();
+    assert.equal(s.frames, 0);
+    assert.equal(s.firstFrame, null);
+    draw = () => {
+        canvas.getCurrentTexture();
+        canvas.getCurrentTexture();
+        assert.equal(s.frames, 0); // The frame is not submitted yet.
+        lib.godot_js_webgpu_hold();
+    };
+    await tick();
+    assert.equal(s.frames, 1);
+    assert.equal(s.firstFrame, now);
+    // The GPU is late: the loop starts the next frame between two animation frames.
+    draw = () => canvas.getCurrentTexture();
+    await tick();
+    assert.equal(s.frames, 1);
+    now += 1100;
+    lib.godot_js_webgpu_release();
+    await new Promise(setImmediate);
+    assert.equal(s.frames, 2);
+    assert.equal(s.stableFrames, 1);
+})().catch(e => { console.error(e); process.exitCode = 1; });
 """
             subprocess.run(["node", "-e", code], check=True)
 

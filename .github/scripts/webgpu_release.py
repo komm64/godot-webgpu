@@ -10,13 +10,17 @@ import zipfile
 from pathlib import Path
 
 
-def variants(tag):
+def variants(tag, target="template_release"):
     yield "editor", f"godot-webgpu-{tag}-windows-editor.zip", ["platform=windows", "target=editor"]
     for threads in ("no", "yes"):
         for dlink in ("no", "yes"):
             suffix = (".nothreads" if threads == "no" else "") + (".dlink" if dlink == "yes" else "")
-            yield f"web-{threads}-{dlink}", f"godot.web.template_release.wasm32{suffix}.zip", [
-                "platform=web", "target=template_release", "webgpu=yes", f"threads={threads}", f"dlink_enabled={dlink}"
+            yield f"web-{threads}-{dlink}", f"godot.web.{target}.wasm32{suffix}.zip", [
+                "platform=web",
+                f"target={target}",
+                "webgpu=yes",
+                f"threads={threads}",
+                f"dlink_enabled={dlink}",
             ]
 
 
@@ -26,7 +30,7 @@ def digest(path):
 
 
 def stage(tag, commit, variant):
-    _, name, required = next(row for row in variants(tag) if row[0] == variant)
+    _, name, required = next(row for row in variants(tag, os.environ["BUILD_TARGET"]) if row[0] == variant)
     # These are also the platform and target passed to the SCons action.
     flags = [f"platform={os.environ['BUILD_PLATFORM']}", f"target={os.environ['BUILD_TARGET']}"]
     if flags != required[:2]:
@@ -54,7 +58,7 @@ def collect(tag, commit):
     out.mkdir()
     assets = []
     for variant, name, required in variants(tag):
-        folder = Path("candidates") / f"webgpu-release-{variant}"
+        folder = Path("candidates") / f"webgpu-{variant}"
         archive = folder / name
         meta = json.loads((folder / "build.json").read_text(encoding="utf-8"))
         if meta["commit"] != commit or meta["file"] != name or meta["sha256"] != digest(archive):
@@ -81,8 +85,6 @@ def collect(tag, commit):
 
 if __name__ == "__main__":
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    if sha != os.environ["GITHUB_SHA"]:
-        sys.exit("Checked-out commit differs from the workflow commit")
     event = os.environ["GITHUB_EVENT_NAME"]
     if event == "workflow_dispatch":
         # Branch names can contain path separators. Never label a rehearsal as a release.
@@ -92,6 +94,8 @@ if __name__ == "__main__":
     else:
         sys.exit("Expected a tag push or a manual dry run")
     if sys.argv[1:] == ["collect"]:
+        if sha != os.environ["GITHUB_SHA"]:
+            sys.exit("Checked-out commit differs from the workflow commit")
         collect(tag_name, sha)
     elif len(sys.argv) == 3 and sys.argv[1] == "stage":
         stage(tag_name, sha, sys.argv[2])

@@ -725,7 +725,7 @@ protected:
 	void branch_to_continue(BlockID from, BlockID to);
 	void branch(BlockID from, uint32_t cond, BlockID true_block, BlockID false_block);
 	void flush_phi(BlockID from, BlockID to);
-	void flush_variable_declaration(uint32_t id);
+	virtual void flush_variable_declaration(uint32_t id);
 	void flush_undeclared_variables(SPIRBlock &block);
 	void emit_variable_temporary_copies(const SPIRVariable &var);
 
@@ -987,13 +987,33 @@ protected:
 		// If true, a break is emitted after an OpUnreachable merge inside a switch case, so that languages
 		// with case fallthrough do not fall into the next case, e.g. after "if (cond) break; else discard;".
 		bool unreachable_requires_switch_break = true;
+		// If true, an OpUnreachable block in a function with a return value emits a zero-value return,
+		// for languages that reject a value-returning function whose end is reachable syntactically.
+		bool unreachable_requires_return = false;
+		// If true, loops are emitted as for loops which step an integer by one up to a literal. Tint adds a
+		// 64-bit counter to every loop which it cannot prove finite, and it only recognizes that form.
+		bool bounded_loops = false;
 	} control_flow;
+
+	// Number of loop counters added for control_flow.bounded_loops in this pass.
+	uint32_t loop_guard_count = 0;
 
 	// Number of statements in the last continue block emitted by emit_continue_block().
 	uint32_t continue_block_statement_count = 0;
 
 	// Like to_expression(), but strips redundant parentheses if control_flow.strip_condition_parentheses is set.
 	std::string to_condition_expression(uint32_t id);
+
+	// Emit a loop header and open the scope of the loop. An empty condition makes the loop endless.
+	void begin_for_loop(const SPIRBlock &block, const SPIRBlock &test_block, const std::string &initializer,
+	                    const std::string &condition, const std::string &step);
+	void begin_while_loop(const std::string &condition);
+	// Opens a loop which counts its passes, and returns the name of the counter.
+	std::string begin_guarded_loop();
+	void break_unless(const std::string &condition);
+	bool loop_counter_can_start_at_zero(const SPIRVariable &var) const;
+	std::string get_loop_counter_limit(const SPIRBlock &block, const SPIRBlock &test_block,
+	                                   const std::string &condition, const std::string &step);
 
 	inline bool is_legacy() const
 	{

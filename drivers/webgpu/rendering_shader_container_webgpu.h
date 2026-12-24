@@ -30,85 +30,99 @@
 
 #pragma once
 
-// Built in editors too (shader baker), so not guarded by WEBGPU_ENABLED.
-
+#include "drivers/webgpu/spirv_to_wgsl.h"
 #include "servers/rendering/rendering_shader_container.h"
 
 class RenderingShaderContainerWebGPU : public RenderingShaderContainer {
 	GDSOFTCLASS(RenderingShaderContainerWebGPU, RenderingShaderContainer);
 
 public:
-	// Format identifier for WebGPU shader containers.
-	static constexpr uint32_t FORMAT_WEBGPU = 0x57475055; // "WGPU"
-	static constexpr uint32_t FORMAT_VERSION = 4; // 4: budget-dependent stages retain SPIR-V and mark their WGSL.
-	static constexpr uint32_t NO_PUSH_CONSTANTS = UINT32_MAX;
-	static constexpr uint32_t HEADER_FLAG_HAS_WGSL = 1; // Each stage is followed by its WGSL.
-	static constexpr uint32_t HEADER_FLAG_BUDGET_AWARE = 2;
+	// Increase it whenever the layout of the data below or the WGSL conventions change.
+	static constexpr uint32_t FORMAT_VERSION = 13;
+	// The shared loader accepts containers with an older format version, but this driver only reads
+	// its own layout. The version is part of the format so that every other version is refused.
+	static constexpr uint32_t FORMAT_MAGIC = 0x57475000 + FORMAT_VERSION; // 'WGP' + version
 
 	struct HeaderData {
-		uint32_t push_constant_bind_group = NO_PUSH_CONSTANTS; // UINT32_MAX = no push constants.
+		uint32_t push_constant_group = UINT32_MAX;
 		uint32_t push_constant_binding = 0;
-		uint32_t flags = 0;
+		uint32_t push_constant_size = 0; // Rounded up to 16 bytes, or 0 if unused.
+		uint32_t push_constant_stages = 0; // BitField<RDC::ShaderStage>
+		uint32_t total_binding_stages_count = 0; // Number of uint32_t entries in binding_stages.
 	};
 
+	struct UniformData {
+		uint32_t rd_type = 0; // RDC::UniformType
+		uint32_t rd_binding = 0;
+		uint32_t wgpu_binding = 0; // First WebGPU binding in group (= set index).
+		// Total consecutive WebGPU bindings allocated for this uniform:
+		// - 1 for buffers;
+		// - N for texture / sampler / storage image / input attachment arrays of length N;
+		// - 2*N for SAMPLER_WITH_TEXTURE of length N, laid out as N consecutive texture
+		//   bindings [wgpu_binding, wgpu_binding + N) followed by N consecutive sampler
+		//   bindings [wgpu_binding + N, wgpu_binding + 2*N).
+		uint32_t binding_count = 0;
+		uint32_t stages = 0; // BitField<RDC::ShaderStage>
+		uint32_t writable = 0; // 0 or 1
+		uint32_t view_dimension = 0; // WebGPUTextureViewDim
+		uint32_t sample_kind = 0; // WebGPUTextureSampleKind
+		uint32_t sampler_kind = 0; // WebGPUSamplerKind
+		uint32_t multisampled = 0; // 0 or 1
+		uint32_t storage_format = 0; // RDC::DataFormat
+		uint32_t storage_access = 0; // WebGPUStorageAccess
+		// Offset into WebGPUShaderManifest::binding_stages; length is binding_count.
+		// Each entry is a BitField<RDC::ShaderStage> of stages whose WGSL references that dense binding.
+		uint32_t binding_stages_offset = 0;
+		// Float alias binding of a depth texture that is also sampled without a comparison
+		// (UINT32_MAX if none), and the stages that read it. The driver binds a float copy there.
+		uint32_t depth_alias_binding = UINT32_MAX;
+		uint32_t depth_alias_stages = 0;
+		WebGPUCondition depth_alias_condition;
+	};
+
+	struct WebGPUShaderManifest {
+		HeaderData header;
+		Vector<Vector<UniformData>> uniform_sets;
+		Vector<uint32_t> binding_stages;
+	};
+
+private:
+	static constexpr uint32_t MAX_BIND_GROUPS = 4;
+	static constexpr uint32_t PUSH_CONSTANT_GROUP = MAX_BIND_GROUPS - 1;
+	static constexpr uint32_t MAX_BINDING = 1000; // maxBindingsPerBindGroup in WebGPU's default limits.
+	static constexpr uint32_t MAX_BINDING_STAGES = 65536;
+
+	HeaderData wgpu_header;
+	Vector<UniformData> wgpu_uniforms_data;
+	Vector<uint32_t> wgpu_binding_stages;
+
 protected:
-	HeaderData header_data;
-	// WGSL per stage (same order as shaders). Filled when baking or translating
-	// at runtime; the web driver translates the SPIR-V itself when it is empty.
-	LocalVector<CharString> stage_wgsl;
+	virtual uint32_t _format() const override final;
+	virtual uint32_t _format_version() const override final;
+	virtual bool _set_code_from_spirv(const ReflectShader &p_shader) override final;
 
-	// --- RenderingShaderContainer overrides ---
+	virtual uint32_t _from_bytes_reflection_extra_data(const uint8_t *p_bytes) override final;
+	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes) override final;
+	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint32_t p_index) override final;
 
-	virtual uint32_t _format() const override { return FORMAT_WEBGPU; }
-	virtual uint32_t _format_version() const override { return FORMAT_VERSION; }
-
-	// Keep SPIR-V for stages that need runtime translation or specialization.
-	virtual bool _set_code_from_spirv(const ReflectShader &p_shader) override;
-
-	// Serialization overrides for extra header data.
-	virtual uint32_t _from_bytes_header_extra_data(const uint8_t *p_bytes) override;
-	virtual uint32_t _to_bytes_header_extra_data(uint8_t *p_bytes) const override;
-	virtual uint32_t _from_bytes_shader_extra_data(const uint8_t *p_bytes, uint32_t p_index) override;
-	virtual uint32_t _to_bytes_shader_extra_data(uint8_t *p_bytes, uint32_t p_index) const override;
+	virtual uint32_t _to_bytes_reflection_extra_data(uint8_t *p_bytes) const override final;
+	virtual uint32_t _to_bytes_reflection_binding_uniform_extra_data(uint8_t *p_bytes, uint32_t p_index) const override final;
 
 public:
-	uint32_t get_push_constant_bind_group() const { return header_data.push_constant_bind_group; }
-	uint32_t get_push_constant_binding() const { return header_data.push_constant_binding; }
-	// Empty if the stage needs translation for the active device.
-	CharString get_stage_wgsl(uint32_t p_index) const;
-	bool is_texture_budget_compatible() const;
-	bool has_push_constants() const { return header_data.push_constant_bind_group != NO_PUSH_CONSTANTS; }
+	// Fails if the data is inconsistent, for example because the file it came from is damaged.
+	bool get_webgpu_manifest(WebGPUShaderManifest &r_manifest) const;
 
-	RenderingShaderContainerWebGPU();
-	virtual ~RenderingShaderContainerWebGPU();
+	RenderingShaderContainerWebGPU() = default;
+	virtual ~RenderingShaderContainerWebGPU() override = default;
 };
-
-// =============================================================================
-// Format Factory
-// =============================================================================
 
 class RenderingShaderContainerFormatWebGPU : public RenderingShaderContainerFormat {
 	GDSOFTCLASS(RenderingShaderContainerFormatWebGPU, RenderingShaderContainerFormat);
 
 public:
-	virtual Ref<RenderingShaderContainer> create_container() const override {
-		return Ref<RenderingShaderContainerWebGPU>(memnew(RenderingShaderContainerWebGPU));
-	}
-
-	// The WebGPU driver sets disable_ubershaders on the device.
-	virtual bool bake_ubershaders() const override { return false; }
-
-	virtual ShaderLanguageVersion get_shader_language_version() const override {
-		// Vulkan-flavour GLSL 1.1 — same as the Vulkan driver.
-		return SHADER_LANGUAGE_VULKAN_VERSION_1_1;
-	}
-
-	virtual ShaderSpirvVersion get_shader_spirv_version() const override {
-		// SPIR-V 1.3 — required so glslang emits SSBOs as StorageClass::StorageBuffer
-		// (not the old-style StorageClass::Uniform + BufferBlock used in SPIR-V 1.0).
-		// Tint correctly converts StorageClass::StorageBuffer → var<storage, read/read_write>.
-		// SPIR-V 1.3 requires Vulkan 1.1 client, which matches our language version.
-		return SHADER_SPIRV_VERSION_1_3;
-	}
+	virtual Ref<RenderingShaderContainer> create_container() const override final;
+	virtual ShaderLanguageVersion get_shader_language_version() const override final;
+	virtual ShaderSpirvVersion get_shader_spirv_version() const override final;
+	RenderingShaderContainerFormatWebGPU() = default;
+	virtual ~RenderingShaderContainerFormatWebGPU() override = default;
 };
-

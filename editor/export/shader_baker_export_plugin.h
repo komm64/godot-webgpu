@@ -35,7 +35,6 @@
 #include "core/os/condition_variable.h"
 #include "core/templates/rb_set.h"
 #include "editor/export/editor_export_plugin.h"
-#include "editor/export/shader_baker_dependencies.h"
 
 class ShaderRD;
 class RenderingShaderContainerFormat;
@@ -75,9 +74,7 @@ protected:
 	String shader_cache_platform_name;
 	String shader_cache_renderer_name;
 	String shader_cache_export_path;
-	ShaderBakerDependencies dependencies;
-	HashMap<String, String> dependency_hashes;
-	bool has_untracked_shader = false;
+	RBSet<String> shader_paths_processed;
 	HashMap<String, WorkResult> shader_work_results;
 	Mutex shader_work_results_mutex;
 	LocalVector<ShaderGroupItem> shader_group_items;
@@ -96,14 +93,6 @@ protected:
 	virtual bool _initialize_container_format(const Ref<EditorExportPlatform> &p_platform, const Ref<EditorExportPreset> &p_preset);
 	virtual void _cleanup_container_format();
 	virtual bool _initialize_cache_directory();
-	void _clear_bake();
-	virtual void _export_end() override;
-	String _get_shader_cache_directory() const;
-	String _get_dependency_hash(const String &p_path);
-	virtual bool _can_reuse_customized_file(const String &p_path, const String &p_data) override;
-	virtual void _reuse_customized_file(const String &p_data) override;
-	virtual void _begin_customize_file() override;
-	virtual String _end_customize_file(const String &p_path) override;
 	virtual bool _begin_customize_resources(const Ref<EditorExportPlatform> &p_platform, const Vector<String> &p_features) override;
 	virtual bool _begin_customize_scenes(const Ref<EditorExportPlatform> &p_platform, const Vector<String> &p_features) override;
 	virtual void _end_customize_resources() override;

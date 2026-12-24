@@ -33,19 +33,16 @@
 #include "dom_keys.inc"
 #include "godot_js.h"
 #include "os_web.h"
+#include "web_callback.h"
 
 #include "core/config/project_settings.h"
 #include "core/input/input.h"
 #include "core/input/input_event.h"
+#include "core/object/callable_mp.h"
 #include "core/os/main_loop.h"
 #include "core/os/os.h"
 #include "servers/display/native_menu.h"
 #include "servers/rendering/dummy/rasterizer_dummy.h"
-#include "servers/rendering/rendering_device.h"
-
-#ifdef PROXY_TO_PTHREAD_ENABLED
-#include "core/object/callable_mp.h"
-#endif
 
 #ifdef GLES3_ENABLED
 #include "drivers/gles3/rasterizer_gles3.h"
@@ -54,6 +51,7 @@
 #ifdef WEBGPU_ENABLED
 #include "drivers/webgpu/rendering_context_driver_webgpu.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
+#include "servers/rendering/rendering_device.h"
 #endif
 
 #include <emscripten.h>
@@ -78,8 +76,7 @@ bool DisplayServerWeb::check_size_force_redraw() {
 		rect_changed_callback.call(size);
 		emscripten_set_canvas_element_size(canvas_id, window_size.x, window_size.y);
 #ifdef WEBGPU_ENABLED
-		// Also update the rendering context surface so the swap chain resizes correctly.
-		if (rendering_context != nullptr) {
+		if (rendering_context) {
 			rendering_context->window_set_size(DisplayServerEnums::MAIN_WINDOW_ID, window_size.x, window_size.y);
 		}
 #endif
@@ -88,12 +85,10 @@ bool DisplayServerWeb::check_size_force_redraw() {
 }
 
 void DisplayServerWeb::fullscreen_change_callback(int p_fullscreen) {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_fullscreen_change_callback).call_deferred(p_fullscreen);
 		return;
 	}
-#endif
 
 	_fullscreen_change_callback(p_fullscreen);
 }
@@ -114,12 +109,10 @@ void DisplayServerWeb::drop_files_js_callback(const char **p_filev, int p_filec)
 		files.push_back(String::utf8(p_filev[i]));
 	}
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_drop_files_js_callback).call_deferred(files);
 		return;
 	}
-#endif
 
 	_drop_files_js_callback(files);
 }
@@ -144,12 +137,10 @@ void DisplayServerWeb::_drop_files_js_callback(const Vector<String> &p_files) {
 
 // Web quit request callback.
 void DisplayServerWeb::request_quit_callback() {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_request_quit_callback).call_deferred();
 		return;
 	}
-#endif
 
 	_request_quit_callback();
 }
@@ -186,12 +177,10 @@ void DisplayServerWeb::key_callback(int p_pressed, int p_repeat, int p_modifiers
 	const String code = String::utf8(key_event.code);
 	const String key = String::utf8(key_event.key);
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_key_callback).call_deferred(code, key, p_pressed, p_repeat, p_modifiers);
 		return;
 	}
-#endif
 
 	_key_callback(code, key, p_pressed, p_repeat, p_modifiers);
 }
@@ -239,12 +228,10 @@ void DisplayServerWeb::_key_callback(const String &p_key_event_code, const Strin
 // Mouse
 
 int DisplayServerWeb::mouse_button_callback(int p_pressed, int p_button, double p_x, double p_y, int p_modifiers) {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_mouse_button_callback).call_deferred(p_pressed, p_button, p_x, p_y, p_modifiers);
 		return true;
 	}
-#endif
 
 	return _mouse_button_callback(p_pressed, p_button, p_x, p_y, p_modifiers);
 }
@@ -326,12 +313,10 @@ int DisplayServerWeb::_mouse_button_callback(int p_pressed, int p_button, double
 }
 
 void DisplayServerWeb::mouse_move_callback(double p_x, double p_y, double p_rel_x, double p_rel_y, int p_modifiers, double p_pressure) {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_mouse_move_callback).call_deferred(p_x, p_y, p_rel_x, p_rel_y, p_modifiers, p_pressure);
 		return;
 	}
-#endif
 
 	_mouse_move_callback(p_x, p_y, p_rel_x, p_rel_y, p_modifiers, p_pressure);
 }
@@ -418,12 +403,10 @@ void DisplayServerWeb::update_voices_callback(int p_size, const char **p_voice) 
 		voices.append(String::utf8(p_voice[i]));
 	}
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_update_voices_callback).call_deferred(voices);
 		return;
 	}
-#endif
 
 	_update_voices_callback(voices);
 }
@@ -480,12 +463,10 @@ void DisplayServerWeb::tts_stop() {
 }
 
 void DisplayServerWeb::js_utterance_callback(int p_event, int64_t p_id, int p_pos) {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_js_utterance_callback).call_deferred(p_event, p_id, p_pos);
 		return;
 	}
-#endif
 
 	_js_utterance_callback(p_event, p_id, p_pos);
 }
@@ -655,12 +636,10 @@ Point2i DisplayServerWeb::mouse_get_position() const {
 
 // Wheel
 int DisplayServerWeb::mouse_wheel_callback(int p_delta_mode, double p_delta_x, double p_delta_y) {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_mouse_wheel_callback).call_deferred(p_delta_mode, p_delta_x, p_delta_y);
 		return true;
 	}
-#endif
 
 	return _mouse_wheel_callback(p_delta_mode, p_delta_x, p_delta_y);
 }
@@ -741,27 +720,34 @@ int DisplayServerWeb::_mouse_wheel_callback(int p_delta_mode, double p_delta_x, 
 
 // Touch
 void DisplayServerWeb::touch_callback(int p_type, int p_count) {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
-		callable_mp_static(DisplayServerWeb::_touch_callback).call_deferred(p_type, p_count);
+	const JSTouchEvent &event = get_singleton()->touch_event;
+	PackedFloat64Array data;
+	data.resize(p_count * 3);
+	for (int i = 0; i < p_count; i++) {
+		data.write[i * 3] = int(event.identifier[i]);
+		data.write[i * 3 + 1] = event.coords[i * 2];
+		data.write[i * 3 + 2] = event.coords[i * 2 + 1];
+	}
+
+	if (web_callback_must_defer()) {
+		callable_mp_static(DisplayServerWeb::_touch_callback).call_deferred(p_type, data);
 		return;
 	}
-#endif
 
-	_touch_callback(p_type, p_count);
+	_touch_callback(p_type, data);
 }
 
-void DisplayServerWeb::_touch_callback(int p_type, int p_count) {
+void DisplayServerWeb::_touch_callback(int p_type, const PackedFloat64Array &p_touches) {
 	DisplayServerWeb *ds = get_singleton();
 
-	const JSTouchEvent &touch_event = ds->touch_event;
-	for (int i = 0; i < p_count; i++) {
-		Point2 point(touch_event.coords[i * 2], touch_event.coords[i * 2 + 1]);
+	const int count = p_touches.size() / 3;
+	for (int i = 0; i < count; i++) {
+		Point2 point(p_touches[i * 3 + 1], p_touches[i * 3 + 2]);
 		if (p_type == 2) {
 			// touchmove
 			Ref<InputEventScreenDrag> ev;
 			ev.instantiate();
-			ev->set_index(touch_event.identifier[i]);
+			ev->set_index(int(p_touches[i * 3]));
 			ev->set_position(point);
 
 			Point2 &prev = ds->touches[i];
@@ -778,7 +764,7 @@ void DisplayServerWeb::_touch_callback(int p_type, int p_count) {
 			OS_Web::get_singleton()->resume_audio();
 
 			ev.instantiate();
-			ev->set_index(touch_event.identifier[i]);
+			ev->set_index(int(p_touches[i * 3]));
 			ev->set_position(point);
 			ev->set_pressed(p_type == 0);
 			ds->touches[i] = point;
@@ -799,12 +785,10 @@ bool DisplayServerWeb::is_touchscreen_available() const {
 void DisplayServerWeb::vk_input_text_callback(const char *p_text, int p_cursor) {
 	String text = String::utf8(p_text);
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_vk_input_text_callback).call_deferred(text, p_cursor);
 		return;
 	}
-#endif
 
 	_vk_input_text_callback(text, p_cursor);
 }
@@ -842,12 +826,10 @@ void DisplayServerWeb::virtual_keyboard_hide() {
 }
 
 void DisplayServerWeb::window_blur_callback() {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_window_blur_callback).call_deferred();
 		return;
 	}
-#endif
 
 	_window_blur_callback();
 }
@@ -861,12 +843,10 @@ void DisplayServerWeb::gamepad_callback(int p_index, int p_connected, const char
 	String id = p_id;
 	String guid = p_guid;
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_gamepad_callback).call_deferred(p_index, p_connected, id, guid);
 		return;
 	}
-#endif
 
 	_gamepad_callback(p_index, p_connected, id, guid);
 }
@@ -890,12 +870,10 @@ void DisplayServerWeb::_gamepad_callback(int p_index, int p_connected, const Str
 void DisplayServerWeb::ime_callback(int p_type, const char *p_text) {
 	String text = String::utf8(p_text);
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_ime_callback).call_deferred(p_type, text);
 		return;
 	}
-#endif
 
 	_ime_callback(p_type, text);
 }
@@ -1028,12 +1006,10 @@ Vector<String> DisplayServerWeb::get_rendering_drivers_func() {
 void DisplayServerWeb::update_clipboard_callback(const char *p_text) {
 	String text = String::utf8(p_text);
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_update_clipboard_callback).call_deferred(text);
 		return;
 	}
-#endif
 
 	_update_clipboard_callback(text);
 }
@@ -1054,12 +1030,10 @@ String DisplayServerWeb::clipboard_get() const {
 }
 
 void DisplayServerWeb::send_window_event_callback(int p_notification) {
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_send_window_event_callback).call_deferred(p_notification);
 		return;
 	}
-#endif
 
 	_send_window_event_callback(p_notification);
 }
@@ -1125,6 +1099,90 @@ void DisplayServerWeb::_dispatch_input_event(const Ref<InputEvent> &p_event) {
 	}
 }
 
+#ifdef WEBGPU_ENABLED
+Error DisplayServerWeb::_init_webgpu(DisplayServerEnums::VSyncMode p_vsync_mode) {
+	rendering_context = memnew(RenderingContextDriverWebGPU);
+	Error err = rendering_context->initialize();
+	if (err != OK) {
+		memdelete(rendering_context);
+		rendering_context = nullptr;
+		ERR_FAIL_V_MSG(err, "WebGPU: failed to initialize rendering context.");
+	}
+
+	RenderingContextDriverWebGPU::WindowPlatformData platform_data;
+	platform_data.canvas_selector = canvas_id;
+	err = rendering_context->window_create(DisplayServerEnums::MAIN_WINDOW_ID, &platform_data);
+	if (err != OK) {
+		memdelete(rendering_context);
+		rendering_context = nullptr;
+		ERR_FAIL_V_MSG(err, "WebGPU: failed to create window surface.");
+	}
+
+	Size2i canvas_size = window_get_size();
+	rendering_context->window_set_size(DisplayServerEnums::MAIN_WINDOW_ID, canvas_size.width, canvas_size.height);
+	rendering_context->window_set_vsync_mode(DisplayServerEnums::MAIN_WINDOW_ID, p_vsync_mode);
+
+	rendering_device = memnew(RenderingDevice);
+	err = rendering_device->initialize(rendering_context, DisplayServerEnums::MAIN_WINDOW_ID);
+	if (err != OK) {
+		memdelete(rendering_device);
+		rendering_device = nullptr;
+		rendering_context->window_destroy(DisplayServerEnums::MAIN_WINDOW_ID);
+		memdelete(rendering_context);
+		rendering_context = nullptr;
+		ERR_FAIL_V_MSG(err, "WebGPU: failed to initialize RenderingDevice.");
+	}
+
+	err = rendering_device->screen_create(DisplayServerEnums::MAIN_WINDOW_ID);
+	if (err != OK) {
+		memdelete(rendering_device);
+		rendering_device = nullptr;
+		rendering_context->window_destroy(DisplayServerEnums::MAIN_WINDOW_ID);
+		memdelete(rendering_context);
+		rendering_context = nullptr;
+		ERR_FAIL_V_MSG(err, "WebGPU: failed to create screen.");
+	}
+
+	RendererCompositorRD::make_current();
+	return OK;
+}
+
+bool DisplayServerWeb::_is_hdr_canvas_supported() const {
+	return rendering_device && rendering_device->has_feature(RenderingDevice::SUPPORTS_HDR_OUTPUT) && rendering_device->screen_get_hdr_output_supported(DisplayServerEnums::MAIN_WINDOW_ID) && godot_js_webgpu_has_hdr_canvas();
+}
+
+void DisplayServerWeb::_update_hdr_output() {
+	const DisplayServerEnums::WindowID window = DisplayServerEnums::MAIN_WINDOW_ID;
+	const bool was_enabled = rendering_context->window_get_hdr_output_enabled(window);
+	const float old_max_value = rendering_context->window_get_output_max_linear_value(window);
+
+	const bool enabled = hdr_output_requested && window_is_hdr_output_supported(window);
+	rendering_context->window_set_hdr_output_enabled(window, enabled);
+	rendering_context->window_set_hdr_output_reference_luminance(window, hdr_output_reference_luminance < 0.0f ? HDR_AUTO_REFERENCE_LUMINANCE : hdr_output_reference_luminance);
+	rendering_context->window_set_hdr_output_max_luminance(window, hdr_output_max_luminance < 0.0f ? HDR_AUTO_MAX_LUMINANCE : hdr_output_max_luminance);
+
+	if (enabled != was_enabled || !Math::is_equal_approx(old_max_value, rendering_context->window_get_output_max_linear_value(window))) {
+		_send_window_event_callback(DisplayServerEnums::WINDOW_EVENT_OUTPUT_MAX_LINEAR_VALUE_CHANGED);
+	}
+}
+
+void DisplayServerWeb::hdr_screen_change_callback() {
+	if (web_callback_must_defer()) {
+		callable_mp_static(DisplayServerWeb::_hdr_screen_change_callback).call_deferred();
+		return;
+	}
+
+	_hdr_screen_change_callback();
+}
+
+void DisplayServerWeb::_hdr_screen_change_callback() {
+	DisplayServerWeb *ds = get_singleton();
+	if (ds) {
+		ds->_update_hdr_output();
+	}
+}
+#endif
+
 DisplayServer *DisplayServerWeb::create_func(const String &p_rendering_driver, DisplayServerEnums::WindowMode p_window_mode, DisplayServerEnums::VSyncMode p_vsync_mode, uint32_t p_flags, const Point2i *p_position, const Size2i &p_resolution, int p_screen, DisplayServerEnums::Context p_context, int64_t p_parent_window, Error &r_error) {
 	return memnew(DisplayServerWeb(p_rendering_driver, p_window_mode, p_vsync_mode, p_flags, p_position, p_resolution, p_screen, p_context, p_parent_window, r_error));
 }
@@ -1134,8 +1192,8 @@ DisplayServerWeb::DisplayServerWeb(const String &p_rendering_driver, DisplayServ
 
 	native_menu = memnew(NativeMenu); // Dummy native menu.
 
-	// Use one CSS selector for rendering and canvas sizing.
-	godot_js_config_canvas_id_get(canvas_id, sizeof(canvas_id));
+	// Ensure the canvas ID.
+	godot_js_config_canvas_id_get(canvas_id, 256);
 
 	// Handle contextmenu, webglcontextlost
 	godot_js_display_setup_canvas(p_resolution.x, p_resolution.y, (p_window_mode == DisplayServerEnums::WINDOW_MODE_FULLSCREEN || p_window_mode == DisplayServerEnums::WINDOW_MODE_EXCLUSIVE_FULLSCREEN), OS::get_singleton()->is_hidpi_allowed() ? 1 : 0);
@@ -1146,83 +1204,52 @@ DisplayServerWeb::DisplayServerWeb(const String &p_rendering_driver, DisplayServ
 	// Expose method for requesting quit.
 	godot_js_os_request_quit_cb(request_quit_callback);
 
+	bool renderer_inited = false;
 #ifdef WEBGPU_ENABLED
 	if (p_rendering_driver == "webgpu") {
-		// The WebGPU device is pre-initialized by the JS shell (navigator.gpu.requestDevice)
-		// and imported via Module["preinitializedWebGPUDevice"]. We initialize the
-		// context driver, create the canvas surface, initialize RenderingDevice, and
-		// register the RD compositor so rendering_server->init() finds it.
-		rendering_context = memnew(RenderingContextDriverWebGPU);
-		if (rendering_context->initialize() != OK) {
-			memdelete(rendering_context);
-			rendering_context = nullptr;
-			r_error = ERR_CANT_CREATE;
-			ERR_FAIL_MSG("WebGPU: Failed to initialize rendering context. Ensure navigator.gpu is available and the device was pre-initialized in the HTML shell.");
+		if (OS::get_singleton()->is_separate_thread_rendering_enabled()) {
+			r_error = ERR_UNAVAILABLE;
+			ERR_FAIL_MSG("WebGPU requires main-thread rendering. Disable Separate in rendering/driver/threads/thread_model.");
 		}
-		Error err = rendering_context->window_create(DisplayServerEnums::MAIN_WINDOW_ID, canvas_id);
-		if (err != OK) {
-			memdelete(rendering_context);
-			rendering_context = nullptr;
-			r_error = err;
-			ERR_FAIL_MSG("WebGPU: Failed to create canvas surface.");
+		r_error = _init_webgpu(p_vsync_mode);
+		if (r_error != OK) {
+			return;
 		}
-		// Size the surface from the canvas that setup_canvas just sized, not from the
-		// project resolution: configuring the surface resizes the canvas, so a mismatch
-		// shows the first frames stretched until the next size check reverts it.
-		const Size2i canvas_size = window_get_size();
-		rendering_context->window_set_size(DisplayServerEnums::MAIN_WINDOW_ID, canvas_size.x, canvas_size.y);
-		rendering_context->window_set_vsync_mode(DisplayServerEnums::MAIN_WINDOW_ID, p_vsync_mode);
-
-		rendering_device = memnew(RenderingDevice);
-		err = rendering_device->initialize(rendering_context, DisplayServerEnums::MAIN_WINDOW_ID);
-		if (err != OK) {
-			memdelete(rendering_device);
-			rendering_device = nullptr;
-			memdelete(rendering_context);
-			rendering_context = nullptr;
-			r_error = err;
-			ERR_FAIL_MSG("WebGPU: Failed to initialize rendering device.");
-		}
-		err = rendering_device->screen_create(DisplayServerEnums::MAIN_WINDOW_ID);
-		if (err != OK) {
-			// Non-fatal: the swapchain may be resized on first frame.
-			WARN_PRINT("WebGPU: screen_create() failed — swapchain will be set up on first frame.");
-		}
-
-		RendererCompositorRD::make_current();
-	} else
-#endif // WEBGPU_ENABLED
-	{
-#ifdef GLES3_ENABLED
-	bool webgl2_inited = false;
-	if (godot_js_display_has_webgl(2)) {
-		EmscriptenWebGLContextAttributes attributes;
-		emscripten_webgl_init_context_attributes(&attributes);
-		attributes.alpha = OS::get_singleton()->is_layered_allowed();
-		attributes.antialias = false;
-		attributes.majorVersion = 2;
-		attributes.explicitSwapControl = true;
-
-		webgl_ctx = emscripten_webgl_create_context(canvas_id, &attributes);
-		webgl2_inited = webgl_ctx && emscripten_webgl_make_context_current(webgl_ctx) == EMSCRIPTEN_RESULT_SUCCESS;
+		renderer_inited = true;
 	}
-	if (webgl2_inited) {
-		if (!emscripten_webgl_enable_extension(webgl_ctx, "OVR_multiview2")) {
-			print_verbose("Failed to enable WebXR extension.");
-		}
-		RasterizerGLES3::make_current(false);
-
-	} else {
-		OS::get_singleton()->alert(
-				"Your browser seems not to support WebGL 2.\n\n"
-				"If possible, consider updating your browser version and video card drivers.",
-				"Unable to initialize WebGL 2 video driver");
-		RasterizerDummy::make_current();
-	}
-#else
-	RasterizerDummy::make_current();
 #endif
-	} // end of webgpu else block
+
+	if (!renderer_inited) {
+#ifdef GLES3_ENABLED
+		bool webgl2_inited = false;
+		if (godot_js_display_has_webgl(2)) {
+			EmscriptenWebGLContextAttributes attributes;
+			emscripten_webgl_init_context_attributes(&attributes);
+			attributes.alpha = OS::get_singleton()->is_layered_allowed();
+			attributes.antialias = false;
+			attributes.majorVersion = 2;
+			attributes.explicitSwapControl = true;
+
+			webgl_ctx = emscripten_webgl_create_context(canvas_id, &attributes);
+			webgl2_inited = webgl_ctx && emscripten_webgl_make_context_current(webgl_ctx) == EMSCRIPTEN_RESULT_SUCCESS;
+		}
+		if (webgl2_inited) {
+			if (!emscripten_webgl_enable_extension(webgl_ctx, "OVR_multiview2")) {
+				print_verbose("Failed to enable WebXR extension.");
+			}
+			RasterizerGLES3::make_current(false);
+
+		} else {
+			OS::get_singleton()->alert(
+					"Your browser seems not to support WebGL 2.\n\n"
+					"If possible, consider updating your browser version and video card drivers.",
+					"Unable to initialize WebGL 2 video driver");
+			RasterizerDummy::make_current();
+		}
+#else
+		RasterizerDummy::make_current();
+#endif
+	}
 
 	// JS Input interface (js/libs/library_godot_input.js)
 	godot_js_input_mouse_button_cb(&DisplayServerWeb::mouse_button_callback);
@@ -1244,6 +1271,11 @@ DisplayServerWeb::DisplayServerWeb(const String &p_rendering_driver, DisplayServ
 			DisplayServerEnums::WINDOW_EVENT_FOCUS_IN,
 			DisplayServerEnums::WINDOW_EVENT_FOCUS_OUT);
 	godot_js_display_vk_cb(&DisplayServerWeb::vk_input_text_callback);
+#ifdef WEBGPU_ENABLED
+	if (rendering_context) {
+		godot_js_display_screen_hdr_cb(&DisplayServerWeb::hdr_screen_change_callback);
+	}
+#endif
 
 	Input::get_singleton()->set_event_dispatch_function(_dispatch_input_event);
 }
@@ -1253,12 +1285,6 @@ DisplayServerWeb::~DisplayServerWeb() {
 		memdelete(native_menu);
 		native_menu = nullptr;
 	}
-#ifdef GLES3_ENABLED
-	if (webgl_ctx) {
-		emscripten_webgl_commit_frame();
-		emscripten_webgl_destroy_context(webgl_ctx);
-	}
-#endif
 #ifdef WEBGPU_ENABLED
 	if (rendering_device) {
 		rendering_device->screen_free(DisplayServerEnums::MAIN_WINDOW_ID);
@@ -1266,8 +1292,15 @@ DisplayServerWeb::~DisplayServerWeb() {
 		rendering_device = nullptr;
 	}
 	if (rendering_context) {
+		rendering_context->window_destroy(DisplayServerEnums::MAIN_WINDOW_ID);
 		memdelete(rendering_context);
 		rendering_context = nullptr;
+	}
+#endif
+#ifdef GLES3_ENABLED
+	if (webgl_ctx) {
+		emscripten_webgl_commit_frame();
+		emscripten_webgl_destroy_context(webgl_ctx);
 	}
 #endif
 }
@@ -1304,6 +1337,10 @@ bool DisplayServerWeb::has_feature(DisplayServerEnums::Feature p_feature) const 
 			return godot_js_display_vk_available() != 0;
 		case DisplayServerEnums::FEATURE_TEXT_TO_SPEECH:
 			return godot_js_display_tts_available() != 0;
+#ifdef WEBGPU_ENABLED
+		case DisplayServerEnums::FEATURE_HDR_OUTPUT:
+			return _is_hdr_canvas_supported();
+#endif
 		default:
 			return false;
 	}
@@ -1539,6 +1576,71 @@ bool DisplayServerWeb::can_any_window_draw() const {
 DisplayServerEnums::VSyncMode DisplayServerWeb::window_get_vsync_mode(DisplayServerEnums::WindowID p_vsync_mode) const {
 	return DisplayServerEnums::VSYNC_ENABLED;
 }
+
+#ifdef WEBGPU_ENABLED
+bool DisplayServerWeb::window_is_hdr_output_supported(DisplayServerEnums::WindowID p_window) const {
+	return _is_hdr_canvas_supported() && godot_js_display_screen_is_hdr();
+}
+
+void DisplayServerWeb::window_request_hdr_output(const bool p_enable, DisplayServerEnums::WindowID p_window) {
+	if (!rendering_context) {
+		DisplayServer::window_request_hdr_output(p_enable, p_window);
+		return;
+	}
+	if (p_enable && !_is_hdr_canvas_supported()) {
+		WARN_PRINT("HDR output requested, but the browser does not support HDR canvases.");
+		return;
+	}
+	hdr_output_requested = p_enable;
+	_update_hdr_output();
+}
+
+bool DisplayServerWeb::window_is_hdr_output_requested(DisplayServerEnums::WindowID p_window) const {
+	return hdr_output_requested;
+}
+
+bool DisplayServerWeb::window_is_hdr_output_enabled(DisplayServerEnums::WindowID p_window) const {
+	return rendering_context && rendering_context->window_get_hdr_output_enabled(p_window);
+}
+
+void DisplayServerWeb::window_set_hdr_output_reference_luminance(const float p_reference_luminance, DisplayServerEnums::WindowID p_window) {
+	if (!rendering_context) {
+		DisplayServer::window_set_hdr_output_reference_luminance(p_reference_luminance, p_window);
+		return;
+	}
+	hdr_output_reference_luminance = p_reference_luminance;
+	_update_hdr_output();
+}
+
+float DisplayServerWeb::window_get_hdr_output_reference_luminance(DisplayServerEnums::WindowID p_window) const {
+	return hdr_output_reference_luminance;
+}
+
+float DisplayServerWeb::window_get_hdr_output_current_reference_luminance(DisplayServerEnums::WindowID p_window) const {
+	return rendering_context ? rendering_context->window_get_hdr_output_reference_luminance(p_window) : 0.0f;
+}
+
+void DisplayServerWeb::window_set_hdr_output_max_luminance(const float p_max_luminance, DisplayServerEnums::WindowID p_window) {
+	if (!rendering_context) {
+		DisplayServer::window_set_hdr_output_max_luminance(p_max_luminance, p_window);
+		return;
+	}
+	hdr_output_max_luminance = p_max_luminance;
+	_update_hdr_output();
+}
+
+float DisplayServerWeb::window_get_hdr_output_max_luminance(DisplayServerEnums::WindowID p_window) const {
+	return hdr_output_max_luminance;
+}
+
+float DisplayServerWeb::window_get_hdr_output_current_max_luminance(DisplayServerEnums::WindowID p_window) const {
+	return rendering_context ? rendering_context->window_get_hdr_output_max_luminance(p_window) : 0.0f;
+}
+
+float DisplayServerWeb::window_get_output_max_linear_value(DisplayServerEnums::WindowID p_window) const {
+	return rendering_context ? rendering_context->window_get_output_max_linear_value(p_window) : 1.0f;
+}
+#endif
 
 void DisplayServerWeb::process_events() {
 	process_keys();

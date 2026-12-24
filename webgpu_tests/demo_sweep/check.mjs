@@ -7,7 +7,7 @@ import path from 'node:path';
 const INIT_SCRIPT = `(() => {
   const sweep = { gpu: [], frames: 0, firstFrame: null, live: {} };
   window.__sweep = sweep;
-  // Count surface releases by the engine, not page animation callbacks.
+  // Count presents by the engine, not page animation callbacks.
   // performance.now() in this document is relative to navigation.
   sweep.stableFrames = 0;
   // Keep fallback PNGs out of the once-per-second CDP stats snapshots.
@@ -15,10 +15,10 @@ const INIT_SCRIPT = `(() => {
   Object.defineProperty(sweep, 'backup', { value: backup });
   let warmSampled = false;
 
-  // A software GPU can take longer than a frame interval to render one frame.
-  // The browser keeps calling requestAnimationFrame regardless, so frames pile
-  // up in the GPU queue and a readback sits behind all of them. Hold the next
-  // frame back while more than two presented frames are still unfinished.
+  // A software GPU can take longer than a frame interval to render one frame,
+  // and a readback sits behind all frames in the GPU queue. The engine waits
+  // once frame_queue_size frames (2 by default) are unfinished. Hold the next
+  // frame back in projects that allow more.
   const MAX_UNFINISHED_FRAMES = 2;
   sweep.unfinished = 0;
   const trackPresent = (queue) => {
@@ -51,7 +51,12 @@ const INIT_SCRIPT = `(() => {
     };
   }
 
-  window.__godotSweepPresent = () => {
+  // The driver acquires the canvas texture, submits the frame and only then
+  // returns to JavaScript or waits. A microtask queued by the acquisition runs
+  // after that last submission and before the browser expires the texture.
+  let acquired = false;
+  const present = () => {
+    acquired = false;
     trackPresent(sweep.device?.queue);
     const now = performance.now();
     if (sweep.firstFrame === null) sweep.firstFrame = now;
@@ -60,7 +65,7 @@ const INIT_SCRIPT = `(() => {
     // An idle scene may never draw twice. A busy software GPU may still be
     // draining its startup queue when we request the end-of-run screenshot.
     // Keep the first present and one later sample, not a copy of every frame.
-    if (!sweep.texture || !sweep.device) return;
+    if (!sweep.device) return;
     const source = sweep.grabWanted ? 'requested' : sweep.frames === 1 ? 'first' :
       !warmSampled && now - sweep.firstFrame >= 200 ? 'warm' : null;
     if (!source) return;
@@ -126,8 +131,7 @@ const INIT_SCRIPT = `(() => {
   }
 
   // Headless Chrome can composite a WebGPU canvas as black. Remember the
-  // acquired texture and copy it at the engine present, after the final
-  // submission but before the browser expires the texture. A frame may have
+  // acquired texture and copy it at the engine present. A frame may have
   // many intermediate submissions; none should replace a pending readback.
   if (typeof GPUCanvasContext !== 'undefined') {
     const C = GPUCanvasContext.prototype;
@@ -139,8 +143,14 @@ const INIT_SCRIPT = `(() => {
     const origGet = C.getCurrentTexture;
     C.getCurrentTexture = function () {
       const t = origGet.call(this);
+      // Without JSPI the driver also reads buffers through a detached canvas.
+      if (!this.canvas.isConnected) return t;
       sweep.texture = t;
       sweep.device = this.__sweepDevice;
+      if (!acquired) {
+        acquired = true;
+        queueMicrotask(present);
+      }
       return t;
     };
   }
@@ -234,11 +244,14 @@ function parseArgs(argv) {
 const WARNING_RE = /^(WARNING:|USER WARNING:|SHADER WARNING:)/;
 const ENV_RE =
   /(status of 404|WrongDocumentError|NotAllowedError|Error getting user media|pointer lock|^Canvas not read:)/;
-// CDP calls that time out while the page's main thread is busy (a long shader
-// compile). A demo that never draws still fails on frames == 0.
+// CDP calls that time out while the page's main thread is busy (translating
+// shaders). A demo that never draws still fails on frames == 0.
 const STALL_RE = /^(Failed to read window\.__sweep|Screenshot failed): CDP .* timed out/;
-// The driver logs each uncaptured GPU error too; those are counted as GPU errors.
-const GPU_LOG_RE = /uncaptured error/i;
+// The engine loader logs each uncaptured GPU error too; those are counted as GPU errors.
+const GPU_LOG_RE = /^WebGPU error: /;
+// Only a warning for the engine, which says it when a page asked for Forward+
+// and the adapter has too few textures per stage. The wrong renderer ran.
+const FALLBACK_RE = /Defaulting to Mobile renderer/;
 
 function classify(messages) {
   const out = { errors: [], warnings: [], env: [], gpu: [] };
@@ -249,6 +262,8 @@ function classify(messages) {
       kind = prev; // location line of the previous message
     } else if (GPU_LOG_RE.test(text)) {
       kind = 'gpu';
+    } else if (FALLBACK_RE.test(text)) {
+      kind = 'errors';
     } else if (WARNING_RE.test(text)) {
       kind = 'warnings';
     } else if (ENV_RE.test(text) || STALL_RE.test(text)) {
@@ -281,18 +296,6 @@ function findLeak(samples) {
     }
   }
   return null;
-}
-
-// The last value of a "[PERF] create.pipelines" stat ("pipelines_pending":
-// still compiling; "draws_skipped": draws skipped in the last second because
-// their pipeline was compiling). 0 when the template does not report it.
-function pipelineStat(createLines, key) {
-  const re = new RegExp(` ${key}=(\\d+)`);
-  for (let i = createLines.length - 1; i >= 0; i--) {
-    const m = re.exec(createLines[i]);
-    if (m) return Number(m[1]);
-  }
-  return 0;
 }
 
 function sleep(ms) {
@@ -424,20 +427,11 @@ async function main() {
   let shotWritten = null;
   let canvasSource = null;
   let sweep = { gpu: [], frames: 0, firstFrame: null };
-  // Last once-a-second driver counter line ("[PERF] fps=..."), if any.
-  let perfLine = null;
-  // Every once-a-second pipeline/shader creation stats line ("[PERF] create...").
-  const createLines = [];
 
   try {
     cdp = await connectCdp(target.webSocketDebuggerUrl);
 
     cdp.on('Runtime.consoleAPICalled', (params) => {
-      const first = params.args && params.args[0] && params.args[0].value;
-      if (typeof first === 'string') {
-        if (first.startsWith('[PERF] fps=')) perfLine = first;
-        else if (first.startsWith('[PERF] create')) createLines.push(first);
-      }
       if (params.type === 'error' || params.type === 'assert') {
         const text = (params.args || []).map(formatRemoteArg).join(' ').trim();
         if (text) jsErrors.push(text.slice(0, 300));
@@ -467,10 +461,9 @@ async function main() {
     await cdp.send('Page.navigate', { url: args.url });
 
     // Run for --seconds after the first frame. A page that is still loading or
-    // compiling shaders (main thread busy, so CDP calls time out) gets up to
-    // --max-seconds in total before it counts as stuck.
-    const start = Date.now();
-    const deadline = start + Math.max(args.seconds, args.maxSeconds) * 1000;
+    // translating shaders (main thread busy, so CDP calls time out) or waiting
+    // for pipelines gets up to --max-seconds in total before it counts as stuck.
+    const deadline = Date.now() + Math.max(args.seconds, args.maxSeconds) * 1000;
     let firstFrameAt = null;
     let lastError = null;
     const liveSamples = [];
@@ -495,17 +488,8 @@ async function main() {
       if (firstFrameAt !== null && Date.now() - firstFrameAt >= (args.seconds * 1000) / 2) {
         liveSamples.push({ t: Date.now(), live: { ...(sweep.live || {}) } });
       }
-      // Surfaces whose pipelines still compile are left out of the frame. A
-      // software driver can take longer than --seconds to compile those, so
-      // capture once a second passes with no draw skipped (or at --max-seconds).
-      const done =
-        firstFrameAt !== null
-          ? Date.now() >= deadline ||
-            (Date.now() >= firstFrameAt + args.seconds * 1000 &&
-              Date.now() - start >= args.seconds * 1000 &&
-              !pipelineStat(createLines, 'draws_skipped'))
-          : Date.now() >= deadline;
-      if (done) break;
+      const ran = firstFrameAt !== null && Date.now() >= firstFrameAt + args.seconds * 1000;
+      if (ran || Date.now() >= deadline) break;
       await sleep(1000);
     }
     if (lastError) jsErrors.push(lastError.slice(0, 300));
@@ -625,10 +609,6 @@ async function main() {
     first_errors: firstErrors,
     shot: shotWritten,
     shot_source: shotWritten ? (canvasSource || 'compositor') : null,
-    perf: perfLine,
-    create: createLines,
-    pipelines_pending: pipelineStat(createLines, 'pipelines_pending'),
-    draws_skipped: pipelineStat(createLines, 'draws_skipped'),
     gpu_live: sweep.live || null,
   };
   process.stdout.write(`${JSON.stringify(output)}\n`);

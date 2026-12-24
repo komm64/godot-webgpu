@@ -153,16 +153,10 @@ void EditorExportPlatformWeb::_fix_html(Vector<uint8_t> &p_html, const Ref<Edito
 	config["fileSizes"] = p_file_sizes;
 	config["ensureCrossOriginIsolationHeaders"] = (bool)p_preset->get("progressive_web_app/ensure_cross_origin_isolation_headers");
 
-	// Pass the rendering driver so the HTML shell can pre-initialize WebGPU if needed.
-	String rendering_method = get_project_setting(p_preset, "rendering/renderer/rendering_method.web");
-	if (rendering_method == "forward_plus" || rendering_method == "mobile") {
-		config["renderingDriver"] = "webgpu";
-	} else {
-		config["renderingDriver"] = "opengl3";
-	}
-
 	config["godotPoolSize"] = p_preset->get("threads/godot_pool_size");
 	config["emscriptenPoolSize"] = p_preset->get("threads/emscripten_pool_size");
+	const String rendering_method = get_project_setting(p_preset, "rendering/renderer/rendering_method.web");
+	config["renderingDriver"] = (rendering_method == "forward_plus" || rendering_method == "mobile") ? "webgpu" : "opengl3";
 
 	String head_include;
 	if (p_preset->get("html/export_icon")) {
@@ -372,7 +366,8 @@ void EditorExportPlatformWeb::get_preset_features(const Ref<EditorExportPreset> 
 	} else {
 		r_features->push_back("web_noextensions");
 	}
-	if (p_preset->get("shader_baker/enabled")) {
+	// The editor can only bake the shaders of the renderer it is running with.
+	if (p_preset->get("shader_baker/enabled") && OS::get_singleton()->get_current_rendering_method() == String(GLOBAL_GET("rendering/renderer/rendering_method.web"))) {
 		r_features->push_back("shader_baker");
 	}
 	r_features->push_back("wasm32");
@@ -386,7 +381,7 @@ void EditorExportPlatformWeb::get_export_options(List<ExportOption> *r_options) 
 	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "variant/thread_support"), false, true)); // Thread support (i.e. run with or without COEP/COOP headers).
 	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "vram_texture_compression/for_desktop"), true)); // S3TC
 	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "vram_texture_compression/for_mobile"), false)); // ETC or ETC2, depending on renderer
-	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "shader_baker/enabled"), false));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "shader_baker/enabled"), true));
 
 	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "html/export_icon"), true));
 	r_options->push_back(ExportOption(PropertyInfo(Variant::STRING, "html/custom_html_shell", PROPERTY_HINT_FILE, "*.html"), ""));
@@ -410,21 +405,23 @@ void EditorExportPlatformWeb::get_export_options(List<ExportOption> *r_options) 
 
 String EditorExportPlatformWeb::get_export_option_warning(const EditorExportPreset *p_preset, const StringName &p_name) const {
 	if (p_name == "shader_baker/enabled" && bool(p_preset->get("shader_baker/enabled"))) {
-		// Same check as desktop exports, against the renderer the web export uses.
 		const String export_renderer = GLOBAL_GET("rendering/renderer/rendering_method.web");
-		if (OS::get_singleton()->get_current_rendering_method() == "gl_compatibility") {
-			return TTR("\"Shader Baker\" is not supported when using the Compatibility renderer.");
-		} else if (OS::get_singleton()->get_current_rendering_method() != export_renderer) {
-			return vformat(TTR("The editor is currently using a different renderer than what the target platform will use. \"Shader Baker\" won't be able to include core shaders. Switch to the \"%s\" renderer temporarily to fix this."), export_renderer);
+		if (OS::get_singleton()->get_current_rendering_method() != export_renderer) {
+			return vformat(TTR("The editor is currently using a different renderer than what the target platform will use. \"Shader Baker\" won't be able to include any shaders. Switch to the \"%s\" renderer temporarily to fix this."), export_renderer);
 		}
 	}
-	return EditorExportPlatform::get_export_option_warning(p_preset, p_name);
+
+	return String();
 }
 
 bool EditorExportPlatformWeb::get_export_option_visibility(const EditorExportPreset *p_preset, const String &p_option) const {
 	bool advanced_options_enabled = p_preset->are_advanced_options_enabled();
 	if (p_option == "custom_template/debug" || p_option == "custom_template/release") {
 		return advanced_options_enabled;
+	}
+
+	if (p_option == "shader_baker/enabled") {
+		return String(GLOBAL_GET("rendering/renderer/rendering_method.web")) != "gl_compatibility";
 	}
 
 	if (p_option == "threads/godot_pool_size" || p_option == "threads/emscripten_pool_size") {
@@ -497,12 +494,6 @@ bool EditorExportPlatformWeb::has_valid_project_configuration(const Ref<EditorEx
 		if (!ResourceImporterTextureSettings::should_import_etc2_astc()) {
 			valid = false;
 		}
-	}
-
-	// Warn if WebGPU rendering is selected.
-	String rendering_method = get_project_setting(p_preset, "rendering/renderer/rendering_method.web");
-	if (rendering_method == "forward_plus" || rendering_method == "mobile") {
-		err += TTR("WebGPU rendering is experimental. Ensure your target browsers support WebGPU.") + "\n";
 	}
 
 	if (!err.is_empty()) {

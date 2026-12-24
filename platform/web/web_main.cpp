@@ -31,13 +31,11 @@
 #include "display_server_web.h"
 #include "godot_js.h"
 #include "os_web.h"
-#include "web_jspi.h"
 
 #include "core/config/engine.h"
 #include "core/io/resource_loader.h"
 #include "core/os/main_loop.h"
 #include "core/os/os.h"
-#include "core/os/thread.h"
 #include "core/profiling/profiling.h"
 #include "main/main.h"
 
@@ -59,37 +57,6 @@ static uint64_t target_ticks = 0;
 
 static bool main_started = false;
 static bool shutdown_complete = false;
-
-// JSPI: a frame run through WebAssembly.promising() may wait for a promise.
-static bool jspi_frame = false;
-static bool jspi_waiting = false;
-
-bool web_jspi_can_wait() {
-	// Only on the main thread (where the promising loop runs), and not while a
-	// wait is pending: JavaScript may call into the engine meanwhile.
-	return jspi_frame && !jspi_waiting && Thread::is_main_thread();
-}
-
-void web_jspi_wait() {
-	jspi_waiting = true;
-	godot_js_jspi_wait();
-	jspi_waiting = false;
-}
-
-void web_jspi_wake() {
-	godot_js_jspi_wake();
-}
-
-void web_boot_trace_note(int p_site, int p_arg) {
-	// Diagnostic only (?webgpu_diag); the trace lives on the main thread.
-	if (!Thread::is_main_thread()) {
-		return;
-	}
-	static bool enabled = godot_js_boot_trace_enabled() != 0;
-	if (enabled) {
-		godot_js_boot_trace_note(p_site, p_arg);
-	}
-}
 
 void exit_callback() {
 	if (!shutdown_complete) {
@@ -113,18 +80,15 @@ void cleanup_after_sync() {
 void main_loop_callback() {
 #ifndef PROXY_TO_PTHREAD_ENABLED
 	uint64_t current_ticks = os->get_ticks_usec();
-#endif
-
-#ifndef PROXY_TO_PTHREAD_ENABLED
 	int max_fps = Engine::get_singleton()->get_max_fps();
 	static int last_max_fps = 0;
 	if (max_fps != last_max_fps) {
 		target_ticks = current_ticks;
 		last_max_fps = max_fps;
 	}
-	// Allow a quarter frame of requestAnimationFrame jitter, so a cap equal to
-	// the display rate does not skip every other frame.
-	uint64_t jitter = max_fps > 0 ? (uint64_t)(250000 / max_fps) : 0;
+	// Allow a quarter frame of requestAnimationFrame jitter, so a frame that
+	// arrives slightly early is drawn instead of delayed to the next refresh.
+	const uint64_t jitter = max_fps > 0 ? 250000 / max_fps : 0;
 #endif
 
 	bool force_draw = DisplayServerWeb::get_singleton()->check_size_force_redraw();
@@ -138,9 +102,11 @@ void main_loop_callback() {
 
 #ifndef PROXY_TO_PTHREAD_ENABLED
 	if (max_fps > 0) {
-		// Keep the deadline for early frames inside the jitter window. Only subtract
-		// ordered timestamps, and rebase on resize so forced draws never build up delay.
+		// The deadline can be ahead of an early frame inside the jitter window, so
+		// compare before subtracting. Rebase on forced draws: they must not add delay.
 		if (force_draw || (current_ticks > target_ticks && current_ticks - target_ticks > 1000000)) {
+			// When the window loses focus, we stop getting updates and accumulate delay.
+			// For this reason, if the difference is too big, we reset target ticks to the current ticks.
 			target_ticks = current_ticks;
 		}
 		target_ticks += (uint64_t)(1000000 / max_fps);
@@ -148,39 +114,21 @@ void main_loop_callback() {
 #endif
 
 	if (os->main_loop_iterate()) {
-		godot_js_jspi_main_loop_stop();
+#ifdef WEBGPU_ENABLED
+		godot_js_webgpu_loop_start(exit_callback); // Cleanup waits for the GPU, so it needs this loop too.
+#else
 		emscripten_cancel_main_loop(); // Cancel current loop and set the cleanup one.
 		emscripten_set_main_loop(exit_callback, -1, false);
+#endif
 		godot_js_os_finish_async(cleanup_after_sync);
 	}
 }
 
-// With JSPI, Main::start() runs in the first frame, so the startup scene's
-// _ready() may wait too (e.g. for a texture readback).
-static bool jspi_start_pending = false;
-
-void start_main() {
-	int ret = Main::start();
-	os->set_exit_code(ret);
-	os->get_main_loop()->initialize();
-#ifdef TOOLS_ENABLED
-	if (Engine::get_singleton()->is_project_manager_hint() && FileAccess::exists("/tmp/preload.zip")) {
-		PackedStringArray ps;
-		ps.push_back("/tmp/preload.zip");
-		SceneTree::get_singleton()->get_root()->emit_signal(SNAME("files_dropped"), ps);
-	}
-#endif
-}
-
-void jspi_main_loop_callback() {
-	jspi_frame = true;
-	if (jspi_start_pending) {
-		jspi_start_pending = false;
-		start_main();
-	}
+#ifdef WEBGPU_ENABLED
+extern "C" EMSCRIPTEN_KEEPALIVE void godot_web_frame() {
 	main_loop_callback();
-	jspi_frame = false;
 }
+#endif
 
 void print_web_header() {
 	// Emscripten.
@@ -234,21 +182,26 @@ extern EMSCRIPTEN_KEEPALIVE int godot_web_main(int argc, char *argv[]) {
 	// Ease up compatibility.
 	ResourceLoader::set_abort_on_missing_resources(false);
 
-#ifndef PROXY_TO_PTHREAD_ENABLED
-	if (godot_js_jspi_main_loop_start(jspi_main_loop_callback)) {
-		print_verbose("WebEngine: main loop runs through JavaScript Promise Integration.");
-		jspi_start_pending = true;
-		return os->get_exit_code();
+	int ret = Main::start();
+	os->set_exit_code(ret);
+	os->get_main_loop()->initialize();
+#ifdef TOOLS_ENABLED
+	if (Engine::get_singleton()->is_project_manager_hint() && FileAccess::exists("/tmp/preload.zip")) {
+		PackedStringArray ps;
+		ps.push_back("/tmp/preload.zip");
+		SceneTree::get_singleton()->get_root()->emit_signal(SNAME("files_dropped"), ps);
 	}
-	start_main();
-	emscripten_set_main_loop(main_loop_callback, -1, false);
-#else
-	start_main();
-	emscripten_set_main_loop(main_loop_callback, -1, false);
 #endif
+#ifdef WEBGPU_ENABLED
+	// The first frame runs from the loop, not here: a frame can suspend (JSPI), and two
+	// suspended wasm stacks would share one C shadow stack and corrupt each other.
+	godot_js_webgpu_loop_start(godot_web_frame);
+#else
+	emscripten_set_main_loop(main_loop_callback, -1, false);
 	// Immediately run the first iteration.
 	// We are inside an animation frame, we want to immediately draw on the newly setup canvas.
 	main_loop_callback();
+#endif
 
 	return os->get_exit_code();
 }

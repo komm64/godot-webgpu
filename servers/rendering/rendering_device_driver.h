@@ -192,16 +192,6 @@ public:
 	 * @return the buffer.
 	 */
 	virtual BufferID buffer_create(uint64_t p_size, BitField<BufferUsageBits> p_usage, MemoryAllocationType p_allocation_type, uint64_t p_frames_drawn) = 0;
-
-	// Creates a GPU buffer and uploads initial data in one operation.
-	// Used when API_TRAIT_BUFFER_CREATE_MAPPED_AT_CREATION is non-zero.
-	// On WebGPU this uses mappedAtCreation to avoid staging buffer overhead.
-	// Default impl returns invalid BufferID (caller falls back to
-	// buffer_create + staging). p_data must not be empty.
-	virtual BufferID buffer_create_with_data(uint64_t p_size, BitField<BufferUsageBits> p_usage, MemoryAllocationType p_allocation_type, const uint8_t *p_data, uint64_t p_data_size) {
-		return BufferID();
-	}
-
 	// Only for a buffer with BUFFER_USAGE_TEXEL_BIT.
 	virtual bool buffer_set_texel_format(BufferID p_buffer, DataFormat p_format) = 0;
 	virtual void buffer_free(BufferID p_buffer) = 0;
@@ -210,52 +200,10 @@ public:
 	virtual void buffer_unmap(BufferID p_buffer) = 0;
 	virtual uint8_t *buffer_persistent_map_advance(BufferID p_buffer, uint64_t p_frames_drawn) = 0;
 	virtual uint64_t buffer_get_dynamic_offsets(Span<BufferID> p_buffers) = 0;
-	// p_used_size: number of bytes actually written this frame (from the mapped
-	// pointer). Lets a backend upload only the written extent instead of the whole
-	// persistent slice (e.g. the 2D instance buffer is a ~2MB slice but only a few
-	// hundred instances are written per frame). UINT32_MAX = flush the full range.
+	// p_used_size is how many bytes from the start were written since the buffer was mapped. Drivers may ignore it.
 	virtual void buffer_flush(BufferID p_buffer, uint32_t p_used_size = UINT32_MAX) {}
-	virtual void buffer_initiate_async_map(BufferID p_buffer) {} // WebGPU: start async map so it completes by next frame.
-	// False while an async map started by buffer_initiate_async_map() has not
-	// delivered its data yet. Drivers whose fence_wait() blocks never need it.
-	virtual bool buffer_map_ready(BufferID p_buffer) { return true; }
-	// A fence wait cannot guarantee that a readback map completed.
-	virtual bool buffer_map_is_async() const { return false; }
-	// Direct queue write to a buffer, bypassing staging buffers entirely.
-	// Used for skeleton/bone updates that are fully written before any draws.
-	virtual void buffer_write_direct(BufferID p_buffer, uint64_t p_offset, uint64_t p_size, const void *p_data) {}
-
-	// Returns the actual pixel size of texture data on the GPU, when it differs
-	// from the engine's format pixel size (e.g. WebGPU promotes R8→R32Float for
-	// storage textures). Returns 0 if no conversion is needed (default).
-	virtual uint32_t texture_get_gpu_pixel_size(TextureID p_texture) { return 0; }
-
-	// Converts readback data from GPU format to engine format. Only called when
-	// texture_get_gpu_pixel_size() returned non-zero. Converts `p_width` pixels
-	// per row for `p_height` rows, reading from p_src (gpu_pitch stride) and
-	// writing to p_dst (engine_pitch stride).
-	virtual void texture_readback_convert(TextureID p_texture,
-			const uint8_t *p_src, uint32_t p_src_pitch,
-			uint8_t *p_dst, uint32_t p_dst_pitch,
-			uint32_t p_width, uint32_t p_height) {}
-
-	// Converts upload data from engine format to GPU format. Only called when
-	// texture_get_gpu_pixel_size() returned non-zero. Converts `p_width` pixels
-	// per row for `p_height` rows, reading from p_src (engine_pitch stride) and
-	// writing to p_dst (gpu_pitch stride).
-	virtual void texture_upload_convert(TextureID p_texture,
-			const uint8_t *p_src, uint32_t p_src_pitch,
-			uint8_t *p_dst, uint32_t p_dst_pitch,
-			uint32_t p_width, uint32_t p_height) {}
-
 	// Only for a buffer with BUFFER_USAGE_DEVICE_ADDRESS_BIT.
 	virtual uint64_t buffer_get_device_address(BufferID p_buffer) = 0;
-
-	/// Optional override for buffer readback.  Backends with async readback
-	/// (WebGPU) implement this to manage their own persistent staging buffers.
-	/// Returns true if handled (data written to r_data), false to use the
-	/// default staging-buffer path in RenderingDevice::buffer_get_data().
-	virtual bool buffer_get_data_direct(BufferID p_buffer, uint64_t p_offset, uint64_t p_size, Vector<uint8_t> &r_data) { return false; }
 
 	/*****************/
 	/**** TEXTURE ****/
@@ -331,11 +279,6 @@ public:
 	};
 
 	virtual TextureID texture_create(const TextureFormat &p_format, const TextureView &p_view) = 0;
-	// Optional initialization of a fresh texture from tightly packed, validated RD data.
-	// A driver with implicit transitions may queue the upload before any use of the
-	// texture. OK means the data was consumed; ERR_UNAVAILABLE means no work was
-	// queued and RD can use its ordinary upload path. Any other error aborts creation.
-	virtual Error texture_try_initialize(TextureID p_texture, VectorView<Vector<uint8_t>> p_layers) { return ERR_UNAVAILABLE; }
 	virtual TextureID texture_create_from_extension(uint64_t p_native_texture, TextureType p_type, DataFormat p_format, uint32_t p_array_layers, bool p_depth_stencil, uint32_t p_mipmaps) = 0;
 	// texture_create_shared_*() can only use original, non-view textures as original. RenderingDevice is responsible for ensuring that.
 	virtual TextureID texture_create_shared(TextureID p_original_texture, const TextureView &p_view) = 0;
@@ -345,10 +288,6 @@ public:
 	// Returns a texture layout for buffer <-> texture copies. If you are copying multiple texture subresources to/from the same buffer,
 	// you are responsible for correctly aligning the start offset for every buffer region. See API_TRAIT_TEXTURE_TRANSFER_ALIGNMENT.
 	virtual void texture_get_copyable_layout(TextureID p_texture, const TextureSubresource &p_subresource, TextureCopyableLayout *r_layout) = 0;
-	// Input attachments are required for reading earlier subpasses during post-processing.
-	virtual bool supports_input_attachments() const { return true; }
-	// A synchronous texture read may not be possible on an asynchronous renderer.
-	virtual bool requires_texture_source_fallback() const { return false; }
 	// Returns the data of a texture layer for a CPU texture that was created with TEXTURE_USAGE_CPU_READ_BIT.
 	virtual Vector<uint8_t> texture_get_data(TextureID p_texture, uint32_t p_layer) = 0;
 	virtual BitField<TextureUsageBits> texture_get_usages_supported_by_format(DataFormat p_format, bool p_cpu_readable) = 0;
@@ -690,10 +629,6 @@ public:
 		AttachmentStoreOp stencil_store_op = ATTACHMENT_STORE_OP_DONT_CARE;
 		TextureLayout initial_layout = TEXTURE_LAYOUT_UNDEFINED;
 		TextureLayout final_layout = TEXTURE_LAYOUT_UNDEFINED;
-		// Original TextureUsageBits from AttachmentFormat — needed by drivers (e.g. WebGPU)
-		// that must promote the texture format when STORAGE_BIT is set, to keep pipelines in
-		// sync with the actual texture format produced by texture_create().
-		uint32_t usage_flags = 0;
 	};
 
 	struct AttachmentReference {
@@ -773,8 +708,6 @@ public:
 
 	// ----- PIPELINE -----
 
-	// False while a driver still compiles the pipeline in the background.
-	virtual bool render_pipeline_is_ready(PipelineID p_pipeline) { return true; }
 	virtual PipelineID render_pipeline_create(
 			ShaderID p_shader,
 			VertexFormatID p_vertex_format,
@@ -788,6 +721,8 @@ public:
 			RenderPassID p_render_pass,
 			uint32_t p_render_subpass,
 			VectorView<PipelineSpecializationConstant> p_specialization_constants) = 0;
+	// False while a driver that creates pipelines asynchronously is still compiling this one.
+	virtual bool render_pipeline_is_ready(PipelineID p_pipeline) { return true; }
 
 	/*****************/
 	/**** COMPUTE ****/
@@ -976,57 +911,6 @@ public:
 		API_TRAIT_SHADER_GROUP_HANDLE_SIZE,
 		API_TRAIT_SHADER_GROUP_BASE_ALIGNMENT,
 		API_TRAIT_SHADER_GROUP_HANDLE_ALIGNMENT,
-		// If non-zero, RenderingDevice::texture_get_data() routes through
-		// driver->texture_get_data() instead of the synchronous draw-graph +
-		// buffer_map path. WebGPU sets this because mapAsync requires a JS
-		// event-loop tick to complete; the driver's texture_get_data keeps a
-		// persistent staging buffer per (texture, layer) and returns cached
-		// data once the async map fires.
-		API_TRAIT_TEXTURE_GET_DATA_VIA_DRIVER,
-		// If non-zero, RenderingDevice uses buffer_create_with_data() instead
-		// of buffer_create() + _buffer_initialize() when initial data is
-		// provided. Useful on backends (e.g. WebGPU) where the staging buffer
-		// path incurs expensive WASM→JS→GPU bridge crossings that can be
-		// avoided by creating the buffer with mappedAtCreation.
-		API_TRAIT_BUFFER_CREATE_MAPPED_AT_CREATION,
-		// If non-zero, caps the staging buffer pool max_size to this value
-		// (in MB), overriding the project setting. On backends where staging
-		// blocks use CPU shadow memory (e.g. WebGPU), keeping the pool small
-		// avoids wasting memory after the loading spike subsides. The pool
-		// handles overflow correctly via stall-and-reuse.
-		API_TRAIT_STAGING_BUFFER_MAX_SIZE_MB,
-		// If non-zero, skeleton bone buffer updates use direct queue writes
-		// (e.g. wgpuQueueWriteBuffer) instead of going through staging buffers
-		// and command encoder copies. This halves bridge crossings on backends
-		// like WebGPU where each API call crosses a WASM→JS boundary. Safe
-		// because skeleton data is fully updated before any draw commands.
-		API_TRAIT_SKELETON_BUFFER_DIRECT_WRITE,
-		// If non-zero, omni light shadows are forced to dual-paraboloid mode
-		// regardless of the configured shadow mode. This avoids expensive
-		// cubemap rendering (6 render pass encoder cycles + 2 copy operations
-		// per light) on backends where per-pass IPC overhead dominates, such
-		// as WebGPU. Dual-paraboloid renders 2 passes directly into the shadow
-		// atlas, which can then be merged into a single render pass.
-		API_TRAIT_FORCE_OMNI_DUAL_PARABOLOID,
-		// If non-zero, the renderer batches consecutive shadow draws of the
-		// same mesh/pipeline into single instanced draw calls. This drastically
-		// reduces per-draw IPC crossings on WebGPU where each SetBindGroup +
-		// DrawIndexed pair costs ~0.4us of bridge overhead.
-		API_TRAIT_BATCH_INSTANCE_DRAWS,
-		// If non-zero, the renderer passes the instance base index via the
-		// firstInstance parameter of drawIndexed instead of through push constants.
-		// This eliminates the per-draw SetBindGroup call for push constant rebinding.
-		// On WebGPU, each SetBindGroup IPC crossing costs ~0.3us; this saves one per draw.
-		API_TRAIT_FIRST_INSTANCE_INDEX,
-		// If non-zero, buffer_map() returns a CPU shadow copy rather than GPU-visible
-		// memory (e.g. WebGPU, where mapAsync/getMappedRange only expose a JS-side
-		// shadow). RenderingDevice::_end_frame() must call buffer_unmap() on every
-		// upload staging block every frame to flush that shadow via wgpuQueueWriteBuffer,
-		// even though buffer_map() is only called once per block in _insert_staging_block().
-		// Backends whose buffer_map() persistently maps GPU memory once for a block's
-		// whole lifetime (Vulkan/Metal/D3D12) must NOT do this — re-unmapping an
-		// already-unmapped persistent allocation is undefined behavior (VMA asserts on it).
-		API_TRAIT_BUFFER_MAP_RETURNS_SHADOW_COPY,
 	};
 
 	enum ShaderChangeInvalidation {

@@ -1223,10 +1223,6 @@ const _GodotAudio = {
 		/** @type {AudioContext} */
 		ctx: null,
 		input: null,
-		externalInput: null,
-		externalInputElement: null,
-		externalInputBypass: false,
-		externalInputBridge: null,
 		driver: null,
 		interval: 0,
 
@@ -1272,7 +1268,6 @@ const _GodotAudio = {
 			// opts['latencyHint'] = latency / 1000;
 			const ctx = new (window.AudioContext || window.webkitAudioContext)(opts);
 			GodotAudio.ctx = ctx;
-			GodotAudio.install_external_input_bridge();
 			ctx.onstatechange = function () {
 				let state = 0;
 				switch (ctx.state) {
@@ -1310,100 +1305,9 @@ const _GodotAudio = {
 			return ctx.destination.channelCount;
 		},
 
-		install_external_input_bridge: function () {
-			const bridge = {
-				version: 1,
-				prepareMediaElement: function (element) {
-					if (!GodotAudio.ctx || typeof HTMLMediaElement === 'undefined'
-						|| !(element instanceof HTMLMediaElement)) {
-						return false;
-					}
-					if (GodotAudio.externalInputElement
-						&& GodotAudio.externalInputElement !== element) {
-						return false;
-					}
-					if (!GodotAudio.externalInput) {
-						GodotAudio.externalInput = GodotAudio.ctx.createMediaElementSource(element);
-						GodotAudio.externalInputElement = element;
-					}
-					return true;
-				},
-				resume: function () {
-					if (!GodotAudio.ctx || GodotAudio.ctx.state === 'running') {
-						return Promise.resolve();
-					}
-					return GodotAudio.ctx.resume();
-				},
-				getState: function () {
-					return GodotAudio.ctx ? GodotAudio.ctx.state : 'uninitialized';
-				},
-				setBypass: function (enabled) {
-					return GodotAudio.set_external_input_bypass(Boolean(enabled));
-				},
-			};
-			GodotAudio.externalInputBridge = bridge;
-			window.GodotAudioInputBridge = bridge;
-		},
-
-		set_external_input_bypass: function (enabled) {
-			if (!GodotAudio.externalInput || !GodotAudio.ctx) {
-				return false;
-			}
-			if (enabled && !GodotAudio.externalInputBypass) {
-				GodotAudio.externalInput.connect(GodotAudio.ctx.destination);
-				GodotAudio.externalInputBypass = true;
-			} else if (!enabled && GodotAudio.externalInputBypass) {
-				GodotAudio.externalInput.disconnect(GodotAudio.ctx.destination);
-				GodotAudio.externalInputBypass = false;
-			}
-			return true;
-		},
-
-		connect_input: function (input) {
-			const driver = GodotAudio.driver;
-			const connect = function () {
-				if (GodotAudio.input !== input || !driver
-					|| typeof driver.get_node !== 'function') {
-					return false;
-				}
-				const node = driver.get_node();
-				if (!node) {
-					return false;
-				}
-				input.connect(node);
-				return true;
-			};
-			if (connect()) {
-				return;
-			}
-			// AudioWorklet creation is asynchronous. In a no-thread build the
-			// external media input can start before the worklet node exists.
-			// Keep the input identity guard so a stopped/replaced input is never
-			// connected when the deferred driver initialization completes.
-			const ready = driver && driver.promise;
-			if (!ready || typeof ready.then !== 'function') {
-				GodotRuntime.error('Audio input driver node is not ready.');
-				return;
-			}
-			ready.then(function () {
-				if (GodotAudio.input === input && !connect()) {
-					GodotRuntime.error('Audio input driver node is unavailable after initialization.');
-				}
-			}).catch(function (error) {
-				if (GodotAudio.input === input) {
-					GodotRuntime.error('Error connecting deferred audio input.', error);
-				}
-			});
-		},
-
 		create_input: function (callback) {
 			if (GodotAudio.input) {
 				return 0; // Already started.
-			}
-			if (GodotAudio.externalInput) {
-				GodotAudio.input = GodotAudio.externalInput;
-				callback(GodotAudio.input);
-				return 0;
 			}
 			function gotMediaInput(stream) {
 				try {
@@ -1454,16 +1358,6 @@ const _GodotAudio = {
 				GodotAudio.input.disconnect();
 				GodotAudio.input = null;
 			}
-			if (GodotAudio.externalInput) {
-				GodotAudio.externalInput.disconnect();
-				GodotAudio.externalInput = null;
-				GodotAudio.externalInputElement = null;
-				GodotAudio.externalInputBypass = false;
-			}
-			if (window.GodotAudioInputBridge === GodotAudio.externalInputBridge) {
-				delete window.GodotAudioInputBridge;
-			}
-			GodotAudio.externalInputBridge = null;
 			// Disconnect output
 			let closed = Promise.resolve();
 			if (GodotAudio.driver) {
@@ -1713,7 +1607,7 @@ const _GodotAudio = {
 	godot_audio_input_start__sig: 'i',
 	godot_audio_input_start: function () {
 		return GodotAudio.create_input(function (input) {
-			GodotAudio.connect_input(input);
+			input.connect(GodotAudio.driver.get_node());
 		});
 	},
 
@@ -1721,18 +1615,12 @@ const _GodotAudio = {
 	godot_audio_input_stop__sig: 'v',
 	godot_audio_input_stop: function () {
 		if (GodotAudio.input) {
-			const stream = GodotAudio.input['mediaStream'];
-			if (stream && stream['getTracks']) {
-				const tracks = stream['getTracks']();
-				for (let i = 0; i < tracks.length; i++) {
-					tracks[i]['stop']();
-				}
+			const tracks = GodotAudio.input['mediaStream']['getTracks']();
+			for (let i = 0; i < tracks.length; i++) {
+				tracks[i]['stop']();
 			}
 			GodotAudio.input.disconnect();
 			GodotAudio.input = null;
-			if (GodotAudio.externalInput && GodotAudio.externalInputBypass) {
-				GodotAudio.externalInput.connect(GodotAudio.ctx.destination);
-			}
 		}
 	},
 
@@ -2081,7 +1969,6 @@ const GodotAudioWorklet = {
 		promise: null,
 		worklet: null,
 		ring_buffer: null,
-		max_input_chunk_age: 0.1,
 
 		create: function (channels) {
 			const path = GodotConfig.locate_file('godot.audio.worklet.js');
@@ -2164,7 +2051,7 @@ const GodotAudioWorklet = {
 						rpos = 0;
 					}
 					if (to_write) {
-						buffer.set(recv_buf.subarray(high, high + to_write), rpos);
+						buffer.set(recv_buf.subarray(high, to_write), rpos);
 					}
 					in_callback(from, recv_buf.length);
 					rpos += to_write;
@@ -2195,15 +2082,8 @@ const GodotAudioWorklet = {
 						);
 					} else if (event.data['cmd'] === 'input') {
 						const buf = event.data['data'];
-						const input_time = event.data['time'];
-						GodotAudioWorklet.worklet.port.postMessage({ 'cmd': 'input_ack' });
 						if (buf.length > p_in_size) {
 							GodotRuntime.error('Input chunk is too big');
-							return;
-						}
-						if (typeof input_time === 'number' && GodotAudio.ctx
-							&& GodotAudio.ctx.currentTime - input_time
-							> GodotAudioWorklet.max_input_chunk_age) {
 							return;
 						}
 						GodotAudioWorklet.ring_buffer.receive(buf);

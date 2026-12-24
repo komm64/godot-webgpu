@@ -48,8 +48,6 @@ LightStorage *LightStorage::get_singleton() {
 LightStorage::LightStorage() {
 	singleton = this;
 
-	force_omni_dual_paraboloid = RD::get_singleton()->force_omni_dual_paraboloid_shadows();
-
 	TextureStorage *texture_storage = TextureStorage::get_singleton();
 
 	directional_shadow.size = GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/size");
@@ -381,9 +379,6 @@ RSE::LightOmniShadowMode LightStorage::light_omni_get_shadow_mode(RID p_light) {
 	const Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL_V(light, RSE::LIGHT_OMNI_SHADOW_CUBE);
 
-	if (force_omni_dual_paraboloid) {
-		return RSE::LIGHT_OMNI_SHADOW_DUAL_PARABOLOID;
-	}
 	return light->omni_shadow_mode;
 }
 
@@ -1617,6 +1612,8 @@ int LightStorage::reflection_atlas_get_size(RID p_ref_atlas) const {
 /* REFLECTION PROBE INSTANCE */
 
 RID LightStorage::reflection_probe_instance_create(RID p_probe) {
+	reflection_probes_used = true;
+
 	ReflectionProbeInstance rpi;
 	rpi.probe = p_probe;
 	rpi.forward_id = ForwardIDStorage::get_singleton()->allocate_forward_id(FORWARD_ID_TYPE_REFLECTION_PROBE);
@@ -1692,13 +1689,6 @@ bool LightStorage::reflection_probe_instance_needs_redraw(RID p_instance) {
 	}
 
 	return rpi->atlas_index == -1;
-}
-
-void LightStorage::reflection_probe_instance_mark_dirty(RID p_instance) {
-	ReflectionProbeInstance *rpi = reflection_probe_instance_owner.get_or_null(p_instance);
-	ERR_FAIL_NULL(rpi);
-
-	rpi->dirty = true;
 }
 
 bool LightStorage::reflection_probe_instance_has_reflection(RID p_instance) {
@@ -2897,6 +2887,10 @@ uint32_t LightStorage::get_cubemap_depth_usage_bits() {
 
 bool LightStorage::get_shadow_cubemaps_used() const {
 	return shadow_cubemaps_used;
+}
+
+bool LightStorage::get_reflection_probes_used() const {
+	return reflection_probes_used;
 }
 
 bool LightStorage::get_shadow_dual_paraboloid_used() const {

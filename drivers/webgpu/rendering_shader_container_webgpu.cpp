@@ -28,162 +28,469 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-// Built in editors too (shader baker), so not guarded by WEBGPU_ENABLED.
-
 #include "rendering_shader_container_webgpu.h"
 
-#if defined(WEBGPU_BAKE_WGSL) || defined(WEBGPU_ENABLED)
-#include "spirv_preprocess.h"
 #include "spirv_to_wgsl.h"
 
-#include <cstdlib>
-#endif
+#include "core/templates/hash_map.h"
+
+#include <thirdparty/spirv-reflect/spirv_reflect.h>
+
+#include <cstring>
+
+static WebGPUTextureViewDim _spv_reflect_view_dim(const SpvReflectImageTraits &p_image) {
+	switch (p_image.dim) {
+		case SpvDim1D:
+			return p_image.arrayed ? WEBGPU_VIEW_DIM_2D_ARRAY : WEBGPU_VIEW_DIM_1D;
+		case SpvDim2D:
+		case SpvDimSubpassData:
+			return p_image.arrayed ? WEBGPU_VIEW_DIM_2D_ARRAY : WEBGPU_VIEW_DIM_2D;
+		case SpvDim3D:
+			return WEBGPU_VIEW_DIM_3D;
+		case SpvDimCube:
+			return p_image.arrayed ? WEBGPU_VIEW_DIM_CUBE_ARRAY : WEBGPU_VIEW_DIM_CUBE;
+		default:
+			return WEBGPU_VIEW_DIM_UNDEFINED;
+	}
+}
+
+static WebGPUTextureSampleKind _spv_reflect_sample_kind(const SpvReflectDescriptorBinding &p_binding) {
+	if (p_binding.type_description != nullptr) {
+		const uint32_t flags = p_binding.type_description->type_flags;
+		if (flags & SPV_REFLECT_TYPE_FLAG_INT) {
+			return p_binding.type_description->traits.numeric.scalar.signedness ? WEBGPU_SAMPLE_KIND_SINT : WEBGPU_SAMPLE_KIND_UINT;
+		}
+	}
+	return WEBGPU_SAMPLE_KIND_FLOAT;
+}
+
+static uint64_t _set_binding_key(uint32_t p_set, uint32_t p_binding) {
+	return (uint64_t(p_set) << 32) | uint64_t(p_binding);
+}
+
+// RenderingShaderContainerWebGPU
+
+uint32_t RenderingShaderContainerWebGPU::_format() const {
+	return FORMAT_MAGIC;
+}
+
+uint32_t RenderingShaderContainerWebGPU::_format_version() const {
+	return FORMAT_VERSION;
+}
 
 bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p_shader) {
-	const uint32_t stage_count = p_shader.shader_stages.size();
-	shaders.resize(stage_count);
-	stage_wgsl.resize(stage_count);
+	const String name_str = String::utf8(shader_name.get_data(), shader_name.length());
 
-	for (uint32_t i = 0; i < stage_count; i++) {
-		const ReflectShaderStage &stage = p_shader.shader_stages[i];
-		Vector<uint8_t> spirv_bytes = stage.spirv_data();
-		shaders.write[i].shader_stage = stage.shader_stage;
-		shaders.write[i].code_compression_flags = 0; // No compression.
-		shaders.write[i].code_decompressed_size = 0; // 0 = not compressed (use raw bytes).
-		shaders.write[i].code_compressed_bytes = spirv_bytes;
+	wgpu_header = HeaderData();
+	wgpu_uniforms_data.clear();
+	wgpu_uniforms_data.resize(reflection_binding_set_uniforms_data.size());
+	wgpu_binding_stages.clear();
 
-#if defined(WEBGPU_BAKE_WGSL) || defined(WEBGPU_ENABLED)
-		header_data.flags |= HEADER_FLAG_HAS_WGSL | HEADER_FLAG_BUDGET_AWARE;
-#ifdef WEBGPU_BAKE_WGSL
-		// Baking: translate now so the browser skips Tint for this stage.
-		String error;
-		char *wgsl = webgpu_spirv_to_wgsl(spirv_bytes.ptr(), spirv_bytes.size(), &error);
-#else
-		// Runtime: translate here so ShaderRD workers run it off the device thread.
-		char *wgsl = webgpu_spirv_to_wgsl_cached(spirv_bytes.ptr(), spirv_bytes.size());
-#endif
-		if (wgsl) {
-			stage_wgsl[i] = CharString(wgsl);
-			if (stage_wgsl[i].length() > 0 && !spirv_preprocess::has_frozen_spec_constants(wgsl) && !spirv_preprocess::has_texture_budget(wgsl)) {
-				shaders.write[i].code_compressed_bytes.clear();
+	WebGPUSpirvToWgslOptions options;
+
+	struct UniformAccum {
+		bool any_sampled = false;
+		bool any_loaded = false;
+		bool any_depth = false;
+		bool any_comparison_sampler = false;
+		WebGPUTextureViewDim view_dim = WEBGPU_VIEW_DIM_UNDEFINED;
+		WebGPUTextureSampleKind sample_kind = WEBGPU_SAMPLE_KIND_NONE;
+		WebGPUStorageAccess storage_access = WEBGPU_STORAGE_ACCESS_NONE;
+		bool multisampled = false;
+		bool any_stage = false; // Set for storage images only.
+	};
+	LocalVector<UniformAccum> accums;
+	accums.resize(reflection_binding_set_uniforms_data.size());
+
+	HashMap<uint64_t, uint32_t> key_to_flat_index;
+
+	if (p_shader.uniform_sets.size() > MAX_BIND_GROUPS) {
+		ERR_FAIL_V_MSG(false, vformat("WebGPU: Shader '%s' uses %d uniform sets, exceeding the maximum of %d bind groups.", name_str, p_shader.uniform_sets.size(), MAX_BIND_GROUPS));
+	}
+
+	// Step 1: Dense binding allocation across all sets (union across stages).
+	uint32_t flat_idx = 0;
+	uint32_t set3_dense_binding_count = 0;
+	uint32_t total_binding_stages = 0;
+	LocalVector<uint32_t> group_binding_end;
+	group_binding_end.resize(p_shader.uniform_sets.size());
+	for (uint32_t set_idx = 0; set_idx < p_shader.uniform_sets.size(); set_idx++) {
+		const ReflectDescriptorSet &set_uniforms = p_shader.uniform_sets[set_idx];
+		uint32_t next_wgpu_binding = 0;
+
+		for (uint32_t u_idx = 0; u_idx < set_uniforms.size(); u_idx++, flat_idx++) {
+			const ReflectUniform &u = set_uniforms[u_idx];
+			const SpvReflectDescriptorBinding &spv_b = u.get_spv_reflect();
+			const String uname = (spv_b.name && spv_b.name[0] != '\0')
+					? String::utf8(spv_b.name)
+					: vformat("set %d binding %d", set_idx, u.binding);
+
+			uint32_t array_length = 1;
+			uint32_t binding_count = 0;
+
+			switch (u.type) {
+				case RDC::UNIFORM_TYPE_UNIFORM_BUFFER:
+				case RDC::UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC:
+				case RDC::UNIFORM_TYPE_STORAGE_BUFFER:
+				case RDC::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC:
+					array_length = 1;
+					binding_count = 1;
+					break;
+				case RDC::UNIFORM_TYPE_TEXTURE:
+				case RDC::UNIFORM_TYPE_IMAGE:
+				case RDC::UNIFORM_TYPE_SAMPLER:
+				case RDC::UNIFORM_TYPE_INPUT_ATTACHMENT:
+					array_length = MAX(1U, u.length);
+					binding_count = array_length;
+					break;
+				case RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE:
+					array_length = MAX(1U, u.length);
+					binding_count = array_length * 2U;
+					break;
+				case RDC::UNIFORM_TYPE_TEXTURE_BUFFER:
+				case RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE_BUFFER:
+				case RDC::UNIFORM_TYPE_IMAGE_BUFFER:
+					ERR_FAIL_V_MSG(false, vformat("WebGPU: Shader '%s' uniform '%s' (set %d, binding %d) uses texel/image buffer type %d, which is not supported yet.", name_str, uname, set_idx, u.binding, int(u.type)));
+				default:
+					ERR_FAIL_V_MSG(false, vformat("WebGPU: Shader '%s' uniform '%s' (set %d, binding %d) uses unsupported uniform type %d.", name_str, uname, set_idx, u.binding, int(u.type)));
 			}
-			free(wgsl);
+
+			UniformData &ud = wgpu_uniforms_data.ptrw()[flat_idx];
+			ud = UniformData();
+			ud.rd_type = uint32_t(u.type);
+			ud.rd_binding = u.binding;
+			ud.wgpu_binding = next_wgpu_binding;
+			ud.binding_count = binding_count;
+			ud.binding_stages_offset = total_binding_stages;
+			ud.stages = uint32_t(u.stages);
+			// WebGPU has no writable storage buffers in the vertex stage.
+			const bool is_storage_buffer = u.type == RDC::UNIFORM_TYPE_STORAGE_BUFFER || u.type == RDC::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC;
+			const bool vertex_storage_buffer = is_storage_buffer && u.stages.has_flag(RDC::SHADER_STAGE_VERTEX_BIT);
+			ud.writable = (u.writable && !vertex_storage_buffer) ? 1U : 0U;
+			// WebGPU needs the format of storage images in the layout. The renderer leaves it out only for the output
+			// of effects that write to a colour buffer.
+			const RDC::DataFormat image_format = u.image.format == RDC::DATA_FORMAT_MAX ? RDC::DATA_FORMAT_R16G16B16A16_SFLOAT : u.image.format;
+			ud.storage_format = uint32_t(image_format);
+
+			// Seed fallback image traits from SPIRV-Reflect in case a binding is not referenced in WGSL.
+			if (u.type == RDC::UNIFORM_TYPE_TEXTURE || u.type == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE ||
+					u.type == RDC::UNIFORM_TYPE_IMAGE || u.type == RDC::UNIFORM_TYPE_INPUT_ATTACHMENT) {
+				ud.view_dimension = uint32_t(_spv_reflect_view_dim(spv_b.image));
+				ud.multisampled = spv_b.image.ms ? 1U : 0U;
+				const bool non_readable = (spv_b.decoration_flags & SPV_REFLECT_DECORATION_NON_READABLE) != 0;
+				const bool non_writable = (spv_b.decoration_flags & SPV_REFLECT_DECORATION_NON_WRITABLE) != 0;
+				if (u.type != RDC::UNIFORM_TYPE_IMAGE || (non_writable && !non_readable)) {
+					// The translator emits storage images that are only read as sampled textures.
+					ud.sample_kind = uint32_t(_spv_reflect_sample_kind(spv_b));
+				} else {
+					ud.storage_access = uint32_t(non_readable && !non_writable ? WEBGPU_STORAGE_ACCESS_WRITE_ONLY : WEBGPU_STORAGE_ACCESS_READ_WRITE);
+				}
+			}
+			if (u.type == RDC::UNIFORM_TYPE_SAMPLER || u.type == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE) {
+				ud.sampler_kind = uint32_t(WEBGPU_SAMPLER_KIND_FILTERING);
+			}
+
+			WebGPUBindingRemap rm;
+			rm.rd_set = set_idx;
+			rm.rd_binding = u.binding;
+			rm.wgpu_group = set_idx;
+			rm.wgpu_binding = next_wgpu_binding;
+			rm.wgpu_sampler_binding = (u.type == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE) ? (next_wgpu_binding + array_length) : UINT32_MAX;
+			rm.array_length = array_length;
+			rm.read_only = vertex_storage_buffer;
+			options.remaps.push_back(rm);
+
+			key_to_flat_index[_set_binding_key(set_idx, u.binding)] = flat_idx;
+			next_wgpu_binding += binding_count;
+			total_binding_stages += binding_count;
 		}
-#ifdef WEBGPU_BAKE_WGSL
-		else {
-			WARN_PRINT(vformat("WebGPU: SPIR-V to WGSL failed for '%s', left to the browser: %s", String(shader_name.get_data()), error));
+		group_binding_end[set_idx] = next_wgpu_binding;
+		if (set_idx == PUSH_CONSTANT_GROUP) {
+			set3_dense_binding_count = next_wgpu_binding;
 		}
-#endif
-#endif
 	}
 
-	// Decide push constant bind group slot.
+	wgpu_binding_stages.resize(total_binding_stages);
+	if (total_binding_stages > 0) {
+		memset(wgpu_binding_stages.ptrw(), 0, total_binding_stages * sizeof(uint32_t));
+	}
+	wgpu_header.total_binding_stages_count = total_binding_stages;
+
+	// Step 2: Push constants share the last bind group (group 3).
+	// If the shader has set 3, the push binding is appended after set 3's dense bindings;
+	// otherwise group 3 is synthesised with the push binding at binding 0.
 	if (p_shader.push_constant_size > 0) {
-		// Convention: push constants use bind group 3, binding PUSH_CONSTANT_RING_BINDING (120).
-		// Chosen high enough to avoid collision with split combined-sampler bindings
-		// (original binding N → sampler@N*2, image@N*2+1; max reasonable N ~20 → max~41).
-		// Must match the binding in spirv_preprocess::convert_push_constants_to_uniforms()
-		// and PUSH_CONSTANT_RING_BINDING in rendering_device_driver_webgpu.h.
-		header_data.push_constant_bind_group = 3;
-		header_data.push_constant_binding = 120; // PUSH_CONSTANT_RING_BINDING
+		wgpu_header.push_constant_group = PUSH_CONSTANT_GROUP;
+		wgpu_header.push_constant_binding = (p_shader.uniform_sets.size() > PUSH_CONSTANT_GROUP) ? set3_dense_binding_count : 0U;
+		wgpu_header.push_constant_size = STEPIFY(p_shader.push_constant_size, 16U);
+		wgpu_header.push_constant_stages = uint32_t(p_shader.push_constant_stages);
+		options.push_constant_group = wgpu_header.push_constant_group;
+		options.push_constant_binding = wgpu_header.push_constant_binding;
 	} else {
-		header_data.push_constant_bind_group = RenderingShaderContainerWebGPU::NO_PUSH_CONSTANTS;
-		header_data.push_constant_binding = 120; // PUSH_CONSTANT_RING_BINDING
+		wgpu_header.push_constant_group = UINT32_MAX;
+		wgpu_header.push_constant_binding = 0;
+		wgpu_header.push_constant_size = 0;
+		wgpu_header.push_constant_stages = 0;
 	}
 
-	return true;
-}
-
-// =========================================================================
-// Serialization
-// =========================================================================
-
-uint32_t RenderingShaderContainerWebGPU::_from_bytes_header_extra_data(const uint8_t *p_bytes) {
-	if (p_bytes) {
-		memcpy(&header_data, p_bytes, sizeof(HeaderData));
-	}
-	return sizeof(HeaderData);
-}
-
-uint32_t RenderingShaderContainerWebGPU::_to_bytes_header_extra_data(uint8_t *p_bytes) const {
-	if (p_bytes) {
-		memcpy(p_bytes, &header_data, sizeof(HeaderData));
-	}
-	return sizeof(HeaderData);
-}
-
-// Per stage: uint32 length, then the WGSL bytes padded to 4.
-uint32_t RenderingShaderContainerWebGPU::_from_bytes_shader_extra_data(const uint8_t *p_bytes, uint32_t p_index) {
-	if (!(header_data.flags & HEADER_FLAG_HAS_WGSL)) {
-		return 0;
-	}
-	uint32_t length = 0;
-	memcpy(&length, p_bytes, sizeof(uint32_t));
-	if (stage_wgsl.size() <= p_index) {
-		stage_wgsl.resize(p_index + 1);
-	}
-	CharString &wgsl = stage_wgsl[p_index];
-	wgsl = CharString();
-	if (length > 0) {
-		wgsl.resize_uninitialized(length + 1);
-		memcpy(wgsl.ptrw(), p_bytes + sizeof(uint32_t), length);
-		wgsl.ptrw()[length] = 0;
-	}
-	return sizeof(uint32_t) + ((length + 3u) & ~3u);
-}
-
-uint32_t RenderingShaderContainerWebGPU::_to_bytes_shader_extra_data(uint8_t *p_bytes, uint32_t p_index) const {
-	if (!(header_data.flags & HEADER_FLAG_HAS_WGSL)) {
-		return 0;
-	}
-	const uint32_t length = p_index < stage_wgsl.size() ? uint32_t(stage_wgsl[p_index].length()) : 0;
-	const uint32_t size = sizeof(uint32_t) + ((length + 3u) & ~3u);
-	if (p_bytes) {
-		memset(p_bytes, 0, size);
-		memcpy(p_bytes, &length, sizeof(uint32_t));
-		if (length > 0) {
-			memcpy(p_bytes + sizeof(uint32_t), stage_wgsl[p_index].get_data(), length);
+	// Step 2b: Reserve a float alias binding after the group's other bindings for every single separate
+	// texture. The translator uses it only for a depth texture that is also sampled without a comparison.
+	for (uint32_t i = 0; i < options.remaps.size(); i++) {
+		WebGPUBindingRemap &rm = options.remaps[i];
+		if (RDC::UniformType(wgpu_uniforms_data[i].rd_type) != RDC::UNIFORM_TYPE_TEXTURE || rm.array_length != 1) {
+			continue;
 		}
+		uint32_t &end = group_binding_end[rm.wgpu_group];
+		if (rm.wgpu_group == PUSH_CONSTANT_GROUP && end == set3_dense_binding_count) {
+			end++; // Kept for push constants even without any, so that sets work with shaders that have them.
+		}
+		rm.wgpu_depth_alias_binding = end++;
+		// Recorded for every shader, so sets stay compatible; unused aliases have no stages and are omitted.
+		wgpu_uniforms_data.ptrw()[i].depth_alias_binding = rm.wgpu_depth_alias_binding;
 	}
-	return size;
-}
 
-// =========================================================================
-// Public API
-// =========================================================================
+	// Step 3: Translate each stage to WGSL and merge translator-observed resource usage.
+	const LocalVector<ReflectShaderStage> &stages = p_shader.shader_stages;
+	shaders.resize(stages.size());
+	uint32_t actual_push_constant_stages = 0;
 
-CharString RenderingShaderContainerWebGPU::get_stage_wgsl(uint32_t p_index) const {
-	if (p_index >= stage_wgsl.size()) {
-		return CharString();
-	}
-#if defined(WEBGPU_BAKE_WGSL) || defined(WEBGPU_ENABLED)
-	// The driver already translates SPIR-V when the WGSL is absent. A legacy
-	// container has no budget provenance; treat it as a miss on lower tiers.
-	const uint32_t budget = spirv_preprocess::get_texture_budget();
-	if (!(header_data.flags & HEADER_FLAG_BUDGET_AWARE) && budget != spirv_preprocess::DEFAULT_TEXTURE_BUDGET) {
-		return CharString();
-	}
-	if (!spirv_preprocess::matches_texture_budget(stage_wgsl[p_index].get_data(), budget)) {
-		return CharString();
-	}
-#endif
-	return stage_wgsl[p_index];
-}
+	for (uint32_t i = 0; i < stages.size(); i++) {
+		const ReflectShaderStage &stage_data = stages[i];
+		const RDC::ShaderStage stage = stage_data.shader_stage;
+		const uint32_t stage_bit = 1U << uint32_t(stage);
+		const Span<uint32_t> spirv = stage_data.spirv();
 
-bool RenderingShaderContainerWebGPU::is_texture_budget_compatible() const {
-	// The common reader accepts older format versions. A v3 WGSL-only
-	// stage rejected by get_stage_wgsl() has no SPIR-V to translate instead.
-	for (int i = 0; i < shaders.size(); i++) {
-		if (shaders[i].code_compressed_bytes.is_empty() && get_stage_wgsl(i).length() == 0) {
+		String wgsl;
+		LocalVector<WebGPUResourceUsage> stage_usages;
+		String error;
+		bool stage_uses_push_constants = false;
+		const Error err = webgpu_spirv_to_wgsl(spirv.ptr(), spirv.size(), options, wgsl, stage_usages, error, &stage_uses_push_constants);
+		if (err != OK) {
+			ERR_PRINT(vformat("WebGPU: Failed to translate SPIR-V to WGSL for shader '%s' stage %s: %s", name_str, RDC::SHADER_STAGE_NAMES[stage], error));
 			return false;
 		}
+
+		if (stage_uses_push_constants) {
+			actual_push_constant_stages |= stage_bit;
+		}
+
+		for (uint32_t u_i = 0; u_i < stage_usages.size(); u_i++) {
+			const WebGPUResourceUsage &usage = stage_usages[u_i];
+			const uint32_t *idx_ptr = key_to_flat_index.getptr(_set_binding_key(usage.rd_set, usage.rd_binding));
+			if (!idx_ptr) {
+				continue;
+			}
+			const uint32_t u_flat_idx = *idx_ptr;
+			const UniformData &ud = wgpu_uniforms_data[u_flat_idx];
+			const RDC::UniformType rtype = RDC::UniformType(ud.rd_type);
+			uint32_t *stages_w = wgpu_binding_stages.ptrw();
+
+			for (uint32_t e_i = 0; e_i < usage.used_elements.size(); e_i++) {
+				const uint32_t elem = usage.used_elements[e_i];
+				if (rtype == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE) {
+					const uint32_t array_len = MAX(1U, ud.binding_count / 2U);
+					if (elem < array_len) {
+						stages_w[ud.binding_stages_offset + elem] |= stage_bit;
+						stages_w[ud.binding_stages_offset + array_len + elem] |= stage_bit;
+					}
+				} else if (elem < ud.binding_count) {
+					stages_w[ud.binding_stages_offset + elem] |= stage_bit;
+				}
+			}
+
+			if (usage.depth_alias_used) {
+				UniformData &ud_w = wgpu_uniforms_data.ptrw()[u_flat_idx];
+				WebGPUCondition &condition = ud_w.depth_alias_condition;
+				if (ud_w.depth_alias_stages == 0) {
+					condition = usage.depth_alias_condition;
+				} else if (condition.source == usage.depth_alias_condition.source && condition.index == usage.depth_alias_condition.index) {
+					condition.mask |= usage.depth_alias_condition.mask;
+				} else {
+					condition = WebGPUCondition();
+				}
+				ud_w.depth_alias_stages |= stage_bit;
+			}
+
+			UniformAccum &acc = accums[u_flat_idx];
+			acc.any_sampled |= usage.sampled;
+			acc.any_loaded |= usage.loaded;
+			acc.any_depth |= usage.is_depth;
+			acc.any_comparison_sampler |= usage.is_comparison_sampler;
+			if (usage.view_dim != WEBGPU_VIEW_DIM_UNDEFINED) {
+				acc.view_dim = usage.view_dim;
+			}
+			if (usage.sample_kind != WEBGPU_SAMPLE_KIND_NONE) {
+				acc.sample_kind = usage.sample_kind;
+			}
+			if (rtype == RDC::UNIFORM_TYPE_IMAGE && !usage.used_elements.is_empty()) {
+				// A binding is either a buffer or a texture, for all stages.
+				const bool as_buffer = usage.storage_access == WEBGPU_STORAGE_ACCESS_BUFFER;
+				if (acc.any_stage && as_buffer != (acc.storage_access == WEBGPU_STORAGE_ACCESS_BUFFER)) {
+					ERR_PRINT(vformat("WebGPU: shader '%s' uses the storage image at set %d binding %d as a buffer (for atomics or reads and writes) in only some of its stages, which is not supported.", name_str, usage.rd_set, usage.rd_binding));
+					return false;
+				}
+				acc.any_stage = true;
+			}
+			if (usage.storage_access != WEBGPU_STORAGE_ACCESS_NONE) {
+				acc.storage_access = usage.storage_access;
+			}
+			acc.multisampled |= usage.multisampled;
+		}
+
+		const CharString wgsl_utf8 = wgsl.utf8();
+		const uint32_t wgsl_size = wgsl_utf8.length();
+
+		Shader &shader = shaders.ptrw()[i];
+		shader.shader_stage = stage;
+		shader.code_compressed_bytes.resize(wgsl_size);
+		if (wgsl_size > 0) {
+			memcpy(shader.code_compressed_bytes.ptrw(), wgsl_utf8.get_data(), wgsl_size);
+		}
+		shader.code_compression_flags = 0;
+		shader.code_decompressed_size = wgsl_size;
+	}
+
+	// Step 4: Finalize manifest entries from merged per-stage usage.
+	if (p_shader.push_constant_size > 0) {
+		wgpu_header.push_constant_stages = actual_push_constant_stages;
+	}
+	for (uint32_t i = 0; i < uint32_t(wgpu_uniforms_data.size()); i++) {
+		UniformData &ud = wgpu_uniforms_data.ptrw()[i];
+		const UniformAccum &acc = accums[i];
+		const RDC::UniformType rtype = RDC::UniformType(ud.rd_type);
+
+		if (acc.view_dim != WEBGPU_VIEW_DIM_UNDEFINED) {
+			ud.view_dimension = uint32_t(acc.view_dim);
+		}
+		if (acc.multisampled) {
+			ud.multisampled = 1U;
+		}
+
+		if (rtype == RDC::UNIFORM_TYPE_TEXTURE || rtype == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE || rtype == RDC::UNIFORM_TYPE_INPUT_ATTACHMENT) {
+			const WebGPUTextureSampleKind base_kind = (acc.sample_kind != WEBGPU_SAMPLE_KIND_NONE)
+					? acc.sample_kind
+					: WebGPUTextureSampleKind(ud.sample_kind);
+
+			if (base_kind == WEBGPU_SAMPLE_KIND_SINT || base_kind == WEBGPU_SAMPLE_KIND_UINT) {
+				ud.sample_kind = uint32_t(base_kind);
+			} else if (acc.any_depth) {
+				ud.sample_kind = uint32_t(WEBGPU_SAMPLE_KIND_DEPTH);
+			} else if (ud.multisampled != 0) {
+				ud.sample_kind = uint32_t(WEBGPU_SAMPLE_KIND_UNFILTERABLE_FLOAT);
+			} else if (rtype == RDC::UNIFORM_TYPE_INPUT_ATTACHMENT) {
+				ud.sample_kind = uint32_t(WEBGPU_SAMPLE_KIND_UNFILTERABLE_FLOAT);
+			} else if (acc.any_loaded && !acc.any_sampled) {
+				ud.sample_kind = uint32_t(WEBGPU_SAMPLE_KIND_UNFILTERABLE_FLOAT);
+			} else {
+				ud.sample_kind = uint32_t(WEBGPU_SAMPLE_KIND_FLOAT);
+			}
+		}
+
+		if (rtype == RDC::UNIFORM_TYPE_SAMPLER || rtype == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE) {
+			ud.sampler_kind = acc.any_comparison_sampler
+					? uint32_t(WEBGPU_SAMPLER_KIND_COMPARISON)
+					: uint32_t(WEBGPU_SAMPLER_KIND_FILTERING);
+		}
+
+		if (rtype == RDC::UNIFORM_TYPE_IMAGE) {
+			if (acc.storage_access != WEBGPU_STORAGE_ACCESS_NONE) {
+				ud.storage_access = uint32_t(acc.storage_access);
+			} else if (ud.storage_access == uint32_t(WEBGPU_STORAGE_ACCESS_NONE) && ud.sample_kind != uint32_t(WEBGPU_SAMPLE_KIND_SINT) && ud.sample_kind != uint32_t(WEBGPU_SAMPLE_KIND_UINT)) {
+				ud.sample_kind = uint32_t(WEBGPU_SAMPLE_KIND_UNFILTERABLE_FLOAT); // Only ever loaded.
+			}
+		}
+	}
+
+	return true;
+}
+
+uint32_t RenderingShaderContainerWebGPU::_to_bytes_reflection_extra_data(uint8_t *p_bytes) const {
+	const uint32_t stages_bytes = uint32_t(wgpu_binding_stages.size()) * uint32_t(sizeof(uint32_t));
+	if (p_bytes != nullptr) {
+		memcpy(p_bytes, &wgpu_header, sizeof(HeaderData));
+		if (stages_bytes > 0) {
+			memcpy(p_bytes + sizeof(HeaderData), wgpu_binding_stages.ptr(), stages_bytes);
+		}
+	}
+	return uint32_t(sizeof(HeaderData)) + stages_bytes;
+}
+
+uint32_t RenderingShaderContainerWebGPU::_to_bytes_reflection_binding_uniform_extra_data(uint8_t *p_bytes, uint32_t p_index) const {
+	if (p_bytes != nullptr) {
+		memcpy(p_bytes, &wgpu_uniforms_data[p_index], sizeof(UniformData));
+	}
+	return sizeof(UniformData);
+}
+
+uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_extra_data(const uint8_t *p_bytes) {
+	wgpu_uniforms_data.clear();
+	wgpu_binding_stages.clear();
+	memcpy(&wgpu_header, p_bytes, sizeof(HeaderData));
+	const uint32_t stages_count = wgpu_header.total_binding_stages_count;
+	if (stages_count > MAX_BINDING_STAGES) {
+		return sizeof(HeaderData); // Damaged data; get_webgpu_manifest() refuses it.
+	}
+	wgpu_binding_stages.resize(stages_count);
+	const uint32_t stages_bytes = stages_count * uint32_t(sizeof(uint32_t));
+	if (stages_bytes > 0) {
+		memcpy(wgpu_binding_stages.ptrw(), p_bytes + sizeof(HeaderData), stages_bytes);
+	}
+	return uint32_t(sizeof(HeaderData)) + stages_bytes;
+}
+
+uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes) {
+	wgpu_uniforms_data.resize(reflection_binding_set_uniforms_data.size());
+	return 0;
+}
+
+uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint32_t p_index) {
+	if (p_index < uint32_t(wgpu_uniforms_data.size())) {
+		memcpy(&wgpu_uniforms_data.ptrw()[p_index], p_bytes, sizeof(UniformData));
+	}
+	return sizeof(UniformData);
+}
+
+bool RenderingShaderContainerWebGPU::get_webgpu_manifest(WebGPUShaderManifest &r_manifest) const {
+	const uint32_t stages_count = wgpu_binding_stages.size();
+	ERR_FAIL_COND_V(stages_count != wgpu_header.total_binding_stages_count, false);
+	if (wgpu_header.push_constant_size > 0) {
+		ERR_FAIL_COND_V(wgpu_header.push_constant_group != PUSH_CONSTANT_GROUP || wgpu_header.push_constant_binding >= MAX_BINDING, false);
+	}
+	for (const UniformData &ud : wgpu_uniforms_data) {
+		ERR_FAIL_COND_V(ud.wgpu_binding >= MAX_BINDING || ud.binding_count > MAX_BINDING - ud.wgpu_binding, false);
+		ERR_FAIL_COND_V(ud.binding_stages_offset > stages_count || ud.binding_count > stages_count - ud.binding_stages_offset, false);
+		ERR_FAIL_COND_V(ud.depth_alias_binding != UINT32_MAX && ud.depth_alias_binding >= MAX_BINDING, false);
+		ERR_FAIL_COND_V(RDC::UniformType(ud.rd_type) == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE && (ud.binding_count % 2) != 0, false);
+	}
+
+	r_manifest.header = wgpu_header;
+	r_manifest.binding_stages = wgpu_binding_stages;
+	const uint32_t set_count = reflection_binding_set_uniforms_count.size();
+	r_manifest.uniform_sets.resize(set_count);
+	uint32_t start = 0;
+	for (uint32_t i = 0; i < set_count; i++) {
+		const uint32_t count = reflection_binding_set_uniforms_count[i];
+		ERR_FAIL_COND_V(count > uint32_t(wgpu_uniforms_data.size()) - start, false);
+		Vector<UniformData> &set_vec = r_manifest.uniform_sets.ptrw()[i];
+		set_vec.resize(count);
+		if (count > 0) {
+			memcpy(set_vec.ptrw(), &wgpu_uniforms_data.ptr()[start], count * sizeof(UniformData));
+		}
+		start += count;
 	}
 	return true;
 }
 
-RenderingShaderContainerWebGPU::RenderingShaderContainerWebGPU() {
+// RenderingShaderContainerFormatWebGPU
+
+Ref<RenderingShaderContainer> RenderingShaderContainerFormatWebGPU::create_container() const {
+	return memnew(RenderingShaderContainerWebGPU);
 }
 
-RenderingShaderContainerWebGPU::~RenderingShaderContainerWebGPU() {
+RenderingDeviceCommons::ShaderLanguageVersion RenderingShaderContainerFormatWebGPU::get_shader_language_version() const {
+	return SHADER_LANGUAGE_VULKAN_VERSION_1_1;
 }
 
+RenderingDeviceCommons::ShaderSpirvVersion RenderingShaderContainerFormatWebGPU::get_shader_spirv_version() const {
+	return SHADER_SPIRV_VERSION_1_4;
+}

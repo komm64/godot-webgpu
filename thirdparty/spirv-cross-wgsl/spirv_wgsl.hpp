@@ -25,6 +25,8 @@
 #define SPIRV_WGSL_HPP
 
 #include "spirv_glsl.hpp"
+#include <functional>
+#include <map>
 #include <unordered_set>
 
 namespace SPIRV_CROSS_NAMESPACE
@@ -103,6 +105,26 @@ public:
 		// but WGSL rejects them by default. If enabled, shaders using implicit derivatives
 		// emit "diagnostic(off, derivative_uniformity);".
 		bool allow_non_uniform_derivatives = true;
+
+		// If enabled, omit declarations for resources (and expanded resource array elements)
+		// that are not statically reachable from the entry point.
+		bool omit_unused_resources = false;
+
+		// If enabled, subgroup operations are lowered as if every subgroup had a single invocation, which is
+		// always a valid subgroup size. The "subgroups" feature, and the uniform control flow WGSL requires
+		// for subgroup operations, are then not needed.
+		bool emulate_subgroups = false;
+
+		// If enabled, storage images that are only read are emitted as sampled textures and read with
+		// textureLoad() at level 0. That needs neither a storage format nor a storage texture slot.
+		bool read_only_storage_images_as_sampled = false;
+
+		// Format of floating-point storage images declared without one, which SPIR-V allows and WGSL does not.
+		ImageFormat default_float_storage_image_format = ImageFormatUnknown;
+
+		// WGSL has no atomic operations on images, and only few formats support read_write access. If enabled,
+		// images that need either are emitted as storage buffers instead, see is_buffer_image().
+		bool unsupported_images_as_buffers = false;
 	};
 
 	explicit CompilerWGSL(std::vector<uint32_t> spirv_)
@@ -134,6 +156,42 @@ public:
 	{
 		wgsl_options = opts;
 	}
+
+	void set_sampler_part_binding(VariableID id, uint32_t binding);
+
+	// A depth image that is also sampled without a comparison cannot share a filtering sampler in WebGPU.
+	// When a binding is set here, non-comparison samples of the image read a texture_*<f32> alias declared
+	// at this binding instead; the caller binds a float copy of the depth texture there.
+	void set_depth_alias_binding(VariableID id, uint32_t binding);
+	bool is_depth_alias_used(VariableID id) const;
+
+	// The alias is only read when (value & mask) != 0 for a 32-bit integer the caller knows: a specialization
+	// constant, or a push constant. Without such a condition (Always) it may be read by any invocation.
+	struct DepthAliasCondition
+	{
+		enum Source
+		{
+			Always,
+			SpecConstant,
+			PushConstant
+		};
+		Source source = Always;
+		uint32_t index = 0; // The constant ID, or the byte offset in the push constant block.
+		uint32_t mask = 0;
+	};
+	DepthAliasCondition get_depth_alias_condition(VariableID id) const;
+
+	// Whether the image is emitted as a storage buffer, because of Options::unsupported_images_as_buffers.
+	// The caller binds a buffer of 32-bit words which holds the texels, and copies it from and to the image:
+	// - words 0 to 3 are the width, the height, the depth or the number of layers (or 1), and the distance
+	//   between rows in texels;
+	// - the texels start at buffer_image_texel_offset, tightly packed except for the distance between rows;
+	// - the other words are reserved, and must be zero.
+	bool is_buffer_image(VariableID id) const;
+	static constexpr uint32_t buffer_image_texel_offset = 512; // In bytes.
+
+	bool is_resource_active(VariableID id) const;
+	bool is_resource_array_element_active(VariableID id, uint32_t element) const;
 
 	std::string compile() override;
 
@@ -175,6 +233,11 @@ protected:
 	                  uint32_t count) override;
 	void emit_sampled_image_op(uint32_t result_type, uint32_t result_id, uint32_t image_id, uint32_t samp_id) override;
 	void emit_buffer_block(const SPIRVariable &var) override;
+	bool valid_uniform_layout(uint32_t type_id);
+	std::string uniform_value(const std::string &raw, uint32_t type_id, uint32_t offset, bool transpose);
+	void emit_uniform_block(const SPIRVariable &var, const std::string &attributes);
+	void emit_uniform_copies(const SPIRFunction &func);
+	std::unordered_map<uint32_t, std::string> uniform_loads; // Functions that read a uniform with a raw host layout.
 	void emit_push_constant_block(const SPIRVariable &var) override;
 	void emit_uniform(const SPIRVariable &var) override;
 	void replace_illegal_names() override;
@@ -187,12 +250,14 @@ protected:
 	std::string convert_row_major_matrix(std::string exp_str, const SPIRType &exp_type, uint32_t physical_type_id,
 	                                     bool is_packed, bool relaxed) override;
 	void emit_store_statement(uint32_t lhs_expression, uint32_t rhs_expression) override;
+	void flush_variable_declaration(uint32_t id) override;
 	std::string declare_temporary(uint32_t result_type, uint32_t result_id) override;
 	std::string convert_half_to_string(const SPIRConstant &value, uint32_t col, uint32_t row) override;
 	std::string convert_float_to_string(const SPIRConstant &value, uint32_t col, uint32_t row) override;
 	std::string constant_expression_vector(const SPIRConstant &c, uint32_t vector) override;
 	std::string non_finite_float_expression(uint32_t bits);
 	void emit_subgroup_op(const Instruction &i) override;
+	void emit_single_invocation_subgroup_op(const Instruction &i);
 	void cast_from_variable_load(uint32_t source_id, std::string &expr, const SPIRType &expr_type) override;
 	void cast_to_variable_store(uint32_t target_id, std::string &expr, const SPIRType &expr_type) override;
 	bool skip_argument(uint32_t id) const override;
@@ -217,8 +282,15 @@ private:
 	};
 
 	void emit_resources();
+	void analyze_active_resources();
 	void resolve_binding_conflicts();
-	std::string binding_attributes(uint32_t var_id, bool sampler_part = false);
+	std::string binding_attributes(uint32_t var_id, bool sampler_part = false, uint32_t binding_offset = 0);
+	uint32_t get_resource_array_size(const SPIRType &type, uint32_t var_id) const;
+	bool is_resource_array_variable(uint32_t var_id, uint32_t &array_size) const;
+	void collect_dynamic_resource_accesses(uint32_t id, SmallVector<uint32_t> &out) const;
+	void emit_with_dynamic_resource_switch(uint32_t result_type_id, uint32_t result_id,
+	                                       const SmallVector<uint32_t> &resource_ids,
+	                                       const std::function<void(const std::string &)> &emit_case);
 	void emit_struct_wgsl(SPIRType &type);
 	void prepare_buffer_layouts();
 	uint32_t build_padded_physical_type(uint32_t type_id, bool transpose);
@@ -258,14 +330,22 @@ private:
 	SPIRType::BaseType atomic_basetype(uint32_t ptr_id);
 	SPIRType::BaseType atomic_target_basetype(uint64_t key, SPIRType::BaseType basetype) const;
 	void analyze_atomics();
+	void analyze_unread_images();
+	void analyze_read_write_images();
+	uint32_t buffer_image_layout(uint32_t var_id) const;
+	std::string buffer_image_texel(uint32_t image_id, uint32_t coord_id, bool read_only);
 	void analyze_mutable_temporaries();
 	void analyze_single_store_variables();
-	void analyze_transient_16bit_integers();
+	void analyze_16bit_integers();
+	static bool leaves_16bit_range(Op opcode);
+	void analyze_workgroup_uniform_loads();
+	std::string bitcast_16bit_function(const SPIRType &out_type, const SPIRType &in_type);
 	bool is_16bit_integer_type(uint32_t type_id) const;
 	void mark_atomic_pointer(uint32_t ptr_id, Op opcode);
 	std::string wrap_atomic(const SPIRType &type, const std::string &base, uint64_t key);
 	std::string image_format_to_wgsl(ImageFormat fmt) const;
 	std::string image_access_to_wgsl(const SPIRType &type, uint32_t id);
+	bool is_storage_image_type(const SPIRType &type, uint32_t id);
 
 	void emit_image_query(const Instruction &instruction);
 	void emit_atomic_op(const Instruction &instruction);
@@ -287,6 +367,15 @@ private:
 	// Struct members and variables accessed with atomic operations.
 	std::unordered_set<uint64_t> atomic_members;
 	std::unordered_set<uint32_t> atomic_variables;
+	// Images accessed with atomic operations.
+	std::unordered_set<uint32_t> atomic_images;
+	// Images that are read and written in a format without read_write access.
+	std::unordered_set<uint32_t> read_write_images;
+	std::unordered_set<uint32_t> unread_images;
+
+	// Results of loads from workgroup variables which decide whether a barrier is reached. They are emitted as
+	// workgroupUniformLoad(), because WGSL considers a plain load to be different in every invocation.
+	std::unordered_set<uint32_t> workgroup_uniform_loads;
 	// Signedness of the atomic min / max operations on each struct member or variable, as a mask of
 	// ATOMIC_MIN_MAX_SIGNED and ATOMIC_MIN_MAX_UNSIGNED.
 	std::unordered_map<uint64_t, uint32_t> atomic_min_max_signedness;
@@ -299,7 +388,19 @@ private:
 	// resolved at emission time, since parameter write counts are computed while emitting the callee.
 	std::unordered_set<uint32_t> single_store_variables;
 	std::unordered_map<uint32_t, SmallVector<std::pair<uint32_t, uint32_t>>> variable_call_arguments;
+	bool variable_is_passed_by_pointer(uint32_t var_id) const;
 	bool variable_can_be_let(uint32_t var_id) const;
+
+	// Firefox reads wrong values from function local arrays which are written element by element on some Intel
+	// GPUs, so they are emitted as private variables where possible, see make_array_private().
+	std::unordered_set<uint32_t> private_arrays;
+	SmallVector<uint32_t> private_types; // The types of all private variables.
+	std::unordered_set<std::string> used_local_names; // Names in the functions emitted so far.
+	bool uses_barriers = false;
+	bool type_contains_array(const SPIRType &type) const;
+	uint64_t private_memory_size();
+	bool make_array_private(const SPIRVariable &var);
+	void emit_private_arrays();
 
 	bool requires_inverse_2x2 = false;
 	bool requires_inverse_3x3 = false;
@@ -309,6 +410,7 @@ private:
 	bool requires_clip_distances = false;
 	bool requires_dual_source_blending = false;
 	bool uses_implicit_derivatives = false;
+	bool uses_subpass_input = false;
 	bool requires_non_finite_helper = false;
 	// Set while emitting a type which may be an array sized by a specialization constant.
 	bool allow_override_sized_array = false;
@@ -319,9 +421,56 @@ private:
 	std::unordered_map<uint32_t, uint32_t> resolved_bindings;
 	std::unordered_map<uint32_t, uint32_t> resolved_sampler_bindings;
 
-	// WGSL has no 16-bit integers. If they are only used as truncated intermediates of int to float conversions,
-	// they are carried in 32-bit integers.
-	bool lower_transient_16bit_integers = false;
+	// Explicit bindings for the sampler part of combined image samplers, set by set_sampler_part_binding().
+	std::unordered_map<uint32_t, uint32_t> sampler_part_bindings;
+
+	// Float alias bindings of depth images (set_depth_alias_binding()), and the images and image
+	// parameters whose alias is used.
+	std::unordered_map<uint32_t, uint32_t> depth_alias_bindings;
+	std::unordered_set<uint32_t> depth_aliases_used;
+	uint32_t depth_alias_variable(uint32_t img);
+	// Maps values to a mask of bits of which at least one is set.
+	using NonZeroBits = std::map<std::pair<DepthAliasCondition::Source, uint32_t>, uint32_t>;
+	struct SourceBits
+	{
+		std::pair<DepthAliasCondition::Source, uint32_t> source;
+		uint32_t mask;
+		uint32_t shift;
+	};
+	std::unordered_map<uint32_t, NonZeroBits> depth_alias_conditions;
+	std::unordered_map<uint32_t, const Instruction *> definitions;
+	std::unordered_map<uint32_t, uint32_t> phi_blocks;
+	void analyze_definitions();
+	static NonZeroBits conditions_of_both(NonZeroBits a, const NonZeroBits &b);
+	static NonZeroBits conditions_of_either(const NonZeroBits &a, const NonZeroBits &b);
+	uint32_t single_return_value(uint32_t func) const;
+	bool find_source_bits(uint32_t id, SourceBits &bits, uint32_t depth) const;
+	NonZeroBits conditions_of_true(const CFG &cfg, uint32_t id, uint32_t depth) const;
+	NonZeroBits conditions_of_block(const CFG &cfg, uint32_t block, uint32_t from, uint32_t depth) const;
+	std::string use_depth_alias(uint32_t var, const NonZeroBits &conditions);
+	std::string depth_alias_type(const SPIRType &type) const;
+
+	// Active resources and expanded resource-array elements reachable from the entry point.
+	std::unordered_set<VariableID> active_resource_vars;
+	std::unordered_map<VariableID, std::unordered_set<uint32_t>> active_resource_array_elements;
+
+	struct ResourceArrayAccess
+	{
+		uint32_t var_id = 0;
+		uint32_t index_id = 0;
+		std::string index_expr;
+		uint32_t array_size = 0;
+	};
+	// Dynamically-indexed elements of texture/sampler/image arrays.
+	std::unordered_map<uint32_t, ResourceArrayAccess> resource_array_accesses;
+	std::string resource_gradient_prefix;
+	// Active per-case global name overrides while emitting a dynamic resource array switch.
+	std::unordered_map<uint32_t, std::string> active_resource_override;
+
+	// WGSL has no 16-bit integers. They are carried in 32-bit integers.
+	bool lower_16bit_integers = false;
+	// Helper functions for bitcasts from or to 16-bit integers, by name.
+	std::map<std::string, std::string> bitcast_16bit_functions;
 
 	uint32_t clip_distance_count = 0;
 };

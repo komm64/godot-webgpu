@@ -1023,30 +1023,19 @@ String EditorExportPlatform::_export_customize(const String &p_path, LocalVector
 			// Destination file exists (was not erased) or not needed
 
 			uint64_t mod_time = FileAccess::get_modified_time(p_path);
-			bool cached = fec.source_modified_time == mod_time;
-			if (!cached) {
-				String md5 = FileAccess::get_md5(p_path);
-				if (FileAccess::exists(p_path + ".import")) {
-					md5 += FileAccess::get_md5(p_path + ".import");
-				}
-				cached = fec.source_md5 == md5;
+			if (fec.source_modified_time == mod_time) {
+				// Cached (modified time matches).
+				fec.used = true;
+				return fec.saved_path.is_empty() ? p_path : fec.saved_path;
 			}
 
-			// The ordered plugin list is part of the export configuration hash. A missing
-			// field (e.g. an old cache) must still let a plugin request a fresh traversal.
-			if (cached) {
-				fec.plugin_data.resize(customize_resources_plugins.size());
-				for (uint32_t i = 0; i < customize_resources_plugins.size(); i++) {
-					if (!customize_resources_plugins[i]->_can_reuse_customized_file(p_path, fec.plugin_data[i])) {
-						cached = false;
-						break;
-					}
-				}
+			String md5 = FileAccess::get_md5(p_path);
+			if (FileAccess::exists(p_path + ".import")) {
+				// Also consider the import file in the string
+				md5 += FileAccess::get_md5(p_path + ".import");
 			}
-			if (cached) {
-				for (uint32_t i = 0; i < customize_resources_plugins.size(); i++) {
-					customize_resources_plugins[i]->_reuse_customized_file(fec.plugin_data[i]);
-				}
+			if (fec.source_md5 == md5) {
+				// Cached (md5 matches).
 				fec.source_modified_time = mod_time;
 				fec.used = true;
 				return fec.saved_path.is_empty() ? p_path : fec.saved_path;
@@ -1065,11 +1054,6 @@ String EditorExportPlatform::_export_customize(const String &p_path, LocalVector
 	}
 
 	fec.source_md5 = md5;
-
-	// One owner for scene nodes and nested resources whose own path may be empty.
-	for (Ref<EditorExportPlugin> &plugin : customize_resources_plugins) {
-		plugin->_begin_customize_file();
-	}
 
 	// Check if it should convert
 
@@ -1146,9 +1130,6 @@ String EditorExportPlatform::_export_customize(const String &p_path, LocalVector
 	}
 
 	fec.saved_path = save_path;
-	for (Ref<EditorExportPlugin> &plugin : customize_resources_plugins) {
-		fec.plugin_data.push_back(plugin->_end_customize_file(p_path));
-	}
 
 	export_cache[p_path] = fec;
 
@@ -1508,15 +1489,12 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			String l = f->get_line();
 			while (l != String()) {
 				Vector<String> fields = l.split("::");
-				if (fields.size() >= 4) {
+				if (fields.size() == 4) {
 					FileExportCache fec;
 					const String &path = fields[0];
 					fec.source_md5 = fields[1].strip_edges();
 					fec.source_modified_time = fields[2].strip_edges().to_int();
 					fec.saved_path = fields[3];
-					for (int i = 4; i < fields.size(); i++) {
-						fec.plugin_data.push_back(fields[i].uri_decode());
-					}
 					fec.used = false; // Assume unused until used.
 					export_cache[path] = fec;
 				}
@@ -1761,13 +1739,6 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			for (const KeyValue<String, FileExportCache> &E : export_cache) {
 				if (E.value.used) { // May be old, unused
 					String l = E.key + "::" + E.value.source_md5 + "::" + itos(E.value.source_modified_time) + "::" + E.value.saved_path;
-					int count = E.value.plugin_data.size();
-					while (count > 0 && E.value.plugin_data[count - 1].is_empty()) {
-						count--;
-					}
-					for (int i = 0; i < count; i++) {
-						l += "::" + E.value.plugin_data[i].uri_encode();
-					}
 					f->store_line(l);
 				}
 			}

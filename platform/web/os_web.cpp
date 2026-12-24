@@ -35,8 +35,10 @@
 #include "godot_js.h"
 #include "ip_web.h"
 #include "net_socket_web.h"
+#include "web_callback.h"
 
 #include "core/io/file_access.h"
+#include "core/object/callable_mp.h"
 #include "core/os/main_loop.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
@@ -252,6 +254,11 @@ void OS_Web::dir_access_remove_callback(const String &p_file) {
 }
 
 void OS_Web::update_pwa_state_callback() {
+	if (web_callback_must_defer()) {
+		callable_mp_static(OS_Web::update_pwa_state_callback).call_deferred();
+		return;
+	}
+
 	if (OS_Web::get_singleton()) {
 		OS_Web::get_singleton()->pwa_is_waiting = true;
 	}
