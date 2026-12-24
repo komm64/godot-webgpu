@@ -725,7 +725,7 @@ protected:
 	void branch_to_continue(BlockID from, BlockID to);
 	void branch(BlockID from, uint32_t cond, BlockID true_block, BlockID false_block);
 	void flush_phi(BlockID from, BlockID to);
-	void flush_variable_declaration(uint32_t id);
+	virtual void flush_variable_declaration(uint32_t id);
 	void flush_undeclared_variables(SPIRBlock &block);
 	void emit_variable_temporary_copies(const SPIRVariable &var);
 

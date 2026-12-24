@@ -1111,6 +1111,9 @@ Patches:
   independently of block order.
 - `0023-uniform-copies-in-functions.patch` (Godot-specific): load the uniform blocks of `0021` into a local
   variable of every function which reads them, so that barriers can depend on them.
+- `0024-local-arrays-as-private.patch` (Godot-specific): emit function local arrays which are not initialized
+  as private variables, because Firefox reads wrong values from them on some Intel GPUs. Arrays stay local when
+  they are passed by pointer, in shaders with barriers, and beyond the 8192 bytes WGSL allows.
 
 
 ## spirv-headers

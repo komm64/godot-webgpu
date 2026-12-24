@@ -259,6 +259,7 @@ The patch numbers below correspond to `thirdparty/spirv-cross-wgsl/patches/`.
 | 0021 | Rebuild packed uniforms from vectors and pack half-float bitcasts. |
 | 0022 | Fix integer extension, gradients before switches, formats and read tracking. |
 | 0023 | Keep values of rebuilt uniforms uniform, so that they can guard barriers. |
+| 0024 | Declare local arrays as private variables, which Firefox reads correctly on Intel. |
 
 **Binding allocation.** The driver uses at most four groups. The container
 assigns dense binding numbers within each set across stages. Push constants

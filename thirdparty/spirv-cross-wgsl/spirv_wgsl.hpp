@@ -250,6 +250,7 @@ protected:
 	std::string convert_row_major_matrix(std::string exp_str, const SPIRType &exp_type, uint32_t physical_type_id,
 	                                     bool is_packed, bool relaxed) override;
 	void emit_store_statement(uint32_t lhs_expression, uint32_t rhs_expression) override;
+	void flush_variable_declaration(uint32_t id) override;
 	std::string declare_temporary(uint32_t result_type, uint32_t result_id) override;
 	std::string convert_half_to_string(const SPIRConstant &value, uint32_t col, uint32_t row) override;
 	std::string convert_float_to_string(const SPIRConstant &value, uint32_t col, uint32_t row) override;
@@ -387,7 +388,19 @@ private:
 	// resolved at emission time, since parameter write counts are computed while emitting the callee.
 	std::unordered_set<uint32_t> single_store_variables;
 	std::unordered_map<uint32_t, SmallVector<std::pair<uint32_t, uint32_t>>> variable_call_arguments;
+	bool variable_is_passed_by_pointer(uint32_t var_id) const;
 	bool variable_can_be_let(uint32_t var_id) const;
+
+	// Firefox reads wrong values from function local arrays which are written element by element on some Intel
+	// GPUs, so they are emitted as private variables where possible, see make_array_private().
+	std::unordered_set<uint32_t> private_arrays;
+	SmallVector<uint32_t> private_types; // The types of all private variables.
+	std::unordered_set<std::string> used_local_names; // Names in the functions emitted so far.
+	bool uses_barriers = false;
+	bool type_contains_array(const SPIRType &type) const;
+	uint64_t private_memory_size();
+	bool make_array_private(const SPIRVariable &var);
+	void emit_private_arrays();
 
 	bool requires_inverse_2x2 = false;
 	bool requires_inverse_3x3 = false;
