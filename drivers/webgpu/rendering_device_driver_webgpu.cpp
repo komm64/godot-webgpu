@@ -33,6 +33,7 @@
 #include "rendering_context_driver_webgpu.h"
 
 #include "core/config/project_settings.h"
+#include "core/io/marshalls.h"
 #include "core/math/math_funcs.h"
 #include "core/os/os.h"
 
@@ -1461,6 +1462,10 @@ static bool _integer_or_stencil_format(WGPUTextureFormat fmt) {
 	}
 }
 
+static bool _is_bc1(WGPUTextureFormat p_format) {
+	return p_format == WGPUTextureFormat_BC1RGBAUnorm || p_format == WGPUTextureFormat_BC1RGBAUnormSrgb;
+}
+
 // Resolves the view's swizzle. Nothing is needed when it restates the format's defaults
 // (missing channels read 0, alpha 1). Otherwise sampled views get it through
 // "texture-component-swizzle" (emdawnwebgpu has no field for it; library_godot_webgpu.js
@@ -1493,9 +1498,52 @@ void RenderingDeviceDriverWebGPU::_set_view_swizzle(Texture *p_tex, const Textur
 	} else if (_integer_or_stencil_format(format) || _wgpu_format_has_depth(format) || p_tex->format.samples != TEXTURE_SAMPLES_1 || p_tex->view_dim == WGPUTextureViewDimension_1D) {
 		WARN_PRINT_ONCE("WebGPU: without texture-component-swizzle, non-default swizzles on integer, depth/stencil, multisampled or 1D textures are ignored.");
 	} else {
-		// Uploaded RGB already has an opaque alpha. Only what the GPU writes or copies can differ from it.
-		p_tex->swizzled_copy = (changed & 7U) || (p_tex->format.usage_bits & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_STORAGE_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT));
+		// Uploaded RGB already has an opaque alpha. Only what the GPU writes or copies can differ from it, and
+		// BC1, which WebGPU always samples with its transparent texels. Those are rare in an RGB
+		// texture, and the copy takes eight times its memory, so it waits until an upload has any.
+		const bool needed = (changed & 7U) || (p_tex->format.usage_bits & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_STORAGE_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT));
+		p_tex->copy_if_transparent = !needed && _is_bc1(format);
+		p_tex->swizzled_copy = needed || p_tex->copy_if_transparent;
 	}
+}
+
+// Whether any texel has the fourth colour of a three-colour block.
+static bool _bc1_has_transparent_texels(const uint8_t *p_data, uint64_t p_data_size, uint32_t p_bytes_per_row, uint32_t p_blocks_wide, uint32_t p_rows) {
+	for (uint64_t row = 0; row < p_rows; row++) {
+		const uint64_t start = row * p_bytes_per_row;
+		for (uint64_t offset = start; offset < start + p_blocks_wide * 8ULL && offset + 8 <= p_data_size; offset += 8) {
+			const uint8_t *block = p_data + offset;
+			if (decode_uint16(block) <= decode_uint16(block + 2)) {
+				const uint32_t indices = decode_uint32(block + 4);
+				if (indices & (indices >> 1) & 0x55555555U) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+bool RenderingDeviceDriverWebGPU::_upload_has_transparent_texels(const ReplayState &r_state, const Buffer *p_src, const WGPUTexelCopyBufferLayout &p_layout, const WGPUExtent3D &p_size) const {
+	const uint8_t *data = nullptr;
+	uint64_t size = 0;
+	if (r_state.writes) {
+		// The worker can already be reusing the buffer.
+		for (const StagingWrite &write : *r_state.writes) {
+			if (write.buffer == p_src && write.offset <= p_layout.offset && p_layout.offset < write.offset + write.bytes.size()) {
+				const uint64_t skip = p_layout.offset - write.offset;
+				if (write.bytes.size() - skip > size) {
+					data = write.bytes.ptr() + skip;
+					size = write.bytes.size() - skip;
+				}
+			}
+		}
+	} else if (p_src->cpu && !p_src->is_dynamic() && p_layout.offset < p_src->alloc_size && !gpu_written_buffers.has(const_cast<Buffer *>(p_src))) {
+		data = p_src->cpu + p_layout.offset;
+		size = p_src->alloc_size - p_layout.offset;
+	}
+	// Assume the worst of data that only the GPU has.
+	return !data || _bc1_has_transparent_texels(data, size, p_layout.bytesPerRow, (p_size.width + 3) / 4, p_layout.rowsPerImage * p_size.depthOrArrayLayers);
 }
 
 uint64_t RenderingDeviceDriverWebGPU::_compute_texture_size(const TextureFormat &p_format) const {
@@ -2599,7 +2647,7 @@ void RenderingDeviceDriverWebGPU::_prewrite_copy_sources(WGPUQueue p_queue, Vect
 
 Error RenderingDeviceDriverWebGPU::_upload_cpu_buffer_range(ReplayState &r_state, Buffer *p_buf, uint64_t p_offset, uint64_t p_size) {
 	UploadedRange range;
-	if (r_state.detached || !_get_upload_range(p_buf, p_offset, p_size, range)) {
+	if (r_state.writes || !_get_upload_range(p_buf, p_offset, p_size, range)) {
 		return OK;
 	}
 	const uint64_t aligned_start = range.start;
@@ -3930,6 +3978,10 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 						if (err != OK) {
 							return err;
 						}
+						Texture *owner = tex->owner ? tex->owner : tex;
+						if (!features.component_swizzle && !owner->transparent_texels && _is_bc1(tex->wgpu_format)) {
+							owner->transparent_texels = _upload_has_transparent_texels(r_state, buf, buf_info.layout, copy_size);
+						}
 					}
 					if (_get_unpacked_format(tex->format.format)) {
 						ERR_CONTINUE_MSG(tex->view_dim == WGPUTextureViewDimension_1D || tex->format.samples != TEXTURE_SAMPLES_1, "WebGPU: format conversion requires a single-sampled 2D or 3D texture.");
@@ -4699,7 +4751,7 @@ Error RenderingDeviceDriverWebGPU::_execute(VectorView<CommandBufferID> p_cmd_bu
 		};
 
 		ReplayState state;
-		state.detached = p_writes != nullptr;
+		state.writes = p_writes;
 		state.queue = queue;
 		state.encoder = wgpuDeviceCreateCommandEncoder(device, nullptr);
 		if (!state.encoder) {
