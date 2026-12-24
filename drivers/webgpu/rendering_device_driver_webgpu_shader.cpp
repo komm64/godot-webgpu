@@ -467,6 +467,8 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 	p_shader->omitted_bindings.resize(total_groups);
 	p_shader->float_texture_bindings.resize(total_groups);
 	p_shader->flat_texture_bindings.resize(total_groups);
+	p_shader->swizzled_texture_bindings.resize(total_groups);
+	p_shader->writable_image_bindings.resize(total_groups);
 	p_shader->buffer_image_bindings.resize(total_groups);
 
 	// Textures and samplers that no stage uses stay out of the layout: their declared type
@@ -478,6 +480,9 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 			return;
 		}
 		group_entries[p_group].push_back(p_entry);
+		if (!features.component_swizzle && (p_entry.texture.sampleType == WGPUTextureSampleType_Float || p_entry.texture.sampleType == WGPUTextureSampleType_UnfilterableFloat)) {
+			_bitset_set(p_shader->swizzled_texture_bindings[p_group], p_entry.binding);
+		}
 		// Depth binds directly to unfilterable-float slots (also multisampled ones, which a copy can't serve).
 		if (p_entry.texture.sampleType == WGPUTextureSampleType_Float) {
 			_bitset_set(p_shader->float_texture_bindings[p_group], p_entry.binding);
@@ -607,6 +612,9 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 						entry.binding = ud.wgpu_binding + j;
 						entry.visibility = get_binding_vis(ud, j);
 						is_used = is_used || entry.visibility != WGPUShaderStage_None;
+						if (!features.component_swizzle && entry.visibility != WGPUShaderStage_None && !as_sampled && ud.storage_access != WEBGPU_STORAGE_ACCESS_READ_ONLY) {
+							_bitset_set(p_shader->writable_image_bindings[set_idx], entry.binding);
+						}
 						if (as_sampled) {
 							entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind), features.float32_filterable);
 							entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
@@ -1053,10 +1061,10 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 
 		for (uint32_t j = 0; j < b.texture_count; j++) {
 			Texture *tex = uset->textures[b.texture_offset + j];
-			if (_wgpu_format_has_depth(tex->wgpu_format)) {
-				uset->depth_bindings.push_back({ b.wgpu_binding + j, tex });
+			if (tex->swizzled_copy || _wgpu_format_has_depth(tex->wgpu_format)) {
+				uset->copied_bindings.push_back({ b.wgpu_binding + j, tex });
 				if (b.depth_alias_binding != UINT32_MAX) {
-					uset->depth_bindings.push_back({ b.depth_alias_binding, tex });
+					uset->copied_bindings.push_back({ b.depth_alias_binding, tex });
 				}
 			}
 		}
@@ -1157,11 +1165,13 @@ void RenderingDeviceDriverWebGPU::_buffer_images_collect(ReplayState &r_state, c
 	}
 }
 
-// Collects the outdated float copies that a draw or dispatch with this state can read.
-void RenderingDeviceDriverWebGPU::_request_depth_float_copies(const Pipeline *p_pipeline, const UniformSet *const *p_sets, const LocalVector<uint8_t> &p_push_constants) {
+// Collects the outdated sampled copies that a draw or dispatch with this state can read.
+void RenderingDeviceDriverWebGPU::_request_sampled_copies(const Pipeline *p_pipeline, const UniformSet *const *p_sets, const LocalVector<uint8_t> &p_push_constants) {
 	const Shader *shader = p_pipeline->shader;
-	auto is_read = [&](uint32_t p_group, uint32_t p_binding) {
-		if (!_bitset_test(shader->float_texture_bindings[p_group], p_binding)) {
+	auto is_read = [&](uint32_t p_group, const UniformSet::CopiedBinding &p_copy) {
+		const uint32_t p_binding = p_copy.binding;
+		const LocalVector<uint64_t> &slots = p_copy.texture->swizzled_copy ? shader->swizzled_texture_bindings[p_group] : shader->float_texture_bindings[p_group];
+		if (!_bitset_test(slots, p_binding)) {
 			return false;
 		}
 		for (uint32_t i = 0; i < shader->conditional_aliases.size(); i++) {
@@ -1184,14 +1194,23 @@ void RenderingDeviceDriverWebGPU::_request_depth_float_copies(const Pipeline *p_
 		if (!p_sets[g]) {
 			continue;
 		}
-		for (const UniformSet::DepthBinding &depth : p_sets[g]->depth_bindings) {
-			if (!is_read(g, depth.binding)) {
+		for (const UniformSet::CopiedBinding &binding : p_sets[g]->copied_bindings) {
+			if (!is_read(g, binding)) {
 				continue;
 			}
-			DepthFloatCopy *copy = _depth_float_copy_get(depth.texture);
+			SampledCopy *copy = _sampled_copy_get(binding.texture);
 			if (copy && copy->dirty) {
 				copy->dirty = false;
-				pending_depth_float_copies.push_back(copy);
+				pending_sampled_copies.push_back(copy);
+			}
+		}
+		if (storage_copy_count && !shader->writable_image_bindings[g].is_empty()) {
+			for (const UniformSet::Binding &b : p_sets[g]->bindings) {
+				for (uint32_t i = 0; b.type == UNIFORM_TYPE_IMAGE && i < b.texture_count; i++) {
+					if (_bitset_test(shader->writable_image_bindings[g], b.wgpu_binding + i)) {
+						_mark_sampled_copies_dirty(p_sets[g]->textures[b.texture_offset + i]);
+					}
+				}
 			}
 		}
 	}
@@ -1255,11 +1274,26 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 	// A depth texture in a float slot is read through its float copy (see the README).
 	const LocalVector<uint64_t> &float_slots = p_shader->float_texture_bindings[p_group];
 	const LocalVector<uint64_t> &flat_slots = p_shader->flat_texture_bindings[p_group];
+	auto uses_copy = [&](const Texture *p_tex, uint32_t p_binding) {
+		return p_tex->swizzled_copy ? _bitset_test(p_shader->swizzled_texture_bindings[p_group], p_binding) : (_wgpu_format_has_depth(p_tex->wgpu_format) && _bitset_test(float_slots, p_binding));
+	};
 	auto texture_view_for = [&](Texture *p_tex, uint32_t p_binding) {
-		if (_wgpu_format_has_depth(p_tex->wgpu_format) && _bitset_test(float_slots, p_binding)) {
-			// Without a copy, no draw or dispatch has read it.
-			const DepthFloatCopy *copy = _depth_float_copy_find(p_tex);
-			return copy ? copy->view : _depth_placeholder_view(p_tex->view_dim);
+		const bool flat = p_tex->view_dim == WGPUTextureViewDimension_2DArray && _bitset_test(flat_slots, p_binding);
+		if (uses_copy(p_tex, p_binding)) {
+			SampledCopy *copy = p_tex->sampled_copy;
+			if (!copy) {
+				return _sampled_placeholder_view(flat ? WGPUTextureViewDimension_2D : p_tex->view_dim);
+			}
+			if (!flat) {
+				return copy->view;
+			}
+			if (!copy->flat_view) {
+				WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+				vd.dimension = WGPUTextureViewDimension_2D;
+				vd.arrayLayerCount = 1;
+				copy->flat_view = wgpuTextureCreateView(copy->tex, &vd);
+			}
+			return copy->flat_view;
 		}
 		if (_wgpu_format_has_stencil(p_tex->wgpu_format) && _wgpu_format_has_depth(p_tex->wgpu_format)) {
 			// Sampling sees one aspect; attachments keep the all-aspect view.
@@ -1275,7 +1309,7 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 			}
 			return p_tex->depth_view;
 		}
-		if (p_tex->view_dim == WGPUTextureViewDimension_2DArray && _bitset_test(flat_slots, p_binding)) {
+		if (flat) {
 			if (!p_tex->flat_view) {
 				p_tex->flat_view = _create_layer_view(p_tex, 0, p_tex->mip_count, true);
 			}
@@ -1379,10 +1413,9 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 		}
 	}
 
-	for (const UniformSet::DepthBinding &depth : p_set->depth_bindings) {
-		if (_bitset_test(float_slots, depth.binding)) {
-			const DepthFloatCopy *copy = _depth_float_copy_find(depth.texture);
-			key.push_back(uint64_t(uintptr_t(copy ? copy->view : nullptr)));
+	for (const UniformSet::CopiedBinding &binding : p_set->copied_bindings) {
+		if (uses_copy(binding.texture, binding.binding)) {
+			key.push_back(uint64_t(uintptr_t(texture_view_for(binding.texture, binding.binding))));
 		}
 	}
 

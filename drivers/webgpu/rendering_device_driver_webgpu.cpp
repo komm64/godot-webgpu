@@ -1362,33 +1362,70 @@ static uint32_t _wgpu_format_channel_count(WGPUTextureFormat p_format) {
 	}
 }
 
-// Gives the next wgpuTextureCreateView a "texture-component-swizzle" swizzle
-// (emdawnwebgpu has no field for it; library_godot_webgpu.js adds it). Skipped
-// when the swizzle restates the format's defaults (missing channels read 0, alpha
-// 1). A swizzled view is sampled only (the JS side narrows its usage to
-// TEXTURE_BINDING), so render targets still get one: an opaque viewport's
-// texture reads alpha as 1 through it.
-void RenderingDeviceDriverWebGPU::_prepare_view_swizzle(WGPUTexture p_tex, WGPUTextureFormat p_view_format, const TextureSwizzle p_swizzle[4]) const {
-	if (!(wgpuTextureGetUsage(p_tex) & WGPUTextureUsage_TextureBinding)) {
+static bool _integer_or_stencil_format(WGPUTextureFormat fmt) {
+	switch (fmt) {
+		// Integer and stencil formats never filter.
+		case WGPUTextureFormat_R8Uint:
+		case WGPUTextureFormat_R8Sint:
+		case WGPUTextureFormat_RG8Uint:
+		case WGPUTextureFormat_RG8Sint:
+		case WGPUTextureFormat_RGBA8Uint:
+		case WGPUTextureFormat_RGBA8Sint:
+		case WGPUTextureFormat_R16Uint:
+		case WGPUTextureFormat_R16Sint:
+		case WGPUTextureFormat_RG16Uint:
+		case WGPUTextureFormat_RG16Sint:
+		case WGPUTextureFormat_RGBA16Uint:
+		case WGPUTextureFormat_RGBA16Sint:
+		case WGPUTextureFormat_R32Uint:
+		case WGPUTextureFormat_R32Sint:
+		case WGPUTextureFormat_RG32Uint:
+		case WGPUTextureFormat_RG32Sint:
+		case WGPUTextureFormat_RGBA32Uint:
+		case WGPUTextureFormat_RGBA32Sint:
+		case WGPUTextureFormat_RGB10A2Uint:
+		case WGPUTextureFormat_Stencil8:
+			return true;
+
+		default:
+			return false;
+	}
+}
+
+// Resolves the view's swizzle. Nothing is needed when it restates the format's defaults
+// (missing channels read 0, alpha 1). Otherwise sampled views get it through
+// "texture-component-swizzle" (emdawnwebgpu has no field for it; library_godot_webgpu.js
+// adds it and narrows the view's usage to TEXTURE_BINDING), or shaders read a sampled copy.
+void RenderingDeviceDriverWebGPU::_set_view_swizzle(Texture *p_tex, const TextureView &p_view) const {
+	TextureSwizzle swizzle[4];
+	if (!_resolve_swizzle(p_view, swizzle) || !(p_tex->usage & WGPUTextureUsage_TextureBinding)) {
 		return;
 	}
-	const uint32_t channels = _wgpu_format_channel_count(p_view_format);
-	static const char CHARS[] = { '?', '0', '1', 'r', 'g', 'b', 'a' }; // TextureSwizzle order.
-	char code[5] = {};
-	bool is_default = true;
+	const WGPUTextureFormat format = _format_to_wgpu(p_tex->view_format);
+	const uint32_t channels = _wgpu_format_channel_count(format);
+	static const char CHARS[] = "?01rgba";
+	uint32_t changed = 0;
 	for (uint32_t i = 0; i < 4; i++) {
-		TextureSwizzle s = p_swizzle[i];
+		TextureSwizzle s = swizzle[i];
 		if (s >= TEXTURE_SWIZZLE_R && uint32_t(s - TEXTURE_SWIZZLE_R) >= channels) {
-			s = (s == TEXTURE_SWIZZLE_A) ? TEXTURE_SWIZZLE_ONE : TEXTURE_SWIZZLE_ZERO;
+			s = s == TEXTURE_SWIZZLE_A ? TEXTURE_SWIZZLE_ONE : TEXTURE_SWIZZLE_ZERO;
 		}
 		const TextureSwizzle def = (i < channels) ? TextureSwizzle(TEXTURE_SWIZZLE_R + i) : ((i == 3) ? TEXTURE_SWIZZLE_ONE : TEXTURE_SWIZZLE_ZERO);
-		is_default = is_default && s == def;
-		code[i] = CHARS[s];
+		if (s != def) {
+			changed |= 1U << i;
+		}
+		p_tex->swizzle[i] = CHARS[s];
 	}
-	if (!is_default && !features.component_swizzle) {
-		WARN_PRINT_ONCE("WebGPU: texture-component-swizzle is unavailable. Non-default texture swizzles are ignored.");
-	} else if (!is_default) {
-		godot_js_webgpu_next_view_swizzle(code);
+	if (!changed) {
+		return;
+	}
+	if (features.component_swizzle) {
+		p_tex->needs_shader_swizzle = true;
+	} else if (_integer_or_stencil_format(format) || _wgpu_format_has_depth(format) || p_tex->format.samples != TEXTURE_SAMPLES_1 || p_tex->view_dim == WGPUTextureViewDimension_1D) {
+		WARN_PRINT_ONCE("WebGPU: without texture-component-swizzle, non-default swizzles on integer, depth/stencil, multisampled or 1D textures are ignored.");
+	} else {
+		// Uploaded RGB already has an opaque alpha. Only what the GPU writes can differ from it.
+		p_tex->swizzled_copy = (changed & 7U) || (p_tex->format.usage_bits & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_STORAGE_BIT));
 	}
 }
 
@@ -1533,7 +1570,8 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 	tex->mip_count = tex_desc.mipLevelCount;
 	tex->base_layer = 0;
 	tex->layer_count = view_layer_count;
-	tex->needs_shader_swizzle = _resolve_swizzle(p_view, tex->swizzle);
+	tex->usage = wgpu_usage;
+	_set_view_swizzle(tex, p_view);
 	tex->view_formats = std::move(view_formats);
 	tex->alloc_size = alloc_size;
 
@@ -1543,7 +1581,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 		ERR_FAIL_NULL_MSG(wgpu_tex, "WebGPU: failed to create texture.");
 		_view_usage_for_format(view_desc, wgpu_tex, wgpu_format);
 		if (tex->needs_shader_swizzle) {
-			_prepare_view_swizzle(wgpu_tex, view_desc.format, tex->swizzle);
+			godot_js_webgpu_next_view_swizzle(tex->swizzle);
 		}
 		WGPUTextureView wgpu_view = wgpuTextureCreateView(wgpu_tex, &view_desc);
 		if (!wgpu_view) {
@@ -1595,7 +1633,8 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared(TextureID p_or
 	shared->mip_count = owner->mip_count;
 	shared->base_layer = 0;
 	shared->layer_count = owner->layer_count;
-	shared->needs_shader_swizzle = _resolve_swizzle(p_view, shared->swizzle);
+	shared->usage = owner->usage;
+	_set_view_swizzle(shared, p_view);
 	shared->alloc_size = 0;
 
 	return _create_shared_view(shared, view_desc);
@@ -1607,7 +1646,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::_create_shared_view(Texture *p_share
 		ERR_FAIL_NULL(owner->tex);
 		_view_usage_for_format(p_desc, owner->tex, wgpuTextureGetFormat(owner->tex));
 		if (p_shared->needs_shader_swizzle) {
-			_prepare_view_swizzle(owner->tex, p_desc.format, p_shared->swizzle);
+			godot_js_webgpu_next_view_swizzle(p_shared->swizzle);
 		}
 		WGPUTextureView wgpu_view = wgpuTextureCreateView(owner->tex, &p_desc);
 		ERR_FAIL_NULL_MSG(wgpu_view, "WebGPU: failed to create shared texture view.");
@@ -1675,7 +1714,8 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared_from_slice(Tex
 	shared->mip_count = p_mipmaps;
 	shared->base_layer = base_layer;
 	shared->layer_count = layer_count;
-	shared->needs_shader_swizzle = _resolve_swizzle(p_view, shared->swizzle);
+	shared->usage = owner->usage;
+	_set_view_swizzle(shared, p_view);
 	shared->alloc_size = 0;
 
 	return _create_shared_view(shared, view_desc);
@@ -1688,7 +1728,7 @@ void RenderingDeviceDriverWebGPU::texture_free(TextureID p_texture) {
 void RenderingDeviceDriverWebGPU::_texture_free(TextureID p_texture) {
 	ERR_FAIL_COND(!p_texture);
 	Texture *tex = reinterpret_cast<Texture *>(uintptr_t(p_texture.id));
-	_free_depth_float_copy(tex);
+	_free_sampled_copy(tex);
 	_free_buffer_image(tex);
 	_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, tex->view, tex->last_use_generation);
 	_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, tex->depth_view, tex->last_use_generation);
@@ -1989,30 +2029,11 @@ bool RenderingDeviceDriverWebGPU::sampler_is_format_supported_for_filter(DataFor
 		return false;
 	}
 
-	switch (fmt) {
-		// Integer and stencil formats never filter.
-		case WGPUTextureFormat_R8Uint:
-		case WGPUTextureFormat_R8Sint:
-		case WGPUTextureFormat_RG8Uint:
-		case WGPUTextureFormat_RG8Sint:
-		case WGPUTextureFormat_RGBA8Uint:
-		case WGPUTextureFormat_RGBA8Sint:
-		case WGPUTextureFormat_R16Uint:
-		case WGPUTextureFormat_R16Sint:
-		case WGPUTextureFormat_RG16Uint:
-		case WGPUTextureFormat_RG16Sint:
-		case WGPUTextureFormat_RGBA16Uint:
-		case WGPUTextureFormat_RGBA16Sint:
-		case WGPUTextureFormat_R32Uint:
-		case WGPUTextureFormat_R32Sint:
-		case WGPUTextureFormat_RG32Uint:
-		case WGPUTextureFormat_RG32Sint:
-		case WGPUTextureFormat_RGBA32Uint:
-		case WGPUTextureFormat_RGBA32Sint:
-		case WGPUTextureFormat_RGB10A2Uint:
-		case WGPUTextureFormat_Stencil8:
-			return false;
+	if (_integer_or_stencil_format(fmt)) {
+		return false;
+	}
 
+	switch (fmt) {
 		// 32-bit float formats require float32-filterable for linear filtering.
 		case WGPUTextureFormat_R32Float:
 		case WGPUTextureFormat_RG32Float:
@@ -2709,7 +2730,7 @@ WGPUTextureView RenderingDeviceDriverWebGPU::_create_layer_view(const Texture *p
 	vd.arrayLayerCount = 1;
 	_view_usage_for_format(vd, p_tex->tex, wgpuTextureGetFormat(p_tex->tex));
 	if (p_sampled && p_tex->needs_shader_swizzle) {
-		_prepare_view_swizzle(p_tex->tex, vd.format, p_tex->swizzle);
+		godot_js_webgpu_next_view_swizzle(p_tex->swizzle);
 	}
 	return wgpuTextureCreateView(p_tex->tex, &vd);
 }
@@ -2803,7 +2824,7 @@ void RenderingDeviceDriverWebGPU::_scan_subpass(ReplayState &r_state) {
 			case WebGPUCommandList::CmdType::DRAW_INDIRECT_COUNT:
 			case WebGPUCommandList::CmdType::DRAW_INDEXED_INDIRECT_COUNT: {
 				if (changed && pipeline && pipeline->shader) {
-					_request_depth_float_copies(pipeline, sets, replay_scan_push_constants);
+					_request_sampled_copies(pipeline, sets, replay_scan_push_constants);
 					_buffer_images_collect(r_state, pipeline->shader, sets);
 					if (sample_count) {
 						*sample_count = pipeline->sample_count;
@@ -2817,7 +2838,7 @@ void RenderingDeviceDriverWebGPU::_scan_subpass(ReplayState &r_state) {
 				break;
 		}
 	}
-	_fill_depth_float_copies(r_state);
+	_fill_sampled_copies(r_state);
 }
 
 void RenderingDeviceDriverWebGPU::_begin_subpass(ReplayState &r_state, const AttachmentClear *p_clear_overrides, uint32_t p_clear_override_count) {
@@ -3047,8 +3068,21 @@ void RenderingDeviceDriverWebGPU::_begin_attachment_pass(ReplayState &r_state, c
 	rp_desc.colorAttachments = replay_color_attachments.is_empty() ? nullptr : replay_color_attachments.ptr();
 	rp_desc.depthStencilAttachment = has_ds ? &dsa : nullptr;
 
+	if (!features.component_swizzle && !sampled_copies.is_empty()) {
+		auto mark_written = [&](const AttachmentReference &p_ref) {
+			if (p_ref.attachment < fb->attachments.size() && fb->attachments[p_ref.attachment]) {
+				_mark_sampled_copies_dirty(fb->attachments[p_ref.attachment]);
+			}
+		};
+		for (const AttachmentReference &ref : sp.color_references) {
+			mark_written(ref);
+		}
+		for (const AttachmentReference &ref : sp.resolve_references) {
+			mark_written(ref);
+		}
+	}
 	if (depth_written) {
-		_mark_depth_float_copies_dirty(depth_written);
+		_mark_sampled_copies_dirty(depth_written);
 	}
 	if (!p_initial_clear) {
 		_buffer_images_copy(r_state, true);
@@ -3419,10 +3453,10 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 		_buffer_images_collect(r_state, shader, sets);
 	}
 
-	_request_depth_float_copies(pipe, sets, r_state.push_constants_data);
-	if (!pending_depth_float_copies.is_empty()) {
+	_request_sampled_copies(pipe, sets, r_state.push_constants_data);
+	if (!pending_sampled_copies.is_empty()) {
 		_end_compute_pass(r_state);
-		_fill_depth_float_copies(r_state);
+		_fill_sampled_copies(r_state);
 	}
 
 	if (!r_state.compute_encoder) {
@@ -3708,7 +3742,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				_mark_texture_used(dst);
 				_record_texture_used_in_batch(src);
 				_record_texture_used_in_batch(dst);
-				_mark_depth_float_copies_dirty(dst);
+				_mark_sampled_copies_dirty(dst);
 
 				const bool src_is_3d = (src->format.texture_type == TEXTURE_TYPE_3D);
 				const bool dst_is_3d = (dst->format.texture_type == TEXTURE_TYPE_3D);
@@ -3779,7 +3813,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				_mark_texture_used(tex);
 				_record_texture_used_in_batch(tex);
 				if (is_b2t) {
-					_mark_depth_float_copies_dirty(tex);
+					_mark_sampled_copies_dirty(tex);
 				}
 
 				const bool is_3d = (tex->format.texture_type == TEXTURE_TYPE_3D);
@@ -3897,7 +3931,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				_mark_texture_used(dst);
 				_record_texture_used_in_batch(src);
 				_record_texture_used_in_batch(dst);
-				_mark_depth_float_copies_dirty(dst);
+				_mark_sampled_copies_dirty(dst);
 			} break;
 
 			case WebGPUCommandList::CmdType::CLEAR_COLOR_TEXTURE: {
@@ -3905,6 +3939,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				ERR_FAIL_COND_V_MSG(r_state.pass_encoder != nullptr, ERR_INVALID_DATA, "WebGPU: command_clear_color_texture replayed inside an open render pass.");
 				Texture *tex = reinterpret_cast<Texture *>(uintptr_t(cmd.clear_color_texture.texture.id));
 				ERR_CONTINUE(!tex || !tex->tex);
+				_mark_sampled_copies_dirty(tex);
 
 				const TextureSubresourceRange &sr = cmd.clear_color_texture.subresources;
 				// RenderingDevice has already added the slice's base level and layer.
@@ -4049,7 +4084,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				ERR_FAIL_COND_V_MSG(r_state.pass_encoder != nullptr, ERR_INVALID_DATA, "WebGPU: command_clear_depth_stencil_texture replayed inside an open render pass.");
 				Texture *tex = reinterpret_cast<Texture *>(uintptr_t(cmd.clear_depth_stencil_texture.texture.id));
 				ERR_CONTINUE(!tex || !tex->tex);
-				_mark_depth_float_copies_dirty(tex);
+				_mark_sampled_copies_dirty(tex);
 
 				const TextureSubresourceRange &sr = cmd.clear_depth_stencil_texture.subresources;
 				// RenderingDevice has already added the slice's base level and layer.
@@ -6097,7 +6132,7 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 	}
 	shared_layouts.clear();
 	_clear_pipelines_shutdown();
-	_depth_float_copies_shutdown();
+	_sampled_copies_shutdown();
 	while (!buffer_images.is_empty()) {
 		_free_buffer_image(buffer_images[0]->source);
 	}

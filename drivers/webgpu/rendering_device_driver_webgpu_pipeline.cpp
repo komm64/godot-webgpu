@@ -1562,22 +1562,14 @@ void RenderingDeviceDriverWebGPU::_convert_texture_copy(WGPUCommandEncoder p_enc
 }
 
 /****************************/
-/**** DEPTH FLOAT COPIES ****/
+/****** SAMPLED COPIES ******/
 /****************************/
 
 // WebGPU rejects depth textures in float texture slots, and a depth slot can't use a
 // filtering sampler. Shaders that sample depth with one read a float copy instead.
+// Without native swizzles, colour views also use a sampled copy.
 // It is filled by fullscreen blits before a pass in which a draw or dispatch reads it,
-// if the depth was written since. A copy that nothing reads is not made.
-
-RenderingDeviceDriverWebGPU::DepthFloatCopy *RenderingDeviceDriverWebGPU::_depth_float_copy_find(const Texture *p_tex) const {
-	for (DepthFloatCopy *copy : depth_float_copies) {
-		if (copy->source == p_tex) {
-			return copy;
-		}
-	}
-	return nullptr;
-}
+// if the source was written since. A copy that nothing reads is not made.
 
 // Which conditional aliases a pipeline with these specialization constants never reads.
 uint32_t RenderingDeviceDriverWebGPU::_unread_alias_mask(const Shader *p_shader, VectorView<PipelineSpecializationConstant> p_constants) {
@@ -1608,167 +1600,290 @@ uint32_t RenderingDeviceDriverWebGPU::_unread_alias_mask(const Shader *p_shader,
 	return unread;
 }
 
-WGPUTextureView RenderingDeviceDriverWebGPU::_depth_placeholder_view(WGPUTextureViewDimension p_dimension) {
-	for (const DepthPlaceholderView &placeholder : depth_placeholder_views) {
+WGPUTextureView RenderingDeviceDriverWebGPU::_sampled_placeholder_view(WGPUTextureViewDimension p_dimension) {
+	for (const SampledPlaceholderView &placeholder : sampled_placeholder_views) {
 		if (placeholder.dimension == p_dimension) {
 			return placeholder.view;
 		}
 	}
-	if (!depth_placeholder) {
+	const bool is_3d = p_dimension == WGPUTextureViewDimension_3D;
+	WGPUTexture &placeholder = sampled_placeholder[is_3d];
+	if (!placeholder) {
 		WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
 		td.usage = WGPUTextureUsage_TextureBinding;
-		td.dimension = WGPUTextureDimension_2D;
-		td.size = { 1, 1, 6 };
+		td.dimension = is_3d ? WGPUTextureDimension_3D : WGPUTextureDimension_2D;
+		td.size = { 1, 1, is_3d ? 1U : 6U };
 		td.format = WGPUTextureFormat_R16Float;
-		depth_placeholder = wgpuDeviceCreateTexture(device, &td);
-		ERR_FAIL_NULL_V(depth_placeholder, nullptr);
+		placeholder = wgpuDeviceCreateTexture(device, &td);
+		ERR_FAIL_NULL_V(placeholder, nullptr);
 	}
 	WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
 	vd.dimension = p_dimension;
-	vd.arrayLayerCount = p_dimension == WGPUTextureViewDimension_2D ? 1 : 6;
-	WGPUTextureView view = wgpuTextureCreateView(depth_placeholder, &vd);
-	depth_placeholder_views.push_back({ p_dimension, view });
+	vd.arrayLayerCount = is_3d || p_dimension == WGPUTextureViewDimension_2D ? 1 : 6;
+	WGPUTextureView view = wgpuTextureCreateView(placeholder, &vd);
+	sampled_placeholder_views.push_back({ p_dimension, view });
 	return view;
 }
 
-RenderingDeviceDriverWebGPU::DepthFloatCopy *RenderingDeviceDriverWebGPU::_depth_float_copy_get(Texture *p_tex) {
-	if (DepthFloatCopy *existing = _depth_float_copy_find(p_tex)) {
-		return existing;
+// The format that a swizzled copy of a sampled float format needs to keep its values.
+static WGPUTextureFormat _swizzled_format(WGPUTextureFormat p_format) {
+	switch (p_format) {
+		case WGPUTextureFormat_ASTC10x10UnormSrgb:
+		case WGPUTextureFormat_ASTC10x5UnormSrgb:
+		case WGPUTextureFormat_ASTC10x6UnormSrgb:
+		case WGPUTextureFormat_ASTC10x8UnormSrgb:
+		case WGPUTextureFormat_ASTC12x10UnormSrgb:
+		case WGPUTextureFormat_ASTC12x12UnormSrgb:
+		case WGPUTextureFormat_ASTC4x4UnormSrgb:
+		case WGPUTextureFormat_ASTC5x4UnormSrgb:
+		case WGPUTextureFormat_ASTC5x5UnormSrgb:
+		case WGPUTextureFormat_ASTC6x5UnormSrgb:
+		case WGPUTextureFormat_ASTC6x6UnormSrgb:
+		case WGPUTextureFormat_ASTC8x5UnormSrgb:
+		case WGPUTextureFormat_ASTC8x6UnormSrgb:
+		case WGPUTextureFormat_ASTC8x8UnormSrgb:
+		case WGPUTextureFormat_BC1RGBAUnormSrgb:
+		case WGPUTextureFormat_BC2RGBAUnormSrgb:
+		case WGPUTextureFormat_BC3RGBAUnormSrgb:
+		case WGPUTextureFormat_BC7RGBAUnormSrgb:
+		case WGPUTextureFormat_BGRA8UnormSrgb:
+		case WGPUTextureFormat_ETC2RGB8A1UnormSrgb:
+		case WGPUTextureFormat_ETC2RGB8UnormSrgb:
+		case WGPUTextureFormat_ETC2RGBA8UnormSrgb:
+		case WGPUTextureFormat_RGBA8UnormSrgb:
+			return WGPUTextureFormat_RGBA8UnormSrgb;
+		case WGPUTextureFormat_ASTC10x10Unorm:
+		case WGPUTextureFormat_ASTC10x5Unorm:
+		case WGPUTextureFormat_ASTC10x6Unorm:
+		case WGPUTextureFormat_ASTC10x8Unorm:
+		case WGPUTextureFormat_ASTC12x10Unorm:
+		case WGPUTextureFormat_ASTC12x12Unorm:
+		case WGPUTextureFormat_ASTC4x4Unorm:
+		case WGPUTextureFormat_ASTC5x4Unorm:
+		case WGPUTextureFormat_ASTC5x5Unorm:
+		case WGPUTextureFormat_ASTC6x5Unorm:
+		case WGPUTextureFormat_ASTC6x6Unorm:
+		case WGPUTextureFormat_ASTC8x5Unorm:
+		case WGPUTextureFormat_ASTC8x6Unorm:
+		case WGPUTextureFormat_ASTC8x8Unorm:
+		case WGPUTextureFormat_BC1RGBAUnorm:
+		case WGPUTextureFormat_BC2RGBAUnorm:
+		case WGPUTextureFormat_BC3RGBAUnorm:
+		case WGPUTextureFormat_BC4RUnorm:
+		case WGPUTextureFormat_BC5RGUnorm:
+		case WGPUTextureFormat_BC7RGBAUnorm:
+		case WGPUTextureFormat_BGRA8Unorm:
+		case WGPUTextureFormat_ETC2RGB8A1Unorm:
+		case WGPUTextureFormat_ETC2RGB8Unorm:
+		case WGPUTextureFormat_ETC2RGBA8Unorm:
+		case WGPUTextureFormat_R8Unorm:
+		case WGPUTextureFormat_RG8Unorm:
+		case WGPUTextureFormat_RGBA8Unorm:
+			return WGPUTextureFormat_RGBA8Unorm;
+		case WGPUTextureFormat_R32Float:
+		case WGPUTextureFormat_RG32Float:
+		case WGPUTextureFormat_RGBA32Float:
+			return WGPUTextureFormat_RGBA32Float;
+		default:
+			return WGPUTextureFormat_RGBA16Float;
 	}
-	// Layers are copied one by one, so any layered 2D view (array, cube, cube array) works.
-	ERR_FAIL_COND_V_MSG(p_tex->view_dim == WGPUTextureViewDimension_3D || p_tex->view_dim == WGPUTextureViewDimension_1D, nullptr,
-			"WebGPU: 1D and 3D depth textures cannot be bound to float texture slots.");
+}
 
-	const WGPUTextureFormat format = features.float32_filterable ? WGPUTextureFormat_R32Float : WGPUTextureFormat_R16Float;
-	if (!depth_copy_pipeline) {
-		WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-		entry.binding = 0;
-		entry.visibility = WGPUShaderStage_Fragment;
-		entry.texture.sampleType = WGPUTextureSampleType_Depth;
-		entry.texture.viewDimension = WGPUTextureViewDimension_2D;
-		WGPUBindGroupLayoutDescriptor bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-		bgl_desc.entryCount = 1;
-		bgl_desc.entries = &entry;
-		depth_copy_bind_group_layout = wgpuDeviceCreateBindGroupLayout(device, &bgl_desc);
-		ERR_FAIL_NULL_V(depth_copy_bind_group_layout, nullptr);
-
-		WGPUPipelineLayoutDescriptor pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-		pl_desc.bindGroupLayoutCount = 1;
-		pl_desc.bindGroupLayouts = &depth_copy_bind_group_layout;
-		WGPUPipelineLayout pipeline_layout = wgpuDeviceCreatePipelineLayout(device, &pl_desc);
-
-		static const char *wgsl =
-				"@group(0) @binding(0) var depth: texture_depth_2d;\n"
-				"@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n"
-				"  return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);\n}\n"
-				"@fragment fn fs_main(@builtin(position) pos: vec4f) -> @location(0) f32 {\n"
-				"  return textureLoad(depth, vec2i(pos.xy), 0);\n}\n";
-		WGPUShaderSourceWGSL wgsl_src = WGPU_SHADER_SOURCE_WGSL_INIT;
-		wgsl_src.code = WGPUStringView{ wgsl, strlen(wgsl) };
-		WGPUShaderModuleDescriptor mod_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-		mod_desc.nextInChain = &wgsl_src.chain;
-		WGPUShaderModule mod = wgpuDeviceCreateShaderModule(device, &mod_desc);
-
-		WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-		target.format = format;
-		WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
-		frag.module = mod;
-		frag.entryPoint = WGPUStringView{ "fs_main", 7 };
-		frag.targetCount = 1;
-		frag.targets = &target;
-		WGPURenderPipelineDescriptor pipe_desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-		pipe_desc.layout = pipeline_layout;
-		pipe_desc.vertex.module = mod;
-		pipe_desc.vertex.entryPoint = WGPUStringView{ "vs_main", 7 };
-		pipe_desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-		pipe_desc.fragment = &frag;
-		depth_copy_pipeline = wgpuDeviceCreateRenderPipeline(device, &pipe_desc);
-		wgpuShaderModuleRelease(mod);
-		wgpuPipelineLayoutRelease(pipeline_layout);
-		ERR_FAIL_NULL_V(depth_copy_pipeline, nullptr);
+RenderingDeviceDriverWebGPU::CopyPipeline *RenderingDeviceDriverWebGPU::_copy_pipeline_get(WGPUTextureFormat p_format, bool p_is_3d, const char *p_swizzle) {
+	for (CopyPipeline &cached : copy_pipelines) {
+		if (cached.format == p_format && cached.is_3d == p_is_3d && strcmp(cached.swizzle, p_swizzle) == 0) {
+			return &cached;
+		}
 	}
+	const bool depth = !p_swizzle[0];
+	CopyPipeline item = {};
+	item.format = p_format;
+	item.is_3d = p_is_3d;
+	if (!depth) {
+		memcpy(item.swizzle, p_swizzle, 4);
+	}
+	WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+	entry.binding = 0;
+	entry.visibility = WGPUShaderStage_Fragment;
+	entry.texture.sampleType = depth ? WGPUTextureSampleType_Depth : WGPUTextureSampleType_UnfilterableFloat;
+	entry.texture.viewDimension = p_is_3d ? WGPUTextureViewDimension_3D : WGPUTextureViewDimension_2D;
+	WGPUBindGroupLayoutDescriptor bgl_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+	bgl_desc.entryCount = 1;
+	bgl_desc.entries = &entry;
+	item.layout = wgpuDeviceCreateBindGroupLayout(device, &bgl_desc);
+	ERR_FAIL_NULL_V(item.layout, nullptr);
 
+	WGPUPipelineLayoutDescriptor pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+	pl_desc.bindGroupLayoutCount = 1;
+	pl_desc.bindGroupLayouts = &item.layout;
+	WGPUPipelineLayout pipeline_layout = wgpuDeviceCreatePipelineLayout(device, &pl_desc);
+
+	String wgsl = "@group(0) @binding(0) var src: ";
+	wgsl += depth ? "texture_depth_2d;\n" : (p_is_3d ? "texture_3d<f32>;\n" : "texture_2d<f32>;\n");
+	wgsl += "struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice: u32 }\n"
+			"@vertex fn vs_main(@builtin(vertex_index) i: u32, @builtin(instance_index) slice: u32) -> V {\n"
+			"  return V(vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0), slice);\n}\n"
+			"@fragment fn fs_main(v: V) -> @location(0) ";
+	if (depth) {
+		wgsl += "f32 { return textureLoad(src, vec2i(v.pos.xy), 0); }\n";
+	} else {
+		wgsl += "vec4f {\n  let c = textureLoad(src, ";
+		wgsl += p_is_3d ? "vec3i(vec2i(v.pos.xy), i32(v.slice))" : "vec2i(v.pos.xy)";
+		wgsl += ", 0);\n  return vec4f(";
+		for (int i = 0; i < 4; i++) {
+			if (i) {
+				wgsl += ", ";
+			}
+			const char channel = p_swizzle[i];
+			if (channel == '0' || channel == '1') {
+				wgsl += channel == '0' ? "0.0" : "1.0";
+			} else {
+				wgsl += "c.";
+				wgsl += char32_t(channel);
+			}
+		}
+		wgsl += ");\n}\n";
+	}
+	const CharString code = wgsl.utf8();
+	WGPUShaderSourceWGSL wgsl_src = WGPU_SHADER_SOURCE_WGSL_INIT;
+	wgsl_src.code = WGPUStringView{ code.get_data(), size_t(code.length()) };
+	WGPUShaderModuleDescriptor mod_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+	mod_desc.nextInChain = &wgsl_src.chain;
+	WGPUShaderModule mod = wgpuDeviceCreateShaderModule(device, &mod_desc);
+
+	WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
+	target.format = p_format;
+	WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
+	frag.module = mod;
+	frag.entryPoint = WGPUStringView{ "fs_main", 7 };
+	frag.targetCount = 1;
+	frag.targets = &target;
+	WGPURenderPipelineDescriptor pipe_desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+	pipe_desc.layout = pipeline_layout;
+	pipe_desc.vertex.module = mod;
+	pipe_desc.vertex.entryPoint = WGPUStringView{ "vs_main", 7 };
+	pipe_desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+	pipe_desc.fragment = &frag;
+	item.pipeline = wgpuDeviceCreateRenderPipeline(device, &pipe_desc);
+	wgpuShaderModuleRelease(mod);
+	wgpuPipelineLayoutRelease(pipeline_layout);
+	if (!item.pipeline) {
+		wgpuBindGroupLayoutRelease(item.layout);
+		return nullptr;
+	}
+	copy_pipelines.push_back(item);
+	return &copy_pipelines[copy_pipelines.size() - 1];
+}
+
+RenderingDeviceDriverWebGPU::SampledCopy *RenderingDeviceDriverWebGPU::_sampled_copy_get(Texture *p_tex) {
+	if (p_tex->sampled_copy) {
+		return p_tex->sampled_copy;
+	}
+	const bool is_3d = p_tex->view_dim == WGPUTextureViewDimension_3D;
+	ERR_FAIL_COND_V(p_tex->view_dim == WGPUTextureViewDimension_1D || (is_3d && !p_tex->swizzled_copy), nullptr);
+	const WGPUTextureFormat src_format = _format_to_wgpu(p_tex->view_format);
+	const WGPUTextureFormat format = p_tex->swizzled_copy ? _swizzled_format(src_format) : (features.float32_filterable ? WGPUTextureFormat_R32Float : WGPUTextureFormat_R16Float);
+	const CopyPipeline *pipeline = _copy_pipeline_get(format, is_3d, p_tex->swizzled_copy ? p_tex->swizzle : "");
+	ERR_FAIL_NULL_V(pipeline, nullptr);
 	const uint32_t width = MAX(1U, wgpuTextureGetWidth(p_tex->tex) >> p_tex->base_mip);
 	const uint32_t height = MAX(1U, wgpuTextureGetHeight(p_tex->tex) >> p_tex->base_mip);
-	DepthFloatCopy *copy = memnew(DepthFloatCopy);
+	SampledCopy *copy = memnew(SampledCopy);
 	copy->source = p_tex;
-
+	copy->pipeline = pipeline->pipeline;
+	if (p_tex->swizzled_copy && (p_tex->format.usage_bits & TEXTURE_USAGE_STORAGE_BIT)) {
+		storage_copy_count++;
+	}
 	WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
 	td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
-	td.dimension = WGPUTextureDimension_2D;
-	td.size = { width, height, p_tex->layer_count };
+	td.dimension = is_3d ? WGPUTextureDimension_3D : WGPUTextureDimension_2D;
+	td.size = { width, height, is_3d ? MAX(1U, wgpuTextureGetDepthOrArrayLayers(p_tex->tex) >> p_tex->base_mip) : p_tex->layer_count };
+	td.mipLevelCount = p_tex->mip_count;
 	td.format = format;
 	copy->tex = wgpuDeviceCreateTexture(device, &td);
-
 	WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
 	vd.dimension = p_tex->view_dim;
-	vd.arrayLayerCount = p_tex->layer_count;
+	vd.arrayLayerCount = is_3d ? 1 : p_tex->layer_count;
 	copy->view = wgpuTextureCreateView(copy->tex, &vd);
 
-	for (uint32_t layer = 0; layer < p_tex->layer_count; layer++) {
-		WGPUTextureViewDescriptor layer_vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-		layer_vd.dimension = WGPUTextureViewDimension_2D;
-		layer_vd.baseArrayLayer = layer;
-		layer_vd.arrayLayerCount = 1;
-		copy->layer_targets.push_back(wgpuTextureCreateView(copy->tex, &layer_vd));
-
-		WGPUTextureViewDescriptor src_vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-		src_vd.dimension = WGPUTextureViewDimension_2D;
-		src_vd.aspect = WGPUTextureAspect_DepthOnly;
-		src_vd.baseMipLevel = p_tex->base_mip;
-		src_vd.mipLevelCount = 1;
-		src_vd.baseArrayLayer = p_tex->base_layer + layer;
-		src_vd.arrayLayerCount = 1;
-		WGPUTextureView src_view = wgpuTextureCreateView(p_tex->tex, &src_vd);
-		WGPUBindGroupEntry bg_entry = WGPU_BIND_GROUP_ENTRY_INIT;
-		bg_entry.binding = 0;
-		bg_entry.textureView = src_view;
-		WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-		bg_desc.layout = depth_copy_bind_group_layout;
-		bg_desc.entryCount = 1;
-		bg_desc.entries = &bg_entry;
-		copy->layer_bind_groups.push_back(wgpuDeviceCreateBindGroup(device, &bg_desc));
-		wgpuTextureViewRelease(src_view);
+	for (uint32_t mip = 0; mip < td.mipLevelCount; mip++) {
+		for (uint32_t layer = 0; layer < vd.arrayLayerCount; layer++) {
+			WGPUTextureViewDescriptor layer_vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+			layer_vd.dimension = is_3d ? WGPUTextureViewDimension_3D : WGPUTextureViewDimension_2D;
+			layer_vd.baseMipLevel = mip;
+			layer_vd.mipLevelCount = 1;
+			layer_vd.baseArrayLayer = layer;
+			layer_vd.arrayLayerCount = 1;
+			copy->layer_targets.push_back(wgpuTextureCreateView(copy->tex, &layer_vd));
+			WGPUTextureViewDescriptor src_vd = layer_vd;
+			src_vd.baseMipLevel += p_tex->base_mip;
+			src_vd.usage = WGPUTextureUsage_TextureBinding;
+			if (!is_3d) {
+				src_vd.baseArrayLayer += p_tex->base_layer;
+			}
+			if (p_tex->swizzled_copy) {
+				src_vd.format = src_format;
+			} else {
+				src_vd.aspect = WGPUTextureAspect_DepthOnly;
+			}
+			WGPUTextureView src_view = wgpuTextureCreateView(p_tex->tex, &src_vd);
+			WGPUBindGroupEntry bg_entry = WGPU_BIND_GROUP_ENTRY_INIT;
+			bg_entry.binding = 0;
+			bg_entry.textureView = src_view;
+			WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+			bg_desc.layout = pipeline->layout;
+			bg_desc.entryCount = 1;
+			bg_desc.entries = &bg_entry;
+			copy->layer_bind_groups.push_back(wgpuDeviceCreateBindGroup(device, &bg_desc));
+			wgpuTextureViewRelease(src_view);
+		}
 	}
-
-	depth_float_copies.push_back(copy);
+	sampled_copies.push_back(copy);
+	p_tex->sampled_copy = copy;
 	return copy;
 }
 
-void RenderingDeviceDriverWebGPU::_mark_depth_float_copies_dirty(const Texture *p_tex) {
-	for (DepthFloatCopy *copy : depth_float_copies) {
+void RenderingDeviceDriverWebGPU::_mark_sampled_copies_dirty(const Texture *p_tex) {
+	for (SampledCopy *copy : sampled_copies) {
 		if (copy->source->tex == p_tex->tex) {
 			copy->dirty = true;
 		}
 	}
 }
 
-void RenderingDeviceDriverWebGPU::_fill_depth_float_copies(ReplayState &r_state) {
-	for (DepthFloatCopy *copy : pending_depth_float_copies) {
+void RenderingDeviceDriverWebGPU::_fill_sampled_copies(ReplayState &r_state) {
+	for (SampledCopy *copy : pending_sampled_copies) {
 		_mark_texture_used(copy->source);
+		const bool is_3d = copy->source->view_dim == WGPUTextureViewDimension_3D;
+		const uint32_t slices = is_3d ? wgpuTextureGetDepthOrArrayLayers(copy->tex) : 1;
 		for (uint32_t layer = 0; layer < copy->layer_targets.size(); layer++) {
-			WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-			ca.view = copy->layer_targets[layer];
-			ca.loadOp = WGPULoadOp_Clear;
-			ca.storeOp = WGPUStoreOp_Store;
-			WGPURenderPassDescriptor rp_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-			rp_desc.colorAttachmentCount = 1;
-			rp_desc.colorAttachments = &ca;
-			WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(r_state.encoder, &rp_desc);
-			wgpuRenderPassEncoderSetPipeline(pass, depth_copy_pipeline);
-			wgpuRenderPassEncoderSetBindGroup(pass, 0, copy->layer_bind_groups[layer], 0, nullptr);
-			wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
-			wgpuRenderPassEncoderEnd(pass);
-			wgpuRenderPassEncoderRelease(pass);
+			const uint32_t count = is_3d ? MAX(1U, slices >> layer) : 1;
+			for (uint32_t slice = 0; slice < count; slice++) {
+				WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+				ca.view = copy->layer_targets[layer];
+				if (is_3d) {
+					ca.depthSlice = slice;
+				}
+				ca.loadOp = WGPULoadOp_Clear;
+				ca.storeOp = WGPUStoreOp_Store;
+				WGPURenderPassDescriptor rp_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+				rp_desc.colorAttachmentCount = 1;
+				rp_desc.colorAttachments = &ca;
+				WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(r_state.encoder, &rp_desc);
+				wgpuRenderPassEncoderSetPipeline(pass, copy->pipeline);
+				wgpuRenderPassEncoderSetBindGroup(pass, 0, copy->layer_bind_groups[layer], 0, nullptr);
+				wgpuRenderPassEncoderDraw(pass, 3, 1, 0, slice);
+				wgpuRenderPassEncoderEnd(pass);
+				wgpuRenderPassEncoderRelease(pass);
+			}
 		}
 	}
-	pending_depth_float_copies.clear();
+	pending_sampled_copies.clear();
 }
 
-void RenderingDeviceDriverWebGPU::_free_depth_float_copy(Texture *p_tex) {
+void RenderingDeviceDriverWebGPU::_free_sampled_copy(Texture *p_tex) {
 	// Freeing an owner also frees the copies of its views: their blits read its memory.
-	for (uint32_t i = 0; i < depth_float_copies.size();) {
-		DepthFloatCopy *copy = depth_float_copies[i];
+	for (uint32_t i = 0; i < sampled_copies.size();) {
+		SampledCopy *copy = sampled_copies[i];
 		if (copy->source != p_tex && (p_tex->owner || copy->source->tex != p_tex->tex)) {
 			i++;
 			continue;
@@ -1782,31 +1897,37 @@ void RenderingDeviceDriverWebGPU::_free_depth_float_copy(Texture *p_tex) {
 		}
 		_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, copy->view, generation);
 		_retire_resource(RetiredResource::KIND_TEXTURE, copy->tex, generation);
+		if (copy->flat_view) {
+			_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, copy->flat_view, generation);
+		}
+		if (copy->source->swizzled_copy && (copy->source->format.usage_bits & TEXTURE_USAGE_STORAGE_BIT)) {
+			storage_copy_count--;
+		}
+		copy->source->sampled_copy = nullptr;
 		memdelete(copy);
-		depth_float_copies.remove_at_unordered(i);
+		sampled_copies.remove_at_unordered(i);
 	}
 }
 
-void RenderingDeviceDriverWebGPU::_depth_float_copies_shutdown() {
-	while (!depth_float_copies.is_empty()) {
-		_free_depth_float_copy(depth_float_copies[0]->source);
+void RenderingDeviceDriverWebGPU::_sampled_copies_shutdown() {
+	while (!sampled_copies.is_empty()) {
+		_free_sampled_copy(sampled_copies[0]->source);
 	}
-	for (const DepthPlaceholderView &placeholder : depth_placeholder_views) {
+	for (const SampledPlaceholderView &placeholder : sampled_placeholder_views) {
 		_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, placeholder.view, submitted_generation);
 	}
-	depth_placeholder_views.clear();
-	if (depth_placeholder) {
-		_retire_resource(RetiredResource::KIND_TEXTURE, depth_placeholder, submitted_generation);
-		depth_placeholder = nullptr;
+	sampled_placeholder_views.clear();
+	for (WGPUTexture &placeholder : sampled_placeholder) {
+		if (placeholder) {
+			_retire_resource(RetiredResource::KIND_TEXTURE, placeholder, submitted_generation);
+			placeholder = nullptr;
+		}
 	}
-	if (depth_copy_pipeline) {
-		_retire_resource(RetiredResource::KIND_RENDER_PIPELINE, depth_copy_pipeline, submitted_generation);
-		depth_copy_pipeline = nullptr;
+	for (const CopyPipeline &item : copy_pipelines) {
+		_retire_resource(RetiredResource::KIND_RENDER_PIPELINE, item.pipeline, submitted_generation);
+		_retire_resource(RetiredResource::KIND_BIND_GROUP_LAYOUT, item.layout, submitted_generation);
 	}
-	if (depth_copy_bind_group_layout) {
-		_retire_resource(RetiredResource::KIND_BIND_GROUP_LAYOUT, depth_copy_bind_group_layout, submitted_generation);
-		depth_copy_bind_group_layout = nullptr;
-	}
+	copy_pipelines.clear();
 }
 
 /***************************/

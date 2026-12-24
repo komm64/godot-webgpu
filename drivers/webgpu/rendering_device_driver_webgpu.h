@@ -186,7 +186,9 @@ private:
 		}
 	};
 
+	struct SampledCopy;
 	struct Texture {
+		SampledCopy *sampled_copy = nullptr;
 		WGPUTexture tex = nullptr;
 		WGPUTextureView view = nullptr;
 		WGPUTextureView depth_view = nullptr; // Depth aspect of a depth-stencil view, for sampling.
@@ -201,7 +203,9 @@ private:
 		uint32_t mip_count = 1;
 		uint32_t base_layer = 0;
 		uint32_t layer_count = 1;
-		TextureSwizzle swizzle[4] = { TEXTURE_SWIZZLE_R, TEXTURE_SWIZZLE_G, TEXTURE_SWIZZLE_B, TEXTURE_SWIZZLE_A };
+		char swizzle[5] = {};
+		WGPUTextureUsage usage = WGPUTextureUsage_None;
+		bool swizzled_copy = false; // Shaders read a sampled copy with the swizzle applied.
 		bool needs_shader_swizzle = false;
 		bool is_swap_chain_image = false;
 		SwapChain *swap_chain = nullptr;
@@ -253,6 +257,10 @@ private:
 		// Per group, a bitset of texture bindings declared 2D. Other APIs read the first layer of a
 		// 2D array view bound there; WebGPU rejects it, so the driver binds a view of that layer.
 		LocalVector<LocalVector<uint64_t>> flat_texture_bindings;
+		// Without native swizzles: per group, bitsets of the texture bindings that can read a swizzled
+		// copy and of the storage images whose writes outdate one.
+		LocalVector<LocalVector<uint64_t>> swizzled_texture_bindings;
+		LocalVector<LocalVector<uint64_t>> writable_image_bindings;
 		// Per group, a bitset of storage images that are buffers in the shader, and a mask of the
 		// groups that have any. Their layout entry is a storage buffer (see BufferImage).
 		LocalVector<LocalVector<uint64_t>> buffer_image_bindings;
@@ -319,8 +327,8 @@ private:
 			uint64_t lru_stamp = 0;
 		};
 
-		// A binding that holds a depth texture, float aliases included.
-		struct DepthBinding {
+		// A binding that may need a sampled copy, float aliases included.
+		struct CopiedBinding {
 			uint32_t binding = 0;
 			Texture *texture = nullptr;
 		};
@@ -328,7 +336,7 @@ private:
 		Shader *shader = nullptr;
 		uint32_t set_index = 0;
 		LocalVector<Binding> bindings;
-		LocalVector<DepthBinding> depth_bindings;
+		LocalVector<CopiedBinding> copied_bindings;
 		LocalVector<Texture *> textures;
 		LocalVector<Sampler *> samplers;
 		LocalVector<Buffer *> dynamic_buffers;
@@ -713,27 +721,38 @@ private:
 	LocalVector<ClearPipelineEntry> clear_pipelines;
 	LocalVector<ClearBindGroupEntry> clear_bind_groups;
 
-	// Float copies of depth textures bound to float texture slots (see README, section 6).
-	struct DepthFloatCopy {
+	// Copies that shaders sample instead of a depth texture in a float slot, or of a texture whose
+	// swizzle the device can't apply (see README, section 6).
+	struct CopyPipeline { // An empty swizzle copies depth.
+		WGPUTextureFormat format;
+		bool is_3d;
+		char swizzle[5];
+		WGPUBindGroupLayout layout;
+		WGPURenderPipeline pipeline;
+	};
+	LocalVector<CopyPipeline> copy_pipelines;
+	uint32_t storage_copy_count = 0; // Copies whose source a storage image may write.
+	struct SampledCopy {
 		Texture *source = nullptr;
 		WGPUTexture tex = nullptr;
 		WGPUTextureView view = nullptr;
+		WGPUTextureView flat_view = nullptr;
+		WGPURenderPipeline pipeline = nullptr;
 		LocalVector<WGPUTextureView> layer_targets;
 		LocalVector<WGPUBindGroup> layer_bind_groups;
 		bool dirty = true;
 	};
-	LocalVector<DepthFloatCopy *> depth_float_copies;
-	LocalVector<DepthFloatCopy *> pending_depth_float_copies; // To fill before the next pass.
+	LocalVector<SampledCopy *> sampled_copies;
+	LocalVector<SampledCopy *> pending_sampled_copies; // To fill before the next pass.
 	LocalVector<uint8_t> replay_scan_push_constants;
-	struct DepthPlaceholderView {
+	struct SampledPlaceholderView {
 		WGPUTextureViewDimension dimension;
 		WGPUTextureView view;
 	};
-	WGPUTexture depth_placeholder = nullptr; // Bound where the shader doesn't read the float copy.
-	LocalVector<DepthPlaceholderView> depth_placeholder_views;
+	WGPUTexture sampled_placeholder[2] = {}; // 2D and 3D.
+	LocalVector<SampledPlaceholderView> sampled_placeholder_views;
 	LocalVector<BufferImage *> buffer_images;
-	WGPUBindGroupLayout depth_copy_bind_group_layout = nullptr;
-	WGPURenderPipeline depth_copy_pipeline = nullptr;
+	CopyPipeline *_copy_pipeline_get(WGPUTextureFormat p_format, bool p_is_3d, const char *p_swizzle);
 	struct UnpackPipeline {
 		DataFormat format;
 		bool is_3d;
@@ -813,18 +832,17 @@ private:
 	bool _prepare_compute_dispatch(ReplayState &r_state);
 	void _replay_clear_attachments(ReplayState &r_state, const AttachmentClear *p_clears, uint32_t p_clear_count, const Rect2i *p_rects, uint32_t p_rect_count, const Subpass *p_target = nullptr);
 	void _clear_pipelines_shutdown();
-	DepthFloatCopy *_depth_float_copy_find(const Texture *p_tex) const;
-	DepthFloatCopy *_depth_float_copy_get(Texture *p_tex);
-	WGPUTextureView _depth_placeholder_view(WGPUTextureViewDimension p_dimension);
+	SampledCopy *_sampled_copy_get(Texture *p_tex);
+	WGPUTextureView _sampled_placeholder_view(WGPUTextureViewDimension p_dimension);
 	static uint32_t _unread_alias_mask(const Shader *p_shader, VectorView<PipelineSpecializationConstant> p_constants);
-	void _request_depth_float_copies(const Pipeline *p_pipeline, const UniformSet *const *p_sets, const LocalVector<uint8_t> &p_push_constants);
+	void _request_sampled_copies(const Pipeline *p_pipeline, const UniformSet *const *p_sets, const LocalVector<uint8_t> &p_push_constants);
 	Error _copy_buffer_bytes(ReplayState &r_state, Buffer *p_src, uint64_t p_src_offset, Buffer *p_dst, uint64_t p_dst_offset, uint64_t p_size);
 	void _convert_texture_copy(WGPUCommandEncoder p_encoder, const WGPUTexelCopyBufferInfo &p_buffer, const Texture *p_texture, const WGPUTexelCopyTextureInfo &p_info, const WGPUExtent3D &p_size, bool p_pack, uint64_t p_copy_bytes);
-	void _mark_depth_float_copies_dirty(const Texture *p_tex);
-	void _fill_depth_float_copies(ReplayState &r_state);
+	void _mark_sampled_copies_dirty(const Texture *p_tex);
+	void _fill_sampled_copies(ReplayState &r_state);
 	void _scan_subpass(ReplayState &r_state);
-	void _free_depth_float_copy(Texture *p_tex);
-	void _depth_float_copies_shutdown();
+	void _free_sampled_copy(Texture *p_tex);
+	void _sampled_copies_shutdown();
 	BufferImage *_buffer_image_get(Texture *p_tex);
 	void _buffer_images_collect(ReplayState &r_state, const Shader *p_shader, const UniformSet *const *p_sets);
 	void _buffer_images_copy(ReplayState &r_state, bool p_to_buffer);
@@ -853,7 +871,7 @@ private:
 	static WGPUTextureAspect _default_aspect_for_format(DataFormat p_format);
 	static bool _resolve_swizzle(const TextureView &p_view, TextureSwizzle r_swizzle[4]);
 	TextureID _create_shared_view(Texture *p_shared, WGPUTextureViewDescriptor p_desc);
-	void _prepare_view_swizzle(WGPUTexture p_tex, WGPUTextureFormat p_view_format, const TextureSwizzle p_swizzle[4]) const;
+	void _set_view_swizzle(Texture *p_tex, const TextureView &p_view) const;
 	uint64_t _compute_texture_size(const TextureFormat &p_format) const;
 
 	RenderingShaderContainerFormatWebGPU shader_container_format;
