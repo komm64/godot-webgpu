@@ -1810,7 +1810,8 @@ void RenderingDeviceDriverWebGPU::_replay_clear_attachments(
 		const AttachmentClear *p_clears,
 		uint32_t p_clear_count,
 		const Rect2i *p_rects,
-		uint32_t p_rect_count) {
+		uint32_t p_rect_count,
+		const Subpass *p_target) {
 	if (!r_state.pass_encoder || !r_state.render_pass || !r_state.framebuffer || p_clear_count == 0 || p_rect_count == 0) {
 		return;
 	}
@@ -1820,7 +1821,7 @@ void RenderingDeviceDriverWebGPU::_replay_clear_attachments(
 	if (r_state.subpass_index >= rp->subpasses.size()) {
 		return;
 	}
-	const Subpass &sp = rp->subpasses[r_state.subpass_index];
+	const Subpass &sp = p_target ? *p_target : rp->subpasses[r_state.subpass_index];
 
 	// Lazily create shared bind group layout & pipeline layout for clear draws.
 	if (!clear_bind_group_layout) {
@@ -2099,22 +2100,10 @@ void RenderingDeviceDriverWebGPU::_replay_clear_attachments(
 
 	// Restore viewport, scissor, stencil reference, and mark user pipeline/bindings dirty.
 	if (r_state.has_viewport) {
-		wgpuRenderPassEncoderSetViewport(
-				r_state.pass_encoder,
-				float(r_state.current_viewport.position.x),
-				float(r_state.current_viewport.position.y),
-				float(r_state.current_viewport.size.x),
-				float(r_state.current_viewport.size.y),
-				0.0f,
-				1.0f);
+		_apply_viewport(r_state);
 	}
 	if (r_state.has_scissor) {
-		wgpuRenderPassEncoderSetScissorRect(
-				r_state.pass_encoder,
-				uint32_t(r_state.current_scissor.position.x),
-				uint32_t(r_state.current_scissor.position.y),
-				uint32_t(r_state.current_scissor.size.x),
-				uint32_t(r_state.current_scissor.size.y));
+		_apply_scissor(r_state);
 	}
 	if (r_state.has_stencil_reference) {
 		_set_stencil_reference(r_state, r_state.stencil_reference);

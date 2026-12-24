@@ -490,6 +490,11 @@ private:
 	};
 
 	struct RenderPass {
+		struct InitialClear {
+			Subpass target;
+			bool resolve_only = false;
+		};
+		LocalVector<LocalVector<InitialClear>> initial_clears;
 		LocalVector<Attachment> attachments;
 		LocalVector<Subpass> subpasses;
 		LocalVector<uint32_t> first_use_subpass;
@@ -590,6 +595,16 @@ private:
 		uint32_t subpass_index = 0;
 		uint32_t view_index = 0;
 		Rect2i render_area;
+		struct BufferBinding {
+			WGPUBuffer buffer = nullptr;
+			uint64_t offset = 0;
+			uint64_t size = 0;
+		};
+		static constexpr uint32_t MAX_VERTEX_BUFFERS = 32;
+		BufferBinding vertices[MAX_VERTEX_BUFFERS];
+		uint32_t vertex_count = 0;
+		BufferBinding index;
+		WGPUColor blend_constant = {};
 		Rect2i current_viewport;
 		Rect2i current_scissor;
 		bool has_viewport = false;
@@ -660,6 +675,7 @@ private:
 		uint64_t generation = 0; // Of the submission that writes the range.
 	};
 	LocalVector<PendingReadback> pending_readbacks;
+	uint32_t encoder_readback_start = 0;
 	void _warn_indirect_first_instance() const;
 	void _queue_readback(Buffer *p_buffer, uint64_t p_offset, uint64_t p_size);
 	Error _resolve_readbacks(uint64_t p_generation);
@@ -752,6 +768,7 @@ private:
 	static bool _subpass_has_attachments(const RenderPass &p_render_pass, const Subpass &p_subpass);
 	WGPUTextureView _framebuffer_get_unused_target(Framebuffer *p_framebuffer);
 	void _framebuffer_free_unused_target(Framebuffer *p_framebuffer);
+	void _begin_attachment_pass(ReplayState &r_state, const Subpass &p_subpass, const Rect2i &p_area, const AttachmentClear *p_clear_overrides, uint32_t p_clear_override_count, bool p_initial_clear);
 	void _begin_subpass(ReplayState &r_state, const AttachmentClear *p_clear_overrides, uint32_t p_clear_override_count);
 	void _end_subpass(ReplayState &r_state);
 	void _end_compute_pass(ReplayState &r_state);
@@ -779,13 +796,17 @@ private:
 	void _push_ring_flush(WGPUQueue p_queue);
 	WGPUBindGroup _shader_get_push_bind_group(Shader *p_shader, WGPUBuffer p_buffer, uint64_t p_ring_id, uint32_t p_offset, bool &r_retire_after_submit);
 	Error _upload_uniform_set_buffers(ReplayState &r_state, UniformSet *p_set);
+	void _apply_viewport(ReplayState &r_state);
+	void _apply_scissor(ReplayState &r_state);
+	void _apply_vertex_buffer(ReplayState &r_state, uint32_t p_slot);
+	void _apply_index_buffer(ReplayState &r_state);
 	void _set_blend_constant(ReplayState &r_state, const WGPUColor &p_color);
 	void _set_stencil_reference(ReplayState &r_state, uint32_t p_reference);
 	void _set_render_bind_group(ReplayState &r_state, uint32_t p_group, WGPUBindGroup p_bind_group, uint32_t p_count, const uint32_t *p_offsets);
 	void _set_compute_bind_group(ReplayState &r_state, uint32_t p_group, WGPUBindGroup p_bind_group, uint32_t p_count, const uint32_t *p_offsets);
 	bool _prepare_render_draw(ReplayState &r_state, bool p_indexed);
 	bool _prepare_compute_dispatch(ReplayState &r_state);
-	void _replay_clear_attachments(ReplayState &r_state, const AttachmentClear *p_clears, uint32_t p_clear_count, const Rect2i *p_rects, uint32_t p_rect_count);
+	void _replay_clear_attachments(ReplayState &r_state, const AttachmentClear *p_clears, uint32_t p_clear_count, const Rect2i *p_rects, uint32_t p_rect_count, const Subpass *p_target = nullptr);
 	void _clear_pipelines_shutdown();
 	DepthFloatCopy *_depth_float_copy_find(const Texture *p_tex) const;
 	DepthFloatCopy *_depth_float_copy_get(Texture *p_tex);

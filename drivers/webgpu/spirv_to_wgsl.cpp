@@ -30,10 +30,10 @@
 
 #include "spirv_to_wgsl.h"
 
+#include "thirdparty/spirv-cross-wgsl/spirv_wgsl.hpp"
+
 #include "core/string/print_string.h"
 #include "core/variant/variant.h"
-
-#include "thirdparty/spirv-cross-wgsl/spirv_wgsl.hpp"
 
 #include <cctype>
 #include <exception>

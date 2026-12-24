@@ -348,7 +348,7 @@ format. The first such dispatch waits for it like for any other pipeline.
 - A subpass without attachments gets an unused R8 target, since WebGPU needs one.
 - Colour resolves are native; depth resolves are a shader pass.
 - Pipelines are keyed by what WebGPU fixes at creation but RD sets later: the
-  index format for strips.
+  index format for strips. Strips always restart at 0xFFFF or 0xFFFFFFFF.
 - Indirect draws read RD's buffer directly, one WebGPU call per draw. WebGPU
   has no count buffer: the count is taken from the CPU copy of the buffer, and
   without one the maximum count is drawn and a warning is printed. The engine

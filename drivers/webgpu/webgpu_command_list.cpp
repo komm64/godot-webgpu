@@ -87,7 +87,7 @@ void WebGPUCommandList::append_secondary(const WebGPUCommandList &p_secondary) {
 		if (c.aux_count > 0) {
 			c.aux_offset += base_offset;
 		}
-		if (_is_draw_cmd(c.type)) {
+		if (_is_draw_cmd(c.type) || c.type == CmdType::CLEAR_ATTACHMENTS) {
 			subpass_has_draw = true;
 		}
 		cmds[old_count + i] = c;
