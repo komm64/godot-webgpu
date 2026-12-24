@@ -122,10 +122,6 @@ const Engine = (function () {
 		if (engine.config.renderingDriver !== 'webgpu') {
 			return Promise.resolve();
 		}
-		// The driver waits for the GPU by suspending the engine (JSPI).
-		if (!('Suspending' in WebAssembly)) {
-			return Promise.reject(new Error('WebGPU rendering needs a newer browser (WebAssembly JSPI is missing).'));
-		}
 		if (engine.config.preinitializedWebGPUDevice) {
 			return Promise.resolve();
 		}

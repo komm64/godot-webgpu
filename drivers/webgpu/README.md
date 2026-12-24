@@ -12,6 +12,7 @@ GPU device. Compatibility uses WebGL 2.
 - RD can wait for a fence in the middle of a frame. Blocking the browser
   would prevent the callback that completes the wait. JavaScript Promise
   Integration (JSPI) lets the engine suspend and return to the event loop.
+  Without it the loop waits between frames instead (section 5).
 - WebGPU fixes texture sample types, view dimensions and storage formats in
   the pipeline layout. One RD uniform set can need several bind groups.
 - A render pass fixes its attachment store operations when it starts. Replay
@@ -39,9 +40,9 @@ Paths here are relative to `drivers/webgpu/`.
 
 On web, `webgpu=yes` enables RD, glslang and the driver. Compilation and
 linking both use `--use-port=emdawnwebgpu`, which needs Emscripten 4.0.10;
-CI builds with 4.0.11. A template can also include `opengl3=yes`. **Every template built with WebGPU requires JSPI**, even for
-Compatibility. The link uses `-sJSPI=1` and the frame loop uses JSPI for both
-renderers. The page's feature check tests for JSPI only when WebGPU is selected.
+CI builds with 4.0.11. A template can also include `opengl3=yes`. The link uses
+`-sJSPI=1`, and the frame loop uses JSPI for both renderers where the browser
+has it.
 
 Editors built without the driver still build the container and translator
 for the shader baker. The web export enables baking by default for Forward+
@@ -112,9 +113,9 @@ returns the shadow.
 - Persistent buffers rotate through aligned slices. Commands record the
   selected slices. `buffer_flush()` gives the number of bytes written from
   the start of a slice, so an upload can skip the unused tail.
-- Download buffers allow copy destination and map read usage. The driver
-  tracks written ranges by submission. Section 5 describes when the shadow
-  becomes readable.
+- Download buffers allow copy destination and map read usage, or copies and
+  storage without JSPI. The driver tracks written ranges by submission. Section 5
+  describes when the shadow becomes readable.
 - If the same storage buffer would occupy two writable bindings in a group,
   the uniform set owns a stand-in for the later binding. This accommodates
   repeated placeholders. Writes to the stand-in do not alias the original.
@@ -173,6 +174,17 @@ readback or shutdown. After GPU completion, the driver collects downloads
 through the awaited generation. One JSPI call maps the ranges together,
 copies them to CPU memory and unmaps the buffers. It waits for every job
 to settle even if one fails, so no late copy can overwrite reused memory.
+
+**Without JSPI** (Safari 26) nothing suspends. `fence_wait()` returns at once
+and holds the loop: the next frame starts when the GPU has finished, even
+between two animation frames. Pipelines that a submission needs are created
+synchronously. Each submission copies its downloads into temporary buffers and
+maps those, which holds the loop too. If RD maps a download buffer before that,
+a shader draws it into a canvas and the driver reads that back synchronously.
+Browsers can add small errors to canvas reads against fingerprinting, so a
+colour channel carries only four bits. A test before the first use detects
+browsers that return something else. There `buffer_map()` fails and only
+asynchronous read-back works.
 
 **Pipelines.** The browser compiles pipelines asynchronously. The driver
 limits background jobs to half the logical cores less one, with a minimum
@@ -365,9 +377,9 @@ The table groups related files by their role relative to `4.7.2-stable`.
 
 ## 10. Known limitations
 
-- **Runtime.** Main-thread rendering and JSPI are required. JSPI sets the
-  oldest usable browsers: Chrome and Edge 137, Firefox 153 and Safari 27.
-  Safari on iOS comes with the system, so iOS 26 cannot run these templates.
+- **Runtime.** Main-thread rendering is required. JSPI is used where it exists
+  (Chrome and Edge 137, Firefox 153, Safari 27). Section 5 describes the
+  waits without it.
   There is no live device recovery or HDR output. On web, `add_frame_delay()`
   does nothing. Animation callbacks pace frames and the loop skips callbacks for
   the FPS cap.

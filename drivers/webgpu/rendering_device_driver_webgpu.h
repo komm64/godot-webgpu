@@ -159,6 +159,7 @@ private:
 
 	static constexpr uint32_t MAX_BUFFER_SLICES = 4; // buffer_get_dynamic_offsets() has 2 bits per buffer.
 
+	struct ReadbackContext;
 	struct Buffer {
 		WGPUBuffer gpu = nullptr;
 		uint64_t size = 0;
@@ -173,9 +174,10 @@ private:
 		bool slice_flushed = false; // The current slice was flushed since it was mapped.
 		DataFormat texel_format = DATA_FORMAT_MAX;
 		uint64_t last_use_generation = 0;
-		// Download buffer: its GPU twin is MapRead|CopyDst, and fence_wait copies
-		// what the GPU wrote back into `cpu` (see _resolve_readbacks).
+		// Download buffer: what the GPU wrote is copied back into `cpu`, see _resolve_readbacks()
+		// and, without JSPI, _start_readbacks().
 		bool readback = false;
+		ReadbackContext *running_readback = nullptr; // Only without JSPI.
 #ifdef DEBUG_ENABLED
 		uint64_t last_frame_mapped = UINT64_MAX;
 #endif
@@ -397,7 +399,7 @@ private:
 		bool u16_requested = false;
 		bool u32_requested = false;
 
-		// Immutable inputs, kept until the pipeline has been requested from the browser.
+		// Immutable inputs, kept until the pipeline exists: a frame that can't wait creates it again.
 		// Strips keep them for their index format variants, created on first use.
 		struct RenderDesc {
 			WGPUShaderModule vert_module = nullptr;
@@ -671,6 +673,8 @@ private:
 	uint64_t registered_generation = 0;
 	uint64_t completed_generation = 0;
 	uint64_t awaited_generation = 0; // The fence_wait() in progress, 0 if none.
+	uint64_t held_generation = 0; // The next frame starts after this one, 0 if it need not wait.
+	bool has_jspi = true;
 	bool device_lost = false;
 	LocalVector<PendingSubmission> pending_submissions;
 	LocalVector<PipelineJob *> pipeline_jobs;
@@ -690,6 +694,17 @@ private:
 	};
 	LocalVector<PendingReadback> pending_readbacks;
 	uint32_t encoder_readback_start = 0;
+	// A read-back in progress, owned by the callback of its map.
+	struct ReadbackContext {
+		Buffer *buffer = nullptr; // Null once nobody wants the data.
+		uint64_t begin = 0;
+		uint64_t end = 0;
+		WGPUBuffer mapped = nullptr; // Holds a copy of the range.
+	};
+	LocalVector<PendingReadback> _take_readbacks(uint64_t p_generation);
+	void _start_readbacks();
+	static void _drop_readback(Buffer *p_buffer);
+	static void _on_readback_mapped(WGPUMapAsyncStatus p_status, ReadbackContext *p_ctx);
 	void _warn_indirect_first_instance() const;
 	void _queue_readback(Buffer *p_buffer, uint64_t p_offset, uint64_t p_size);
 	Error _resolve_readbacks(uint64_t p_generation);
@@ -801,12 +816,12 @@ private:
 	static void _pipeline_job_finish(PipelineJob *p_job, WGPURenderPipeline p_render, WGPUComputePipeline p_compute, WGPUCreatePipelineAsyncStatus p_status, WGPUStringView p_message);
 	void _pipeline_job_queue(Pipeline *p_pipeline, const String &p_label, WGPURenderPipeline *p_render_slot = nullptr, WGPUIndexFormat p_strip_index_format = WGPUIndexFormat_Undefined);
 	void _pipeline_job_start(PipelineJob *p_job);
-	void _render_pipeline_job_start(PipelineJob *p_job);
-	void _compute_pipeline_job_start(PipelineJob *p_job);
+	void _render_pipeline_job_start(PipelineJob *p_job, bool p_synchronous = false);
+	void _compute_pipeline_job_start(PipelineJob *p_job, bool p_synchronous = false);
 	bool _pipeline_job_program_in_flight(const PipelineJob *p_job) const;
 	void _pipeline_jobs_pump();
 	void _pipeline_requests_flush();
-	void _render_desc_free(Pipeline *p_pipeline);
+	static void _render_desc_free(Pipeline *p_pipeline);
 	static uint32_t _storage_texel_size(WGPUTextureFormat p_format);
 	bool _storage_access_native(WGPUTextureFormat p_format, WGPUStorageTextureAccess p_access) const;
 	bool _shader_create_module(Shader *p_shader, ShaderStage p_stage, std::string_view p_wgsl, std::string &r_code);

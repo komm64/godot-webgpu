@@ -44,6 +44,11 @@
 extern "C" int godot_js_webgpu_suspend(); // library_godot_webgpu.js, suspends via JSPI.
 extern "C" void godot_js_webgpu_resume(); // Same, ends that wait.
 extern "C" int godot_js_webgpu_buffers_read(uint32_t p_count, const WGPUBuffer *p_buffers, const uint32_t *p_ranges, uint8_t *const *p_dsts); // Same, maps and copies back.
+extern "C" int godot_js_webgpu_has_jspi(); // Same, 0 in Safari 26.
+extern "C" int godot_js_webgpu_can_suspend(); // Same, 0 without JSPI or below a JavaScript frame.
+extern "C" void godot_js_webgpu_hold(); // Same, the loop starts no frame until the matching release.
+extern "C" void godot_js_webgpu_release();
+extern "C" int godot_js_webgpu_buffer_read_sync(WGPUDevice p_device, WGPUBuffer p_buffer, uint32_t p_offset, uint32_t p_size, uint8_t *p_dst); // Same, through a canvas.
 extern "C" int godot_js_webgpu_has_feature(WGPUDevice p_device, const char *p_name); // library_godot_webgpu.js.
 extern "C" void godot_js_webgpu_next_view_swizzle(const char *p_code); // Same, consumed by the next createView.
 
@@ -125,6 +130,10 @@ void RenderingDeviceDriverWebGPU::_on_work_done(WGPUQueueWorkDoneStatus p_status
 	if (driver->awaited_generation != 0 && (driver->device_lost || driver->completed_generation >= driver->awaited_generation)) {
 		driver->awaited_generation = 0;
 		godot_js_webgpu_resume();
+	}
+	if (driver->held_generation != 0 && (driver->device_lost || driver->completed_generation >= driver->held_generation)) {
+		driver->held_generation = 0;
+		godot_js_webgpu_release();
 	}
 	memdelete(p_ctx);
 }
@@ -317,6 +326,7 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 	ERR_FAIL_NULL_V_MSG(device, ERR_UNCONFIGURED, "WebGPU: device is not initialized.");
 	ERR_FAIL_NULL_V_MSG(queue, ERR_UNCONFIGURED, "WebGPU: queue is not initialized.");
 
+	has_jspi = godot_js_webgpu_has_jspi();
 	frame_count = CLAMP(p_frame_count, 1U, MAX_BUFFER_SLICES);
 	// Half the logical cores, less one for the main thread: a full set of background
 	// compiles starves the pipelines a frame is waiting for. The browser is asked
@@ -375,8 +385,8 @@ RDD::BufferID RenderingDeviceDriverWebGPU::buffer_create(uint64_t p_size, BitFie
 	const bool is_persistent = p_usage.has_flag(BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT);
 	const bool is_cpu_visible = (p_allocation_type == MEMORY_ALLOCATION_TYPE_CPU) || is_persistent;
 	const bool is_readback = (p_allocation_type == MEMORY_ALLOCATION_TYPE_CPU) && p_usage.has_flag(BUFFER_USAGE_TRANSFER_TO_BIT);
-	// A pure download target (RD's get_data / download staging) can be mapped
-	// for reading; WebGPU allows MapRead only together with CopyDst.
+	// A pure download target (RD's get_data / download staging) can be mapped for reading. WebGPU allows
+	// MapRead only together with CopyDst, and without JSPI the read-back has to copy from the buffer.
 	const bool is_download = is_readback && !is_persistent && (uint64_t(p_usage) & ~uint64_t(BUFFER_USAGE_TRANSFER_TO_BIT)) == 0;
 
 	uint64_t aligned_size = STEPIFY(p_size, 4ULL);
@@ -416,8 +426,8 @@ RDD::BufferID RenderingDeviceDriverWebGPU::buffer_create(uint64_t p_size, BitFie
 		wgpu_usage |= WGPUBufferUsage_Indirect;
 	}
 
-	if (is_download) {
-		wgpu_usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+	if (is_download) { // A shader reads the buffer for godot_js_webgpu_buffer_read_sync().
+		wgpu_usage = has_jspi ? WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst : wgpu_usage | WGPUBufferUsage_Storage;
 	}
 
 	WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
@@ -487,6 +497,7 @@ void RenderingDeviceDriverWebGPU::_buffer_free(BufferID p_buffer) {
 		total_memory_used -= MIN(total_memory_used, buf->alloc_size);
 	}
 	if (buf->readback) {
+		_drop_readback(buf);
 		// One entry per submission that reads into the buffer.
 		for (int64_t i = int64_t(pending_readbacks.size()) - 1; i >= 0; i--) {
 			if (pending_readbacks[i].buffer == buf) {
@@ -513,6 +524,12 @@ uint8_t *RenderingDeviceDriverWebGPU::buffer_map(BufferID p_buffer) {
 	Buffer *buf = reinterpret_cast<Buffer *>(uintptr_t(p_buffer.id));
 	ERR_FAIL_COND_V_MSG(buf->is_dynamic(), nullptr, "Buffer must NOT have BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT. Use buffer_persistent_map_advance() instead.");
 	ERR_FAIL_NULL_V_MSG(buf->cpu, nullptr, "WebGPU: cannot map a non-CPU-visible buffer.");
+	if (const ReadbackContext *ctx = buf->running_readback) {
+		// The caller wants the data in the frame that requested it, and the loop can't wait before that.
+		const bool read = godot_js_webgpu_buffer_read_sync(device, buf->gpu, uint32_t(ctx->begin), uint32_t(ctx->end - ctx->begin), buf->cpu + ctx->begin);
+		ERR_FAIL_COND_V_MSG(!read, nullptr, "WebGPU: this browser can neither wait for the GPU (WebAssembly JSPI is missing) nor read canvases. Use the asynchronous read-back instead.");
+		_drop_readback(buf);
+	}
 	return buf->cpu;
 }
 
@@ -2271,6 +2288,22 @@ Error RenderingDeviceDriverWebGPU::fence_wait(FenceID p_fence) {
 		return _resolve_readbacks(fence->generation);
 	}
 
+	if (!godot_js_webgpu_can_suspend()) {
+		bool reads_back = false;
+		for (const PendingReadback &pr : pending_readbacks) {
+			reads_back = reads_back || pr.generation <= fence->generation;
+		}
+		// The driver keeps resources by generation, so RD can go on and the next frame waits.
+		// With JSPI, a read-back can't be had below a JavaScript frame: the suspension reports it.
+		if (!has_jspi || !reads_back) {
+			if (held_generation == 0) {
+				godot_js_webgpu_hold();
+			}
+			held_generation = MAX(held_generation, fence->generation);
+			return OK;
+		}
+	}
+
 	// Wait for this fence only, not for later submissions: RD waits for the frame
 	// before the one it just submitted, and the CPU and the GPU must overlap.
 	awaited_generation = fence->generation;
@@ -2289,8 +2322,13 @@ Error RenderingDeviceDriverWebGPU::fence_wait(FenceID p_fence) {
 
 void RenderingDeviceDriverWebGPU::_queue_readback(Buffer *p_buffer, uint64_t p_offset, uint64_t p_size) {
 	// mapAsync wants an 8-aligned offset and a 4-aligned size.
-	const uint64_t begin = p_offset & ~7ULL;
-	const uint64_t end = MIN(STEPIFY(p_offset + p_size, 4ULL), p_buffer->alloc_size);
+	uint64_t begin = p_offset & ~7ULL;
+	uint64_t end = MIN(STEPIFY(p_offset + p_size, 4ULL), p_buffer->alloc_size);
+	if (p_buffer->running_readback) {
+		// The new read-back replaces the running one, and the GPU buffer still has the old range.
+		begin = MIN(begin, p_buffer->running_readback->begin);
+		end = MAX(end, p_buffer->running_readback->end);
+	}
 	// Copies are replayed during submission, so this range belongs to the next generation.
 	const uint64_t generation = submitted_generation + 1;
 	for (uint32_t i = encoder_readback_start; i < pending_readbacks.size(); i++) {
@@ -2304,14 +2342,8 @@ void RenderingDeviceDriverWebGPU::_queue_readback(Buffer *p_buffer, uint64_t p_o
 	pending_readbacks.push_back({ p_buffer, begin, end, generation });
 }
 
-// RD reads a download buffer only after a fence_wait covering the copy, so
-// the copy-back lives here: one JSPI suspension maps every pending buffer of
-// the awaited submissions. Later submissions keep theirs: mapping waits for
-// all GPU work that uses the buffer, and the CPU and the GPU must overlap.
-Error RenderingDeviceDriverWebGPU::_resolve_readbacks(uint64_t p_generation) {
-	if (pending_readbacks.is_empty()) {
-		return OK;
-	}
+// Removes the read-backs of the submissions up to a generation from the pending ones.
+LocalVector<RenderingDeviceDriverWebGPU::PendingReadback> RenderingDeviceDriverWebGPU::_take_readbacks(uint64_t p_generation) {
 	// One range per buffer: a buffer can only be mapped once at a time.
 	LocalVector<PendingReadback> ready;
 	uint32_t kept = 0;
@@ -2335,7 +2367,78 @@ Error RenderingDeviceDriverWebGPU::_resolve_readbacks(uint64_t p_generation) {
 		}
 	}
 	pending_readbacks.resize(kept);
+	return ready;
+}
 
+// Without JSPI, fence_wait can't wait for the data. A copy of it is mapped right after the submission
+// and holds the loop, so the frame whose fence_wait covers the submission finds the data in place.
+void RenderingDeviceDriverWebGPU::_start_readbacks() {
+	const LocalVector<PendingReadback> ready = _take_readbacks(submitted_generation);
+	if (ready.is_empty()) {
+		return;
+	}
+	WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, nullptr);
+	for (const PendingReadback &range : ready) {
+		WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+		desc.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+		desc.size = range.end - range.begin;
+		ReadbackContext *ctx = memnew(ReadbackContext);
+		ctx->buffer = range.buffer;
+		ctx->begin = range.begin;
+		ctx->end = range.end;
+		ctx->mapped = wgpuDeviceCreateBuffer(device, &desc);
+		wgpuCommandEncoderCopyBufferToBuffer(encoder, range.buffer->gpu, range.begin, ctx->mapped, 0, desc.size);
+		_drop_readback(range.buffer);
+		range.buffer->running_readback = ctx;
+	}
+	WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, nullptr);
+	wgpuCommandEncoderRelease(encoder);
+	wgpuQueueSubmit(context_driver->wgpu_queue(), 1, &commands);
+	wgpuCommandBufferRelease(commands);
+
+	for (const PendingReadback &range : ready) {
+		WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+		cb.mode = WGPUCallbackMode_AllowSpontaneous;
+		cb.callback = [](WGPUMapAsyncStatus p_status, WGPUStringView, void *p_ctx, void *) {
+			_on_readback_mapped(p_status, static_cast<ReadbackContext *>(p_ctx));
+		};
+		cb.userdata1 = range.buffer->running_readback;
+		godot_js_webgpu_hold();
+		wgpuBufferMapAsync(range.buffer->running_readback->mapped, WGPUMapMode_Read, 0, range.end - range.begin, cb);
+	}
+}
+
+void RenderingDeviceDriverWebGPU::_on_readback_mapped(WGPUMapAsyncStatus p_status, ReadbackContext *p_ctx) {
+	if (Buffer *buffer = p_ctx->buffer) {
+		buffer->running_readback = nullptr;
+		if (p_status == WGPUMapAsyncStatus_Success) {
+			wgpuBufferReadMappedRange(p_ctx->mapped, 0, buffer->cpu + p_ctx->begin, p_ctx->end - p_ctx->begin);
+		} else {
+			ERR_PRINT(vformat("WebGPU: reading back a download buffer failed with status %d.", int(p_status)));
+		}
+	}
+	_destroy_and_release(RetiredResource::KIND_BUFFER, p_ctx->mapped);
+	godot_js_webgpu_release();
+	memdelete(p_ctx);
+}
+
+// The callback of the map then only cleans up.
+void RenderingDeviceDriverWebGPU::_drop_readback(Buffer *p_buffer) {
+	if (p_buffer->running_readback) {
+		p_buffer->running_readback->buffer = nullptr;
+		p_buffer->running_readback = nullptr;
+	}
+}
+
+// RD reads a download buffer only after a fence_wait covering the copy, so
+// the copy-back lives here: one JSPI suspension maps every pending buffer of
+// the awaited submissions. Later submissions keep theirs: mapping waits for
+// all GPU work that uses the buffer, and the CPU and the GPU must overlap.
+Error RenderingDeviceDriverWebGPU::_resolve_readbacks(uint64_t p_generation) {
+	if (!has_jspi || pending_readbacks.is_empty()) {
+		return OK;
+	}
+	const LocalVector<PendingReadback> ready = _take_readbacks(p_generation);
 	const uint32_t count = ready.size();
 	if (count == 0) {
 		return OK;
@@ -4701,6 +4804,9 @@ Error RenderingDeviceDriverWebGPU::_execute(VectorView<CommandBufferID> p_cmd_bu
 	} else {
 		_release_acquired_swap_chains();
 	}
+	if (!has_jspi) {
+		_start_readbacks();
+	}
 
 	// emdawnwebgpu does not support wgpuSurfacePresent (it aborts); the browser
 	// composites the canvas texture automatically when the task returns to the event loop.
@@ -6192,6 +6298,10 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		}
 	}
 	pending_submissions.clear();
+	// Other rendering devices share the loop, so leave no hold behind.
+	if (held_generation != 0) {
+		godot_js_webgpu_release();
+	}
 	for (PipelineJob *job : pipeline_jobs) {
 		if (job->started) {
 			job->driver = nullptr;

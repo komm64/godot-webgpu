@@ -29,17 +29,20 @@
 /**************************************************************************/
 
 const GodotWebGPU = {
-	$GodotWebGPU__deps: ['$GodotRuntime', 'emwgpuOnCreateComputePipelineCompleted', 'emwgpuOnCreateRenderPipelineCompleted',
-		'emwgpuOnPopErrorScopeCompleted', 'emwgpuOnWorkDoneCompleted'],
+	$GodotWebGPU__deps: ['$Asyncify', '$GodotRuntime', 'emwgpuOnCreateComputePipelineCompleted', 'emwgpuOnCreateRenderPipelineCompleted',
+		'emwgpuOnMapAsyncCompleted', 'emwgpuOnPopErrorScopeCompleted', 'emwgpuOnWorkDoneCompleted'],
 	$GodotWebGPU__postset: function () {
 		// A pipeline can still be compiling when the game quits. Exiting the
 		// runtime destroys emdawnwebgpu's event table, so a completion that
 		// arrives later must not enter the module: it reads out of bounds.
 		addAtExit('_emwgpuOnCreateComputePipelineCompleted = _emwgpuOnCreateRenderPipelineCompleted = '
-			+ '_emwgpuOnPopErrorScopeCompleted = _emwgpuOnWorkDoneCompleted = () => {};');
-		return 'GodotWebGPU.patchViewUsage(); GodotWebGPU.wrapCallbacks();';
+			+ '_emwgpuOnMapAsyncCompleted = _emwgpuOnPopErrorScopeCompleted = _emwgpuOnWorkDoneCompleted = () => {};');
+		return 'GodotWebGPU.detectJSPI(); GodotWebGPU.patchViewUsage(); GodotWebGPU.wrapCallbacks();';
 	},
 	$GodotWebGPU: {
+		jspi: false,
+		holds: 0, // The loop starts no frame while the GPU owes something to the last one.
+		heldFrame: null, // Starts with the last release: its animation frame came during a hold.
 		running: false,
 		idlePending: false,
 		iterate: null,
@@ -47,6 +50,22 @@ const GodotWebGPU = {
 		suspended: false,
 		nested: 0,
 		getRawFunc: null,
+
+		// Runs before createWasm(), in threads too. Safari 26 has WebGPU but no JSPI: nothing suspends
+		// there, so imports stay as they are and exports only have to return a promise.
+		detectJSPI: function () {
+			this.jspi = 'Suspending' in WebAssembly && 'promising' in WebAssembly;
+			if (!this.jspi) {
+				Asyncify.instrumentWasmImports = (imports) => imports;
+				Asyncify.makeAsyncFunction = this.promising;
+			}
+		},
+
+		promising: (p_fn) => (GodotWebGPU.jspi
+			? WebAssembly.promising(p_fn)
+			: (...args) => new Promise((resolve) => {
+				resolve(p_fn(...args));
+			})),
 
 		enter: function (p_promising, p_args) {
 			this.active = true;
@@ -92,7 +111,7 @@ const GodotWebGPU = {
 						}
 					}
 					if (!promising) {
-						promising = WebAssembly.promising(raw);
+						promising = this.promising(raw);
 					}
 					const promise = this.enter(promising, args);
 					promise.catch(this.rethrow);
@@ -143,6 +162,94 @@ const GodotWebGPU = {
 		},
 		nextSwizzle: null,
 		resume: null,
+
+		reader: null,
+		readerExact: null, // Null until testReader() ran.
+
+		// Without JSPI, only a canvas gives GPU data back synchronously. A browser can change what a page
+		// reads from it by small amounts (Safari does, against fingerprinting), so a channel carries only
+		// four bits, in the middle of their 16 values. That takes 3 pixels per 32-bit word.
+		createReader: function (p_device) {
+			const width = 1536;
+			const module = p_device.createShaderModule({ code: `
+				@group(0) @binding(0) var<storage, read> words : array<u32>;
+				struct Varying { @builtin(position) position : vec4f, @location(0) @interpolate(flat) first : u32 }
+				@vertex fn vertex(@builtin(vertex_index) i : u32, @builtin(instance_index) first : u32) -> Varying {
+					return Varying(vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0), first);
+				}
+				@fragment fn fragment(in : Varying) -> @location(0) vec4f {
+					let i = u32(in.position.y) * ${width}u + u32(in.position.x);
+					let bits = words[in.first + i / 3u] >> (i % 3u * 12u);
+					return vec4f(vec3f((vec3u(bits) >> vec3u(0u, 4u, 8u)) & vec3u(15u)) * 16.0 + 8.0, 255.0) / 255.0;
+				}` });
+			const reader = {
+				device: p_device,
+				source: document.createElement('canvas').getContext('webgpu'),
+				host: document.createElement('canvas').getContext('2d', { willReadFrequently: true, colorSpace: 'srgb' }),
+				pipeline: p_device.createRenderPipeline({
+					layout: 'auto', vertex: { module }, fragment: { module, targets: [{ format: 'rgba8unorm' }] },
+				}),
+			};
+			reader.source.configure({ device: p_device, format: 'rgba8unorm', alphaMode: 'opaque' });
+			for (const { canvas } of [reader.source, reader.host]) {
+				canvas.width = width;
+				canvas.height = 1;
+			}
+			return reader;
+		},
+
+		readWords: function (p_device, p_buffer, p_first, p_count, p_get_dst) {
+			if (!this.reader || this.reader.device !== p_device) {
+				this.reader = this.createReader(p_device);
+			}
+			const { source, host, pipeline } = this.reader;
+			const width = source.canvas.width;
+			const resources = p_device.createBindGroup({
+				layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: p_buffer } }],
+			});
+			for (let done = 0; done < p_count;) {
+				const count = Math.min(p_count - done, width / 3 * 2048);
+				const rows = Math.ceil(count * 3 / width);
+				if (rows > source.canvas.height) {
+					source.canvas.height = rows;
+					host.canvas.height = rows;
+				}
+				const encoder = p_device.createCommandEncoder();
+				const pass = encoder.beginRenderPass({
+					colorAttachments: [{ view: source.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store' }],
+				});
+				pass.setPipeline(pipeline);
+				pass.setBindGroup(0, resources);
+				pass.setScissorRect(0, 0, width, rows);
+				pass.draw(3, 1, 0, p_first + done);
+				pass.end();
+				p_device.queue.submit([encoder.finish()]);
+
+				host.globalCompositeOperation = 'copy'; // Resizing resets it.
+				host.drawImage(source.canvas, 0, 0, width, rows, 0, 0, width, rows);
+				const { data } = host.getImageData(0, 0, width, rows);
+				const dst = p_get_dst(); // Taken late, the heap can grow.
+				for (let i = 0, j = 0; i < count; i++, j += 12) {
+					dst[done + i] = (data[j] >> 4) | (data[j + 1] & 0xf0) | ((data[j + 2] & 0xf0) << 4)
+					| ((data[j + 4] & 0xf0) << 8) | ((data[j + 5] & 0xf0) << 12) | ((data[j + 6] & 0xf0) << 16)
+					| ((data[j + 8] & 0xf0) << 20) | ((data[j + 9] & 0xf0) << 24);
+				}
+				done += count;
+			}
+		},
+
+		// Some browsers and extensions return something else altogether.
+		testReader: function (p_device) {
+			const sent = Uint32Array.from({ length: 4096 }, (_, i) => Math.imul(i, 0x9e3779b1));
+			const buffer = p_device.createBuffer({ size: sent.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+			p_device.queue.writeBuffer(buffer, 0, sent);
+			const read = new Uint32Array(sent.length);
+			this.readWords(p_device, buffer, 0, sent.length, () => read);
+			buffer.destroy();
+			if (read.some((word, i) => word !== sent[i])) {
+				throw new Error('The browser changes what is read from a canvas.');
+			}
+		},
 	},
 
 	godot_js_webgpu_run_idle__proxy: 'async',
@@ -179,6 +286,49 @@ const GodotWebGPU = {
 
 	godot_js_webgpu_is_suspended__sig: 'i',
 	godot_js_webgpu_is_suspended: () => (GodotWebGPU.suspended ? 1 : 0),
+
+	godot_js_webgpu_has_jspi__sig: 'i',
+	godot_js_webgpu_has_jspi: () => (GodotWebGPU.jspi ? 1 : 0),
+
+	godot_js_webgpu_can_suspend__sig: 'i',
+	godot_js_webgpu_can_suspend: () => (GodotWebGPU.jspi && GodotWebGPU.nested === 0 ? 1 : 0),
+
+	// Where a frame can't suspend, the loop waits before the next one instead.
+	godot_js_webgpu_hold__sig: 'v',
+	godot_js_webgpu_hold: function () {
+		GodotWebGPU.holds++;
+	},
+
+	godot_js_webgpu_release__sig: 'v',
+	godot_js_webgpu_release: function () {
+		GodotWebGPU.holds--;
+		if (GodotWebGPU.holds === 0 && GodotWebGPU.heldFrame) {
+			queueMicrotask(GodotWebGPU.heldFrame); // Not here, C++ is on the stack.
+			GodotWebGPU.heldFrame = null;
+		}
+	},
+
+	// p_offset and p_size are multiples of 4. Returns 0 if this browser can't do it.
+	godot_js_webgpu_buffer_read_sync__deps: ['$WebGPU'],
+	godot_js_webgpu_buffer_read_sync__sig: 'ippiip',
+	godot_js_webgpu_buffer_read_sync: function (p_device, p_buffer, p_offset, p_size, p_dst) {
+		if (GodotWebGPU.readerExact === false) {
+			return 0;
+		}
+		try {
+			const device = WebGPU.getJsObject(p_device);
+			if (!GodotWebGPU.readerExact) {
+				GodotWebGPU.testReader(device);
+				GodotWebGPU.readerExact = true;
+			}
+			GodotWebGPU.readWords(device, WebGPU.getJsObject(p_buffer), p_offset / 4, p_size / 4, () => HEAPU32.subarray(p_dst >>> 2));
+			return 1;
+		} catch (err) {
+			GodotWebGPU.readerExact = false;
+			console.error('Reading GPU data back through a canvas failed.', err); // eslint-disable-line no-console
+			return 0;
+		}
+	},
 
 	// The frame suspends here through JSPI for a fence or for pipelines still
 	// compiling; the WebGPU callback that completes them calls
@@ -237,7 +387,7 @@ const GodotWebGPU = {
 	godot_js_webgpu_loop_start__deps: ['$runtimeKeepalivePush'],
 	godot_js_webgpu_loop_start__sig: 'vi',
 	godot_js_webgpu_loop_start: function (p_fn) {
-		GodotWebGPU.iterate = WebAssembly.promising(GodotWebGPU.getRawFunc(p_fn));
+		GodotWebGPU.iterate = GodotWebGPU.promising(GodotWebGPU.getRawFunc(p_fn));
 		if (GodotWebGPU.running) {
 			return; // The running loop goes on with the new function.
 		}
@@ -250,6 +400,10 @@ const GodotWebGPU = {
 			}
 			if (GodotWebGPU.active) {
 				requestAnimationFrame(frame);
+				return;
+			}
+			if (GodotWebGPU.holds > 0) {
+				GodotWebGPU.heldFrame = frame; // As a frame that suspends: goes on once the GPU is done.
 				return;
 			}
 			GodotWebGPU.enter(GodotWebGPU.iterate, []).then(function () {
@@ -278,3 +432,10 @@ const GodotWebGPU = {
 
 autoAddDeps(GodotWebGPU, '$GodotWebGPU');
 mergeInto(LibraryManager.library, GodotWebGPU);
+
+// Emscripten starts a thread through WebAssembly.promising() itself, not through Asyncify.
+const startThread = LibraryManager.library.$invokeEntryPoint;
+if (startThread) { // Only with threads.
+	LibraryManager.library.$invokeEntryPoint = `=${String(startThread).replace('WebAssembly.promising', 'GodotWebGPU.promising')}`;
+	LibraryManager.library.$invokeEntryPoint__deps.push('$GodotWebGPU');
+}

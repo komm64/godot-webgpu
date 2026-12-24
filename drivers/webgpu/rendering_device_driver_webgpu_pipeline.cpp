@@ -42,6 +42,7 @@
 
 extern "C" int godot_js_webgpu_suspend(); // library_godot_webgpu.js, suspends via JSPI.
 extern "C" void godot_js_webgpu_resume(); // Same, ends that wait.
+extern "C" int godot_js_webgpu_can_suspend(); // Same, 0 without JSPI or below a JavaScript frame.
 
 namespace {
 
@@ -339,7 +340,8 @@ static bool _wgpu_format_is_sint(WGPUTextureFormat p_fmt) {
 /******************/
 
 // Pipelines are created asynchronously and in parallel. Drawing with one that is
-// still compiling waits in _wait_for_used_pipelines().
+// still compiling waits in _wait_for_used_pipelines(), or creates it synchronously
+// where the frame can't wait.
 // Creations queue and start a few at a time, except that the ones a frame waits for
 // never queue behind the others.
 void RenderingDeviceDriverWebGPU::_pipeline_job_queue(Pipeline *p_pipeline, const String &p_label, WGPURenderPipeline *p_render_slot, WGPUIndexFormat p_strip_index_format) {
@@ -359,6 +361,11 @@ void RenderingDeviceDriverWebGPU::_pipeline_job_queue(Pipeline *p_pipeline, cons
 		job->program_hash = hash_fmix32(h);
 	}
 	pipeline_jobs.push_back(job);
+	// The others are requested on first use. If the frame can't wait for them, _pipeline_await()
+	// creates them right away, and a request sent here would compile them twice.
+	if (p_render_slot != &p_pipeline->render_pipeline_undefined && !godot_js_webgpu_can_suspend()) {
+		return;
+	}
 	_pipeline_jobs_pump();
 	if (job->started) {
 		_pipeline_requests_flush();
@@ -412,6 +419,9 @@ void RenderingDeviceDriverWebGPU::_pipeline_job_start(PipelineJob *p_job) {
 void RenderingDeviceDriverWebGPU::_pipeline_job_finish(PipelineJob *p_job, WGPURenderPipeline p_render, WGPUComputePipeline p_compute, WGPUCreatePipelineAsyncStatus p_status, WGPUStringView p_message) {
 	const bool success = p_status == WGPUCreatePipelineAsyncStatus_Success;
 	RenderingDeviceDriverWebGPU *driver = p_job->driver;
+	if (p_job->pipeline && !p_job->pipeline->is_strip) {
+		_render_desc_free(p_job->pipeline);
+	}
 	if (success && p_job->pipeline) {
 		if (p_job->render_slot) {
 			*p_job->render_slot = p_render;
@@ -447,13 +457,30 @@ void RenderingDeviceDriverWebGPU::_pipeline_job_finish(PipelineJob *p_job, WGPUR
 
 void RenderingDeviceDriverWebGPU::_pipeline_await(const Pipeline *p_pipeline) {
 	_device_ops_flush();
-	for (PipelineJob *job : pipeline_jobs) {
-		if (job->pipeline == p_pipeline && !job->awaited) {
+	const bool can_suspend = godot_js_webgpu_can_suspend();
+	for (uint32_t i = 0; i < pipeline_jobs.size(); i++) {
+		PipelineJob *job = pipeline_jobs[i];
+		if (job->pipeline != p_pipeline || job->awaited) {
+			continue;
+		}
+		if (can_suspend) {
 			job->awaited = true;
 			awaited_pipeline_jobs++;
 			if (!job->started) {
 				_pipeline_job_start(job);
 			}
+			continue;
+		}
+		if (job->pipeline->is_compute) {
+			_compute_pipeline_job_start(job, true);
+		} else {
+			_render_pipeline_job_start(job, true);
+		}
+		if (job->started) {
+			job->pipeline = nullptr; // Its callback releases the late handle.
+		} else {
+			memdelete(job);
+			pipeline_jobs.remove_at(i--);
 		}
 	}
 }
@@ -545,7 +572,7 @@ bool RenderingDeviceDriverWebGPU::render_pipeline_is_ready(PipelineID p_pipeline
 	return true;
 }
 
-void RenderingDeviceDriverWebGPU::_render_pipeline_job_start(PipelineJob *p_job) {
+void RenderingDeviceDriverWebGPU::_render_pipeline_job_start(PipelineJob *p_job, bool p_synchronous) {
 	const Pipeline::RenderDesc &rd = *p_job->pipeline->render_desc;
 
 	// Build contiguous vertex buffer layouts indexed by binding slot.
@@ -637,6 +664,14 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_job_start(PipelineJob *p_job)
 		desc.fragment = nullptr;
 	}
 
+	if (p_synchronous) {
+		*p_job->render_slot = wgpuDeviceCreateRenderPipeline(device, &desc);
+		if (!p_job->pipeline->is_strip) {
+			_render_desc_free(p_job->pipeline);
+		}
+		return;
+	}
+
 	WGPUCreateRenderPipelineAsyncCallbackInfo cb = WGPU_CREATE_RENDER_PIPELINE_ASYNC_CALLBACK_INFO_INIT;
 	cb.mode = WGPUCallbackMode_AllowSpontaneous;
 	cb.callback = [](WGPUCreatePipelineAsyncStatus p_status, WGPURenderPipeline p_handle, WGPUStringView p_message, void *p_job, void *) {
@@ -644,10 +679,6 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_job_start(PipelineJob *p_job)
 	};
 	cb.userdata1 = p_job;
 	wgpuDeviceCreateRenderPipelineAsync(device, &desc, cb);
-
-	if (!p_job->pipeline->is_strip) {
-		_render_desc_free(p_job->pipeline);
-	}
 }
 
 RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
@@ -977,7 +1008,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 	return PipelineID(pipe);
 }
 
-void RenderingDeviceDriverWebGPU::_compute_pipeline_job_start(PipelineJob *p_job) {
+void RenderingDeviceDriverWebGPU::_compute_pipeline_job_start(PipelineJob *p_job, bool p_synchronous) {
 	Pipeline *pipe = p_job->pipeline;
 	LocalVector<std::string> const_keys;
 	LocalVector<WGPUConstantEntry> consts;
@@ -998,6 +1029,11 @@ void RenderingDeviceDriverWebGPU::_compute_pipeline_job_start(PipelineJob *p_job
 	desc.compute.entryPoint = WGPU_STRING_VIEW_INIT;
 	desc.compute.constantCount = consts.size();
 	desc.compute.constants = consts.is_empty() ? nullptr : consts.ptr();
+
+	if (p_synchronous) {
+		pipe->compute_pipeline = wgpuDeviceCreateComputePipeline(device, &desc);
+		return;
+	}
 
 	WGPUCreateComputePipelineAsyncCallbackInfo cb = WGPU_CREATE_COMPUTE_PIPELINE_ASYNC_CALLBACK_INFO_INIT;
 	cb.mode = WGPUCallbackMode_AllowSpontaneous;
