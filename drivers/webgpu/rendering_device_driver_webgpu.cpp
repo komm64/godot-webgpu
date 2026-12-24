@@ -3679,8 +3679,10 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 					const bool depth = _wgpu_format_has_depth(src->wgpu_format);
 					const bool stencil = _wgpu_format_has_stencil(src->wgpu_format);
 					if (depth || stencil) {
-						if (depth && stencil && (src_info.aspect != WGPUTextureAspect_All || dst_info.aspect != WGPUTextureAspect_All)) {
-							ERR_PRINT_ONCE("WebGPU: a depth-stencil texture copy requires both aspects.");
+						// RenderingDevice asks for the depth of a depth-stencil texture, but
+						// WebGPU only copies both aspects, so the stencil comes along.
+						if (depth && (src_info.aspect == WGPUTextureAspect_StencilOnly || dst_info.aspect == WGPUTextureAspect_StencilOnly)) {
+							ERR_PRINT_ONCE("WebGPU: the stencil of a depth-stencil texture can't be copied alone.");
 							continue;
 						}
 						auto whole_mip = [&](const WGPUTexelCopyTextureInfo &p_info) {
