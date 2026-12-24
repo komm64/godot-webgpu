@@ -89,7 +89,7 @@ const GodotWebGPU = {
 		// An error in a promise only reaches 'unhandledrejection'. Throw it where window.onerror sees it,
 		// as without JSPI. emscripten_force_exit() throws an ExitStatus, which is no error.
 		rethrow: function (p_err) {
-			if (p_err.name !== 'ExitStatus') {
+			if (p_err?.name !== 'ExitStatus') { // A promise can also be rejected without a reason.
 				queueMicrotask(() => {
 					throw p_err;
 				});

@@ -3972,7 +3972,19 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 					if (err != OK) {
 						return err;
 					}
-					wgpuCommandEncoderCopyBufferToBuffer(r_state.encoder, src->gpu, src_off, dst->gpu, dst_off, copy_size);
+					if (src == dst) {
+						// WebGPU rejects copies within one buffer, also between separate ranges.
+						WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+						desc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+						desc.size = copy_size;
+						WGPUBuffer temporary = wgpuDeviceCreateBuffer(device, &desc);
+						ERR_FAIL_NULL_V(temporary, FAILED);
+						wgpuCommandEncoderCopyBufferToBuffer(r_state.encoder, src->gpu, src_off, temporary, 0, copy_size);
+						wgpuCommandEncoderCopyBufferToBuffer(r_state.encoder, temporary, 0, dst->gpu, dst_off, copy_size);
+						_retire_resource(RetiredResource::KIND_BUFFER, temporary, submitted_generation + 1);
+					} else {
+						wgpuCommandEncoderCopyBufferToBuffer(r_state.encoder, src->gpu, src_off, dst->gpu, dst_off, copy_size);
+					}
 					if (dst->readback) {
 						_queue_readback(dst, dst_off, copy_size);
 					}
@@ -5050,7 +5062,8 @@ void RenderingDeviceDriverWebGPU::_swap_chain_configure(SwapChain *p_swap_chain)
 	config.usage = WGPUTextureUsage_RenderAttachment;
 	config.width = p_swap_chain->width;
 	config.height = p_swap_chain->height;
-	config.alphaMode = WGPUCompositeAlphaMode_Opaque;
+	// With per-pixel transparency the page shows through, as the desktop does on Windows.
+	config.alphaMode = OS::get_singleton()->is_layered_allowed() ? WGPUCompositeAlphaMode_Premultiplied : WGPUCompositeAlphaMode_Opaque;
 	config.presentMode = WGPUPresentMode_Fifo;
 	WGPUSurfaceColorManagement color_management = WGPU_SURFACE_COLOR_MANAGEMENT_INIT;
 	if (p_swap_chain->wgpu_format != p_swap_chain->sdr_format) { // HDR.

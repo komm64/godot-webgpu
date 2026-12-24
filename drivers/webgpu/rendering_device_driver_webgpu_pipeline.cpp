@@ -739,6 +739,9 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	const bool rounded = TEXTURE_SAMPLES_COUNT[p_multisample_state.sample_count] != sample_count;
 	const uint32_t sample_mask = (rounded || p_multisample_state.sample_mask.is_empty()) ? 0xFFFFFFFFU : p_multisample_state.sample_mask[0];
 	const bool alpha_to_coverage = p_multisample_state.enable_alpha_to_coverage;
+	if (p_multisample_state.enable_alpha_to_one) {
+		WARN_PRINT_ONCE("WebGPU: alpha to one is not supported.");
+	}
 
 	// Vertex format bindings.
 	LocalVector<VertexFormat::Binding> vertex_bindings;
@@ -806,7 +809,8 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	LocalVector<bool> color_target_has_blend;
 
 	const bool has_attachments = _subpass_has_attachments(*rp, sp);
-	const bool needs_empty_fragment = !has_fragment && has_attachments && !sp.color_references.is_empty();
+	// The pipeline must have the color targets of the pass. One without attachments gets a placeholder.
+	const bool needs_empty_fragment = !has_fragment && (!has_attachments || !sp.color_references.is_empty());
 	if (has_fragment || needs_empty_fragment) {
 		const uint32_t target_count = has_attachments ? sp.color_references.size() : 1;
 		color_targets.resize(target_count);
