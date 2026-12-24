@@ -21,7 +21,8 @@ first WebGPU driver on Godot 4.6.2. The driver here is a new one, written from
 scratch. The former driver stays available in the
 [releases](https://github.com/komm64/godot-webgpu/releases) up to
 `v4.7.2-webgpu.17` and on the branch
-[`webgpu-17`](https://github.com/komm64/godot-webgpu/tree/webgpu-17).
+[`webgpu-17`](https://github.com/komm64/godot-webgpu/tree/webgpu-17). Releases
+from `v4.7.2-webgpu.18-rc1` (a pre-release) contain the new driver.
 
 ## Ground rules
 
@@ -127,8 +128,8 @@ A manual run of `komm64 WebGPU Release` builds and checks, but never publishes.
 ## Using it
 
 1. Download a template and the Windows editor of the same
-   [Release](https://github.com/komm64/godot-webgpu/releases), or build both
-   from one commit.
+   [Release](https://github.com/komm64/godot-webgpu/releases),
+   `v4.7.2-webgpu.18-rc1` or later, or build both from one commit.
 2. Set `rendering/renderer/rendering_method.web` to `forward_plus` or
    `mobile`. The default is Compatibility, which the release templates do not
    contain.
