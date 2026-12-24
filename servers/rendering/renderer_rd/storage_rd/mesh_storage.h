@@ -72,6 +72,11 @@ private:
 
 	RID mesh_default_rd_buffers[DEFAULT_RD_BUFFER_MAX];
 
+	// On a device with fewer vertex buffers than a mesh can have attributes, attributes
+	// stored in the same place share one, and all default values are in one buffer.
+	bool share_vertex_bindings = false;
+	RID mesh_shared_default_rd_buffer;
+
 	struct MeshInstance;
 
 	struct Mesh {
@@ -210,6 +215,18 @@ private:
 				weight_update_list(this), array_update_list(this) {}
 	};
 
+	enum VertexStream {
+		VERTEX_STREAM_DEFAULT,
+		VERTEX_STREAM_POSITION,
+		VERTEX_STREAM_NORMAL,
+		VERTEX_STREAM_ATTRIBUTE,
+		VERTEX_STREAM_SKIN,
+		VERTEX_STREAM_PREV_POSITION,
+		VERTEX_STREAM_PREV_NORMAL,
+		VERTEX_STREAM_MAX
+	};
+
+	static VertexStream _get_vertex_stream(uint64_t p_surface_format, uint32_t p_location);
 	RD::VertexFormatID _mesh_surface_generate_vertex_format(uint64_t p_surface_format, uint64_t p_input_mask, bool p_instanced_surface, bool p_input_motion_vectors, bool p_point_size_emulated, uint32_t &r_position_stride);
 	void _mesh_surface_generate_version_for_input_mask(Mesh::Surface::Version &v, Mesh::Surface *s, uint64_t p_input_mask, bool p_input_motion_vectors, bool p_point_size_emulated, MeshInstance::Surface *mis = nullptr, uint32_t p_current_buffer = 0, uint32_t p_previous_buffer = 0);
 	void _mesh_surface_clear(Mesh *p_mesh, int p_surface);

@@ -159,6 +159,20 @@ MeshStorage::MeshStorage() {
 			}
 			mesh_default_rd_buffers[DEFAULT_RD_BUFFER_WEIGHTS] = RD::get_singleton()->vertex_buffer_create(buffer.size(), buffer);
 		}
+
+		// Every attribute, and the previous vertex, normal and tangent.
+		share_vertex_bindings = RD::get_singleton()->limit_get(RD::LIMIT_MAX_VERTEX_INPUT_BINDINGS) < RSE::ARRAY_INDEX + 3;
+		if (share_vertex_bindings) {
+			float defaults[RSE::ARRAY_INDEX][4] = {}; // The same values as above.
+			defaults[RSE::ARRAY_NORMAL][0] = 1.0;
+			defaults[RSE::ARRAY_TANGENT][0] = 1.0;
+			for (float &component : defaults[RSE::ARRAY_COLOR]) {
+				component = 1.0;
+			}
+			buffer.resize(sizeof(defaults));
+			memcpy(buffer.ptrw(), defaults, sizeof(defaults));
+			mesh_shared_default_rd_buffer = RD::get_singleton()->vertex_buffer_create(buffer.size(), buffer);
+		}
 	}
 
 	{
@@ -191,6 +205,9 @@ MeshStorage::~MeshStorage() {
 	//def buffers
 	for (int i = 0; i < DEFAULT_RD_BUFFER_MAX; i++) {
 		RD::get_singleton()->free_rid(mesh_default_rd_buffers[i]);
+	}
+	if (mesh_shared_default_rd_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(mesh_shared_default_rd_buffer);
 	}
 
 	skeleton_shader.shader.version_free(skeleton_shader.version);
@@ -1263,6 +1280,27 @@ void MeshStorage::update_mesh_instances() {
 	RD::get_singleton()->compute_list_end();
 }
 
+MeshStorage::VertexStream MeshStorage::_get_vertex_stream(uint64_t p_surface_format, uint32_t p_location) {
+	const bool previous = p_location >= ATTRIBUTE_LOCATION_PREV_VERTEX;
+	const uint32_t array = previous ? p_location - ATTRIBUTE_LOCATION_PREV_VERTEX : p_location;
+	if (!(p_surface_format & (1ULL << array))) {
+		return VERTEX_STREAM_DEFAULT;
+	}
+	switch (array) {
+		case RSE::ARRAY_VERTEX:
+			return previous ? VERTEX_STREAM_PREV_POSITION : VERTEX_STREAM_POSITION;
+		case RSE::ARRAY_NORMAL:
+			return previous ? VERTEX_STREAM_PREV_NORMAL : VERTEX_STREAM_NORMAL;
+		case RSE::ARRAY_TANGENT:
+			return VERTEX_STREAM_DEFAULT; // Stored with the normal.
+		case RSE::ARRAY_BONES:
+		case RSE::ARRAY_WEIGHTS:
+			return VERTEX_STREAM_SKIN;
+		default:
+			return VERTEX_STREAM_ATTRIBUTE;
+	}
+}
+
 RD::VertexFormatID MeshStorage::_mesh_surface_generate_vertex_format(uint64_t p_surface_format, uint64_t p_input_mask, bool p_instanced_surface, bool p_input_motion_vectors, bool p_point_size_emulated, uint32_t &r_position_stride) {
 	Vector<RD::VertexAttribute> attributes;
 	uint32_t normal_tangent_stride = 0;
@@ -1452,6 +1490,26 @@ RD::VertexFormatID MeshStorage::_mesh_surface_generate_vertex_format(uint64_t p_
 		}
 	}
 
+	if (share_vertex_bindings) {
+		// Number the streams in the order in which _mesh_surface_generate_version_for_input_mask() lists their buffers.
+		uint32_t bindings[VERTEX_STREAM_MAX];
+		uint32_t binding_count = 0;
+		uint32_t used_streams = 0;
+		for (RD::VertexAttribute &attribute : attributes) {
+			const VertexStream stream = _get_vertex_stream(p_surface_format, attribute.location);
+			if (!(used_streams & (1U << stream))) {
+				used_streams |= 1U << stream;
+				bindings[stream] = binding_count++;
+			}
+			attribute.binding = bindings[stream];
+			if (stream == VERTEX_STREAM_DEFAULT) {
+				const uint32_t array = attribute.location % ATTRIBUTE_LOCATION_PREV_VERTEX;
+				attribute.offset = array * sizeof(float) * 4;
+				attribute.frequency = RD::VERTEX_FREQUENCY_VERTEX;
+			}
+		}
+	}
+
 	return RD::get_singleton()->vertex_format_create(attributes);
 }
 
@@ -1463,6 +1521,21 @@ void MeshStorage::_mesh_surface_generate_version_for_input_mask(Mesh::Surface::V
 	Vector<uint64_t> offsets;
 	RID buffer;
 	uint64_t offset = 0;
+	uint32_t used_streams = 0;
+	auto push_buffer = [&](uint32_t p_location, RID p_buffer) {
+		if (share_vertex_bindings) {
+			const VertexStream stream = _get_vertex_stream(s->format, p_location);
+			if (used_streams & (1U << stream)) {
+				return;
+			}
+			used_streams |= 1U << stream;
+			if (stream == VERTEX_STREAM_DEFAULT) {
+				p_buffer = mesh_shared_default_rd_buffer;
+			}
+		}
+		buffers.push_back(p_buffer);
+		offsets.push_back(offset);
+	};
 	for (int i = 0; i < RSE::ARRAY_INDEX; i++) {
 		offset = 0;
 
@@ -1500,19 +1573,16 @@ void MeshStorage::_mesh_surface_generate_version_for_input_mask(Mesh::Surface::V
 			continue; // Shader does not need this, skip it (but computing stride was important anyway)
 		}
 
-		buffers.push_back(buffer);
-		offsets.push_back(offset);
+		push_buffer(i, buffer);
 
 		if (p_input_motion_vectors) {
 			// Push the buffer for motion vector inputs.
 			if (i == RSE::ARRAY_VERTEX || i == RSE::ARRAY_NORMAL || i == RSE::ARRAY_TANGENT) {
 				if (mis && buffer != mesh_default_rd_buffers[i]) {
-					buffers.push_back(mis->vertex_buffer[p_previous_buffer]);
+					push_buffer(ATTRIBUTE_LOCATION_PREV_VERTEX + i, mis->vertex_buffer[p_previous_buffer]);
 				} else {
-					buffers.push_back(buffer);
+					push_buffer(ATTRIBUTE_LOCATION_PREV_VERTEX + i, buffer);
 				}
-
-				offsets.push_back(offset);
 			}
 		}
 	}
