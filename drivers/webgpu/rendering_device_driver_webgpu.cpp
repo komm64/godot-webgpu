@@ -3266,9 +3266,10 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 			r_state.stencil_reference = pipe->stencil_reference;
 			r_state.has_stencil_reference = true;
 		}
-		if (pipe->has_static_blend_constant && !r_state.has_blend_constants) {
-			WGPUColor c = { double(pipe->blend_constant.r), double(pipe->blend_constant.g), double(pipe->blend_constant.b), double(pipe->blend_constant.a) };
-			_set_blend_constant(r_state, c);
+		if (pipe->has_static_blend_constant) {
+			// As in Vulkan and D3D12, this replaces a constant set earlier in the pass.
+			r_state.blend_constant = { double(pipe->blend_constant.r), double(pipe->blend_constant.g), double(pipe->blend_constant.b), double(pipe->blend_constant.a) };
+			_set_blend_constant(r_state, r_state.blend_constant);
 		}
 	}
 
