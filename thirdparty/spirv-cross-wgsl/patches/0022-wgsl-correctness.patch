@@ -1,0 +1,201 @@
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+index 9570edbc175..bf0ee42cb2c 100644
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -1169,7 +1169,8 @@ bool CompilerWGSL::is_storage_image_type(const SPIRType &type, uint32_t id)
+ {
+ 	if (type.image.sampled != 2 || type.image.dim == DimSubpassData)
+ 		return false;
+-	return !wgsl_options.read_only_storage_images_as_sampled || image_access_to_wgsl(type, id) != "read";
++	return type.image.ms || type.image.dim == DimCube || !wgsl_options.read_only_storage_images_as_sampled ||
++	       image_access_to_wgsl(type, id) != "read";
+ }
+ 
+ string CompilerWGSL::image_type_glsl(const SPIRType &type, uint32_t id, bool)
+@@ -2204,6 +2205,7 @@ bool CompilerWGSL::leaves_16bit_range(Op opcode)
+ 	case OpIMul:
+ 	case OpSNegate:
+ 	case OpNot:
++	case OpBitFieldInsert:
+ 	case OpShiftLeftLogical:
+ 		return true;
+ 	default:
+@@ -2371,39 +2373,36 @@ void CompilerWGSL::analyze_unread_images()
+ 			unread_images.insert(id);
+ 	});
+ 
+-	unordered_map<uint32_t, uint32_t> images; // Loaded values and access chains to their variable.
+-	auto image_of = [&](uint32_t id) {
+-		auto itr = images.find(id);
+-		return itr != images.end() ? itr->second : id;
++	// Block order need not follow dominance. Collect alias edges before resolving any reads.
++	unordered_map<uint32_t, uint32_t> sources;
++	auto is_alias = [](Op op) {
++		return op == OpLoad || op == OpCopyObject || op == OpAccessChain || op == OpInBoundsAccessChain;
+ 	};
++	if (unread_images.empty())
++		return;
+ 	ir.for_each_typed_id<SPIRBlock>([&](uint32_t, const SPIRBlock &block) {
+ 		for (auto &i : block.ops)
+ 		{
++			if (!is_alias(static_cast<Op>(i.op)))
++				continue;
+ 			auto *ops = stream(i);
+-			switch (static_cast<Op>(i.op))
++			if (this->get<SPIRType>(ops[0]).basetype == SPIRType::Image)
++				sources[ops[1]] = ops[2];
++		}
++	});
++	ir.for_each_typed_id<SPIRBlock>([&](uint32_t, const SPIRBlock &block) {
++		for (auto &i : block.ops)
++		{
++			auto op = static_cast<Op>(i.op);
++			if (is_alias(op) || op == OpImageWrite || op == OpImageQuerySize)
++				continue;
++			auto *ops = stream(i);
++			for (uint32_t j = 0; j < i.length; j++)
+ 			{
+-			case OpLoad:
+-			case OpCopyObject:
+-			case OpAccessChain:
+-			case OpInBoundsAccessChain:
+-				if (unread_images.count(image_of(ops[2])))
+-					images[ops[1]] = image_of(ops[2]);
+-				break;
+-
+-			case OpImageWrite:
+-			case OpImageQuerySize:
+-				break;
+-
+-			default:
+-				for (uint32_t j = 0; j < i.length; j++)
+-				{
+-					auto itr = images.find(ops[j]);
+-					if (itr != images.end())
+-						unread_images.erase(itr->second);
+-					else
+-						unread_images.erase(ops[j]);
+-				}
+-				break;
++				uint32_t id = ops[j];
++				while (sources.count(id))
++					id = sources.at(id);
++				unread_images.erase(id);
+ 			}
+ 		}
+ 	});
+@@ -4647,7 +4646,7 @@ string CompilerWGSL::to_function_name(const TextureFunctionNameArguments &args)
+ 		return args.has_dref ? "textureGatherCompare" : "textureGather";
+ 	if (args.has_dref)
+ 		return (args.lod || args.has_grad || !implicit_lod) ? "textureSampleCompareLevel" : "textureSampleCompare";
+-	if (args.has_grad)
++	if (args.has_grad || !resource_gradient_prefix.empty())
+ 		return "textureSampleGrad";
+ 	if (args.lod)
+ 		return "textureSampleLevel";
+@@ -4790,6 +4789,11 @@ string CompilerWGSL::to_function_args(const TextureFunctionArguments &args, bool
+ 	{
+ 		// Nothing more.
+ 	}
++	else if (!resource_gradient_prefix.empty())
++	{
++		arglist.push_back(resource_gradient_prefix + "x");
++		arglist.push_back(resource_gradient_prefix + "y");
++	}
+ 	else if (args.grad_x && args.grad_y)
+ 	{
+ 		arglist.push_back(to_unpacked_expression(args.grad_x));
+@@ -5445,7 +5449,8 @@ void CompilerWGSL::emit_bitfield_op(const Instruction &instruction)
+ 	case OpBitFieldSExtract:
+ 	case OpBitFieldUExtract:
+ 	{
+-		auto input_type = opcode == OpBitFieldSExtract ? SPIRType::Int : SPIRType::UInt;
++		auto input_type = opcode == OpBitFieldSExtract ? to_signed_basetype(out_type.width) :
++		                                                to_unsigned_basetype(out_type.width);
+ 		auto &base_type = expression_type(ops[2]);
+ 		string base = to_unpacked_expression(ops[2]);
+ 		if (base_type.basetype != input_type)
+@@ -5633,7 +5638,9 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 		// The value would be declared without a type, so type_to_glsl() does not see it.
+ 		if (is_override_sized_array(get<SPIRType>(ops[0])))
+ 			SPIRV_CROSS_THROW(override_sized_array_error);
+-		bool workgroup_uniform = workgroup_uniform_loads.count(ops[1]) != 0;
++		// A caller can enter a helper in non-uniform control flow.
++		bool workgroup_uniform = current_function->self == ir.default_entry_point &&
++		                         workgroup_uniform_loads.count(ops[1]) != 0;
+ 		if (workgroup_uniform)
+ 		{
+ 			// This is a barrier too, see OpControlBarrier.
+@@ -5837,6 +5844,20 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 				shift_type.basetype = SPIRType::UInt;
+ 				expr = join("(", value, " << ", splat(shift_type, "16u"), ") >> ", splat(shift_type, "16u"));
+ 			}
++			auto narrow = opcode == OpUConvert ? SPIRType::UShort : SPIRType::Short;
++			expr = bitcast_expression(out_type, narrow, expr);
++			emit_op(ops[0], ops[1], expr, should_forward(ops[2]));
++			inherit_expression_dependencies(ops[1], ops[2]);
++			break;
++		}
++		if (out_type.width == 32 && is_16bit_integer_type(expression_type(ops[2]).self))
++		{
++			// Interpret the source at its original width before widening the container.
++			auto source = expression_type(ops[2]);
++			auto narrow = source.basetype;
++			source.basetype = opcode == OpUConvert ? SPIRType::UShort : SPIRType::Short;
++			auto expr = bitcast_expression(source, narrow, to_unpacked_expression(ops[2]));
++			expr = bitcast_expression(out_type, opcode == OpUConvert ? SPIRType::UInt : SPIRType::Int, expr);
+ 			emit_op(ops[0], ops[1], expr, should_forward(ops[2]));
+ 			inherit_expression_dependencies(ops[1], ops[2]);
+ 			break;
+@@ -6110,6 +6131,31 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 			break;
+ 		}
+ 
++		// Derivatives must be evaluated before lanes diverge on the resource index.
++		if ((opcode == OpImageSampleImplicitLod || opcode == OpImageSampleProjImplicitLod) &&
++		    get_execution_model() == ExecutionModelFragment && (!is_depth_texture(img) || depth_alias_variable(img)) &&
++		    std::any_of(dyn_ids.begin(), dyn_ids.end(), [&](uint32_t rid) {
++			    return resource_array_accesses.at(rid).array_size > 1;
++		    }))
++		{
++			auto &image = get<SPIRType>(expression_type(img).self).image;
++			if (image.dim != Dim1D)
++			{
++				uint32_t dims = image.dim == Dim2D ? 2 : 3;
++				auto size = expression_type(ops[3]).vecsize;
++				string coord = to_enclosed_unpacked_expression(ops[3]);
++				string uv = component_expression(coord, size, 0, dims);
++				if (opcode == OpImageSampleProjImplicitLod)
++					uv = join(uv, " / ", component_expression(coord, size, dims, 1));
++				string scale;
++				if (length >= 6 && (ops[4] & ImageOperandsBiasMask))
++					scale = join(" * exp2(", to_unpacked_expression(ops[5]), ")");
++				resource_gradient_prefix = join("_", id, "_grad_");
++				statement("let ", resource_gradient_prefix, "x = dpdx(", uv, ")", scale, ";");
++				statement("let ", resource_gradient_prefix, "y = dpdy(", uv, ")", scale, ";");
++			}
++		}
++
+ 		SmallVector<uint32_t> inherited_expressions;
+ 		emit_with_dynamic_resource_switch(result_type, id, { img }, [&](const string &lhs)
+ 		{
+@@ -6120,6 +6166,7 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 				inherited_expressions = std::move(case_inherited);
+ 			statement(lhs, " = ", expr, ";");
+ 		});
++		resource_gradient_prefix.clear();
+ 
+ 		for (auto &inherit : inherited_expressions)
+ 			inherit_expression_dependencies(id, inherit);
+diff --git a/spirv_wgsl.hpp b/spirv_wgsl.hpp
+index d53249ff9b1..ee005b73c5e 100644
+--- a/spirv_wgsl.hpp
++++ b/spirv_wgsl.hpp
+@@ -449,6 +449,7 @@ private:
+ 	};
+ 	// Dynamically-indexed elements of texture/sampler/image arrays.
+ 	std::unordered_map<uint32_t, ResourceArrayAccess> resource_array_accesses;
++	std::string resource_gradient_prefix;
+ 	// Active per-case global name overrides while emitting a dynamic resource array switch.
+ 	std::unordered_map<uint32_t, std::string> active_resource_override;
+ 

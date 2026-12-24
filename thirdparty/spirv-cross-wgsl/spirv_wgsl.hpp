@@ -449,6 +449,7 @@ private:
 	};
 	// Dynamically-indexed elements of texture/sampler/image arrays.
 	std::unordered_map<uint32_t, ResourceArrayAccess> resource_array_accesses;
+	std::string resource_gradient_prefix;
 	// Active per-case global name overrides while emitting a dynamic resource array switch.
 	std::unordered_map<uint32_t, std::string> active_resource_override;
 

@@ -343,6 +343,9 @@ Error webgpu_spirv_to_wgsl(
 					tr.has_sampler = p_has_sampler;
 					tr.is_storage_image = p_is_storage_image;
 					tracked.push_back(tr);
+				} else {
+					r_error = String::utf8(SPIRV_CROSS_NAMESPACE::join("Missing WebGPU remap for set ", orig_set, ", binding ", orig_binding, ".").c_str());
+					return;
 				}
 			}
 		};
@@ -354,6 +357,10 @@ Error webgpu_spirv_to_wgsl(
 		apply_remap(resources.separate_samplers, false, false, true, false);
 		apply_remap(resources.storage_images, false, true, false, true);
 		apply_remap(resources.subpass_inputs, false, true, false, false);
+
+		if (!r_error.is_empty()) {
+			return FAILED;
+		}
 
 		std::string wgsl = compiler.compile();
 
