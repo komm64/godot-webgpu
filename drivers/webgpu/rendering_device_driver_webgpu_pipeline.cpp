@@ -1415,47 +1415,78 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 
 /**************************/
-/**** UNPACKED UPLOADS ****/
+/**** CONVERTED COPIES ****/
 /**************************/
 
-void RenderingDeviceDriverWebGPU::_unpack_buffer_to_texture(WGPUCommandEncoder p_encoder, const WGPUTexelCopyBufferInfo &p_src, const Texture *p_dst, const WGPUTexelCopyTextureInfo &p_dst_info, const WGPUExtent3D &p_size) {
-	ERR_FAIL_COND_MSG(p_dst->view_dim == WGPUTextureViewDimension_1D, "WebGPU: 1D textures cannot be updated in a format that WebGPU lacks.");
-	const UnpackedFormat *unpacked = _get_unpacked_format(p_dst->format.format);
-	const bool is_3d = p_dst->format.texture_type == TEXTURE_TYPE_3D;
+void RenderingDeviceDriverWebGPU::_convert_texture_copy(WGPUCommandEncoder p_encoder, const WGPUTexelCopyBufferInfo &p_buffer, const Texture *p_texture, const WGPUTexelCopyTextureInfo &p_info, const WGPUExtent3D &p_size, bool p_pack, uint64_t p_copy_bytes) {
+	const UnpackedFormat *unpacked = _get_unpacked_format(p_texture->format.format);
+	const bool is_3d = p_texture->format.texture_type == TEXTURE_TYPE_3D;
 
 	WGPUComputePipeline pipeline = nullptr;
 	for (const UnpackPipeline &candidate : unpack_pipelines) {
-		if (candidate.format == unpacked->format && candidate.is_3d == is_3d) {
+		if (candidate.format == unpacked->format && candidate.is_3d == is_3d && candidate.pack == p_pack) {
 			pipeline = candidate.pipeline;
 		}
 	}
+	const uint32_t pixel_size = get_image_format_pixel_size(unpacked->format);
+	const uint32_t pixels = p_pack && pixel_size == 2 ? 2 : 1;
 	if (!pipeline) {
 		String texel;
 		for (uint32_t i = 0; i < 4; i++) {
-			texel += i ? ", " : "";
 			if (!unpacked->bits[i]) {
-				texel += i == 3 ? "1.0" : "0.0";
+				if (!p_pack) {
+					texel += i == 3 ? ", 1.0" : ", 0.0";
+				}
 				continue;
 			}
-			const String field = vformat("(bit + %du) / 32u], (bit + %du) %% 32u, %du)", unpacked->shift[i], unpacked->shift[i], unpacked->bits[i]);
 			const uint32_t max_value = (1U << (unpacked->bits[i] - (unpacked->is_signed ? 1 : 0))) - 1U;
+			if (p_pack) {
+				texel += vformat("  result[%d] |= (u32(i32(round(clamp(value[%d], %s, 1.0) * %d.0))) & %du) << %du;\n",
+						unpacked->shift[i] / 32, i, unpacked->is_signed ? "-1.0" : "0.0", max_value, (1U << unpacked->bits[i]) - 1U, unpacked->shift[i] % 32);
+				continue;
+			}
+			texel += i ? ", " : "";
+			const String field = vformat("(bit + %du) / 32u], (bit + %du) %% 32u, %du)", unpacked->shift[i], unpacked->shift[i], unpacked->bits[i]);
 			texel += unpacked->is_signed ? vformat("max(-1.0, f32(extractBits(bitcast<i32>(src[%s) / %d.0)", field.replace("], ", "]), "), max_value)
 										 : vformat("f32(extractBits(src[%s) / %d.0", field, max_value);
 		}
-		const CharString wgsl = vformat(
-				"struct Copy { origin: vec3u, offset: u32, size: vec3u, bytes_per_row: u32, rows_per_image: u32 }\n"
-				"@group(0) @binding(0) var<storage, read> src: array<u32>;\n"
-				"@group(0) @binding(1) var dst: texture_storage_%s<%s, write>;\n"
-				"@group(0) @binding(2) var<uniform> copy: Copy;\n"
-				"@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {\n"
-				"  if (any(id >= copy.size)) { return; }\n"
-				"  let bit = (copy.offset + (id.z * copy.rows_per_image + id.y) * copy.bytes_per_row + id.x * %du) * 8u;\n"
-				"  let texel = vec4f(%s);\n"
-				"  let pos = copy.origin + id;\n"
-				"  textureStore(dst, %s, texel);\n}\n",
-				is_3d ? "3d" : "2d_array", p_dst->wgpu_format == WGPUTextureFormat_RGBA16Float ? "rgba16float" : "rgba8unorm",
-				get_image_format_pixel_size(unpacked->format), texel, is_3d ? "pos" : "pos.xy, pos.z")
-										.utf8();
+		String source = "struct Copy { origin: vec3u, offset: u32, size: vec3u, bytes_per_row: u32, rows_per_image: u32 }\n"
+						"@group(0) @binding(2) var<uniform> copy: Copy;\n";
+		const char *dimension = is_3d ? "3d" : "2d_array";
+		const char *coords = is_3d ? "pos" : "pos.xy, pos.z";
+		if (p_pack) {
+			source += vformat(
+					"@group(0) @binding(0) var<storage, read_write> dst: array<u32>;\n"
+					"@group(0) @binding(1) var src: texture_%s<f32>;\n"
+					"fn pack(id: vec3u) -> vec2u {\n"
+					"  if (id.x >= copy.size.x) { return vec2u(0u); }\n"
+					"  let pos = copy.origin + id;\n"
+					"  let value = textureLoad(src, %s, 0);\n"
+					"  var result: vec2u;\n%s"
+					"  return result;\n}\n"
+					"@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {\n"
+					"  let pixel = vec3u(id.x * %du, id.yz);\n"
+					"  if (any(pixel >= copy.size)) { return; }\n"
+					"  let word = (id.z * copy.rows_per_image + id.y) * (copy.bytes_per_row / 4u) + id.x * %du;\n"
+					"  let bits = pack(pixel);\n"
+					"  dst[word] = bits.x%s;\n%s}\n",
+					dimension, coords, texel, pixels, pixel_size == 8 ? 2 : 1,
+					pixels == 2 ? " | (pack(pixel + vec3u(1u, 0u, 0u)).x << 16u)" : "",
+					pixel_size == 8 ? "  dst[word + 1u] = bits.y;\n" : "");
+		} else {
+			source += vformat(
+					"@group(0) @binding(0) var<storage, read> src: array<u32>;\n"
+					"@group(0) @binding(1) var dst: texture_storage_%s<%s, write>;\n"
+					"@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {\n"
+					"  if (any(id >= copy.size)) { return; }\n"
+					"  let bit = (copy.offset + (id.z * copy.rows_per_image + id.y) * copy.bytes_per_row + id.x * %du) * 8u;\n"
+					"  let texel = vec4f(%s);\n"
+					"  let pos = copy.origin + id;\n"
+					"  textureStore(dst, %s, texel);\n}\n",
+					dimension, p_texture->wgpu_format == WGPUTextureFormat_RGBA16Float ? "rgba16float" : "rgba8unorm",
+					pixel_size, texel, coords);
+		}
+		const CharString wgsl = source.utf8();
 		WGPUShaderSourceWGSL wgsl_src = WGPU_SHADER_SOURCE_WGSL_INIT;
 		wgsl_src.code = WGPUStringView{ wgsl.get_data(), size_t(wgsl.length()) };
 		WGPUShaderModuleDescriptor mod_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
@@ -1466,14 +1497,15 @@ void RenderingDeviceDriverWebGPU::_unpack_buffer_to_texture(WGPUCommandEncoder p
 		pipeline = wgpuDeviceCreateComputePipeline(device, &pipe_desc);
 		wgpuShaderModuleRelease(mod);
 		ERR_FAIL_NULL(pipeline);
-		unpack_pipelines.push_back({ unpacked->format, is_3d, pipeline });
+		unpack_pipelines.push_back({ unpacked->format, is_3d, p_pack, pipeline });
 	}
 
 	// Storage bindings must start at a multiple of 256; the shader adds the rest.
-	const uint64_t src_base = p_src.layout.offset & ~uint64_t(255);
+	const uint64_t offset = p_pack ? 0 : p_buffer.layout.offset;
+	const uint64_t base = offset & ~uint64_t(255);
 	const uint32_t copy[12] = {
-		p_dst_info.origin.x, p_dst_info.origin.y, p_dst_info.origin.z, uint32_t(p_src.layout.offset - src_base),
-		p_size.width, p_size.height, p_size.depthOrArrayLayers, p_src.layout.bytesPerRow, p_src.layout.rowsPerImage
+		p_info.origin.x, p_info.origin.y, p_info.origin.z, uint32_t(offset - base),
+		p_size.width, p_size.height, p_size.depthOrArrayLayers, p_buffer.layout.bytesPerRow, p_buffer.layout.rowsPerImage
 	};
 	WGPUBufferDescriptor copy_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
 	copy_desc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
@@ -1483,15 +1515,23 @@ void RenderingDeviceDriverWebGPU::_unpack_buffer_to_texture(WGPUCommandEncoder p
 
 	WGPUTextureViewDescriptor view_desc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
 	view_desc.dimension = is_3d ? WGPUTextureViewDimension_3D : WGPUTextureViewDimension_2DArray;
-	view_desc.baseMipLevel = p_dst_info.mipLevel;
+	view_desc.baseMipLevel = p_info.mipLevel;
 	view_desc.mipLevelCount = 1;
-	WGPUTextureView view = wgpuTextureCreateView(p_dst->tex, &view_desc);
+	WGPUTextureView view = wgpuTextureCreateView(p_texture->tex, &view_desc);
 
 	WGPUBindGroupEntry entries[3] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
 	entries[0].binding = 0;
-	entries[0].buffer = p_src.buffer;
-	entries[0].offset = src_base;
-	entries[0].size = MIN(wgpuBufferGetSize(p_src.buffer) - src_base, STEPIFY(copy[3] + uint64_t(copy[7]) * copy[8] * copy[6], uint64_t(4)));
+	if (p_pack) {
+		// MapRead buffers cannot be storage bindings.
+		WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+		desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc;
+		desc.size = STEPIFY(p_copy_bytes, uint64_t(4));
+		entries[0].buffer = wgpuDeviceCreateBuffer(device, &desc);
+	} else {
+		entries[0].buffer = p_buffer.buffer;
+		entries[0].offset = base;
+		entries[0].size = MIN(wgpuBufferGetSize(p_buffer.buffer) - base, STEPIFY(copy[3] + p_copy_bytes, uint64_t(4)));
+	}
 	entries[1].binding = 1;
 	entries[1].textureView = view;
 	entries[2].binding = 2;
@@ -1505,9 +1545,15 @@ void RenderingDeviceDriverWebGPU::_unpack_buffer_to_texture(WGPUCommandEncoder p
 	WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(p_encoder, nullptr);
 	wgpuComputePassEncoderSetPipeline(pass, pipeline);
 	wgpuComputePassEncoderSetBindGroup(pass, 0, bind_group, 0, nullptr);
-	wgpuComputePassEncoderDispatchWorkgroups(pass, (copy[4] + 7) / 8, (copy[5] + 7) / 8, copy[6]);
+	wgpuComputePassEncoderDispatchWorkgroups(pass, ((copy[4] + pixels - 1) / pixels + 7) / 8, (copy[5] + 7) / 8, copy[6]);
 	wgpuComputePassEncoderEnd(pass);
 	wgpuComputePassEncoderRelease(pass);
+
+	if (p_pack) {
+		const uint64_t available = wgpuBufferGetSize(p_buffer.buffer) - p_buffer.layout.offset;
+		wgpuCommandEncoderCopyBufferToBuffer(p_encoder, entries[0].buffer, 0, p_buffer.buffer, p_buffer.layout.offset, MIN(STEPIFY(p_copy_bytes, uint64_t(4)), available & ~uint64_t(3)));
+		_retire_resource(RetiredResource::KIND_BUFFER, entries[0].buffer, submitted_generation + 1);
+	}
 
 	wgpuBindGroupLayoutRelease(bg_desc.layout);
 	_retire_resource(RetiredResource::KIND_BIND_GROUP, bind_group, submitted_generation + 1);

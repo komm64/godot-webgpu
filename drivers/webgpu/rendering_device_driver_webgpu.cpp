@@ -376,7 +376,7 @@ RDD::BufferID RenderingDeviceDriverWebGPU::buffer_create(uint64_t p_size, BitFie
 	if (p_usage.has_flag(BUFFER_USAGE_UNIFORM_BIT)) {
 		wgpu_usage |= WGPUBufferUsage_Uniform;
 	}
-	// Copies to a texture may have to read the buffer in a shader (_unpack_buffer_to_texture).
+	// Copies to a texture may have to read the buffer in a shader (_convert_texture_copy).
 	if ((p_usage.has_flag(BUFFER_USAGE_STORAGE_BIT) || p_usage.has_flag(BUFFER_USAGE_TEXEL_BIT) || p_usage.has_flag(BUFFER_USAGE_TRANSFER_FROM_BIT)) && !is_readback) {
 		wgpu_usage |= WGPUBufferUsage_Storage;
 	}
@@ -1224,8 +1224,8 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 
 // WebGPU has no 16-bit normalized and no packed 16-bit formats. Their textures use
 // rgba16float (filterable and storage-capable in core WebGPU; the translator declares
-// such storage images as rgba16float to match) or rgba8unorm, and uploads are
-// converted on the GPU: see _unpack_buffer_to_texture.
+// such storage images as rgba16float to match) or rgba8unorm, and transfers are
+// converted on the GPU: see _convert_texture_copy.
 const RenderingDeviceDriverWebGPU::UnpackedFormat *RenderingDeviceDriverWebGPU::_get_unpacked_format(DataFormat p_format) {
 	static const UnpackedFormat formats[] = {
 		{ DATA_FORMAT_R16_UNORM, { 16, 0, 0, 0 }, { 0, 0, 0, 0 }, false },
@@ -1779,7 +1779,6 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 		// Half floats can't hold every 16-bit value. Godot imports such images as 32-bit
 		// floats when updates are not offered.
 		usage.clear_flag(TEXTURE_USAGE_CAN_UPDATE_BIT);
-		usage.clear_flag(TEXTURE_USAGE_CAN_COPY_FROM_BIT);
 		usage.clear_flag(TEXTURE_USAGE_CAN_COPY_TO_BIT);
 		usage.clear_flag(TEXTURE_USAGE_INPUT_ATTACHMENT_BIT);
 	}
@@ -3822,17 +3821,18 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 						if (err != OK) {
 							return err;
 						}
-						if (_get_unpacked_format(tex->format.format)) {
-							_unpack_buffer_to_texture(r_state.encoder, buf_info, tex, tex_info, copy_size);
-						} else {
-							wgpuCommandEncoderCopyBufferToTexture(r_state.encoder, &buf_info, &tex_info, &copy_size);
-						}
+					}
+					if (_get_unpacked_format(tex->format.format)) {
+						ERR_CONTINUE_MSG(tex->view_dim == WGPUTextureViewDimension_1D || tex->format.samples != TEXTURE_SAMPLES_1, "WebGPU: format conversion requires a single-sampled 2D or 3D texture.");
+						ERR_CONTINUE_MSG(!is_b2t && (buf_info.layout.bytesPerRow % 4 || buf_info.layout.offset % 4), "WebGPU: converted readback requires a 4-byte aligned row pitch and buffer offset.");
+						_convert_texture_copy(r_state.encoder, buf_info, tex, tex_info, copy_size, !is_b2t, copy_bytes);
+					} else if (is_b2t) {
+						wgpuCommandEncoderCopyBufferToTexture(r_state.encoder, &buf_info, &tex_info, &copy_size);
 					} else {
-						ERR_CONTINUE_MSG(_get_unpacked_format(tex->format.format), vformat("WebGPU: textures in format %d cannot be read back.", tex->format.format));
 						wgpuCommandEncoderCopyTextureToBuffer(r_state.encoder, &tex_info, &buf_info, &copy_size);
-						if (buf->readback) {
-							_queue_readback(buf, reg.buffer_offset, copy_bytes);
-						}
+					}
+					if (!is_b2t && buf->readback) {
+						_queue_readback(buf, reg.buffer_offset, copy_bytes);
 					}
 				}
 			} break;

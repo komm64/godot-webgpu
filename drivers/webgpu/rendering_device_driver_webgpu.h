@@ -737,6 +737,7 @@ private:
 	struct UnpackPipeline {
 		DataFormat format;
 		bool is_3d;
+		bool pack;
 		WGPUComputePipeline pipeline;
 	};
 	LocalVector<UnpackPipeline> unpack_pipelines;
@@ -818,7 +819,7 @@ private:
 	static uint32_t _unread_alias_mask(const Shader *p_shader, VectorView<PipelineSpecializationConstant> p_constants);
 	void _request_depth_float_copies(const Pipeline *p_pipeline, const UniformSet *const *p_sets, const LocalVector<uint8_t> &p_push_constants);
 	Error _copy_buffer_bytes(ReplayState &r_state, Buffer *p_src, uint64_t p_src_offset, Buffer *p_dst, uint64_t p_dst_offset, uint64_t p_size);
-	void _unpack_buffer_to_texture(WGPUCommandEncoder p_encoder, const WGPUTexelCopyBufferInfo &p_src, const Texture *p_dst, const WGPUTexelCopyTextureInfo &p_dst_info, const WGPUExtent3D &p_size);
+	void _convert_texture_copy(WGPUCommandEncoder p_encoder, const WGPUTexelCopyBufferInfo &p_buffer, const Texture *p_texture, const WGPUTexelCopyTextureInfo &p_info, const WGPUExtent3D &p_size, bool p_pack, uint64_t p_copy_bytes);
 	void _mark_depth_float_copies_dirty(const Texture *p_tex);
 	void _fill_depth_float_copies(ReplayState &r_state);
 	void _scan_subpass(ReplayState &r_state);

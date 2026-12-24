@@ -114,7 +114,9 @@ fallback (a separate texture and copies) is used. D3D12 does the same. A base
 format the device lacks gets a named physical substitute and conversion, or is
 reported as unsupported. The packed 16-bit colour formats and the 16-bit
 normalised ones are stored in a wider format; uploads to them run a small
-compute pass that expands the texels.
+compute pass that expands the texels. Readback converts them back to the
+original format. The low bits of 16-bit normalised values can differ from
+Vulkan because they pass through half floats.
 
 - Buffer/texture copies need 256-byte rows. The driver reports this through
   the pitch traits. Block alignment, depth/stencil aspects and sample counts
