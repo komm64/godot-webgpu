@@ -34,14 +34,20 @@
 
 #include "core/config/project_settings.h"
 #include "core/math/math_funcs.h"
+#include "core/os/os.h"
 
 #include <emscripten/emscripten.h>
 #include <emscripten/eventloop.h>
 #include <webgpu/webgpu.h>
+#ifdef THREADS_ENABLED
+#include <emscripten/proxying.h>
+#include <emscripten/threading.h>
+#endif
 
 #include <cstdint>
 
 extern "C" int godot_js_webgpu_suspend(); // library_godot_webgpu.js, suspends via JSPI.
+extern "C" int godot_js_webgpu_is_active(); // Same, whether the main thread runs engine code.
 extern "C" void godot_js_webgpu_resume(); // Same, ends that wait.
 extern "C" int godot_js_webgpu_buffers_read(uint32_t p_count, const WGPUBuffer *p_buffers, const uint32_t *p_ranges, uint8_t *const *p_dsts); // Same, maps and copies back.
 extern "C" int godot_js_webgpu_has_feature(WGPUDevice p_device, const char *p_name); // library_godot_webgpu.js.
@@ -56,12 +62,17 @@ extern "C" void godot_js_webgpu_run_idle(void (*p_callback)());
 
 static BinaryMutex live_drivers_mutex;
 static LocalVector<RenderingDeviceDriverWebGPU *> live_drivers;
+static SafeFlag upload_flush_requested;
 
 void RenderingDeviceDriverWebGPU::_flush_all_device_ops() {
-	MutexLock lock(live_drivers_mutex);
+	// The main thread can get here again below itself, see _wait_for_queued_uploads().
+	if (!live_drivers_mutex.try_lock()) {
+		return;
+	}
 	for (RenderingDeviceDriverWebGPU *driver : live_drivers) {
 		driver->_device_ops_flush();
 	}
+	live_drivers_mutex.unlock();
 }
 
 void RenderingDeviceDriverWebGPU::_queue_device_op(DeviceOp *p_op) {
@@ -79,10 +90,11 @@ void RenderingDeviceDriverWebGPU::_queue_device_op(DeviceOp *p_op) {
 }
 
 void RenderingDeviceDriverWebGPU::_device_ops_flush() {
-	if (!device_ops_pending.is_set() || !Thread::is_main_thread() || flushing_device_ops) {
+	if (!Thread::is_main_thread() || device_scopes || !device_ops_pending.is_set()) {
 		return;
 	}
-	flushing_device_ops = true;
+	DeviceScope scope(this, false);
+	upload_wait_timed_out.clear();
 	while (device_ops_pending.is_set()) {
 		LocalVector<DeviceOp *> batch;
 		{
@@ -95,7 +107,37 @@ void RenderingDeviceDriverWebGPU::_device_ops_flush() {
 			memdelete(op);
 		}
 	}
-	flushing_device_ops = false;
+}
+
+// Runs on a worker, which can hold locks that the main thread wants. That is safe: a main
+// thread that waits for a lock runs the calls proxied to it.
+void RenderingDeviceDriverWebGPU::_wait_for_queued_uploads() {
+	const uint64_t start = OS::get_singleton()->get_ticks_usec();
+	while (queued_upload_bytes.get() > MAX_QUEUED_UPLOAD_BYTES && !upload_wait_timed_out.is_set()) {
+		if (OS::get_singleton()->get_ticks_usec() - start >= MAX_UPLOAD_WAIT_USEC) {
+			upload_wait_timed_out.set();
+			return;
+		}
+		// Asks again after a refusal, see _device_ops_flush().
+		if (upload_flush_requested.set_if_clear() &&
+				!emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(), _upload_flush_requested, nullptr)) {
+			upload_flush_requested.clear();
+		}
+		OS::get_singleton()->delay_usec(1000);
+	}
+}
+
+void RenderingDeviceDriverWebGPU::_upload_flush_requested(void *) {
+	auto flush = [](void *) {
+		upload_flush_requested.clear();
+		_flush_all_device_ops();
+	};
+	if (godot_js_webgpu_is_active()) {
+		flush(nullptr);
+	} else {
+		// This can be below a WebGPU callback that holds a lock of emdawnwebgpu. A new task is not.
+		emscripten_set_immediate(flush, nullptr);
+	}
 }
 #endif
 
@@ -109,6 +151,7 @@ void RenderingDeviceDriverWebGPU::_on_work_done(WGPUQueueWorkDoneStatus p_status
 		memdelete(p_ctx);
 		return;
 	}
+	DeviceScope scope(driver, false);
 
 	if (p_status == WGPUQueueWorkDoneStatus_Success) {
 		if (gen > driver->completed_generation) {
@@ -522,7 +565,7 @@ void RenderingDeviceDriverWebGPU::buffer_unmap(BufferID p_buffer) {
 }
 
 uint8_t *RenderingDeviceDriverWebGPU::buffer_persistent_map_advance(BufferID p_buffer, uint64_t p_frames_drawn) {
-	_device_ops_flush();
+	DeviceScope scope(this);
 	ERR_FAIL_COND_V(!p_buffer, nullptr);
 	Buffer *buf = reinterpret_cast<Buffer *>(uintptr_t(p_buffer.id));
 	ERR_FAIL_COND_V_MSG(!buf->is_dynamic(), nullptr, "Buffer must have BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT. Use buffer_map() instead.");
@@ -559,7 +602,7 @@ uint64_t RenderingDeviceDriverWebGPU::buffer_get_dynamic_offsets(Span<BufferID> 
 }
 
 void RenderingDeviceDriverWebGPU::buffer_flush(BufferID p_buffer, uint32_t p_used_size) {
-	_device_ops_flush();
+	DeviceScope scope(this);
 	ERR_FAIL_COND(!p_buffer);
 	Buffer *buf = reinterpret_cast<Buffer *>(uintptr_t(p_buffer.id));
 	if (!buf->is_dynamic()) {
@@ -2254,10 +2297,13 @@ RDD::FenceID RenderingDeviceDriverWebGPU::fence_create() {
 
 Error RenderingDeviceDriverWebGPU::fence_wait(FenceID p_fence) {
 	ERR_FAIL_COND_V(!p_fence, ERR_INVALID_PARAMETER);
+#ifdef THREADS_ENABLED
 	if (!Thread::is_main_thread()) {
+		_wait_for_queued_uploads();
 		return OK;
 	}
-	_device_ops_flush();
+#endif
+	DeviceScope scope(this);
 	const Fence *fence = reinterpret_cast<const Fence *>(uintptr_t(p_fence.id));
 	if (fence->detached) {
 		return OK;
@@ -4589,7 +4635,13 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 			fence->generation = 0;
 			fence->detached = true;
 		}
-		_on_device([this, lists = std::move(lists), writes = std::move(writes)]() mutable {
+		uint64_t upload_bytes = 0;
+		for (const StagingWrite &write : writes) {
+			upload_bytes += write.bytes.size();
+		}
+		queued_upload_bytes.add(upload_bytes);
+		_on_device([this, upload_bytes, lists = std::move(lists), writes = std::move(writes)]() mutable {
+			queued_upload_bytes.sub(upload_bytes);
 			LocalVector<CommandBufferID> ids;
 			for (WebGPUCommandList &list : lists) {
 				ids.push_back(CommandBufferID(&list));
@@ -4599,7 +4651,7 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 		return OK;
 	}
 #endif
-	_device_ops_flush();
+	DeviceScope scope(this);
 	return _execute(p_cmd_buffers, fence, p_swap_chains.size() != 0, nullptr);
 }
 
@@ -4791,7 +4843,7 @@ void RenderingDeviceDriverWebGPU::command_buffer_execute_secondary(CommandBuffer
 /********************/
 
 RDD::SwapChainID RenderingDeviceDriverWebGPU::swap_chain_create(RenderingContextDriver::SurfaceID p_surface) {
-	_device_ops_flush();
+	DeviceScope scope(this);
 	ERR_FAIL_NULL_V_MSG(context_driver, SwapChainID(), "WebGPU: context driver is null.");
 	WGPUSurface wgpu_surf = context_driver->surface_get_wgpu(p_surface);
 	ERR_FAIL_NULL_V_MSG(wgpu_surf, SwapChainID(), "WebGPU: invalid surface for swap chain.");
@@ -4868,7 +4920,7 @@ RDD::SwapChainID RenderingDeviceDriverWebGPU::swap_chain_create(RenderingContext
 }
 
 Error RenderingDeviceDriverWebGPU::swap_chain_resize(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, uint32_t p_desired_framebuffer_count) {
-	_device_ops_flush();
+	DeviceScope scope(this);
 	ERR_FAIL_COND_V(!p_cmd_queue.id, ERR_INVALID_PARAMETER);
 	ERR_FAIL_COND_V(!p_swap_chain.id, ERR_INVALID_PARAMETER);
 	ERR_FAIL_NULL_V_MSG(device, ERR_UNCONFIGURED, "WebGPU: device is not initialized.");
@@ -4910,7 +4962,7 @@ Error RenderingDeviceDriverWebGPU::swap_chain_resize(CommandQueueID p_cmd_queue,
 }
 
 RDD::FramebufferID RenderingDeviceDriverWebGPU::swap_chain_acquire_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, bool &r_resize_required) {
-	_device_ops_flush();
+	DeviceScope scope(this);
 	r_resize_required = false;
 	ERR_FAIL_COND_V(!p_cmd_queue.id, FramebufferID());
 	ERR_FAIL_COND_V(!p_swap_chain.id, FramebufferID());
@@ -4950,7 +5002,7 @@ bool RenderingDeviceDriverWebGPU::swap_chain_get_hdr_output_supported(SwapChainI
 }
 
 void RenderingDeviceDriverWebGPU::swap_chain_free(SwapChainID p_swap_chain) {
-	_device_ops_flush();
+	DeviceScope scope(this);
 	ERR_FAIL_COND(!p_swap_chain.id);
 	SwapChain *sc = reinterpret_cast<SwapChain *>(uintptr_t(p_swap_chain.id));
 	if (sc->configured && sc->wgpu_surface) {
@@ -5822,7 +5874,7 @@ void RenderingDeviceDriverWebGPU::command_insert_breadcrumb(CommandBufferID p_cm
 /********************/
 
 void RenderingDeviceDriverWebGPU::begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) {
-	_device_ops_flush();
+	DeviceScope scope(this);
 	if (!push_rings.is_empty()) {
 		current_frame_slot = p_frame_index % push_rings.size();
 		push_rings[current_frame_slot].cursor = 0;
@@ -5899,7 +5951,7 @@ void RenderingDeviceDriverWebGPU::_set_object_name(ObjectType p_type, ID p_drive
 }
 
 uint64_t RenderingDeviceDriverWebGPU::get_resource_native_handle(DriverResource p_type, ID p_driver_id) {
-	_device_ops_flush();
+	DeviceScope scope(this);
 	switch (p_type) {
 		case DRIVER_RESOURCE_LOGICAL_DEVICE: {
 			return (uint64_t)(uintptr_t)device;
@@ -5966,7 +6018,7 @@ uint64_t RenderingDeviceDriverWebGPU::get_resource_native_handle(DriverResource 
 }
 
 uint64_t RenderingDeviceDriverWebGPU::get_total_memory_used() {
-	_device_ops_flush();
+	DeviceScope scope(this);
 	return total_memory_used;
 }
 
@@ -6157,7 +6209,7 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		live_drivers.erase(this);
 	}
 #endif
-	_device_ops_flush();
+	DeviceScope scope(this);
 	if (!device_lost && submitted_generation > completed_generation) {
 		Fence idle_fence;
 		idle_fence.generation = submitted_generation;

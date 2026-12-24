@@ -81,13 +81,47 @@ private:
 	BinaryMutex device_ops_mutex;
 	LocalVector<DeviceOp *> device_ops;
 	SafeFlag device_ops_pending;
-	bool flushing_device_ops = false;
+	uint32_t device_scopes = 0; // Main thread only.
 	static void _flush_all_device_ops();
 	void _queue_device_op(DeviceOp *p_op);
 	void _device_ops_flush();
-#else
-	void _device_ops_flush() {}
+
+	// Workers that queue uploads faster than the main thread sends them wait in fence_wait(),
+	// or loading while the main thread is busy could fill the heap with staging data.
+	static constexpr uint64_t MAX_QUEUED_UPLOAD_BYTES = 64 * 1024 * 1024;
+	// The wait ends anyway after this time: the main thread may be unable to help. Then no
+	// upload waits until the queue is drained, or each would lose this time.
+	static constexpr uint64_t MAX_UPLOAD_WAIT_USEC = 1000 * 1000;
+	SafeNumeric<uint64_t> queued_upload_bytes;
+	SafeFlag upload_wait_timed_out;
+	void _wait_for_queued_uploads();
+	static void _upload_flush_requested(void *);
 #endif
+
+	// Held while the main thread works with the device, also when it suspends there. A blocked main
+	// thread can run the operations of a waiting worker at any lock, even one inside the allocator,
+	// and they must not run in the middle of other device work. Does nothing on workers.
+	struct DeviceScope {
+#ifdef THREADS_ENABLED
+		RenderingDeviceDriverWebGPU *driver;
+		explicit DeviceScope(RenderingDeviceDriverWebGPU *p_driver, bool p_flush = true) :
+				driver(Thread::is_main_thread() ? p_driver : nullptr) {
+			if (driver) {
+				if (p_flush) {
+					driver->_device_ops_flush();
+				}
+				driver->device_scopes++;
+			}
+		}
+		~DeviceScope() {
+			if (driver) {
+				driver->device_scopes--;
+			}
+		}
+#else
+		explicit DeviceScope(RenderingDeviceDriverWebGPU *, bool = true) {}
+#endif
+	};
 
 	template <typename F>
 	void _on_device(F &&p_op) {
@@ -101,8 +135,8 @@ private:
 			_queue_device_op(memnew(Op(std::move(p_op))));
 			return;
 		}
-		_device_ops_flush();
 #endif
+		DeviceScope scope(this);
 		p_op();
 	}
 

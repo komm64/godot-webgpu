@@ -434,6 +434,7 @@ void RenderingDeviceDriverWebGPU::_pipeline_job_finish(PipelineJob *p_job, WGPUR
 		}
 	}
 	if (driver) {
+		DeviceScope scope(driver, false);
 		driver->pipeline_jobs.erase(p_job);
 		driver->started_pipeline_jobs--;
 		const bool resume = p_job->awaited && --driver->awaited_pipeline_jobs == 0;
@@ -446,7 +447,7 @@ void RenderingDeviceDriverWebGPU::_pipeline_job_finish(PipelineJob *p_job, WGPUR
 }
 
 void RenderingDeviceDriverWebGPU::_pipeline_await(const Pipeline *p_pipeline) {
-	_device_ops_flush();
+	DeviceScope scope(this);
 	for (PipelineJob *job : pipeline_jobs) {
 		if (job->pipeline == p_pipeline && !job->awaited) {
 			job->awaited = true;
@@ -536,7 +537,7 @@ void RenderingDeviceDriverWebGPU::_wait_for_used_pipelines(VectorView<CommandBuf
 }
 
 bool RenderingDeviceDriverWebGPU::render_pipeline_is_ready(PipelineID p_pipeline) {
-	_device_ops_flush();
+	DeviceScope scope(this);
 	for (const Pipeline *p = reinterpret_cast<const Pipeline *>(uintptr_t(p_pipeline.id)); p; p = p->next_view) {
 		if (!p->render_pipeline_undefined) {
 			return false;

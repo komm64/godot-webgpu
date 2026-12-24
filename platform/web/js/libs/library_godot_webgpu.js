@@ -177,6 +177,10 @@ const GodotWebGPU = {
 	godot_js_webgpu_is_suspended__sig: 'i',
 	godot_js_webgpu_is_suspended: () => (GodotWebGPU.suspended ? 1 : 0),
 
+	// False in a WebGPU callback or another task that did not enter the engine.
+	godot_js_webgpu_is_active__sig: 'i',
+	godot_js_webgpu_is_active: () => (GodotWebGPU.active ? 1 : 0),
+
 	// The frame suspends here through JSPI for a fence or for pipelines still
 	// compiling; the WebGPU callback that completes them calls
 	// godot_js_webgpu_resume(). Replaces wgpuInstanceWaitAny, whose i64 future id

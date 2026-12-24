@@ -86,8 +86,19 @@ WebGPU orders the passes and RD must avoid conflicting uses within a pass.
 Workers can submit buffer-to-buffer and buffer-to-texture copies. They move
 the lists and snapshot staging bytes into a queued operation. RD can reset
 the pool and reuse staging memory. The detached fence has generation zero.
-Worker waits and waits on detached fences return immediately. Workers cannot
-present or wait for the main thread to replay a transfer.
+Waits on detached fences return immediately on the main thread. Workers
+cannot present.
+
+A worker that waits for a fence while more than 64 MiB of staging bytes are
+queued pauses until the main thread has replayed enough of them. It asks for
+that with a call proxied to the main thread, which also runs while that thread
+is blocked on a lock or a task, and in a hidden tab, where no frames run. So
+the worker can pause while it holds a lock that the main thread wants. A
+`DeviceScope` marks the main thread's own device work, including its GPU
+waits. A request that arrives inside one is refused and the worker asks again.
+The pause ends after a second in any case, and then no upload pauses until the
+queue is drained. A main thread that is busy with something else for longer
+delays loading once but cannot stop it, and the queue has no limit until then.
 
 The display server rejects `RENDER_SEPARATE_THREAD` for WebGPU. The web build
 disables `PROXY_TO_PTHREAD` with a warning. Threads and GDExtensions
@@ -232,6 +243,7 @@ The patch numbers below correspond to `thirdparty/spirv-cross-wgsl/patches/`.
 | 0020 | Give loops a literal upper bound so Tint can prove termination. |
 | 0021 | Rebuild packed uniforms from vectors and pack half-float bitcasts. |
 | 0022 | Fix integer extension, gradients before switches, formats and read tracking. |
+| 0023 | Keep values of rebuilt uniforms uniform, so that they can guard barriers. |
 
 **Binding allocation.** The driver uses at most four groups. The container
 assigns dense binding numbers within each set across stages. Push constants
