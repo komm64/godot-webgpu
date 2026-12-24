@@ -181,8 +181,10 @@ browser can reuse compiled shaders. Jobs needed for submission start at
 once outside the background limit. An empty queue submission flushes
 requests to the browser.
 
-Shader modules are created on demand. A compute pipeline starts compiling
-when a submission first dispatches it. While a specialised render pipeline
+Shader modules are created on demand. The browser gets the module and the
+pipeline of a compute shader when a submission first dispatches it. Some
+browsers compile one shader at a time, so shaders that nothing uses would
+delay the first frame. While a specialised render pipeline
 compiles, `render_pipeline_is_ready()` lets the renderer use an ubershader.
 Before opening the encoder, the driver scans the commands and waits for the
 pipelines the submission actually uses. A late callback releases the handle

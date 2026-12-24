@@ -386,7 +386,7 @@ private:
 		Shader *shader = nullptr;
 		uint32_t unread_alias_mask = 0; // Shader::conditional_aliases that the specialization constants turn off.
 		WGPUComputePipeline compute_pipeline = nullptr;
-		WGPUShaderModule compute_module = nullptr; // Kept until the pipeline has been requested from the browser.
+		bool compute_requested = false;
 		WGPURenderPipeline render_pipeline_undefined = nullptr;
 		WGPURenderPipeline render_pipeline_u16 = nullptr;
 		WGPURenderPipeline render_pipeline_u32 = nullptr;

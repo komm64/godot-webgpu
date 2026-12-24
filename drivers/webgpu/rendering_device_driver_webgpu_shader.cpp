@@ -873,6 +873,9 @@ void RenderingDeviceDriverWebGPU::shader_destroy_modules(ShaderID p_shader) {
 	_on_device([=] {
 		ERR_FAIL_COND(!p_shader);
 		Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_shader.id));
+		if (shader->is_compute) {
+			return; // The first dispatch of each pipeline still needs the code.
+		}
 
 		for (uint32_t i = 0; i < SHADER_STAGE_MAX; i++) {
 			if (shader->modules[i]) {
@@ -881,9 +884,7 @@ void RenderingDeviceDriverWebGPU::shader_destroy_modules(ShaderID p_shader) {
 				shader->modules[i] = nullptr;
 			}
 		}
-		if (shader->storage_textures.is_empty()) { // Otherwise storage variants still need it.
-			shader->source.unref();
-		}
+		shader->source.unref();
 	});
 }
 

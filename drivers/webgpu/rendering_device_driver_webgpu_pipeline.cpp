@@ -499,8 +499,11 @@ void RenderingDeviceDriverWebGPU::_wait_for_used_pipelines(VectorView<CommandBuf
 				case CmdType::DISPATCH_INDIRECT: {
 					Pipeline *used = _compute_pipeline_for_sets(compute_pipeline, compute_sets);
 					if (used && !used->compute_pipeline) {
-						if (used->compute_module) { // First use, see compute_pipeline_create().
-							_pipeline_job_queue(used, used->shader->name);
+						if (!used->compute_requested) { // First use, see compute_pipeline_create().
+							used->compute_requested = true;
+							if (used->shader->pipeline_layout && _shader_get_module(used->shader, SHADER_STAGE_COMPUTE)) {
+								_pipeline_job_queue(used, used->shader->name);
+							}
 						}
 						_pipeline_await(used);
 					}
@@ -950,31 +953,22 @@ WGPURenderPipeline RenderingDeviceDriverWebGPU::_render_pipeline_get_variant(Pip
 	return *slot;
 }
 
-// The browser compiles the pipeline when a submission first dispatches it. The renderer creates
-// more than a hundred at startup, most of them for effects that a project never uses, and their
-// results would push the pipelines of the scene out of the browser's small shader cache.
+// The browser gets the module and the pipeline when a submission first dispatches it. The renderer
+// creates more than a hundred at startup, most of them for effects that a project never uses. Their
+// results would push the pipelines of the scene out of the browser's small shader cache, and a
+// browser that compiles one shader at a time would delay the first frame by all of them.
 RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_specialization_constants) {
 	ERR_FAIL_NULL_V_MSG(device, PipelineID(), "WebGPU: device is not initialized.");
 	ERR_FAIL_COND_V(!p_shader.id, PipelineID());
 
 	Shader *shader = reinterpret_cast<Shader *>(uintptr_t(p_shader.id));
+	ERR_FAIL_COND_V_MSG(!shader->is_compute, PipelineID(), vformat("WebGPU: shader '%s' has no compute stage.", shader->name));
 	Pipeline *pipe = memnew(Pipeline);
 	pipe->is_compute = true;
 	pipe->shader = shader;
 	pipe->unread_alias_mask = _unread_alias_mask(shader, p_specialization_constants);
 	for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
 		pipe->specialization_constants.push_back(p_specialization_constants[i]);
-	}
-	_on_device([=] {
-		ERR_FAIL_NULL(shader->pipeline_layout);
-		pipe->compute_module = _shader_get_module(shader, SHADER_STAGE_COMPUTE);
-		ERR_FAIL_NULL_MSG(pipe->compute_module, vformat("WebGPU: missing compute module for shader '%s'.", shader->name));
-		// The first dispatch may come after shader_destroy_modules().
-		wgpuShaderModuleAddRef(pipe->compute_module);
-	});
-	if (Thread::is_main_thread() && !pipe->compute_module) {
-		memdelete(pipe);
-		return PipelineID();
 	}
 	return PipelineID(pipe);
 }
@@ -996,7 +990,7 @@ void RenderingDeviceDriverWebGPU::_compute_pipeline_job_start(PipelineJob *p_job
 	WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
 	desc.label = WGPUStringView{ label_utf8.get_data(), size_t(label_utf8.length()) };
 	desc.layout = pipe->shader->pipeline_layout;
-	desc.compute.module = pipe->compute_module;
+	desc.compute.module = pipe->shader->modules[SHADER_STAGE_COMPUTE];
 	desc.compute.entryPoint = WGPU_STRING_VIEW_INIT;
 	desc.compute.constantCount = consts.size();
 	desc.compute.constants = consts.is_empty() ? nullptr : consts.ptr();
@@ -1008,8 +1002,6 @@ void RenderingDeviceDriverWebGPU::_compute_pipeline_job_start(PipelineJob *p_job
 	};
 	cb.userdata1 = p_job;
 	wgpuDeviceCreateComputePipelineAsync(device, &desc, cb);
-	wgpuShaderModuleRelease(pipe->compute_module);
-	pipe->compute_module = nullptr;
 }
 
 // Returns the variant of a compute pipeline that declares the formats of the bound storage images,
@@ -1059,9 +1051,7 @@ RenderingDeviceDriverWebGPU::Pipeline *RenderingDeviceDriverWebGPU::_compute_pip
 	Shader *variant_shader = _shader_create_storage_variant(shader, VectorView<DataFormat>(formats, count));
 	if (variant_shader) {
 		variant.pipeline = reinterpret_cast<Pipeline *>(uintptr_t(compute_pipeline_create(ShaderID(variant_shader), p_pipeline->specialization_constants).id));
-		if (variant.pipeline) {
-			shader_destroy_modules(ShaderID(variant_shader));
-		} else {
+		if (!variant.pipeline) {
 			shader_free(ShaderID(variant_shader));
 		}
 	}
@@ -1119,10 +1109,6 @@ void RenderingDeviceDriverWebGPU::_pipeline_free(PipelineID p_pipeline) {
 			memdelete(job);
 			pipeline_jobs.remove_at(i--);
 		}
-	}
-	if (pipe->compute_module) {
-		wgpuShaderModuleRelease(pipe->compute_module);
-		pipe->compute_module = nullptr;
 	}
 	if (pipe->compute_pipeline) {
 		_retire_resource(RetiredResource::KIND_COMPUTE_PIPELINE, pipe->compute_pipeline, pipe->last_use_generation);
