@@ -84,6 +84,9 @@ ranges in an arena for data such as copy regions and push constants.
 `command_queue_execute_and_present()` replays the lists into WebGPU encoders.
 Logical queues share one device queue. Explicit pipeline barriers do nothing.
 WebGPU orders the passes and RD must avoid conflicting uses within a pass.
+Timestamps are commands in the lists too. Replay writes each one with an empty
+compute pass, and the results of a command buffer are resolved at its end and
+read back like a download (section 5).
 
 Workers can submit buffer-to-buffer and buffer-to-texture copies. They move
 the lists and snapshot staging bytes into a queued operation. RD can reset
@@ -497,6 +500,10 @@ The table groups related files by their role relative to `4.7.2-stable`.
   Without a readable count the driver warns and issues the maximum.
 - **Other features.** No ray tracing, variable rate shading, fragment
   density maps or MetalFX. Pipeline cache creation fails, size is zero and
-  serialisation is empty. Timestamp writes do nothing and results are zero
-  even when the device exposes timestamp queries. Command labels and
-  breadcrumbs do nothing. Lazy memory usage reports zero.
+  serialisation is empty. Command labels and breadcrumbs do nothing. Lazy
+  memory usage reports zero.
+- **Timestamps.** GPU times need `timestamp-query` and are zero without it.
+  Browsers round them to about 100 microseconds. A frame can have 4095 of them.
+  They split passes, which costs time on tile-based GPUs while profiling.
+  Without JSPI a frame with timestamps also delays the next one until the GPU
+  has finished it.

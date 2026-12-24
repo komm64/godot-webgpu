@@ -80,6 +80,8 @@ struct WebGPUCommandList {
 		BIND_COMPUTE_UNIFORM_SETS,
 		DISPATCH,
 		DISPATCH_INDIRECT,
+
+		WRITE_TIMESTAMP,
 	};
 
 	struct VertexBufferBinding {
@@ -217,6 +219,11 @@ struct WebGPUCommandList {
 				RDD::BufferID indirect_buffer;
 				uint64_t offset;
 			} dispatch_indirect;
+
+			struct {
+				RDD::QueryPoolID pool;
+				uint32_t index;
+			} write_timestamp;
 		};
 
 		Cmd() {
