@@ -1146,6 +1146,41 @@ Error DisplayServerWeb::_init_webgpu(DisplayServerEnums::VSyncMode p_vsync_mode)
 	RendererCompositorRD::make_current();
 	return OK;
 }
+
+bool DisplayServerWeb::_is_hdr_canvas_supported() const {
+	return rendering_device && rendering_device->has_feature(RenderingDevice::SUPPORTS_HDR_OUTPUT) && rendering_device->screen_get_hdr_output_supported(DisplayServerEnums::MAIN_WINDOW_ID) && godot_js_webgpu_has_hdr_canvas();
+}
+
+void DisplayServerWeb::_update_hdr_output() {
+	const DisplayServerEnums::WindowID window = DisplayServerEnums::MAIN_WINDOW_ID;
+	const bool was_enabled = rendering_context->window_get_hdr_output_enabled(window);
+	const float old_max_value = rendering_context->window_get_output_max_linear_value(window);
+
+	const bool enabled = hdr_output_requested && window_is_hdr_output_supported(window);
+	rendering_context->window_set_hdr_output_enabled(window, enabled);
+	rendering_context->window_set_hdr_output_reference_luminance(window, hdr_output_reference_luminance < 0.0f ? HDR_AUTO_REFERENCE_LUMINANCE : hdr_output_reference_luminance);
+	rendering_context->window_set_hdr_output_max_luminance(window, hdr_output_max_luminance < 0.0f ? HDR_AUTO_MAX_LUMINANCE : hdr_output_max_luminance);
+
+	if (enabled != was_enabled || !Math::is_equal_approx(old_max_value, rendering_context->window_get_output_max_linear_value(window))) {
+		_send_window_event_callback(DisplayServerEnums::WINDOW_EVENT_OUTPUT_MAX_LINEAR_VALUE_CHANGED);
+	}
+}
+
+void DisplayServerWeb::hdr_screen_change_callback() {
+	if (web_callback_must_defer()) {
+		callable_mp_static(DisplayServerWeb::_hdr_screen_change_callback).call_deferred();
+		return;
+	}
+
+	_hdr_screen_change_callback();
+}
+
+void DisplayServerWeb::_hdr_screen_change_callback() {
+	DisplayServerWeb *ds = get_singleton();
+	if (ds) {
+		ds->_update_hdr_output();
+	}
+}
 #endif
 
 DisplayServer *DisplayServerWeb::create_func(const String &p_rendering_driver, DisplayServerEnums::WindowMode p_window_mode, DisplayServerEnums::VSyncMode p_vsync_mode, uint32_t p_flags, const Point2i *p_position, const Size2i &p_resolution, int p_screen, DisplayServerEnums::Context p_context, int64_t p_parent_window, Error &r_error) {
@@ -1236,6 +1271,11 @@ DisplayServerWeb::DisplayServerWeb(const String &p_rendering_driver, DisplayServ
 			DisplayServerEnums::WINDOW_EVENT_FOCUS_IN,
 			DisplayServerEnums::WINDOW_EVENT_FOCUS_OUT);
 	godot_js_display_vk_cb(&DisplayServerWeb::vk_input_text_callback);
+#ifdef WEBGPU_ENABLED
+	if (rendering_context) {
+		godot_js_display_screen_hdr_cb(&DisplayServerWeb::hdr_screen_change_callback);
+	}
+#endif
 
 	Input::get_singleton()->set_event_dispatch_function(_dispatch_input_event);
 }
@@ -1297,6 +1337,10 @@ bool DisplayServerWeb::has_feature(DisplayServerEnums::Feature p_feature) const 
 			return godot_js_display_vk_available() != 0;
 		case DisplayServerEnums::FEATURE_TEXT_TO_SPEECH:
 			return godot_js_display_tts_available() != 0;
+#ifdef WEBGPU_ENABLED
+		case DisplayServerEnums::FEATURE_HDR_OUTPUT:
+			return _is_hdr_canvas_supported();
+#endif
 		default:
 			return false;
 	}
@@ -1532,6 +1576,71 @@ bool DisplayServerWeb::can_any_window_draw() const {
 DisplayServerEnums::VSyncMode DisplayServerWeb::window_get_vsync_mode(DisplayServerEnums::WindowID p_vsync_mode) const {
 	return DisplayServerEnums::VSYNC_ENABLED;
 }
+
+#ifdef WEBGPU_ENABLED
+bool DisplayServerWeb::window_is_hdr_output_supported(DisplayServerEnums::WindowID p_window) const {
+	return _is_hdr_canvas_supported() && godot_js_display_screen_is_hdr();
+}
+
+void DisplayServerWeb::window_request_hdr_output(const bool p_enable, DisplayServerEnums::WindowID p_window) {
+	if (!rendering_context) {
+		DisplayServer::window_request_hdr_output(p_enable, p_window);
+		return;
+	}
+	if (p_enable && !_is_hdr_canvas_supported()) {
+		WARN_PRINT("HDR output requested, but the browser does not support HDR canvases.");
+		return;
+	}
+	hdr_output_requested = p_enable;
+	_update_hdr_output();
+}
+
+bool DisplayServerWeb::window_is_hdr_output_requested(DisplayServerEnums::WindowID p_window) const {
+	return hdr_output_requested;
+}
+
+bool DisplayServerWeb::window_is_hdr_output_enabled(DisplayServerEnums::WindowID p_window) const {
+	return rendering_context && rendering_context->window_get_hdr_output_enabled(p_window);
+}
+
+void DisplayServerWeb::window_set_hdr_output_reference_luminance(const float p_reference_luminance, DisplayServerEnums::WindowID p_window) {
+	if (!rendering_context) {
+		DisplayServer::window_set_hdr_output_reference_luminance(p_reference_luminance, p_window);
+		return;
+	}
+	hdr_output_reference_luminance = p_reference_luminance;
+	_update_hdr_output();
+}
+
+float DisplayServerWeb::window_get_hdr_output_reference_luminance(DisplayServerEnums::WindowID p_window) const {
+	return hdr_output_reference_luminance;
+}
+
+float DisplayServerWeb::window_get_hdr_output_current_reference_luminance(DisplayServerEnums::WindowID p_window) const {
+	return rendering_context ? rendering_context->window_get_hdr_output_reference_luminance(p_window) : 0.0f;
+}
+
+void DisplayServerWeb::window_set_hdr_output_max_luminance(const float p_max_luminance, DisplayServerEnums::WindowID p_window) {
+	if (!rendering_context) {
+		DisplayServer::window_set_hdr_output_max_luminance(p_max_luminance, p_window);
+		return;
+	}
+	hdr_output_max_luminance = p_max_luminance;
+	_update_hdr_output();
+}
+
+float DisplayServerWeb::window_get_hdr_output_max_luminance(DisplayServerEnums::WindowID p_window) const {
+	return hdr_output_max_luminance;
+}
+
+float DisplayServerWeb::window_get_hdr_output_current_max_luminance(DisplayServerEnums::WindowID p_window) const {
+	return rendering_context ? rendering_context->window_get_hdr_output_max_luminance(p_window) : 0.0f;
+}
+
+float DisplayServerWeb::window_get_output_max_linear_value(DisplayServerEnums::WindowID p_window) const {
+	return rendering_context ? rendering_context->window_get_output_max_linear_value(p_window) : 1.0f;
+}
+#endif
 
 void DisplayServerWeb::process_events() {
 	process_keys();

@@ -194,10 +194,19 @@ DisplayServerEnums::VSyncMode RenderingContextDriverWebGPU::surface_get_vsync_mo
 }
 
 void RenderingContextDriverWebGPU::surface_set_hdr_output_enabled(SurfaceID p_surface, bool p_enabled) {
+	Surface *surface = (Surface *)(p_surface);
+	ERR_FAIL_NULL(surface);
+	if (surface->hdr_output == p_enabled) {
+		return;
+	}
+	surface->hdr_output = p_enabled;
+	surface->needs_resize = true;
 }
 
 bool RenderingContextDriverWebGPU::surface_get_hdr_output_enabled(SurfaceID p_surface) const {
-	return false;
+	const Surface *surface = (const Surface *)(p_surface);
+	ERR_FAIL_NULL_V(surface, false);
+	return surface->hdr_output;
 }
 
 void RenderingContextDriverWebGPU::surface_set_hdr_output_reference_luminance(SurfaceID p_surface, float p_reference_luminance) {
@@ -239,6 +248,9 @@ float RenderingContextDriverWebGPU::surface_get_hdr_output_linear_luminance_scal
 float RenderingContextDriverWebGPU::surface_get_hdr_output_max_value(SurfaceID p_surface) const {
 	const Surface *surface = (const Surface *)(p_surface);
 	ERR_FAIL_NULL_V(surface, 1.0f);
+	if (!surface->hdr_output) {
+		return 1.0f;
+	}
 	return MAX(surface->hdr_max_luminance / MAX(surface->hdr_reference_luminance, 1.0f), 1.0f);
 }
 

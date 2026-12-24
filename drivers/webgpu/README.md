@@ -343,7 +343,14 @@ images and the sample count to use without attachments.
   for shaders that read the view index.
 
 The surface follows the canvas size. Replay acquires the current canvas
-texture after pipeline waits. The browser handles presentation.
+texture after pipeline waits. It also configures the canvas only then, because
+that clears it. The browser handles presentation.
+
+With HDR output the canvas is configured as `rgba16float` with the colour space
+`srgb` and extended tone mapping. It takes sRGB encoded values like the SDR
+canvas, and values above 1 are brighter than SDR white. When HDR is switched,
+RD flushes its commands before the driver replaces the render pass and the
+framebuffer of the swap chain.
 
 ## 8. Limits and features
 
@@ -357,9 +364,12 @@ Mobile even when the project requests Forward+.
 allows fragment shaders with only side effects. Multiview has a separate
 capability query. Subgroup size is one and the native operation mask is zero.
 
-`swap_chain_get_color_space()` returns `COLOR_SPACE_REC709_NONLINEAR_SRGB`.
-`swap_chain_get_hdr_output_supported()` and `surface_get_hdr_output_enabled()`
-return false. The surface stores luminance settings but cannot enable HDR.
+`swap_chain_get_color_space()` returns `COLOR_SPACE_REC709_NONLINEAR_SRGB`,
+with HDR output too. The luminance settings do not scale the image. Their ratio
+is the maximum linear value that games and tone mapping see.
+`swap_chain_get_hdr_output_supported()` only checks the surface formats. The
+display server also asks the browser for an HDR screen and tests with a canvas
+outside the page whether extended tone mapping works.
 
 ## 9. Changes outside the driver
 
@@ -372,7 +382,8 @@ The table groups related files by their role relative to `4.7.2-stable`.
 | `editor/editor_node.cpp`, `editor/shader/shader_baker/` | WebGPU baker |
 | `platform/web/export/`, `EditorExportPlatformWeb.xml` | Export and baking |
 | `platform/web/detect.py`, `platform/web/SCsub` | Port, JSPI and JS library |
-| `display_server_web.*` | Context, screen, resize and teardown |
+| `display_server_web.*` | Context, screen, resize, HDR output and teardown |
+| `library_godot_display.js` | HDR screen query and listener |
 | `misc/dist/html/full-size.html`, `features.js` | Renderer feature check |
 | `engine.js`, `config.js` | Device request and startup errors |
 | `library_godot_webgpu.js`, `godot_js.h`, `eslint.config.cjs` | JS bridge |
@@ -396,9 +407,13 @@ The table groups related files by their role relative to `4.7.2-stable`.
 - **Runtime.** Main-thread rendering is required. JSPI is used where it exists
   (Chrome and Edge 137, Firefox 153, Safari 27). Section 5 describes the
   waits without it.
-  There is no live device recovery or HDR output. On web, `add_frame_delay()`
-  does nothing. Animation callbacks pace frames and the loop skips callbacks for
-  the FPS cap.
+  There is no live device recovery. On web, `add_frame_delay()` does nothing.
+  Animation callbacks pace frames and the loop skips callbacks for the FPS cap.
+- **HDR output.** The browser does not tell how bright the screen is. The display
+  server assumes 203 nits for SDR white and a maximum of 1000 nits unless the
+  project sets other values. HDR output is reported as unsupported in browsers
+  without extended tone mapping or without `getConfiguration()` on the canvas
+  context.
 - **Resources.** `texture_create_from_extension()` always fails. Direct
   CPU-readable textures are unsupported. Use buffer readback. Incompatible
   shared formats support reads through RD's copy fallback. Writes through

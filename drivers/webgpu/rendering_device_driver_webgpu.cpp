@@ -2829,6 +2829,9 @@ WGPUTextureView RenderingDeviceDriverWebGPU::_acquire_swap_chain_view(SwapChain 
 	replay_acquired_swap_chains.push_back({});
 	AcquiredSwapChain &acq = replay_acquired_swap_chains[replay_acquired_swap_chains.size() - 1];
 	acq.swap_chain = p_swap_chain;
+	if (p_swap_chain->configuration_pending) {
+		_swap_chain_configure(p_swap_chain);
+	}
 	WGPUSurfaceTexture surface_tex = WGPU_SURFACE_TEXTURE_INIT;
 	wgpuSurfaceGetCurrentTexture(p_swap_chain->wgpu_surface, &surface_tex);
 	const bool ok_status = (surface_tex.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
@@ -5000,30 +5003,48 @@ void RenderingDeviceDriverWebGPU::command_buffer_execute_secondary(CommandBuffer
 /**** SWAP CHAIN ****/
 /********************/
 
-RDD::SwapChainID RenderingDeviceDriverWebGPU::swap_chain_create(RenderingContextDriver::SurfaceID p_surface) {
-	DeviceScope scope(this);
-	ERR_FAIL_NULL_V_MSG(context_driver, SwapChainID(), "WebGPU: context driver is null.");
-	WGPUSurface wgpu_surf = context_driver->surface_get_wgpu(p_surface);
-	ERR_FAIL_NULL_V_MSG(wgpu_surf, SwapChainID(), "WebGPU: invalid surface for swap chain.");
+WGPUTextureFormat RenderingDeviceDriverWebGPU::_swap_chain_wanted_format(const SwapChain *p_swap_chain) const {
+	const bool hdr = context_driver->surface_get_hdr_output_enabled(p_swap_chain->surface_id);
+	return hdr ? WGPUTextureFormat_RGBA16Float : p_swap_chain->sdr_format;
+}
 
-	WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
-	WGPUStatus status = wgpuSurfaceGetCapabilities(wgpu_surf, adapter, &caps);
-	ERR_FAIL_COND_V_MSG(status != WGPUStatus_Success || caps.formatCount == 0 || !caps.formats, SwapChainID(), "WebGPU: failed to query surface capabilities.");
-
-	WGPUTextureFormat chosen_wgpu_fmt = WGPUTextureFormat_Undefined;
-	for (size_t i = 0; i < caps.formatCount; i++) {
-		if (caps.formats[i] == WGPUTextureFormat_BGRA8Unorm || caps.formats[i] == WGPUTextureFormat_RGBA8Unorm) {
-			chosen_wgpu_fmt = caps.formats[i];
-			break;
-		}
+void RenderingDeviceDriverWebGPU::_swap_chain_free_targets(SwapChain *p_swap_chain) {
+	if (p_swap_chain->framebuffer.id) {
+		framebuffer_free(p_swap_chain->framebuffer);
+		p_swap_chain->framebuffer = FramebufferID();
 	}
-	if (chosen_wgpu_fmt == WGPUTextureFormat_Undefined) {
-		chosen_wgpu_fmt = caps.formats[0];
+	if (p_swap_chain->render_pass.id) {
+		render_pass_free(p_swap_chain->render_pass);
+		p_swap_chain->render_pass = RenderPassID();
 	}
-	wgpuSurfaceCapabilitiesFreeMembers(caps);
+}
 
-	DataFormat rd_fmt = _wgpu_format_to_rd(chosen_wgpu_fmt);
-	ERR_FAIL_COND_V_MSG(rd_fmt == DATA_FORMAT_MAX, SwapChainID(), vformat("WebGPU: unsupported swap chain format %d.", int(chosen_wgpu_fmt)));
+// Clears the canvas, so this waits until the picture is ready to be drawn.
+void RenderingDeviceDriverWebGPU::_swap_chain_configure(SwapChain *p_swap_chain) {
+	WGPUSurfaceConfiguration config = WGPU_SURFACE_CONFIGURATION_INIT;
+	config.device = device;
+	config.format = p_swap_chain->wgpu_format;
+	config.usage = WGPUTextureUsage_RenderAttachment;
+	config.width = p_swap_chain->width;
+	config.height = p_swap_chain->height;
+	config.alphaMode = WGPUCompositeAlphaMode_Opaque;
+	config.presentMode = WGPUPresentMode_Fifo;
+	WGPUSurfaceColorManagement color_management = WGPU_SURFACE_COLOR_MANAGEMENT_INIT;
+	if (p_swap_chain->wgpu_format != p_swap_chain->sdr_format) { // HDR.
+		// The values stay sRGB encoded, but those above 1 are brighter than SDR white.
+		color_management.colorSpace = WGPUPredefinedColorSpace_SRGB;
+		color_management.toneMappingMode = WGPUToneMappingMode_Extended;
+		config.nextInChain = &color_management.chain;
+	}
+	wgpuSurfaceConfigure(p_swap_chain->wgpu_surface, &config);
+	p_swap_chain->configuration_pending = false;
+}
+
+// No recorded command may use the old render pass and framebuffer any more.
+Error RenderingDeviceDriverWebGPU::_swap_chain_set_format(SwapChain *p_swap_chain, WGPUTextureFormat p_format) {
+	const DataFormat rd_fmt = _wgpu_format_to_rd(p_format);
+	ERR_FAIL_COND_V_MSG(rd_fmt == DATA_FORMAT_MAX, ERR_CANT_CREATE, vformat("WebGPU: unsupported swap chain format %d.", int(p_format)));
+	_swap_chain_free_targets(p_swap_chain);
 
 	Attachment att;
 	att.format = rd_fmt;
@@ -5037,26 +5058,58 @@ RDD::SwapChainID RenderingDeviceDriverWebGPU::swap_chain_create(RenderingContext
 	color_ref.aspect.set_flag(TEXTURE_ASPECT_COLOR_BIT);
 	subpass.color_references.push_back(color_ref);
 
-	RenderPassID rp_id = render_pass_create(att, subpass, {}, 1, AttachmentReference());
-	ERR_FAIL_COND_V_MSG(!rp_id.id, SwapChainID(), "WebGPU: failed to create swap chain render pass.");
+	p_swap_chain->render_pass = render_pass_create(att, subpass, {}, 1, AttachmentReference());
+	ERR_FAIL_COND_V_MSG(!p_swap_chain->render_pass.id, ERR_CANT_CREATE, "WebGPU: failed to create swap chain render pass.");
+
+	Texture *placeholder = p_swap_chain->placeholder_texture;
+	placeholder->format.format = rd_fmt;
+	placeholder->wgpu_format = p_format;
+	placeholder->view_format = rd_fmt;
+	p_swap_chain->framebuffer = framebuffer_create(p_swap_chain->render_pass, TextureID(placeholder), 0, 0);
+	ERR_FAIL_COND_V_MSG(!p_swap_chain->framebuffer.id, ERR_CANT_CREATE, "WebGPU: failed to create swap chain framebuffer.");
+
+	p_swap_chain->wgpu_format = p_format;
+	p_swap_chain->data_format = rd_fmt;
+	return OK;
+}
+
+RDD::SwapChainID RenderingDeviceDriverWebGPU::swap_chain_create(RenderingContextDriver::SurfaceID p_surface) {
+	DeviceScope scope(this);
+	ERR_FAIL_NULL_V_MSG(context_driver, SwapChainID(), "WebGPU: context driver is null.");
+	WGPUSurface wgpu_surf = context_driver->surface_get_wgpu(p_surface);
+	ERR_FAIL_NULL_V_MSG(wgpu_surf, SwapChainID(), "WebGPU: invalid surface for swap chain.");
+
+	WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
+	WGPUStatus status = wgpuSurfaceGetCapabilities(wgpu_surf, adapter, &caps);
+	ERR_FAIL_COND_V_MSG(status != WGPUStatus_Success || caps.formatCount == 0 || !caps.formats, SwapChainID(), "WebGPU: failed to query surface capabilities.");
+
+	WGPUTextureFormat chosen_wgpu_fmt = WGPUTextureFormat_Undefined;
+	bool hdr_supported = false;
+	for (size_t i = 0; i < caps.formatCount; i++) {
+		if (caps.formats[i] == WGPUTextureFormat_RGBA16Float) {
+			hdr_supported = true;
+		} else if (chosen_wgpu_fmt == WGPUTextureFormat_Undefined && (caps.formats[i] == WGPUTextureFormat_BGRA8Unorm || caps.formats[i] == WGPUTextureFormat_RGBA8Unorm)) {
+			chosen_wgpu_fmt = caps.formats[i];
+		}
+	}
+	if (chosen_wgpu_fmt == WGPUTextureFormat_Undefined) {
+		chosen_wgpu_fmt = caps.formats[0];
+	}
+	wgpuSurfaceCapabilitiesFreeMembers(caps);
 
 	SwapChain *sc = memnew(SwapChain);
 	sc->surface_id = p_surface;
 	sc->wgpu_surface = wgpu_surf;
-	sc->wgpu_format = chosen_wgpu_fmt;
-	sc->data_format = rd_fmt;
-	sc->render_pass = rp_id;
+	sc->sdr_format = chosen_wgpu_fmt;
+	sc->hdr_supported = hdr_supported;
 
 	Texture *placeholder = memnew(Texture);
-	placeholder->format.format = rd_fmt;
 	placeholder->format.samples = TEXTURE_SAMPLES_1;
 	placeholder->format.texture_type = TEXTURE_TYPE_2D;
 	placeholder->format.usage_bits = TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
 	placeholder->format.mipmaps = 1;
 	placeholder->format.array_layers = 1;
 	placeholder->format.depth = 1;
-	placeholder->wgpu_format = chosen_wgpu_fmt;
-	placeholder->view_format = rd_fmt;
 	placeholder->view_dim = WGPUTextureViewDimension_2D;
 	placeholder->mip_count = 1;
 	placeholder->layer_count = 1;
@@ -5064,13 +5117,9 @@ RDD::SwapChainID RenderingDeviceDriverWebGPU::swap_chain_create(RenderingContext
 	placeholder->swap_chain = sc;
 	sc->placeholder_texture = placeholder;
 
-	TextureID att_tex = TextureID(placeholder);
-	sc->framebuffer = framebuffer_create(rp_id, att_tex, 0, 0);
-	if (!sc->framebuffer.id) {
-		render_pass_free(rp_id);
-		memdelete(placeholder);
-		memdelete(sc);
-		ERR_FAIL_V_MSG(SwapChainID(), "WebGPU: failed to create swap chain framebuffer.");
+	if (_swap_chain_set_format(sc, chosen_wgpu_fmt) != OK) {
+		swap_chain_free(SwapChainID(sc));
+		return SwapChainID();
 	}
 
 	context_driver->surface_set_needs_resize(p_surface, true);
@@ -5091,19 +5140,18 @@ Error RenderingDeviceDriverWebGPU::swap_chain_resize(CommandQueueID p_cmd_queue,
 		return ERR_CANT_CREATE;
 	}
 
-	WGPUSurfaceConfiguration config = WGPU_SURFACE_CONFIGURATION_INIT;
-	config.device = device;
-	config.format = sc->wgpu_format;
-	config.usage = WGPUTextureUsage_RenderAttachment;
-	config.width = width;
-	config.height = height;
-	config.alphaMode = WGPUCompositeAlphaMode_Opaque;
-	config.presentMode = WGPUPresentMode_Fifo;
-	wgpuSurfaceConfigure(sc->wgpu_surface, &config);
+	const WGPUTextureFormat format = _swap_chain_wanted_format(sc);
+	if (format != sc->wgpu_format) {
+		Error err = _swap_chain_set_format(sc, format);
+		if (err != OK) {
+			return err;
+		}
+	}
 
 	sc->width = width;
 	sc->height = height;
 	sc->configured = true;
+	sc->configuration_pending = true;
 
 	if (sc->placeholder_texture) {
 		sc->placeholder_texture->format.width = width;
@@ -5127,6 +5175,11 @@ RDD::FramebufferID RenderingDeviceDriverWebGPU::swap_chain_acquire_framebuffer(C
 	ERR_FAIL_NULL_V(context_driver, FramebufferID());
 
 	SwapChain *sc = reinterpret_cast<SwapChain *>(uintptr_t(p_swap_chain.id));
+	if (_swap_chain_wanted_format(sc) != sc->wgpu_format) {
+		// Commands of this frame can use the old render pass: let RD flush them before the resize.
+		r_resize_required = true;
+		return FramebufferID();
+	}
 	if (!sc->configured || context_driver->surface_get_needs_resize(sc->surface_id)) {
 		Error err = swap_chain_resize(p_cmd_queue, p_swap_chain, frame_queue_size);
 		if (err != OK) {
@@ -5156,7 +5209,9 @@ RDD::ColorSpace RenderingDeviceDriverWebGPU::swap_chain_get_color_space(SwapChai
 }
 
 bool RenderingDeviceDriverWebGPU::swap_chain_get_hdr_output_supported(SwapChainID p_swap_chain) {
-	return false;
+	ERR_FAIL_COND_V(!p_swap_chain.id, false);
+	const SwapChain *sc = reinterpret_cast<const SwapChain *>(uintptr_t(p_swap_chain.id));
+	return sc->hdr_supported;
 }
 
 void RenderingDeviceDriverWebGPU::swap_chain_free(SwapChainID p_swap_chain) {
@@ -5167,14 +5222,7 @@ void RenderingDeviceDriverWebGPU::swap_chain_free(SwapChainID p_swap_chain) {
 		wgpuSurfaceUnconfigure(sc->wgpu_surface);
 		sc->configured = false;
 	}
-	if (sc->framebuffer.id) {
-		framebuffer_free(sc->framebuffer);
-		sc->framebuffer = FramebufferID();
-	}
-	if (sc->render_pass.id) {
-		render_pass_free(sc->render_pass);
-		sc->render_pass = RenderPassID();
-	}
+	_swap_chain_free_targets(sc);
 	if (sc->placeholder_texture) {
 		memdelete(sc->placeholder_texture);
 		sc->placeholder_texture = nullptr;
@@ -6311,6 +6359,7 @@ bool RenderingDeviceDriverWebGPU::has_feature(Features p_feature) {
 		case SUPPORTS_HALF_FLOAT:
 			return features.shader_f16;
 		case SUPPORTS_FRAGMENT_SHADER_WITH_ONLY_SIDE_EFFECTS:
+		case SUPPORTS_HDR_OUTPUT:
 			return true;
 		default:
 			return false;

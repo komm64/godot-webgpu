@@ -163,6 +163,8 @@ const GodotWebGPU = {
 		nextSwizzle: null,
 		resume: null,
 
+		hdrCanvas: null, // Null until godot_js_webgpu_has_hdr_canvas() ran.
+
 		reader: null,
 		readerExact: null, // Null until testReader() ran.
 
@@ -277,6 +279,27 @@ const GodotWebGPU = {
 	godot_js_webgpu_has_feature__sig: 'ipp',
 	godot_js_webgpu_has_feature: function (p_device, p_name) {
 		return WebGPU.getJsObject(p_device).features.has(GodotRuntime.parseString(p_name)) ? 1 : 0;
+	},
+
+	// Browsers without extended tone mapping ignore the member and would clip HDR to SDR.
+	// The configuration that a canvas outside the page reports back tells them apart.
+	godot_js_webgpu_has_hdr_canvas__proxy: 'sync',
+	godot_js_webgpu_has_hdr_canvas__sig: 'i',
+	godot_js_webgpu_has_hdr_canvas: function () {
+		if (GodotWebGPU.hdrCanvas === null) {
+			GodotWebGPU.hdrCanvas = false;
+			try {
+				const context = document.createElement('canvas').getContext('webgpu');
+				context.configure({
+					device: Module['preinitializedWebGPUDevice'], format: 'rgba16float', toneMapping: { mode: 'extended' },
+				});
+				GodotWebGPU.hdrCanvas = context.getConfiguration().toneMapping.mode === 'extended';
+				context.unconfigure();
+			} catch (err) {
+				// No getConfiguration() or no tone mapping.
+			}
+		}
+		return GodotWebGPU.hdrCanvas ? 1 : 0;
 	},
 
 	godot_js_webgpu_next_view_swizzle__sig: 'vp',

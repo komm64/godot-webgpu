@@ -575,11 +575,14 @@ private:
 	struct SwapChain {
 		RenderingContextDriver::SurfaceID surface_id = 0;
 		WGPUSurface wgpu_surface = nullptr;
+		WGPUTextureFormat sdr_format = WGPUTextureFormat_Undefined;
+		bool hdr_supported = false;
 		WGPUTextureFormat wgpu_format = WGPUTextureFormat_Undefined;
 		DataFormat data_format = DATA_FORMAT_MAX;
 		uint32_t width = 0;
 		uint32_t height = 0;
 		bool configured = false;
+		bool configuration_pending = false;
 		RenderPassID render_pass;
 		FramebufferID framebuffer;
 		Texture *placeholder_texture = nullptr;
@@ -844,6 +847,10 @@ private:
 	void _upload_dirty_persistent_buffers(WGPUQueue p_queue);
 	WGPUTextureView _acquire_swap_chain_view(SwapChain *p_swap_chain);
 	void _release_acquired_swap_chains();
+	WGPUTextureFormat _swap_chain_wanted_format(const SwapChain *p_swap_chain) const;
+	void _swap_chain_configure(SwapChain *p_swap_chain);
+	Error _swap_chain_set_format(SwapChain *p_swap_chain, WGPUTextureFormat p_format);
+	void _swap_chain_free_targets(SwapChain *p_swap_chain);
 	WGPUTextureView _create_layer_view(const Texture *p_tex, uint32_t p_layer, uint32_t p_mip_count, bool p_sampled) const;
 	WGPUTextureView _attachment_view(Texture *p_tex, const ReplayState &p_state);
 	static bool _subpass_has_attachments(const RenderPass &p_render_pass, const Subpass &p_subpass);

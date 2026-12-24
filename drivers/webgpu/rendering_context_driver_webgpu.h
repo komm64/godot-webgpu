@@ -47,6 +47,7 @@ private:
 		uint32_t height = 0;
 		DisplayServerEnums::VSyncMode vsync_mode = DisplayServerEnums::VSYNC_ENABLED;
 		bool needs_resize = false;
+		bool hdr_output = false;
 		float hdr_reference_luminance = 200.0f;
 		float hdr_max_luminance = 1000.0f;
 		float hdr_linear_luminance_scale = 200.0f;
