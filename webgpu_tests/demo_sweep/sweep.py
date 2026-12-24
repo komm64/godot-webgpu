@@ -965,8 +965,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if exported_names:
             server, _ = start_http_server(web_root, args.port)
-            if not safari:
-                chrome_proc = launch_chrome(args.chrome, args.cdp_port, profile_dir)
 
         for name, _, _ in demos:
             if name in skipped:
@@ -979,6 +977,11 @@ def main(argv: list[str] | None = None) -> int:
                 results.append(exp)
                 continue
             url = f"http://127.0.0.1:{args.port}/{name}/index.html"
+            if not safari:
+                # A new browser per demo. A software GPU can still be busy with the
+                # last demo's frames after its tab is closed, and stalls the next one.
+                stop_chrome(chrome_proc)
+                chrome_proc = launch_chrome(args.chrome, args.cdp_port, profile_dir)
             for visit in range(repeat):
                 entry_name = name if repeat == 1 else f"{name}#{visit}"
                 shot_path = shots_dir / (f"{name}.png" if repeat == 1 else f"{name}_{visit}.png")
