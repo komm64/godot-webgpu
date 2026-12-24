@@ -267,8 +267,11 @@ def configure(env: "SConsEnvironment"):
         env.Append(LINKFLAGS=["-sGL_ENABLE_GET_PROC_ADDRESS=0"])
 
     if env["webgpu"]:
+        # The first version with the emdawnwebgpu port.
+        if cc_semver < (4, 0, 10):
+            print_error("The minimum Emscripten version to build with WebGPU is 4.0.10, detected: %s.%s.%s" % cc_semver)
+            sys.exit(255)
         env.AppendUnique(CPPDEFINES=["WEBGPU_ENABLED", "RD_ENABLED"])
-        # Emscripten 4.0.10+ uses the emdawnwebgpu port; -sUSE_WEBGPU=1 was removed in 5.0.
         # Pass --use-port=emdawnwebgpu to both CCFLAGS (for headers) and LINKFLAGS (for JS glue).
         env.Append(CCFLAGS=["--use-port=emdawnwebgpu"])
         env.Append(LINKFLAGS=["--use-port=emdawnwebgpu"])

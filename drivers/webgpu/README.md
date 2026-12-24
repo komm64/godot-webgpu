@@ -38,8 +38,8 @@ Paths here are relative to `drivers/webgpu/`.
 - `wgsl_storage_images.*` rewrites storage texture operations for the device.
 
 On web, `webgpu=yes` enables RD, glslang and the driver. Compilation and
-linking both use `--use-port=emdawnwebgpu`. A template can also include
-`opengl3=yes`. **Every template built with WebGPU requires JSPI**, even for
+linking both use `--use-port=emdawnwebgpu`, which needs Emscripten 4.0.10;
+CI builds with 4.0.11. A template can also include `opengl3=yes`. **Every template built with WebGPU requires JSPI**, even for
 Compatibility. The link uses `-sJSPI=1` and the frame loop uses JSPI for both
 renderers. The page's feature check tests for JSPI only when WebGPU is selected.
 
