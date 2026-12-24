@@ -1107,8 +1107,8 @@ Patches:
 - `0021-portable-uniforms-and-half-bitcasts.patch` (Godot-specific): reconstruct tightly packed uniform
   blocks from aligned vectors and use WGSL packing functions for half-float bitcasts.
 - `0022-wgsl-correctness.patch` (Godot-specific): preserve 16-bit integer extension, compute gradients
-  before dynamic resource switches, restrict uniform loads to the entry point, reject unsupported
-  storage textures and track image reads independently of block order.
+  before dynamic resource switches, reject unsupported storage textures and track image reads
+  independently of block order.
 
 
 ## spirv-headers

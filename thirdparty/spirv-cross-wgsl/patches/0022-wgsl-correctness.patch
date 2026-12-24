@@ -1,5 +1,5 @@
 diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
-index 9570edbc175..bf0ee42cb2c 100644
+index 9570edbc175..11b8a6c0dd2 100644
 --- a/spirv_wgsl.cpp
 +++ b/spirv_wgsl.cpp
 @@ -1169,7 +1169,8 @@ bool CompilerWGSL::is_storage_image_type(const SPIRType &type, uint32_t id)
@@ -115,18 +115,7 @@ index 9570edbc175..bf0ee42cb2c 100644
  		auto &base_type = expression_type(ops[2]);
  		string base = to_unpacked_expression(ops[2]);
  		if (base_type.basetype != input_type)
-@@ -5633,7 +5638,9 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
- 		// The value would be declared without a type, so type_to_glsl() does not see it.
- 		if (is_override_sized_array(get<SPIRType>(ops[0])))
- 			SPIRV_CROSS_THROW(override_sized_array_error);
--		bool workgroup_uniform = workgroup_uniform_loads.count(ops[1]) != 0;
-+		// A caller can enter a helper in non-uniform control flow.
-+		bool workgroup_uniform = current_function->self == ir.default_entry_point &&
-+		                         workgroup_uniform_loads.count(ops[1]) != 0;
- 		if (workgroup_uniform)
- 		{
- 			// This is a barrier too, see OpControlBarrier.
-@@ -5837,6 +5844,20 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+@@ -5837,6 +5842,20 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
  				shift_type.basetype = SPIRType::UInt;
  				expr = join("(", value, " << ", splat(shift_type, "16u"), ") >> ", splat(shift_type, "16u"));
  			}
@@ -147,7 +136,7 @@ index 9570edbc175..bf0ee42cb2c 100644
  			emit_op(ops[0], ops[1], expr, should_forward(ops[2]));
  			inherit_expression_dependencies(ops[1], ops[2]);
  			break;
-@@ -6110,6 +6131,31 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+@@ -6110,6 +6129,31 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
  			break;
  		}
  
@@ -179,7 +168,7 @@ index 9570edbc175..bf0ee42cb2c 100644
  		SmallVector<uint32_t> inherited_expressions;
  		emit_with_dynamic_resource_switch(result_type, id, { img }, [&](const string &lhs)
  		{
-@@ -6120,6 +6166,7 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+@@ -6120,6 +6164,7 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
  				inherited_expressions = std::move(case_inherited);
  			statement(lhs, " = ", expr, ";");
  		});

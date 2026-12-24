@@ -5638,9 +5638,7 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
 		// The value would be declared without a type, so type_to_glsl() does not see it.
 		if (is_override_sized_array(get<SPIRType>(ops[0])))
 			SPIRV_CROSS_THROW(override_sized_array_error);
-		// A caller can enter a helper in non-uniform control flow.
-		bool workgroup_uniform = current_function->self == ir.default_entry_point &&
-		                         workgroup_uniform_loads.count(ops[1]) != 0;
+		bool workgroup_uniform = workgroup_uniform_loads.count(ops[1]) != 0;
 		if (workgroup_uniform)
 		{
 			// This is a barrier too, see OpControlBarrier.
