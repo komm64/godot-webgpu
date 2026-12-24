@@ -58,6 +58,7 @@ extern "C" void godot_js_webgpu_release();
 extern "C" int godot_js_webgpu_buffer_read_sync(WGPUDevice p_device, WGPUBuffer p_buffer, uint32_t p_offset, uint32_t p_size, uint8_t *p_dst); // Same, through a canvas.
 extern "C" int godot_js_webgpu_has_feature(WGPUDevice p_device, const char *p_name); // library_godot_webgpu.js.
 extern "C" void godot_js_webgpu_next_view_swizzle(const char *p_code); // Same, consumed by the next createView.
+extern "C" void godot_js_webgpu_on_device_lost(WGPUDevice p_device, void (*p_callback)(void *), void *p_userdata); // Same, calls back at most once.
 
 static void _work_done_callback(WGPUQueueWorkDoneStatus p_status, void *p_userdata1, void *p_userdata2) {
 	RenderingDeviceDriverWebGPU::_on_work_done(p_status, static_cast<RenderingDeviceDriverWebGPU::WorkDoneContext *>(p_userdata1));
@@ -171,15 +172,44 @@ void RenderingDeviceDriverWebGPU::_on_work_done(WGPUQueueWorkDoneStatus p_status
 	driver->_drain_retire_list(driver->device_lost);
 	driver->_prune_completed_submissions(p_ctx);
 	driver->_ensure_retirement_progress();
-	if (driver->awaited_generation != 0 && (driver->device_lost || driver->completed_generation >= driver->awaited_generation)) {
-		driver->awaited_generation = 0;
+	driver->_release_waits();
+	memdelete(p_ctx);
+}
+
+// Lets go on what waits for a generation that is done. After a device loss nothing has to wait.
+void RenderingDeviceDriverWebGPU::_release_waits() {
+	if (awaited_generation != 0 && (device_lost || completed_generation >= awaited_generation)) {
+		awaited_generation = 0;
 		godot_js_webgpu_resume();
 	}
-	if (driver->held_generation != 0 && (driver->device_lost || driver->completed_generation >= driver->held_generation)) {
-		driver->held_generation = 0;
+	if (held_generation != 0 && (device_lost || completed_generation >= held_generation)) {
+		held_generation = 0;
 		godot_js_webgpu_release();
 	}
-	memdelete(p_ctx);
+	if (device_lost && awaited_pipeline_jobs > 0) {
+		// The jobs can still finish, and must not resume a second time.
+		for (PipelineJob *job : pipeline_jobs) {
+			job->awaited = false;
+		}
+		awaited_pipeline_jobs = 0;
+		godot_js_webgpu_resume();
+	}
+}
+
+// The browser reports finished work as successful after a loss too, so only this tells them apart.
+void RenderingDeviceDriverWebGPU::_on_device_lost(void *p_ctx) {
+	WorkDoneContext *ctx = static_cast<WorkDoneContext *>(p_ctx);
+	RenderingDeviceDriverWebGPU *driver = ctx->driver;
+	memdelete(ctx);
+	if (!driver) {
+		return; // The engine is done with the device.
+	}
+	driver->device_lost_context = nullptr;
+	if (!driver->device_lost) {
+		driver->device_lost = true;
+		ERR_PRINT("WebGPU: the device was lost. Nothing can be rendered until the page is reloaded.");
+	}
+	driver->_release_waits();
 }
 
 void RenderingDeviceDriverWebGPU::_destroy_and_release(RetiredResource::Kind p_kind, void *p_handle) {
@@ -299,7 +329,8 @@ Error RenderingDeviceDriverWebGPU::_submit_and_signal(Fence *p_fence, WGPUComman
 		if (p_cmd_buf) {
 			wgpuCommandBufferRelease(p_cmd_buf);
 		}
-		ERR_FAIL_V_MSG(FAILED, "WebGPU: cannot submit because the device was lost.");
+		ERR_PRINT_ONCE("WebGPU: cannot submit because the device was lost."); // Not in every frame.
+		return FAILED;
 	}
 	WGPUQueue queue = context_driver ? context_driver->wgpu_queue() : nullptr;
 	if (!queue) {
@@ -416,6 +447,10 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 	fdm_capabilities = FragmentDensityMapCapabilities();
 
 	_push_ring_init();
+
+	device_lost_context = memnew(WorkDoneContext);
+	device_lost_context->driver = this;
+	godot_js_webgpu_on_device_lost(device, _on_device_lost, device_lost_context);
 
 	return OK;
 }
@@ -2395,7 +2430,8 @@ Error RenderingDeviceDriverWebGPU::fence_wait(FenceID p_fence) {
 
 	_register_work_done(fence->generation);
 	if (device_lost) {
-		ERR_FAIL_V_MSG(FAILED, "WebGPU: fence_wait failed because the device was lost.");
+		ERR_PRINT_ONCE("WebGPU: fence_wait failed because the device was lost.");
+		return FAILED;
 	}
 	if (completed_generation >= fence->generation) {
 		return _resolve_readbacks(fence->generation);
@@ -4839,7 +4875,7 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 			for (WebGPUCommandList &list : lists) {
 				ids.push_back(CommandBufferID(&list));
 			}
-			ERR_FAIL_COND_MSG(_execute(ids, nullptr, false, &writes) != OK, "WebGPU: transfer submission failed.");
+			ERR_FAIL_COND_MSG(_execute(ids, nullptr, false, &writes) != OK && !device_lost, "WebGPU: transfer submission failed.");
 		});
 		return OK;
 	}
@@ -4850,7 +4886,8 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 
 Error RenderingDeviceDriverWebGPU::_execute(VectorView<CommandBufferID> p_cmd_buffers, Fence *p_fence, bool p_present, const LocalVector<StagingWrite> *p_writes) {
 	if (device_lost) {
-		ERR_FAIL_V_MSG(FAILED, "WebGPU: cannot execute commands because the device was lost.");
+		ERR_PRINT_ONCE("WebGPU: cannot execute commands because the device was lost.");
+		return FAILED;
 	}
 	WGPUQueue queue = context_driver ? context_driver->wgpu_queue() : nullptr;
 	ERR_FAIL_NULL_V_MSG(queue, FAILED, "WebGPU: cannot execute commands without a valid queue.");
@@ -6487,6 +6524,9 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		}
 	}
 	pending_submissions.clear();
+	if (device_lost_context) {
+		device_lost_context->driver = nullptr;
+	}
 	// Other rendering devices share the loop, so leave no hold behind.
 	if (held_generation != 0) {
 		godot_js_webgpu_release();

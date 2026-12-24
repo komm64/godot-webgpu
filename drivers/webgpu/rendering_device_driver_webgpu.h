@@ -725,6 +725,7 @@ private:
 	uint64_t held_generation = 0; // The next frame starts after this one, 0 if it need not wait.
 	bool has_jspi = true;
 	bool device_lost = false;
+	WorkDoneContext *device_lost_context = nullptr; // Owned by the callback, which can outlive the driver.
 	LocalVector<PendingSubmission> pending_submissions;
 	LocalVector<PipelineJob *> pipeline_jobs;
 	uint32_t awaited_pipeline_jobs = 0;
@@ -832,6 +833,8 @@ private:
 
 	Error _submit_and_signal(Fence *p_fence, WGPUCommandBuffer p_cmd_buf = nullptr);
 	void _register_work_done(uint64_t p_generation);
+	void _release_waits();
+	static void _on_device_lost(void *p_ctx);
 	void _ensure_retirement_progress();
 	void _prune_completed_submissions(WorkDoneContext *p_fired_ctx);
 
