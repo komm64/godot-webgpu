@@ -40,6 +40,7 @@
 
 #include <webgpu/webgpu.h>
 
+#include <string>
 #include <string_view>
 
 class RenderingContextDriverWebGPU;
@@ -133,6 +134,7 @@ private:
 		bool subgroups = false;
 		bool component_swizzle = false; // "texture-component-swizzle", applied through library_godot_webgpu.js.
 		bool formats_tier1 = false; // "texture-formats-tier1": storage for 8/16-bit one- and two-channel formats.
+		bool formats_tier2 = false; // "texture-formats-tier2": reads and writes in one shader for more formats.
 	};
 
 	struct RetiredResource {
@@ -781,7 +783,9 @@ private:
 	void _pipeline_jobs_pump();
 	void _pipeline_requests_flush();
 	void _render_desc_free(Pipeline *p_pipeline);
-	bool _shader_create_module(Shader *p_shader, ShaderStage p_stage, std::string_view p_wgsl);
+	static uint32_t _storage_texel_size(WGPUTextureFormat p_format);
+	bool _storage_access_native(WGPUTextureFormat p_format, WGPUStorageTextureAccess p_access) const;
+	bool _shader_create_module(Shader *p_shader, ShaderStage p_stage, std::string_view p_wgsl, std::string &r_code);
 	WGPUShaderModule _shader_get_module(Shader *p_shader, ShaderStage p_stage);
 	void _shader_release_layouts(Shader *p_shader);
 	bool _shader_create_layouts(Shader *p_shader);

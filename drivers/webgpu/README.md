@@ -26,6 +26,7 @@ Base: `4.7.2-stable`.
 - `rendering_device_driver_webgpu.*`: the RDD.
 - `rendering_shader_container_webgpu.*`: container, reflection extras, WGSL.
 - `spirv_to_wgsl.*`: the only file that sees the translator.
+- `wgsl_storage_images.*`: device-dependent storage image lowering in WGSL.
 - `thirdparty/spirv-cross-wgsl`: SPIRV-Cross with a WGSL backend, in its own
   namespace, since macOS editors also link the stock copy for Metal. Built
   with exceptions on in a cloned environment, as `drivers/metal/SCsub` does.
@@ -130,8 +131,8 @@ compute pass that expands the texels.
   passes and pipelines alike, so RD's resolve attachments stay valid.
   Single-sample 2D copy destinations in a renderable format also get
   `RENDER_ATTACHMENT`, because RD may resolve into any of them.
-- `texture_get_usages_supported_by_format()` reports what the device can do,
-  including the storage and render formats `texture-formats-tier1` adds.
+- `texture_get_usages_supported_by_format()` reports emulated storage formats
+  as well as native ones. Render attachment support depends on device features.
 - `texture_create_from_extension()` accepts only textures from the same
   device, through a handle registry that tracks owner and view lifetime.
 - WebGPU fixes a binding's view dimension in the layout. Where a shader
@@ -315,16 +316,23 @@ treated as its own subgroup of one, which SPIR-V permits.
 
 **Storage images.** An image that is only read is bound as a sampled texture.
 One that is never read is declared write-only, since few formats allow both.
-Native read-write is used in the formats that WebGPU allows it for. An image
-used with atomics, or read and written in another format (`rg16f`, `rg32f`),
-becomes a storage buffer of texels with its size in front; the driver copies
-it from the texture before the pass and back after it. A pre-dispatch snapshot
-is not used: it changes results when an invocation reads what it wrote.
+The translator uses storage buffers for image atomics and some read-write
+formats such as `rg16float` and `rg32float`.
+
+The baked WGSL is device-independent. At module creation the driver checks
+the format and access against core support, `texture-formats-tier1`,
+`texture-formats-tier2` and `bgra8unorm-storage`. If native access is missing,
+it rewrites the binding and its operations to use the same buffer layout.
+Each emulated image costs one texture-to-buffer copy before a dispatch and
+one copy back afterwards. Draws share the copies across a render pass.
+An invocation can read its own writes. For texels smaller than a word,
+atomic operations preserve adjacent texels.
 
 Vulkan ignores the declared format of a storage image where it differs from
 the texture's; WebGPU rejects it. When a dispatch binds a texture of another
 format, the driver compiles a variant of the module and pipeline with that
-format. The first such dispatch waits for it like for any other pipeline.
+format and checks native access again. The first such dispatch waits
+for it like for any other pipeline.
 
 ## 7. Render passes and drawing
 

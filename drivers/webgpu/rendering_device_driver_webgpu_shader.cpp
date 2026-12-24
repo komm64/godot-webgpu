@@ -32,6 +32,7 @@
 #include "rendering_device_driver_webgpu.h"
 #include "rendering_shader_container_webgpu.h"
 #include "spirv_to_wgsl.h"
+#include "wgsl_storage_images.h"
 
 #include <webgpu/webgpu.h>
 
@@ -152,44 +153,14 @@ struct WGSLStorageFormat {
 	WGPUTextureFormat format;
 	const char *name;
 	char channel_type;
+	uint32_t bytes;
 };
 
+#define STORAGE_FORMAT(m_enum, m_name, m_channel, m_bytes) { WGPUTextureFormat_##m_enum, m_name, m_channel, m_bytes }
 static constexpr WGSLStorageFormat WGSL_STORAGE_FORMATS[] = {
-	{ WGPUTextureFormat_R8Unorm, "r8unorm", 'f' },
-	{ WGPUTextureFormat_R8Snorm, "r8snorm", 'f' },
-	{ WGPUTextureFormat_R8Uint, "r8uint", 'u' },
-	{ WGPUTextureFormat_R8Sint, "r8sint", 'i' },
-	{ WGPUTextureFormat_RG8Unorm, "rg8unorm", 'f' },
-	{ WGPUTextureFormat_RG8Snorm, "rg8snorm", 'f' },
-	{ WGPUTextureFormat_RG8Uint, "rg8uint", 'u' },
-	{ WGPUTextureFormat_RG8Sint, "rg8sint", 'i' },
-	{ WGPUTextureFormat_RGBA8Unorm, "rgba8unorm", 'f' },
-	{ WGPUTextureFormat_RGBA8Snorm, "rgba8snorm", 'f' },
-	{ WGPUTextureFormat_RGBA8Uint, "rgba8uint", 'u' },
-	{ WGPUTextureFormat_RGBA8Sint, "rgba8sint", 'i' },
-	{ WGPUTextureFormat_BGRA8Unorm, "bgra8unorm", 'f' },
-	{ WGPUTextureFormat_R16Uint, "r16uint", 'u' },
-	{ WGPUTextureFormat_R16Sint, "r16sint", 'i' },
-	{ WGPUTextureFormat_R16Float, "r16float", 'f' },
-	{ WGPUTextureFormat_RG16Uint, "rg16uint", 'u' },
-	{ WGPUTextureFormat_RG16Sint, "rg16sint", 'i' },
-	{ WGPUTextureFormat_RG16Float, "rg16float", 'f' },
-	{ WGPUTextureFormat_RGBA16Uint, "rgba16uint", 'u' },
-	{ WGPUTextureFormat_RGBA16Sint, "rgba16sint", 'i' },
-	{ WGPUTextureFormat_RGBA16Float, "rgba16float", 'f' },
-	{ WGPUTextureFormat_R32Uint, "r32uint", 'u' },
-	{ WGPUTextureFormat_R32Sint, "r32sint", 'i' },
-	{ WGPUTextureFormat_R32Float, "r32float", 'f' },
-	{ WGPUTextureFormat_RG32Uint, "rg32uint", 'u' },
-	{ WGPUTextureFormat_RG32Sint, "rg32sint", 'i' },
-	{ WGPUTextureFormat_RG32Float, "rg32float", 'f' },
-	{ WGPUTextureFormat_RGBA32Uint, "rgba32uint", 'u' },
-	{ WGPUTextureFormat_RGBA32Sint, "rgba32sint", 'i' },
-	{ WGPUTextureFormat_RGBA32Float, "rgba32float", 'f' },
-	{ WGPUTextureFormat_RGB10A2Unorm, "rgb10a2unorm", 'f' },
-	{ WGPUTextureFormat_RGB10A2Uint, "rgb10a2uint", 'u' },
-	{ WGPUTextureFormat_RG11B10Ufloat, "rg11b10ufloat", 'f' },
+	WEBGPU_WGSL_STORAGE_FORMATS(STORAGE_FORMAT)
 };
+#undef STORAGE_FORMAT
 
 static const WGSLStorageFormat *_wgsl_storage_format(WGPUTextureFormat p_format) {
 	for (const WGSLStorageFormat &format : WGSL_STORAGE_FORMATS) {
@@ -198,6 +169,47 @@ static const WGSLStorageFormat *_wgsl_storage_format(WGPUTextureFormat p_format)
 		}
 	}
 	return nullptr;
+}
+
+uint32_t RenderingDeviceDriverWebGPU::_storage_texel_size(WGPUTextureFormat p_format) {
+	const WGSLStorageFormat *format = _wgsl_storage_format(p_format);
+	return format ? format->bytes : 0;
+}
+
+bool RenderingDeviceDriverWebGPU::_storage_access_native(WGPUTextureFormat p_format, WGPUStorageTextureAccess p_access) const {
+	const bool read_write = p_access == WGPUStorageTextureAccess_ReadWrite;
+	switch (p_format) {
+		case WGPUTextureFormat_R32Uint:
+		case WGPUTextureFormat_R32Sint:
+		case WGPUTextureFormat_R32Float:
+			return true;
+		case WGPUTextureFormat_RG32Uint:
+		case WGPUTextureFormat_RG32Sint:
+		case WGPUTextureFormat_RG32Float:
+		case WGPUTextureFormat_RGBA8Snorm:
+			return !read_write;
+		case WGPUTextureFormat_RGBA8Unorm:
+		case WGPUTextureFormat_RGBA8Uint:
+		case WGPUTextureFormat_RGBA8Sint:
+		case WGPUTextureFormat_RGBA16Uint:
+		case WGPUTextureFormat_RGBA16Sint:
+		case WGPUTextureFormat_RGBA16Float:
+		case WGPUTextureFormat_RGBA32Uint:
+		case WGPUTextureFormat_RGBA32Sint:
+		case WGPUTextureFormat_RGBA32Float:
+			return !read_write || features.formats_tier2;
+		case WGPUTextureFormat_BGRA8Unorm:
+			return !read_write && features.bgra8unorm_storage;
+		case WGPUTextureFormat_R8Uint:
+		case WGPUTextureFormat_R8Sint:
+		case WGPUTextureFormat_R8Unorm:
+		case WGPUTextureFormat_R16Uint:
+		case WGPUTextureFormat_R16Sint:
+		case WGPUTextureFormat_R16Float:
+			return read_write ? features.formats_tier2 : features.formats_tier1;
+		default:
+			return !read_write && features.formats_tier1 && _storage_texel_size(p_format) != 0;
+	}
 }
 
 // Changes the format in "@group(G) @binding(B) var name : texture_storage_2d<format, access>;".
@@ -309,7 +321,8 @@ WGPUShaderModule RenderingDeviceDriverWebGPU::_shader_get_module(Shader *p_shade
 		std::string_view wgsl;
 		ERR_FAIL_COND_V_MSG(!_container_get_wgsl(p_shader->source, i, buffer, wgsl), nullptr,
 				vformat("WebGPU: no usable WGSL for shader '%s' stage %s.", p_shader->name, SHADER_STAGE_NAMES[p_stage]));
-		if (!_shader_create_module(p_shader, p_stage, wgsl)) {
+		std::string rewritten;
+		if (!_shader_create_module(p_shader, p_stage, wgsl, rewritten)) {
 			return nullptr;
 		}
 	}
@@ -346,7 +359,29 @@ static void _add_unsigned_override_ids(std::string_view p_wgsl, LocalVector<uint
 	}
 }
 
-bool RenderingDeviceDriverWebGPU::_shader_create_module(Shader *p_shader, ShaderStage p_stage, std::string_view p_wgsl) {
+bool RenderingDeviceDriverWebGPU::_shader_create_module(Shader *p_shader, ShaderStage p_stage, std::string_view p_wgsl, std::string &r_code) {
+	// Layouts already reflect the bound format of a compute variant.
+	const auto &sets = p_shader->manifest.uniform_sets;
+	for (uint32_t g = 0; (p_shader->buffer_image_group_mask >> g) != 0; g++) {
+		for (const auto &ud : sets[g]) {
+			if (ud.rd_type != UNIFORM_TYPE_IMAGE || ud.storage_access == WEBGPU_STORAGE_ACCESS_BUFFER || !(ud.stages & (1u << p_stage))) {
+				continue;
+			}
+			for (uint32_t j = 0; j < MAX(1U, ud.binding_count); j++) {
+				const uint32_t binding = ud.wgpu_binding + j;
+				if (!_bitset_test(p_shader->buffer_image_bindings[g], binding)) {
+					continue;
+				}
+				if (r_code.empty()) {
+					r_code = p_wgsl;
+				}
+				std::string error;
+				ERR_FAIL_COND_V_MSG(!webgpu_wgsl_storage_texture_to_buffer(r_code, g, binding, error), false,
+						vformat("WebGPU: shader '%s' stage %s: %s", p_shader->name, SHADER_STAGE_NAMES[p_stage], String::utf8(error.c_str())));
+				p_wgsl = r_code;
+			}
+		}
+	}
 	const CharString label_utf8 = (p_shader->name + " (" + String(SHADER_STAGE_NAMES[p_stage]) + ")").utf8();
 
 	WGPUShaderSourceWGSL wgsl_source = WGPU_SHADER_SOURCE_WGSL_INIT;
@@ -575,7 +610,7 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 						if (as_sampled) {
 							entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind), features.float32_filterable);
 							entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
-						} else if (as_buffer) {
+						} else if (as_buffer || !_storage_access_native(storage_fmt, _storage_access_to_wgpu(WebGPUStorageAccess(ud.storage_access)))) {
 							entry.buffer.type = WGPUBufferBindingType_Storage;
 							if (entry.visibility != WGPUShaderStage_None) {
 								_bitset_set(p_shader->buffer_image_bindings[set_idx], entry.binding);
@@ -773,7 +808,7 @@ RenderingDeviceDriverWebGPU::Shader *RenderingDeviceDriverWebGPU::_shader_create
 		}
 	}
 
-	if (!_shader_create_module(variant, SHADER_STAGE_COMPUTE, wgsl) || !_shader_create_layouts(variant)) {
+	if (!_shader_create_layouts(variant) || !_shader_create_module(variant, SHADER_STAGE_COMPUTE, wgsl, wgsl)) {
 		shader_free(ShaderID(variant));
 		return nullptr;
 	}
@@ -1069,23 +1104,8 @@ RenderingDeviceDriverWebGPU::BufferImage *RenderingDeviceDriverWebGPU::_buffer_i
 			return image;
 		}
 	}
-	uint32_t texel_size = 0;
-	switch (p_tex->format.format) {
-		case DATA_FORMAT_R32_UINT:
-		case DATA_FORMAT_R32_SINT:
-		case DATA_FORMAT_R32_SFLOAT:
-		case DATA_FORMAT_R16G16_SFLOAT: {
-			texel_size = 4;
-		} break;
-		case DATA_FORMAT_R32G32_UINT:
-		case DATA_FORMAT_R32G32_SINT:
-		case DATA_FORMAT_R32G32_SFLOAT: {
-			texel_size = 8;
-		} break;
-		default: {
-			ERR_FAIL_V_MSG(nullptr, vformat("WebGPU: a texture of format %d cannot be used as a storage image with atomics or with reads and writes.", p_tex->format.format));
-		}
-	}
+	const uint32_t texel_size = _storage_texel_size(p_tex->wgpu_format);
+	ERR_FAIL_COND_V_MSG(!texel_size, nullptr, vformat("WebGPU: unsupported storage image format %d.", p_tex->format.format));
 
 	const bool is_3d = p_tex->view_dim == WGPUTextureViewDimension_3D;
 	BufferImage *image = memnew(BufferImage);
@@ -1122,7 +1142,13 @@ void RenderingDeviceDriverWebGPU::_buffer_images_collect(ReplayState &r_state, c
 				if (!_bitset_test(p_shader->buffer_image_bindings[g], b.wgpu_binding + i)) {
 					continue;
 				}
-				BufferImage *image = _buffer_image_get(uset->textures[b.texture_offset + i]);
+				Texture *texture = uset->textures[b.texture_offset + i];
+				for (const auto &ud : p_shader->manifest.uniform_sets[g]) {
+					// The shader packs the texels itself, in the declared format.
+					ERR_FAIL_COND_MSG(ud.wgpu_binding == b.wgpu_binding && _format_to_wgpu(DataFormat(ud.storage_format)) != _format_to_wgpu(texture->view_format),
+							vformat("WebGPU: shader '%s' declares the storage image at set %d binding %d as %s, which cannot access a texture of format %s.", p_shader->name, g, ud.rd_binding, FORMAT_NAMES[ud.storage_format], FORMAT_NAMES[texture->view_format]));
+				}
+				BufferImage *image = _buffer_image_get(texture);
 				if (image && !r_state.buffer_images.has(image)) {
 					r_state.buffer_images.push_back(image);
 				}

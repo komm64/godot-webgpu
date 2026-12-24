@@ -66,5 +66,6 @@ if env["webgpu"]:
         "rendering_device_driver_webgpu_pipeline.cpp",
         "rendering_device_driver_webgpu_shader.cpp",
         "webgpu_command_list.cpp",
+        "wgsl_storage_images.cpp",
     ]
 env_webgpu.add_source_files(env.drivers_sources, driver_sources)

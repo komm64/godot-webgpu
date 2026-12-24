@@ -316,6 +316,7 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 	features.subgroups = wgpuDeviceHasFeature(device, WGPUFeatureName_Subgroups) != 0;
 	features.component_swizzle = godot_js_webgpu_has_feature(device, "texture-component-swizzle") != 0;
 	features.formats_tier1 = godot_js_webgpu_has_feature(device, "texture-formats-tier1") != 0;
+	features.formats_tier2 = godot_js_webgpu_has_feature(device, "texture-formats-tier2") != 0;
 	features.rg11b10ufloat_renderable = features.rg11b10ufloat_renderable || features.formats_tier1;
 
 	// DeviceFamily does not have a DEVICE_WEBGPU enumerator; leave DEVICE_UNKNOWN.
@@ -1473,7 +1474,8 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 		// A multisample resolve may target any copy destination; WebGPU resolves in a render pass.
 		wgpu_usage |= WGPUTextureUsage_RenderAttachment;
 	}
-	if ((p_format.usage_bits & TEXTURE_USAGE_STORAGE_BIT) || (_get_unpacked_format(p_format.format) && p_format.samples == TEXTURE_SAMPLES_1)) {
+	if (((p_format.usage_bits & TEXTURE_USAGE_STORAGE_BIT) || (_get_unpacked_format(p_format.format) && p_format.samples == TEXTURE_SAMPLES_1)) &&
+			_storage_access_native(wgpu_format, WGPUStorageTextureAccess_WriteOnly)) {
 		wgpu_usage |= WGPUTextureUsage_StorageBinding;
 	}
 
@@ -1782,14 +1784,13 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 		usage.clear_flag(TEXTURE_USAGE_INPUT_ATTACHMENT_BIT);
 	}
 
+	// Every storage format can use the buffer path when native access is missing.
+	if (_storage_texel_size(fmt)) {
+		usage.set_flag(TEXTURE_USAGE_STORAGE_BIT);
+	}
 	switch (fmt) {
-		// Renderable color formats (WebGPU Texture Format Capabilities).
 		case WGPUTextureFormat_RGBA8UnormSrgb:
 		case WGPUTextureFormat_BGRA8UnormSrgb:
-			usage.set_flag(TEXTURE_USAGE_COLOR_ATTACHMENT_BIT);
-			break;
-
-		// Renderable; storage with "texture-formats-tier1".
 		case WGPUTextureFormat_R8Unorm:
 		case WGPUTextureFormat_R8Uint:
 		case WGPUTextureFormat_R8Sint:
@@ -1804,22 +1805,6 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 		case WGPUTextureFormat_RG16Float:
 		case WGPUTextureFormat_RGB10A2Uint:
 		case WGPUTextureFormat_RGB10A2Unorm:
-			usage.set_flag(TEXTURE_USAGE_COLOR_ATTACHMENT_BIT);
-			if (features.formats_tier1) {
-				usage.set_flag(TEXTURE_USAGE_STORAGE_BIT);
-			}
-			break;
-
-		// Storage with "texture-formats-tier1"; renderable too.
-		case WGPUTextureFormat_R8Snorm:
-		case WGPUTextureFormat_RG8Snorm:
-			if (features.formats_tier1) {
-				usage.set_flag(TEXTURE_USAGE_COLOR_ATTACHMENT_BIT);
-				usage.set_flag(TEXTURE_USAGE_STORAGE_BIT);
-			}
-			break;
-
-		// Renderable + storage color formats.
 		case WGPUTextureFormat_RGBA8Unorm:
 		case WGPUTextureFormat_RGBA8Uint:
 		case WGPUTextureFormat_RGBA8Sint:
@@ -1835,30 +1820,21 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 		case WGPUTextureFormat_RGBA32Float:
 		case WGPUTextureFormat_RGBA32Uint:
 		case WGPUTextureFormat_RGBA32Sint:
-			usage.set_flag(TEXTURE_USAGE_COLOR_ATTACHMENT_BIT);
-			usage.set_flag(TEXTURE_USAGE_STORAGE_BIT);
-			break;
-
-		case WGPUTextureFormat_RGBA8Snorm:
-			usage.set_flag(TEXTURE_USAGE_STORAGE_BIT);
-			if (features.formats_tier1) {
-				usage.set_flag(TEXTURE_USAGE_COLOR_ATTACHMENT_BIT);
-			}
-			break;
-
 		case WGPUTextureFormat_BGRA8Unorm:
 			usage.set_flag(TEXTURE_USAGE_COLOR_ATTACHMENT_BIT);
-			if (features.bgra8unorm_storage) {
-				usage.set_flag(TEXTURE_USAGE_STORAGE_BIT);
+			break;
+
+		case WGPUTextureFormat_R8Snorm:
+		case WGPUTextureFormat_RG8Snorm:
+		case WGPUTextureFormat_RGBA8Snorm:
+			if (features.formats_tier1) {
+				usage.set_flag(TEXTURE_USAGE_COLOR_ATTACHMENT_BIT);
 			}
 			break;
 
 		case WGPUTextureFormat_RG11B10Ufloat:
 			if (features.rg11b10ufloat_renderable) {
 				usage.set_flag(TEXTURE_USAGE_COLOR_ATTACHMENT_BIT);
-			}
-			if (features.formats_tier1) {
-				usage.set_flag(TEXTURE_USAGE_STORAGE_BIT);
 			}
 			break;
 
