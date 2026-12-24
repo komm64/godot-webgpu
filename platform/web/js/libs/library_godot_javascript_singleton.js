@@ -95,6 +95,11 @@ const GodotJSWrapper = {
 				return GodotRuntime.parseString(GodotRuntime.getHeapValue(val, '*'));
 			case 24: // OBJECT
 				return GodotJSWrapper.get_proxied_value(GodotRuntime.getHeapValue(val, 'i64'));
+			case 29: { // PACKED_BYTE_ARRAY: pointer (low i32), length (high i32).
+				const ptr = GodotRuntime.getHeapValue(val, 'i32') >>> 0;
+				const len = GodotRuntime.getHeapValue(val + 4, 'i32');
+				return GodotRuntime.heapSlice(HEAPU8, ptr, len);
+			}
 			default:
 				return undefined;
 			}
