@@ -122,7 +122,10 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		 */
 		renderingDriver: '',
 		/**
-		 * @ignore
+		 * A ``GPUDevice`` to use instead of requesting one, see :js:meth:`Engine.requestWebGPUDevice`.
+		 *
+		 * @memberof EngineConfig
+		 * @default
 		 * @type {?Object}
 		 */
 		preinitializedWebGPUDevice: null,
@@ -286,6 +289,8 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		this.focusCanvas = parse('focusCanvas', this.focusCanvas);
 		this.serviceWorker = parse('serviceWorker', this.serviceWorker);
 		this.renderingDriver = parse('renderingDriver', this.renderingDriver);
+		this.preinitializedWebGPUDevice = parse('preinitializedWebGPUDevice', this.preinitializedWebGPUDevice);
+		this.webgpuAdapterInfo = parse('webgpuAdapterInfo', this.webgpuAdapterInfo);
 		this.gdextensionLibs = parse('gdextensionLibs', this.gdextensionLibs);
 		this.fileSizes = parse('fileSizes', this.fileSizes);
 		this.emscriptenPoolSize = parse('emscriptenPoolSize', this.emscriptenPoolSize);

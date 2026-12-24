@@ -87,6 +87,9 @@ const Features = {
 			if (typeof navigator === 'undefined' || !navigator.gpu) {
 				missing.push('WebGPU - Check web browser version and hardware support');
 			}
+			if (!('Suspending' in WebAssembly)) {
+				missing.push('WebAssembly JavaScript Promise Integration - Check web browser version');
+			}
 		} else if (!Features.isWebGLAvailable(2)) {
 			missing.push('WebGL2 - Check web browser configuration and hardware support');
 		}

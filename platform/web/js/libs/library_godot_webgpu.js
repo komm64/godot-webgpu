@@ -140,10 +140,7 @@ const GodotWebGPU = {
 	godot_js_webgpu_loop_start__deps: ['$runtimeKeepalivePush'],
 	godot_js_webgpu_loop_start__sig: 'vi',
 	godot_js_webgpu_loop_start: function (p_fn) {
-		const raw = GodotRuntime.get_func(p_fn);
-		GodotWebGPU.iterate = (typeof WebAssembly !== 'undefined' && typeof WebAssembly.promising === 'function')
-			? WebAssembly.promising(raw)
-			: raw;
+		GodotWebGPU.iterate = WebAssembly.promising(GodotRuntime.get_func(p_fn));
 		if (GodotWebGPU.running) {
 			return; // The running loop goes on with the new function.
 		}
@@ -153,22 +150,14 @@ const GodotWebGPU = {
 			if (!GodotWebGPU.running) {
 				return;
 			}
-			let res;
-			try {
-				res = GodotWebGPU.iterate();
-			} catch (err) {
-				GodotWebGPU.running = false;
-				console.error(err); // eslint-disable-line no-console
-				return;
-			}
-			Promise.resolve(res).then(function () {
+			GodotWebGPU.iterate().then(function () {
 				if (GodotWebGPU.running) {
 					requestAnimationFrame(frame);
 				}
 			}, function (err) {
 				GodotWebGPU.running = false;
 				if (err.name !== 'ExitStatus') { // Thrown by emscripten_force_exit().
-					console.error(err); // eslint-disable-line no-console
+					throw err; // Let the page see the crash, as with emscripten_set_main_loop().
 				}
 			});
 		}

@@ -127,9 +127,18 @@ const Engine = (function () {
 			return Promise.reject(new Error('WebGPU rendering needs a newer browser (WebAssembly JSPI is missing).'));
 		}
 		if (!engine.gpuPromise) {
+			// Ask again after a failure or a lost device, so that start() can be retried.
+			const reset = function () {
+				engine.config.preinitializedWebGPUDevice = null;
+				engine.gpuPromise = null;
+			};
 			engine.gpuPromise = Engine.requestWebGPUDevice().then(function (result) {
 				engine.config.preinitializedWebGPUDevice = result.device;
 				engine.config.webgpuAdapterInfo = result.adapterInfo;
+				result.device.lost.then(reset);
+			}).catch(function (err) {
+				reset();
+				throw err;
 			});
 		}
 		return engine.gpuPromise;

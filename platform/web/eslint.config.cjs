@@ -30,6 +30,7 @@ const emscriptenGlobals = {
 	'_emscripten_webgl_get_current_context': true,
 	'_free': true,
 	'_malloc': true,
+	'dlopenInternal': true,
 	'addAtExit': true,
 	'autoAddDeps': true,
 	'addToLibrary': true,
