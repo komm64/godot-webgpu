@@ -1041,8 +1041,8 @@ to generate Metal source from Vulkan SPIR-V.
 ## spirv-cross-wgsl
 
 - Upstream: https://github.com/Ludicon/spirv-cross-wgsl
-- Version: git (1eefa79, 2026)
-- License: Apache 2.0 or MIT
+- Version: git (1eefa795159ab2f4a46eeb31f02ca50dae614d9f, 2026)
+- License: Apache-2.0 or Expat
 
 Files extracted from upstream source:
 
