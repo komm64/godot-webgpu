@@ -388,8 +388,10 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 	features.bgra8unorm_storage = wgpuDeviceHasFeature(device, WGPUFeatureName_BGRA8UnormStorage) != 0;
 	features.depth32float_stencil8 = wgpuDeviceHasFeature(device, WGPUFeatureName_Depth32FloatStencil8) != 0;
 	features.texture_compression_bc = wgpuDeviceHasFeature(device, WGPUFeatureName_TextureCompressionBC) != 0;
+	features.texture_compression_bc_sliced_3d = wgpuDeviceHasFeature(device, WGPUFeatureName_TextureCompressionBCSliced3D) != 0;
 	features.texture_compression_etc2 = wgpuDeviceHasFeature(device, WGPUFeatureName_TextureCompressionETC2) != 0;
 	features.texture_compression_astc = wgpuDeviceHasFeature(device, WGPUFeatureName_TextureCompressionASTC) != 0;
+	features.texture_compression_astc_sliced_3d = wgpuDeviceHasFeature(device, WGPUFeatureName_TextureCompressionASTCSliced3D) != 0;
 	features.timestamp_query = wgpuDeviceHasFeature(device, WGPUFeatureName_TimestampQuery) != 0;
 	features.indirect_first_instance = wgpuDeviceHasFeature(device, WGPUFeatureName_IndirectFirstInstance) != 0;
 	features.depth_clip_control = wgpuDeviceHasFeature(device, WGPUFeatureName_DepthClipControl) != 0;
@@ -1646,6 +1648,12 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 			break;
 		default:
 			ERR_FAIL_V_MSG(TextureID(), vformat("WebGPU: invalid texture type %d.", int(p_format.texture_type)));
+	}
+
+	if (dim == WGPUTextureDimension_3D && wgpu_format >= WGPUTextureFormat_BC1RGBAUnorm && wgpu_format <= WGPUTextureFormat_ASTC12x12UnormSrgb) {
+		const bool supported = (wgpu_format <= WGPUTextureFormat_BC7RGBAUnormSrgb && features.texture_compression_bc_sliced_3d) ||
+				(wgpu_format >= WGPUTextureFormat_ASTC4x4Unorm && features.texture_compression_astc_sliced_3d);
+		ERR_FAIL_COND_V_MSG(!supported, TextureID(), vformat("WebGPU: this device cannot create 3D textures with the compressed format %s. Use an uncompressed format.", FORMAT_NAMES[p_format.format]));
 	}
 
 	WGPUTextureUsage wgpu_usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;

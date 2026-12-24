@@ -159,8 +159,10 @@ private:
 		bool bgra8unorm_storage = false;
 		bool depth32float_stencil8 = false;
 		bool texture_compression_bc = false;
+		bool texture_compression_bc_sliced_3d = false; // 3D textures. ETC2 has no such feature.
 		bool texture_compression_etc2 = false;
 		bool texture_compression_astc = false;
+		bool texture_compression_astc_sliced_3d = false;
 		bool timestamp_query = false;
 		bool indirect_first_instance = false;
 		bool depth_clip_control = false;
