@@ -403,3 +403,4 @@ $RECYCLE.BIN/
 /webgpu_tests/**/*.uid
 /site/
 /godot-webgpu-lab-pages.zip
+.wrangler/
