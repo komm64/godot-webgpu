@@ -40,7 +40,7 @@ jobs:
           s = open(p).read()
           n = 0
           if sys.argv[1] == 'dual':
-              s, n = re.subn(r'(\[node [^\]]*type="OmniLight3D"[^\]]*\]\n)', r'\1omni_shadow_mode = 0\n', s)
+              s, n = re.subn(r'(\[node [^\n]*type="OmniLight3D"[^\n]*\]\n)', r'\1omni_shadow_mode = 0\n', s)
           if sys.argv[1] == 'noshadow':
               s, n = re.subn(r'shadow_enabled = true', 'shadow_enabled = false', s)
           assert n or sys.argv[1] == 'base'
