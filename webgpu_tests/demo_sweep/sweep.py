@@ -477,16 +477,20 @@ else:
 
 def launch_chrome(chrome_exe: str, cdp_port: int, profile_dir: Path) -> subprocess.Popen:
     profile_dir.mkdir(parents=True, exist_ok=True)
+    # Chrome records call stacks for a random sample of the allocations and
+    # crashes when that happens on a JSPI stack, which this engine runs on.
+    # Only the last --disable-features counts, so join it with the one given.
+    disable = "--disable-features="
+    disabled = ["HeapProfilerReporting", "GwpAsanMalloc", "GwpAsanPartitionAlloc"]
+    disabled += [f[len(disable) :] for f in GPU_FLAGS if f.startswith(disable)]
     cmd = [
         chrome_exe,
         "--headless=new",
         f"--remote-debugging-port={cdp_port}",
         f"--user-data-dir={win_abs_path(profile_dir)}",
         "--enable-unsafe-webgpu",
-        *GPU_FLAGS,
-        # Chrome records call stacks for a random sample of the allocations and
-        # crashes when that happens on a JSPI stack, which this engine runs on.
-        "--disable-features=HeapProfilerReporting,GwpAsanMalloc,GwpAsanPartitionAlloc",
+        *(f for f in GPU_FLAGS if not f.startswith(disable)),
+        disable + ",".join(disabled),
         "--no-first-run",
         # A fresh Edge profile installs the signed-in user's synced extensions,
         # whose onboarding tabs push the demo tab to the background, where its
