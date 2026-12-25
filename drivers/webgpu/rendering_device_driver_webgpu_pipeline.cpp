@@ -1926,22 +1926,28 @@ RenderingDeviceDriverWebGPU::CopyPipeline *RenderingDeviceDriverWebGPU::_copy_pi
 	return &copy_pipelines[copy_pipelines.size() - 1];
 }
 
-RenderingDeviceDriverWebGPU::SampledCopy *RenderingDeviceDriverWebGPU::_sampled_copy_get(Texture *p_tex) {
-	if (p_tex->sampled_copy) {
-		return p_tex->sampled_copy;
+RenderingDeviceDriverWebGPU::SampledCopy *RenderingDeviceDriverWebGPU::_sampled_copy_get(Texture *p_tex, bool p_filterable_float) {
+	SampledCopy *&cached = p_filterable_float ? p_tex->filterable_copy : p_tex->sampled_copy;
+	if (cached) {
+		return cached;
 	}
 	const bool is_3d = p_tex->view_dim == WGPUTextureViewDimension_3D;
-	ERR_FAIL_COND_V(p_tex->view_dim == WGPUTextureViewDimension_1D || (is_3d && !p_tex->swizzled_copy), nullptr);
+	const bool color_copy = p_filterable_float || p_tex->swizzled_copy;
+	ERR_FAIL_COND_V(p_tex->view_dim == WGPUTextureViewDimension_1D || (is_3d && !color_copy), nullptr);
 	const WGPUTextureFormat src_format = _format_to_wgpu(p_tex->view_format);
-	const WGPUTextureFormat format = p_tex->swizzled_copy ? _swizzled_format(src_format) : (features.float32_filterable ? WGPUTextureFormat_R32Float : WGPUTextureFormat_R16Float);
-	const CopyPipeline *pipeline = _copy_pipeline_get(format, is_3d, p_tex->swizzled_copy ? p_tex->swizzle : "");
+	// Keep the original f32 image intact for storage, attachments, loads and readback.
+	// The filterable layout alone needs a half-float image. Apply any view swizzle in
+	// the same blit, including swizzles that a native sampled view would do.
+	const WGPUTextureFormat format = p_filterable_float ? WGPUTextureFormat_RGBA16Float : (color_copy ? _swizzled_format(src_format) : (features.float32_filterable ? WGPUTextureFormat_R32Float : WGPUTextureFormat_R16Float));
+	const char *swizzle = color_copy ? ((p_tex->swizzled_copy || p_tex->needs_shader_swizzle) ? p_tex->swizzle : "rgba") : "";
+	const CopyPipeline *pipeline = _copy_pipeline_get(format, is_3d, swizzle);
 	ERR_FAIL_NULL_V(pipeline, nullptr);
 	const uint32_t width = MAX(1U, wgpuTextureGetWidth(p_tex->tex) >> p_tex->base_mip);
 	const uint32_t height = MAX(1U, wgpuTextureGetHeight(p_tex->tex) >> p_tex->base_mip);
 	SampledCopy *copy = memnew(SampledCopy);
 	copy->source = p_tex;
 	copy->pipeline = pipeline->pipeline;
-	if (p_tex->swizzled_copy && (p_tex->format.usage_bits & TEXTURE_USAGE_STORAGE_BIT)) {
+	if (color_copy && (p_tex->format.usage_bits & TEXTURE_USAGE_STORAGE_BIT)) {
 		storage_copy_count++;
 	}
 	WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
@@ -1971,7 +1977,7 @@ RenderingDeviceDriverWebGPU::SampledCopy *RenderingDeviceDriverWebGPU::_sampled_
 			if (!is_3d) {
 				src_vd.baseArrayLayer += p_tex->base_layer;
 			}
-			if (p_tex->swizzled_copy) {
+			if (color_copy) {
 				src_vd.format = src_format;
 			} else {
 				src_vd.aspect = WGPUTextureAspect_DepthOnly;
@@ -1989,7 +1995,7 @@ RenderingDeviceDriverWebGPU::SampledCopy *RenderingDeviceDriverWebGPU::_sampled_
 		}
 	}
 	sampled_copies.push_back(copy);
-	p_tex->sampled_copy = copy;
+	cached = copy;
 	return copy;
 }
 
@@ -2051,10 +2057,15 @@ void RenderingDeviceDriverWebGPU::_free_sampled_copy(Texture *p_tex) {
 		if (copy->flat_view) {
 			_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, copy->flat_view, generation);
 		}
-		if (copy->source->swizzled_copy && (copy->source->format.usage_bits & TEXTURE_USAGE_STORAGE_BIT)) {
+		const bool filterable = copy == copy->source->filterable_copy;
+		if ((filterable || copy->source->swizzled_copy) && (copy->source->format.usage_bits & TEXTURE_USAGE_STORAGE_BIT)) {
 			storage_copy_count--;
 		}
-		copy->source->sampled_copy = nullptr;
+		if (filterable) {
+			copy->source->filterable_copy = nullptr;
+		} else {
+			copy->source->sampled_copy = nullptr;
+		}
 		memdelete(copy);
 		sampled_copies.remove_at_unordered(i);
 	}

@@ -75,12 +75,9 @@ static WGPUTextureViewDimension _view_dim_to_wgpu(WebGPUTextureViewDim p_dim) {
 	}
 }
 
-static WGPUTextureSampleType _sample_kind_to_wgpu(WebGPUTextureSampleKind p_kind, bool p_float32_filterable) {
+static WGPUTextureSampleType _sample_kind_to_wgpu(WebGPUTextureSampleKind p_kind) {
 	switch (p_kind) {
 		case WEBGPU_SAMPLE_KIND_FLOAT:
-			if (!p_float32_filterable) {
-				WARN_PRINT_ONCE("WebGPU: device lacks float32-filterable; float texture bindings use Float sampleType until emulated filtering is implemented.");
-			}
 			return WGPUTextureSampleType_Float;
 		case WEBGPU_SAMPLE_KIND_UNFILTERABLE_FLOAT:
 			return WGPUTextureSampleType_UnfilterableFloat;
@@ -566,7 +563,7 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 						WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 						entry.binding = ud.wgpu_binding + j;
 						entry.visibility = get_binding_vis(ud, j);
-						entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind), features.float32_filterable);
+						entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind));
 						entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
 						entry.texture.multisampled = (ud.multisampled != 0);
 						push_or_omit(set_idx, entry);
@@ -592,7 +589,7 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 						WGPUBindGroupLayoutEntry tex_entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 						tex_entry.binding = ud.wgpu_binding + j;
 						tex_entry.visibility = get_binding_vis(ud, j);
-						tex_entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind), features.float32_filterable);
+						tex_entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind));
 						tex_entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
 						tex_entry.texture.multisampled = (ud.multisampled != 0);
 						push_or_omit(set_idx, tex_entry);
@@ -625,11 +622,11 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 						if (!as_sampled && !as_buffer && storage_fmt == WGPUTextureFormat_Undefined) {
 							ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' set %d binding %d uses unsupported storage image format %d.", shader_name, set_idx, ud.rd_binding, ud.storage_format));
 						}
-						if (!features.component_swizzle && !as_sampled && ud.storage_access != WEBGPU_STORAGE_ACCESS_READ_ONLY) {
+						if ((!features.component_swizzle || !features.float32_filterable) && !as_sampled && ud.storage_access != WEBGPU_STORAGE_ACCESS_READ_ONLY) {
 							_bitset_set(p_shader->writable_image_bindings[set_idx], entry.binding);
 						}
 						if (as_sampled) {
-							entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind), features.float32_filterable);
+							entry.texture.sampleType = _sample_kind_to_wgpu(WebGPUTextureSampleKind(ud.sample_kind));
 							entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
 						} else if (as_buffer || !_storage_access_native(storage_fmt, _storage_access_to_wgpu(WebGPUStorageAccess(ud.storage_access)))) {
 							entry.buffer.type = WGPUBufferBindingType_Storage;
@@ -1089,7 +1086,12 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 
 		for (uint32_t j = 0; j < b.texture_count; j++) {
 			Texture *tex = uset->textures[b.texture_offset + j];
-			if (tex->swizzled_copy || _wgpu_format_has_depth(tex->wgpu_format)) {
+			if (_binding_uses_filterable_float_copy(shader, p_set_index, b.wgpu_binding + j, tex) &&
+					(tex->view_dim == WGPUTextureViewDimension_1D || tex->format.samples != TEXTURE_SAMPLES_1)) {
+				uniform_set_free(UniformSetID(uset));
+				ERR_FAIL_V_MSG(UniformSetID(), "WebGPU: filtering a 1D or multisampled float32 texture requires float32-filterable.");
+			}
+			if (tex->swizzled_copy || _wgpu_format_has_depth(tex->wgpu_format) || _needs_filterable_float_copy(tex)) {
 				uset->copied_bindings.push_back({ b.wgpu_binding + j, tex });
 				if (b.depth_alias_binding != UINT32_MAX) {
 					uset->copied_bindings.push_back({ b.depth_alias_binding, tex });
@@ -1196,16 +1198,35 @@ void RenderingDeviceDriverWebGPU::_buffer_images_collect(ReplayState &r_state, c
 	}
 }
 
+bool RenderingDeviceDriverWebGPU::_needs_filterable_float_copy(const Texture *p_tex) const {
+	if (features.float32_filterable) {
+		return false;
+	}
+	return p_tex->wgpu_format == WGPUTextureFormat_R32Float ||
+			p_tex->wgpu_format == WGPUTextureFormat_RG32Float ||
+			p_tex->wgpu_format == WGPUTextureFormat_RGBA32Float;
+}
+
+bool RenderingDeviceDriverWebGPU::_binding_uses_filterable_float_copy(const Shader *p_shader, uint32_t p_group, uint32_t p_binding, const Texture *p_tex) const {
+	return _needs_filterable_float_copy(p_tex) && _bitset_test(p_shader->float_texture_bindings[p_group], p_binding);
+}
+
+bool RenderingDeviceDriverWebGPU::_binding_uses_sampled_copy(const Shader *p_shader, uint32_t p_group, uint32_t p_binding, const Texture *p_tex) const {
+	if (_binding_uses_filterable_float_copy(p_shader, p_group, p_binding, p_tex)) {
+		return true;
+	}
+	if (p_tex->swizzled_copy) {
+		return p_tex->reads_swizzled_copy() && _bitset_test(p_shader->swizzled_texture_bindings[p_group], p_binding);
+	}
+	return _wgpu_format_has_depth(p_tex->wgpu_format) && _bitset_test(p_shader->float_texture_bindings[p_group], p_binding);
+}
+
 // Collects the outdated sampled copies that a draw or dispatch with this state can read.
 void RenderingDeviceDriverWebGPU::_request_sampled_copies(const Pipeline *p_pipeline, const UniformSet *const *p_sets, const LocalVector<uint8_t> &p_push_constants) {
 	const Shader *shader = p_pipeline->shader;
 	auto is_read = [&](uint32_t p_group, const UniformSet::CopiedBinding &p_copy) {
 		const uint32_t p_binding = p_copy.binding;
-		if (p_copy.texture->swizzled_copy && !p_copy.texture->reads_swizzled_copy()) {
-			return false;
-		}
-		const LocalVector<uint64_t> &slots = p_copy.texture->swizzled_copy ? shader->swizzled_texture_bindings[p_group] : shader->float_texture_bindings[p_group];
-		if (!_bitset_test(slots, p_binding)) {
+		if (!_binding_uses_sampled_copy(shader, p_group, p_binding, p_copy.texture)) {
 			return false;
 		}
 		for (uint32_t i = 0; i < shader->conditional_aliases.size(); i++) {
@@ -1232,7 +1253,7 @@ void RenderingDeviceDriverWebGPU::_request_sampled_copies(const Pipeline *p_pipe
 			if (!is_read(g, binding)) {
 				continue;
 			}
-			SampledCopy *copy = _sampled_copy_get(binding.texture);
+			SampledCopy *copy = _sampled_copy_get(binding.texture, _binding_uses_filterable_float_copy(shader, g, binding.binding, binding.texture));
 			if (copy && copy->dirty) {
 				copy->dirty = false;
 				pending_sampled_copies.push_back(copy);
@@ -1305,16 +1326,15 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 	auto in_layout = [&](uint32_t p_binding) {
 		return !_bitset_test(omitted, p_binding);
 	};
-	// A depth texture in a float slot is read through its float copy (see the README).
-	const LocalVector<uint64_t> &float_slots = p_shader->float_texture_bindings[p_group];
+	// A filterable float slot may read a copy instead of the underlying texture.
 	const LocalVector<uint64_t> &flat_slots = p_shader->flat_texture_bindings[p_group];
 	auto uses_copy = [&](const Texture *p_tex, uint32_t p_binding) {
-		return p_tex->swizzled_copy ? (p_tex->reads_swizzled_copy() && _bitset_test(p_shader->swizzled_texture_bindings[p_group], p_binding)) : (_wgpu_format_has_depth(p_tex->wgpu_format) && _bitset_test(float_slots, p_binding));
+		return _binding_uses_sampled_copy(p_shader, p_group, p_binding, p_tex);
 	};
 	auto texture_view_for = [&](Texture *p_tex, uint32_t p_binding) {
 		const bool flat = p_tex->view_dim == WGPUTextureViewDimension_2DArray && _bitset_test(flat_slots, p_binding);
 		if (uses_copy(p_tex, p_binding)) {
-			SampledCopy *copy = p_tex->sampled_copy;
+			SampledCopy *copy = _binding_uses_filterable_float_copy(p_shader, p_group, p_binding, p_tex) ? p_tex->filterable_copy : p_tex->sampled_copy;
 			if (!copy) {
 				return _sampled_placeholder_view(flat ? WGPUTextureViewDimension_2D : p_tex->view_dim);
 			}

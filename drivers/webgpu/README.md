@@ -300,6 +300,14 @@ array and cube textures, and 3D ones for swizzles. Depth copies use R32F with
 and compressed colours, RGBA32F for 32-bit floats and RGBA16F for the rest, so
 an L8 texture takes five times its memory once a shader reads it.
 
+Devices lacking `float32-filterable` keep their original R32F, RG32F and
+RGBA32F colour textures for raw loads, storage, attachment use and transfers.
+Only a filterable float slot uses a lazy RGBA16F colour copy, with the view's
+swizzle applied in the blit. That copy is separate from a full-float software
+swizzle copy, and is updated when the source changes. Filtered reads have
+half-float range and precision on these devices; a shader that both loads and
+samples the same binding also reads the half-float copy.
+
 - Comparison samples use the depth binding. Regular samples of the same
   texture use a float alias. If a test of specialisation or push constant
   bits rules out every alias read, the driver binds a placeholder and skips
@@ -450,7 +458,8 @@ The table groups related files by their role relative to `4.7.2-stable`.
   blend, 32-bit float ones only with `float32-blendable`.
 - **Sampling.** Samplers require normalised coordinates. Border clamp and
   mirror clamp fall back to edge clamp. LOD bias is ignored. Filtering 32-bit
-  float colour textures has no emulation without `float32-filterable`.
+  float colour textures without `float32-filterable` uses a half-float
+  sampled copy (single-sampled 2D, array, cube or 3D views only).
   Depth textures in float copy slots cannot be 1D or 3D. Without
   `texture-component-swizzle`, swizzles of integer, depth, multisampled and
   1D textures are ignored with a warning. An opaque alpha swizzle does not

@@ -3389,7 +3389,7 @@ void RenderingDeviceDriverWebGPU::_begin_attachment_pass(ReplayState &r_state, c
 	rp_desc.colorAttachments = replay_color_attachments.is_empty() ? nullptr : replay_color_attachments.ptr();
 	rp_desc.depthStencilAttachment = has_ds ? &dsa : nullptr;
 
-	if (!features.component_swizzle && !sampled_copies.is_empty()) {
+	if ((!features.component_swizzle || !features.float32_filterable) && !sampled_copies.is_empty()) {
 		auto mark_written = [&](const AttachmentReference &p_ref) {
 			if (p_ref.attachment < fb->attachments.size() && fb->attachments[p_ref.attachment]) {
 				_mark_sampled_copies_dirty(fb->attachments[p_ref.attachment]);
