@@ -25,6 +25,9 @@ the active driver reports as supported holds and returns the expected values:
     4, 8, and 16 byte/texel formats, both fetched and read back.
 12. `texture_types` — 1D (if supported), 2D array, cube, cube array, and 3D
     textures of `R8G8B8A8_UNORM`.
+13. `webgpu_texture_shapes` — on WebGPU only: invalid 1D and multisampled
+    descriptors must return an empty RID; a plain multisampled 2D render
+    target must remain valid. The invalid cases deliberately emit engine errors.
 
 Run with Vulkan (`--rendering-driver vulkan`), which is the reference, or
 export with the WebGPU template. Each check prints a `skipped formats` summary

@@ -164,7 +164,10 @@ variant of it. The driver checks the uploaded blocks and makes the copy once
 one of them has transparent texels.
 
 **Multisampling.** Textures and pipelines use one sample or four. Every
-multisample request becomes 4x. Renderable single-sample 2D copy destinations
+multisample request becomes 4x. Multisampling requires a single-layer 2D texture
+with one mip level, so it cannot be combined with emulated multiview. 1D textures
+require uncompressed colour formats and cannot be render attachments.
+Renderable single-sample 2D copy destinations
 can also serve as resolve targets.
 
 ## 5. Waiting and pipelines
