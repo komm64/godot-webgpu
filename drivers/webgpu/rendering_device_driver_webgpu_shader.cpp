@@ -1325,6 +1325,12 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 			}
 			return copy->flat_view;
 		}
+		if (flat) {
+			if (!p_tex->flat_view) {
+				p_tex->flat_view = _create_layer_view(p_tex, 0, p_tex->mip_count, true);
+			}
+			return p_tex->flat_view;
+		}
 		if (_wgpu_format_has_stencil(p_tex->wgpu_format) && _wgpu_format_has_depth(p_tex->wgpu_format)) {
 			// Sampling sees one aspect; attachments keep the all-aspect view.
 			if (!p_tex->depth_view) {
@@ -1338,12 +1344,6 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 				p_tex->depth_view = wgpuTextureCreateView(p_tex->tex, &vd);
 			}
 			return p_tex->depth_view;
-		}
-		if (flat) {
-			if (!p_tex->flat_view) {
-				p_tex->flat_view = _create_layer_view(p_tex, 0, p_tex->mip_count, true);
-			}
-			return p_tex->flat_view;
 		}
 		return p_tex->view;
 	};
