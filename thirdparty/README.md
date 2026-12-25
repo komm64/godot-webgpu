@@ -1114,6 +1114,8 @@ Patches:
 - `0024-local-arrays-as-private.patch` (Godot-specific): emit function local arrays which are not initialized
   as private variables, because Firefox reads wrong values from them on some Intel GPUs. Arrays stay local when
   they are passed by pointer, in shaders with barriers, and beyond the 8192 bytes WGSL allows.
+- `0025-extended-arithmetic.patch` (Godot-specific): emulate 32-bit `OpIAddCarry`, `OpISubBorrow`,
+  `OpUMulExtended`, and `OpSMulExtended` on scalars and vectors with 16-bit half-word multiplication helpers.
 
 
 ## spirv-headers

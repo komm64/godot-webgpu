@@ -355,6 +355,7 @@ private:
 	                         SPIRType::BaseType input_type, bool unordered, bool sign_invariant = false);
 	void emit_isnan_isinf(uint32_t result_type, uint32_t id, uint32_t op0, bool is_nan);
 	void emit_bitfield_op(const Instruction &instruction);
+	void emit_extended_arithmetic_op(const Instruction &instruction);
 	void emit_select_op(uint32_t result_type, uint32_t id, uint32_t cond, uint32_t true_value, uint32_t false_value);
 	void require_enable(bool &flag);
 	std::string get_entry_point_wrapper_name() const;
@@ -405,6 +406,7 @@ private:
 	bool requires_inverse_2x2 = false;
 	bool requires_inverse_3x3 = false;
 	bool requires_inverse_4x4 = false;
+	bool requires_umul_hi[4] = {};
 	bool requires_f16 = false;
 	bool requires_subgroups = false;
 	bool requires_clip_distances = false;
