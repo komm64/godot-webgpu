@@ -610,17 +610,21 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 					const bool as_sampled = WebGPUStorageAccess(ud.storage_access) == WEBGPU_STORAGE_ACCESS_NONE;
 					const bool as_buffer = WebGPUStorageAccess(ud.storage_access) == WEBGPU_STORAGE_ACCESS_BUFFER;
 					const WGPUTextureFormat storage_fmt = _format_to_wgpu(DataFormat(ud.storage_format));
-					if (!as_sampled && !as_buffer && storage_fmt == WGPUTextureFormat_Undefined) {
-						ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' set %d binding %d uses unsupported storage image format %d.", shader_name, set_idx, ud.rd_binding, ud.storage_format));
-					}
 					const uint32_t count = MAX(1U, ud.binding_count);
 					bool is_used = false;
 					for (uint32_t j = 0; j < count; j++) {
 						WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 						entry.binding = ud.wgpu_binding + j;
 						entry.visibility = get_binding_vis(ud, j);
-						is_used = is_used || entry.visibility != WGPUShaderStage_None;
-						if (!features.component_swizzle && entry.visibility != WGPUShaderStage_None && !as_sampled && ud.storage_access != WEBGPU_STORAGE_ACCESS_READ_ONLY) {
+						if (entry.visibility == WGPUShaderStage_None) {
+							push_or_omit(set_idx, entry);
+							continue;
+						}
+						is_used = true;
+						if (!as_sampled && !as_buffer && storage_fmt == WGPUTextureFormat_Undefined) {
+							ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' set %d binding %d uses unsupported storage image format %d.", shader_name, set_idx, ud.rd_binding, ud.storage_format));
+						}
+						if (!features.component_swizzle && !as_sampled && ud.storage_access != WEBGPU_STORAGE_ACCESS_READ_ONLY) {
 							_bitset_set(p_shader->writable_image_bindings[set_idx], entry.binding);
 						}
 						if (as_sampled) {
@@ -628,10 +632,8 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 							entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
 						} else if (as_buffer || !_storage_access_native(storage_fmt, _storage_access_to_wgpu(WebGPUStorageAccess(ud.storage_access)))) {
 							entry.buffer.type = WGPUBufferBindingType_Storage;
-							if (entry.visibility != WGPUShaderStage_None) {
-								_bitset_set(p_shader->buffer_image_bindings[set_idx], entry.binding);
-								p_shader->buffer_image_group_mask |= 1U << set_idx;
-							}
+							_bitset_set(p_shader->buffer_image_bindings[set_idx], entry.binding);
+							p_shader->buffer_image_group_mask |= 1U << set_idx;
 						} else {
 							entry.storageTexture.access = _storage_access_to_wgpu(WebGPUStorageAccess(ud.storage_access));
 							entry.storageTexture.format = storage_fmt;
