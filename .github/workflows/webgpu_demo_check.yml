@@ -90,7 +90,7 @@ jobs:
 
       - name: Summary
         if: always()
-        run: test -f /tmp/sweep/summary.md && cat /tmp/sweep/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+        run: test -f /tmp/sweep/summary.md && tee -a "$GITHUB_STEP_SUMMARY" < /tmp/sweep/summary.md || true
 
       - name: Upload results
         if: always()
@@ -158,4 +158,4 @@ jobs:
 
       - name: Summary
         if: always()
-        run: test -f /tmp/sweep/summary.md && cat /tmp/sweep/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+        run: test -f /tmp/sweep/summary.md && tee -a "$GITHUB_STEP_SUMMARY" < /tmp/sweep/summary.md || true
