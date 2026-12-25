@@ -374,11 +374,14 @@ static func check_light_parameters(ctx) -> void:
 	dl_sp.look_at_from_position(Vector3(0.0, 2.0, -4.0), Vector3.ZERO, Vector3.UP)
 
 	var img_sp1: Image = await ctx.read_viewport(vp_sp)
-	var sp_on := img_sp1.get_pixel(24, 24)
+	# Read inside the highlight, but in the far triangle of the plane: SwiftShader loses the
+	# highlight in the near one, with the Vulkan driver too.
+	var sp_pixel := Vector2i(22, 21)
+	var sp_on := img_sp1.get_pixelv(sp_pixel)
 
 	dl_sp.light_specular = 0.0
 	var img_sp0: Image = await ctx.read_viewport(vp_sp)
-	var sp_off := img_sp0.get_pixel(24, 24)
+	var sp_off := img_sp0.get_pixelv(sp_pixel)
 
 	ctx.expect_true(
 		"light_specular_zero_removes_highlight",
