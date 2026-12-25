@@ -197,6 +197,10 @@ public:
 	bool is_resource_active(VariableID id) const;
 	bool is_resource_array_element_active(VariableID id, uint32_t element) const;
 
+	// Query per-texture access, including accesses through function parameters.
+	bool is_texture_sampled(VariableID id) const;
+	bool is_texture_loaded(VariableID id) const;
+
 	// Returns the inter-stage varying locations (vertex outputs or fragment inputs) that need vec4
 	// packing because more than one variable uses them or a variable has a non-zero Component decoration.
 	std::unordered_set<uint32_t> get_packed_locations() const;
@@ -306,6 +310,7 @@ private:
 
 	void emit_resources();
 	void analyze_active_resources();
+	void analyze_texture_usage();
 	void resolve_binding_conflicts();
 	std::string binding_attributes(uint32_t var_id, bool sampler_part = false, uint32_t binding_offset = 0);
 	uint32_t get_resource_array_size(const SPIRType &type, uint32_t var_id) const;
@@ -481,6 +486,8 @@ private:
 	// Active resources and expanded resource-array elements reachable from the entry point.
 	std::unordered_set<VariableID> active_resource_vars;
 	std::unordered_map<VariableID, std::unordered_set<uint32_t>> active_resource_array_elements;
+	std::unordered_set<uint32_t> sampled_textures;
+	std::unordered_set<uint32_t> loaded_textures;
 
 	struct ResourceArrayAccess
 	{
