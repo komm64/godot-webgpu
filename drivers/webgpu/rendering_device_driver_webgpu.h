@@ -36,6 +36,7 @@
 #include "core/templates/local_vector.h"
 #include "drivers/webgpu/rendering_shader_container_webgpu.h"
 #include "drivers/webgpu/webgpu_command_list.h"
+#include "drivers/webgpu/webgpu_copy_scratch.h"
 #include "servers/rendering/rendering_device_driver.h"
 
 #include <webgpu/webgpu.h>
@@ -725,6 +726,7 @@ private:
 	WGPUAdapter adapter = nullptr;
 	WGPUDevice device = nullptr;
 	WGPUSurface surface = nullptr;
+	WebGPUCopyScratch copy_scratch;
 
 	WGPULimits limits = WGPU_LIMITS_INIT;
 	DeviceFeatures features;
