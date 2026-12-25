@@ -300,6 +300,8 @@ an L8 texture takes five times its memory once a shader reads it.
   bits rules out every alias read, the driver binds a placeholder and skips
   the copy. It tracks up to 32 conditional aliases per shader. Further
   aliases and unrecognised conditions count as always read.
+  A stage that only reads the texture without comparison, while another stage
+  uses it as a depth texture, is pointed at the alias after translation.
 - Float textures used only for loads can use unfilterable float slots.
   Depth textures can bind directly there. For sampling a depth-stencil
   texture the driver makes a depth-only view.

@@ -1625,9 +1625,14 @@ bool RenderingDeviceDriverWebGPU::_upload_has_transparent_texels(const ReplaySta
 }
 
 uint64_t RenderingDeviceDriverWebGPU::_compute_texture_size(const TextureFormat &p_format) const {
+	DataFormat size_format = p_format.format;
+	if (const UnpackedFormat *unpacked = _get_unpacked_format(p_format.format)) {
+		// Unpacked formats are stored wider on the GPU; count the physical size.
+		size_format = (unpacked->bits[0] == 16) ? DATA_FORMAT_R16G16B16A16_SFLOAT : DATA_FORMAT_R8G8B8A8_UNORM;
+	}
 	const uint32_t layers = (p_format.texture_type == TEXTURE_TYPE_3D) ? 1U : MAX(1U, p_format.array_layers);
 	const uint32_t depth = (p_format.texture_type == TEXTURE_TYPE_3D) ? MAX(1U, p_format.depth) : 1U;
-	const uint64_t mip_chain_size = get_image_format_required_size(p_format.format, p_format.width, p_format.height, depth, MAX(1U, p_format.mipmaps));
+	const uint64_t mip_chain_size = get_image_format_required_size(size_format, p_format.width, p_format.height, depth, MAX(1U, p_format.mipmaps));
 	const uint32_t sample_count = webgpu_sample_count(p_format.samples);
 	return mip_chain_size * layers * sample_count;
 }
@@ -1648,6 +1653,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 
 	switch (p_format.texture_type) {
 		case TEXTURE_TYPE_1D:
+			ERR_FAIL_COND_V_MSG(p_format.mipmaps > 1, TextureID(), vformat("WebGPU: 1D textures support only 1 mipmap level, got %d.", p_format.mipmaps));
 			dim = WGPUTextureDimension_1D;
 			view_dim = WGPUTextureViewDimension_1D;
 			height = 1;
@@ -2105,16 +2111,29 @@ bool RenderingDeviceDriverWebGPU::texture_can_make_shared_with_format(TextureID 
 	if (target == WGPUTextureFormat_Undefined) {
 		return false;
 	}
-	if (target == owner->wgpu_format) {
-		return true;
-	}
-	for (uint32_t i = 0; i < owner->view_formats.size(); i++) {
-		if (owner->view_formats[i] == target) {
+	// Formats stored in a wider physical format cannot share the GPU texture with another RD format.
+	if (_get_unpacked_format(owner->format.format) == _get_unpacked_format(p_format)) {
+		if (target == owner->wgpu_format) {
 			return true;
 		}
+		for (uint32_t i = 0; i < owner->view_formats.size(); i++) {
+			if (owner->view_formats[i] == target) {
+				return true;
+			}
+		}
 	}
-	// RD then keeps a second texture in p_format and copies the texels over through a buffer.
-	r_raw_reinterpretation = true;
+	// RD keeps a second texture in p_format and copies through a buffer sized from the owner's
+	// logical pixel size, so raw reinterpretation only works when both formats have matching pixel sizes.
+	uint32_t owner_bw = 1;
+	uint32_t owner_bh = 1;
+	uint32_t target_bw = 1;
+	uint32_t target_bh = 1;
+	get_compressed_image_format_block_dimensions(owner->format.format, owner_bw, owner_bh);
+	get_compressed_image_format_block_dimensions(p_format, target_bw, target_bh);
+	if (owner_bw == 1 && owner_bh == 1 && target_bw == 1 && target_bh == 1 &&
+			get_image_format_pixel_size(owner->format.format) == get_image_format_pixel_size(p_format)) {
+		r_raw_reinterpretation = true;
+	}
 	return false;
 }
 
@@ -3019,13 +3038,18 @@ void RenderingDeviceDriverWebGPU::_framebuffer_free_unused_target(Framebuffer *p
 // A 2D view of one layer of an array view.
 WGPUTextureView RenderingDeviceDriverWebGPU::_create_layer_view(const Texture *p_tex, uint32_t p_layer, uint32_t p_mip_count, bool p_sampled) const {
 	WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-	vd.format = _format_to_wgpu(p_tex->view_format);
 	vd.dimension = WGPUTextureViewDimension_2D;
 	vd.baseMipLevel = p_tex->base_mip;
 	vd.mipLevelCount = p_mip_count;
 	vd.baseArrayLayer = p_tex->base_layer + p_layer;
 	vd.arrayLayerCount = 1;
-	_view_usage_for_format(vd, p_tex->tex, wgpuTextureGetFormat(p_tex->tex));
+	if (p_sampled && _wgpu_format_has_stencil(p_tex->wgpu_format) && _wgpu_format_has_depth(p_tex->wgpu_format)) {
+		// Sampling a depth-stencil texture needs a single aspect, and its format follows the aspect.
+		vd.aspect = WGPUTextureAspect_DepthOnly;
+	} else {
+		vd.format = _format_to_wgpu(p_tex->view_format);
+		_view_usage_for_format(vd, p_tex->tex, wgpuTextureGetFormat(p_tex->tex));
+	}
 	if (p_sampled && p_tex->needs_shader_swizzle) {
 		godot_js_webgpu_next_view_swizzle(p_tex->swizzle);
 	}
@@ -4310,8 +4334,9 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				const uint32_t layer_count = sr.layer_count;
 
 				const Color &color = cmd.clear_color_texture.color;
-				const bool is_render_attachment = (tex->format.usage_bits & TEXTURE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
-						tex->format.texture_type != TEXTURE_TYPE_1D;
+				const bool is_render_attachment = (wgpuTextureGetUsage(tex->tex) & WGPUTextureUsage_RenderAttachment) != 0 &&
+						tex->format.texture_type != TEXTURE_TYPE_1D &&
+						texture_get_usages_supported_by_format(tex->format.format, false).has_flag(TEXTURE_USAGE_COLOR_ATTACHMENT_BIT);
 
 				if (is_render_attachment) {
 					const bool is_3d = (tex->format.texture_type == TEXTURE_TYPE_3D);
@@ -6592,6 +6617,11 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 	if (held_generation != 0) {
 		godot_js_webgpu_release();
 	}
+	for (SyncPipelineScope *scope : sync_pipeline_scopes) {
+		scope->driver = nullptr;
+		scope->pipeline = nullptr;
+	}
+	sync_pipeline_scopes.clear();
 	for (PipelineJob *job : pipeline_jobs) {
 		if (job->started) {
 			job->driver = nullptr;
