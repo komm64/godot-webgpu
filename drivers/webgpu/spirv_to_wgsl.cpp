@@ -482,6 +482,25 @@ Error webgpu_spirv_packed_locations(
 		return ERR_INVALID_PARAMETER;
 	}
 
+	// Variables can only share a location with a Component decoration. Most shaders have none,
+	// so look for it before parsing the module once more.
+	bool has_component = false;
+	for (size_t i = 5; i < p_word_count && !has_component;) {
+		const uint32_t op = p_spirv_words[i] & 0xFFFF;
+		const uint32_t length = p_spirv_words[i] >> 16;
+		if (length == 0 || op == spv::OpFunction) {
+			break; // Decorations come before the first function.
+		}
+		const size_t decoration = i + (op == spv::OpMemberDecorate ? 3 : 2);
+		if ((op == spv::OpDecorate || op == spv::OpMemberDecorate) && decoration < p_word_count) {
+			has_component = p_spirv_words[decoration] == spv::DecorationComponent;
+		}
+		i += length;
+	}
+	if (!has_component) {
+		return OK;
+	}
+
 	try {
 		SPIRV_CROSS_NAMESPACE::CompilerWGSL compiler(p_spirv_words, p_word_count);
 		const std::unordered_set<uint32_t> packed = compiler.get_packed_locations();
