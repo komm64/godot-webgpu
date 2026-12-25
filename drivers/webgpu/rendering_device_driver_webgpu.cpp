@@ -4646,8 +4646,8 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				r_state.vertex_count = MAX(r_state.vertex_count, cmd.data_count);
 				const WebGPUCommandList::VertexBufferBinding *bindings = p_cmd_list.get_array<WebGPUCommandList::VertexBufferBinding>(cmd.data_offset);
 				for (uint32_t b = 0; b < cmd.data_count; b++) {
-					r_state.vertices[b] = {};
 					if (!bindings[b].buffer.id) {
+						r_state.vertices[b] = {};
 						_apply_vertex_buffer(r_state, b);
 						continue;
 					}
