@@ -154,17 +154,19 @@ require a four-byte aligned row pitch and buffer offset.
 
 **Swizzles.** A swizzle that restates the format's defaults is an identity.
 With `texture-component-swizzle`, the driver applies other swizzles to a
-sampled-only view. Without the feature (Firefox 162), a texture whose
-swizzle changes a colour channel, or that is a colour attachment, storage
-image or copy destination, gets a sampled copy with the swizzle applied.
-Section 6 describes how it stays current. If only alpha differs on a texture
-that is only uploaded to, the swizzle is ignored because expanded RGB data
-already has an alpha of 1. BC1 is the exception, as WebGPU has no opaque
-variant of it. The driver checks the uploaded blocks and makes the copy once
-one of them has transparent texels.
+sampled-only view, including the depth aspect of a depth-stencil texture.
+Without the feature, supported swizzles use a sampled copy (section 6).
+There is one shortcut for upload-only textures: if the only change is to
+force alpha to 1, the driver assumes RGB data was expanded with opaque alpha.
+This assumption does not apply when alpha is taken from another channel or
+forced to zero. For BC1 the driver checks the blocks and enables the copy
+when an upload contains transparent texels.
 
 **Multisampling.** Textures and pipelines use one sample or four. Every
-multisample request becomes 4x. Renderable single-sample 2D copy destinations
+multisample request becomes 4x. Multisampling requires a single-layer 2D texture
+with one mip level, so it cannot be combined with emulated multiview. 1D textures
+require uncompressed colour formats and cannot be render attachments.
+Renderable single-sample 2D copy destinations
 can also serve as resolve targets.
 
 ## 5. Waiting and pipelines
@@ -444,7 +446,11 @@ The table groups related files by their role relative to `4.7.2-stable`.
   project sets other values. HDR output is reported as unsupported in browsers
   without extended tone mapping or without `getConfiguration()` on the canvas
   context.
-- **Resources.** `texture_create_from_extension()` always fails. Direct
+- **Resources.** `texture_create_from_extension()` imports a `GPUTexture` of the
+  page. The page creates it on the engine's device and stores it in the `Map`
+  `globalThis.GodotWebGPUExternalTextures`; the map key is the `image` argument.
+  Format, layers and mipmaps must match. The page keeps ownership: freeing the
+  RID does not destroy the texture. The call works on the main thread only. Direct
   CPU-readable textures are unsupported. Use buffer readback. Incompatible
   shared formats support reads through RD's copy fallback. Writes through
   that copy do not update the owner. `buffer_set_texel_format()` stores the
@@ -457,13 +463,16 @@ The table groups related files by their role relative to `4.7.2-stable`.
   the `sliced-3d` device features, and ETC2 has none. Integer targets never
   blend, 32-bit float ones only with `float32-blendable`.
 - **Sampling.** Samplers require normalised coordinates. Border clamp and
-  mirror clamp fall back to edge clamp. LOD bias is ignored. Filtering 32-bit
+  mirror clamp fall back to edge clamp. LOD bias is ignored. Shaders can only
+  fetch texels from integer textures, not sample them. Filtering 32-bit
   float colour textures without `float32-filterable` uses a half-float
   sampled copy (single-sampled 2D, array, cube or 3D views only).
   Depth textures in float copy slots cannot be 1D or 3D. Without
   `texture-component-swizzle`, swizzles of integer, depth, multisampled and
   1D textures are ignored with a warning. An opaque alpha swizzle does not
   affect other alpha values uploaded to an uncompressed RGBA texture.
+- **Vertex data.** Strides and offsets must be multiples of 4, and 8-bit and
+  16-bit formats with three components do not exist.
 - **Shaders.** Sparse varying locations can exceed the limit in section 6.
   A storage image cannot use buffer emulation in only some stages. A storage
   image array cannot mix formats in a compute variant. Storage buffers visible

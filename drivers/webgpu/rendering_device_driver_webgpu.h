@@ -176,6 +176,7 @@ private:
 		enum Kind {
 			KIND_BUFFER,
 			KIND_TEXTURE,
+			KIND_EXTERNAL_TEXTURE, // Belongs to the page, so it is released but not destroyed.
 			KIND_TEXTURE_VIEW,
 			KIND_SAMPLER,
 			KIND_SHADER_MODULE,
@@ -248,11 +249,14 @@ private:
 		bool transparent_texels = false; // Owners only, see _bc1_has_transparent_texels().
 		bool needs_shader_swizzle = false;
 		bool is_swap_chain_image = false;
+		bool is_external = false; // See texture_create_from_extension().
 		SwapChain *swap_chain = nullptr;
 		LocalVector<WGPUTextureFormat> view_formats;
 		uint64_t alloc_size = 0;
 		uint64_t last_use_generation = 0;
 		uint64_t replay_batch = 0; // See _record_texture_used_in_batch().
+
+		WGPUTextureView create_sampled_view(WGPUTexture p_texture, const WGPUTextureViewDescriptor &p_desc) const;
 
 		_FORCE_INLINE_ bool reads_swizzled_copy() const {
 			return swizzled_copy && (!copy_if_transparent || (owner ? owner : this)->transparent_texels);

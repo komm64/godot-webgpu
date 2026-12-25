@@ -88,6 +88,7 @@ func _ready() -> void:
 		{"name": "depth_formats", "fn": _check_depth_formats, "readback": true},
 		{"name": "mips_and_layers", "fn": _check_mips_and_layers, "readback": true},
 		{"name": "texture_types", "fn": _check_texture_types, "readback": true},
+		{"name": "webgpu_texture_shapes", "fn": _check_webgpu_texture_shapes, "readback": false},
 	]
 
 	for check in checks:
@@ -2429,3 +2430,53 @@ func _check_texture_types() -> void:
 	var tex3 := _keep(_rd.texture_create(tf3, RDTextureView.new(), [d3]), "TEXTURE_TYPE_3D")
 	if tex3.is_valid():
 		_dispatch_type_sample(&"t3d", sampler, tex3, "TEXTURE_TYPE_3D", exp3)
+
+
+# These descriptors must be rejected before WebGPU creates an invalid resource.
+# Other backends may support them.
+func _check_webgpu_texture_shapes() -> void:
+	if RenderingServer.get_current_rendering_driver_name() != "webgpu":
+		_check_skip_reason = "WebGPU-specific texture restrictions"
+		return
+
+	var fmt := RDTextureFormat.new()
+	fmt.width = 4
+	fmt.height = 4
+	fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+	fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_COLOR_ATTACHMENT_BIT
+	fmt.texture_type = RenderingDevice.TEXTURE_TYPE_1D
+	_expect_invalid_texture(fmt, "1D color attachment")
+
+	fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+	fmt.format = RenderingDevice.DATA_FORMAT_D32_SFLOAT
+	_expect_invalid_texture(fmt, "1D depth texture")
+
+	for compressed in [RenderingDevice.DATA_FORMAT_BC1_RGB_UNORM_BLOCK,
+			RenderingDevice.DATA_FORMAT_ETC2_R8G8B8_UNORM_BLOCK,
+			RenderingDevice.DATA_FORMAT_ASTC_4x4_UNORM_BLOCK]:
+		if _rd.texture_is_format_supported_for_usage(compressed, fmt.usage_bits):
+			fmt.format = compressed
+			_expect_invalid_texture(fmt, "compressed 1D format %d" % compressed)
+
+	fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+	_keep(_rd.texture_create(fmt, RDTextureView.new()), "ordinary sampled 1D texture")
+
+	fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_COLOR_ATTACHMENT_BIT
+	fmt.texture_type = RenderingDevice.TEXTURE_TYPE_2D_ARRAY
+	fmt.array_layers = 2
+	fmt.samples = RenderingDevice.TEXTURE_SAMPLES_4
+	_expect_invalid_texture(fmt, "multisampled 2D array")
+
+	fmt.texture_type = RenderingDevice.TEXTURE_TYPE_2D
+	fmt.array_layers = 1
+	fmt.mipmaps = 2
+	_expect_invalid_texture(fmt, "multisampled mip chain")
+	fmt.mipmaps = 1
+	_keep(_rd.texture_create(fmt, RDTextureView.new()), "ordinary multisampled 2D attachment")
+
+
+func _expect_invalid_texture(fmt: RDTextureFormat, label: String) -> void:
+	var rid := _rd.texture_create(fmt, RDTextureView.new())
+	if rid.is_valid():
+		_resources.append(rid)
+		_fail_item(label, "invalid WebGPU descriptor returned a valid RID")
