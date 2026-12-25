@@ -433,6 +433,8 @@ private:
 		bool is_strip = false;
 		bool enable_stencil = false;
 		bool has_static_blend_constant = false;
+		bool uses_blend_constant = false;
+		bool blend_constant_is_alpha = false;
 		uint32_t stencil_reference = 0;
 		uint32_t sample_count = 1;
 		Color blend_constant;

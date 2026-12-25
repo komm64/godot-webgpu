@@ -443,10 +443,11 @@ The table groups related files by their role relative to `4.7.2-stable`.
   format but shader translation rejects texel and image buffer uniforms.
 - **Formats.** D24S8 is unavailable because WebGPU does not guarantee 24-bit
   depth. D32S8 needs device support. Buffer uploads to 32-bit float depth
-  are skipped. Normalised 16-bit values can lose low bits through half-float
-  storage. Conversion and depth-stencil copy restrictions are in section 4.
-  Compressed 3D textures need the `sliced-3d` device features, and ETC2 has none.
-  Integer targets never blend, 32-bit float ones only with `float32-blendable`.
+  are skipped. Normalised 16-bit render targets and storage images are stored
+  as half floats, so results are rounded to 11 bits. Conversion and
+  depth-stencil copy restrictions are in section 4. Compressed 3D textures need
+  the `sliced-3d` device features, and ETC2 has none. Integer targets never
+  blend, 32-bit float ones only with `float32-blendable`.
 - **Sampling.** Samplers require normalised coordinates. Border clamp and
   mirror clamp fall back to edge clamp. LOD bias is ignored. Filtering 32-bit
   float colour textures has no emulation without `float32-filterable`.
@@ -465,7 +466,10 @@ The table groups related files by their role relative to `4.7.2-stable`.
   strips are supported. Points and lines are one pixel wide. Wireframe is
   unavailable. Depth bias applies only to triangles. Depth clamp requires
   `depth-clip-control`. Indexed strips always restart at the maximum index.
-  MSAA is limited to 4x and multiview to four views.
+  MSAA is limited to 4x and multiview to four views. Colours cannot mix
+  constant colour and constant alpha blend factors in one pipeline. Stencil
+  uses one reference and one pair of masks for both faces: those of the face
+  that is drawn when one face is culled, or else the front ones.
 - **Indirect draws.** Without `indirect-first-instance` the driver warns once
   and WebGPU skips draws with a nonzero first instance. Count buffers use
   the CPU shadow clamped to the maximum draw count. GPU updates can be stale.
