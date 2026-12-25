@@ -1947,7 +1947,8 @@ void RenderingDeviceDriverWebGPU::_texture_free(TextureID p_texture) {
 	for (WGPUTextureView view : tex->layer_views) {
 		_retire_resource(RetiredResource::KIND_TEXTURE_VIEW, view, tex->last_use_generation);
 	}
-	if (tex->owner == nullptr) {
+	// A deferred creation may have failed before the allocation was counted.
+	if (tex->owner == nullptr && tex->tex) {
 		if (total_memory_used >= tex->alloc_size) {
 			total_memory_used -= tex->alloc_size;
 		} else {
@@ -2732,7 +2733,7 @@ Error RenderingDeviceDriverWebGPU::_flush_and_reopen_encoder(ReplayState &r_stat
 }
 
 bool RenderingDeviceDriverWebGPU::_get_upload_range(Buffer *p_buf, uint64_t p_offset, uint64_t p_size, UploadedRange &r_range) {
-	if (!p_buf || !p_buf->cpu || p_buf->is_dynamic() || !p_size || p_offset >= p_buf->alloc_size) {
+	if (!p_buf || !p_buf->gpu || !p_buf->cpu || p_buf->is_dynamic() || !p_size || p_offset >= p_buf->alloc_size) {
 		return false;
 	}
 	const uint64_t end = p_offset + MIN(p_size, p_buf->alloc_size - p_offset);
@@ -2756,7 +2757,7 @@ void RenderingDeviceDriverWebGPU::_prewrite_copy_sources(WGPUQueue p_queue, Vect
 	};
 	auto collect = [&](Buffer *p_buf, uint64_t p_offset, uint64_t p_size) {
 		UploadedRange range;
-		if (!_get_upload_range(p_buf, p_offset, p_size, range) || !p_buf->gpu) {
+		if (!_get_upload_range(p_buf, p_offset, p_size, range)) {
 			return;
 		}
 		// A new region can bridge several previously separate runs.
@@ -5005,7 +5006,9 @@ Error RenderingDeviceDriverWebGPU::_execute(VectorView<CommandBufferID> p_cmd_bu
 	prewritten_ranges.clear();
 	if (p_writes) {
 		for (const StagingWrite &write : *p_writes) {
-			ERR_FAIL_NULL_V(write.buffer->gpu, FAILED);
+			// A worker may have queued a transfer before its GPU allocation failed.
+			// Replay skips copies involving missing handles; preserve unrelated uploads.
+			ERR_CONTINUE_MSG(!write.buffer->gpu, "WebGPU: skipping a staged upload because its GPU buffer could not be created.");
 			wgpuQueueWriteBuffer(queue, write.buffer->gpu, write.offset, write.bytes.ptr(), write.bytes.size());
 		}
 	} else {
