@@ -13,6 +13,7 @@ func _ready() -> void:
 	test_texture_readback("in _ready")
 	if rd:
 		test_compute(rd)
+		report("float32 sampling and exact readback", preload("res://float32_sampling.gd").run(rd))
 	build_scene()
 	await test_picture()
 	test_texture_readback("after the first frames")

@@ -5,6 +5,7 @@
 //
 //   node check.mjs --template <godot.web.*.zip, unpacked> --out <dir>
 //        [--method mobile|forward_plus] [--chrome <path>] [--seconds 300]
+//        [--float32-filterable auto|native|disabled]
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -19,6 +20,7 @@ const { values: args } = parseArgs({
 		template: { type: 'string' },
 		out: { type: 'string' },
 		method: { type: 'string', default: 'mobile' },
+		'float32-filterable': { type: 'string', default: 'auto' },
 		chrome: {
 			type: 'string',
 			default: {
@@ -32,6 +34,14 @@ const { values: args } = parseArgs({
 if (!args.template || !args.out) {
 	throw new Error('--template and --out are required');
 }
+
+// The normal CI matrix exercises the fallback on Mobile and keeps the native
+// feature selection for Forward+. Override either when comparing the same renderer.
+if (!['auto', 'native', 'disabled'].includes(args['float32-filterable'])) {
+	throw new Error('--float32-filterable must be auto, native, or disabled');
+}
+const withoutFloat32Filterable = args['float32-filterable'] === 'disabled' ||
+	(args['float32-filterable'] === 'auto' && args.method === 'mobile');
 
 const project = path.join(import.meta.dirname, 'project');
 const out = path.resolve(args.out);
@@ -63,6 +73,20 @@ const engineArgs = ['--rendering-method', args.method, '--rendering-driver', 'we
 const page = `<!DOCTYPE html><html><head><link rel="icon" href="data:,"></head><body style="margin:0">
 <canvas id="canvas" width="256" height="256"></canvas><script src="godot.js"></script><script>
 (async () => {
+	if (${withoutFloat32Filterable}) {
+		// Request a real device without this optional feature. Do not merely hide
+		// it from the driver: the bind group validator must run without it too.
+		const requestDevice = GPUAdapter.prototype.requestDevice;
+		GPUAdapter.prototype.requestDevice = async function (descriptor = {}) {
+			const requiredFeatures = Array.from(descriptor.requiredFeatures || []).filter(feature => feature !== 'float32-filterable');
+			const device = await requestDevice.call(this, { ...descriptor, requiredFeatures });
+			if (device.features.has('float32-filterable')) {
+				throw new Error('float32-filterable was unexpectedly enabled');
+			}
+			console.log('CHECK DEVICE without float32-filterable');
+			return device;
+		};
+	}
 	const engine = new Engine({
 		executable: 'godot',
 		mainPack: 'project.pck',
@@ -126,7 +150,7 @@ const chrome = spawn(args.chrome, [
 // The tests that project/main.gd reports. A script error in a release template only
 // ends the function, without a message, so a missing report counts as a failure.
 const TESTS = [
-	'rendering device', 'texture readback in _ready', 'compute', 'picture',
+	'rendering device', 'texture readback in _ready', 'compute', 'float32 sampling and exact readback', 'picture',
 	'texture readback after the first frames', '60 frames of new meshes and textures',
 ];
 
@@ -134,6 +158,7 @@ const log = [];
 const problems = [];
 const passed = [];
 let device = 'No WebGPU device';
+let float32FeatureDisabled = false;
 let finish;
 const finished = new Promise((resolve) => {
 	finish = resolve;
@@ -167,7 +192,9 @@ function onConsole(level, text) {
 	if (text.startsWith('WebGPU ') && text.includes('Using Device')) {
 		device = text;
 	}
-	if (text.startsWith('CHECK PASS')) {
+	if (text === 'CHECK DEVICE without float32-filterable') {
+		float32FeatureDisabled = true;
+	} else if (text.startsWith('CHECK PASS')) {
 		passed.push(text);
 		if (text.includes('rendering device') && !text.endsWith(`| ${args.method}`)) {
 			problem(`The engine did not start with ${args.method}: ${text}`);
@@ -272,6 +299,9 @@ if (how === 'done') {
 	await new Promise((resolve) => {
 		setTimeout(resolve, 1000);
 	});
+	if (withoutFloat32Filterable && !float32FeatureDisabled) {
+		problem('The test did not get a device without float32-filterable');
+	}
 	for (const test of TESTS) {
 		if (![...passed, ...problems].some((line) => /^CHECK (PASS|FAIL) /.test(line) && line.slice(11).startsWith(`${test} |`))) {
 			problem(`No result from the test "${test}"`);
