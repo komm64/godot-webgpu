@@ -93,6 +93,8 @@ class RingBuffer {
 	}
 }
 
+const MAX_PENDING_INPUT_CHUNKS = 32;
+
 class GodotProcessor extends AudioWorkletProcessor {
 	constructor() {
 		super();
@@ -103,6 +105,7 @@ class GodotProcessor extends AudioWorkletProcessor {
 		this.output = null;
 		this.output_buffer = new Float32Array();
 		this.input = null;
+		this.pending_input_chunks = 0;
 		this.input_buffer = new Float32Array();
 		this.port.onmessage = (event) => {
 			const cmd = event.data['cmd'];
@@ -137,6 +140,8 @@ class GodotProcessor extends AudioWorkletProcessor {
 			this.notifier = null;
 		} else if (p_cmd === 'start_nothreads') {
 			this.output = new RingBuffer(p_data[0], p_data[0].length, false);
+		} else if (p_cmd === 'input_ack') {
+			this.pending_input_chunks = Math.max(0, this.pending_input_chunks - 1);
 		} else if (p_cmd === 'chunk') {
 			this.output.write(p_data);
 		}
@@ -161,8 +166,12 @@ class GodotProcessor extends AudioWorkletProcessor {
 				this.input_buffer = new Float32Array(chunk);
 			}
 			if (!this.threads) {
-				GodotProcessor.write_input(this.input_buffer, input);
-				this.port.postMessage({ 'cmd': 'input', 'data': this.input_buffer });
+				// A backgrounded main thread may not drain its MessagePort.
+				if (this.pending_input_chunks < MAX_PENDING_INPUT_CHUNKS) {
+					GodotProcessor.write_input(this.input_buffer, input);
+					this.port.postMessage({ 'cmd': 'input', 'data': this.input_buffer, 'time': currentTime });
+					this.pending_input_chunks++;
+				}
 			} else if (this.input.space_left() >= chunk) {
 				GodotProcessor.write_input(this.input_buffer, input);
 				this.input.write(this.input_buffer);

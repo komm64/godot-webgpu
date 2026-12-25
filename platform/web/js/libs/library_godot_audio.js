@@ -1223,6 +1223,7 @@ const _GodotAudio = {
 		/** @type {AudioContext} */
 		ctx: null,
 		input: null,
+		input_request: null,
 		driver: null,
 		interval: 0,
 
@@ -1306,10 +1307,24 @@ const _GodotAudio = {
 		},
 
 		create_input: function (callback) {
-			if (GodotAudio.input) {
-				return 0; // Already started.
+			if (GodotAudio.input || GodotAudio.input_request) {
+				return 0; // Already started or waiting for microphone permission.
+			}
+			const request = {};
+			GodotAudio.input_request = request;
+			function failed(error) {
+				if (GodotAudio.input_request === request) {
+					GodotAudio.input_request = null;
+					GodotRuntime.error('Error getting user media.', error);
+				}
 			}
 			function gotMediaInput(stream) {
+				if (GodotAudio.input_request !== request) {
+					// Capture was stopped while permission was pending.
+					stream.getTracks().forEach((track) => track.stop());
+					return;
+				}
+				GodotAudio.input_request = null;
 				try {
 					GodotAudio.input = GodotAudio.ctx.createMediaStreamSource(stream);
 					callback(GodotAudio.input);
@@ -1320,22 +1335,19 @@ const _GodotAudio = {
 			if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
 				navigator.mediaDevices.getUserMedia({
 					'audio': true,
-				}).then(gotMediaInput, function (e) {
-					GodotRuntime.error('Error getting user media.', e);
-				});
+				}).then(gotMediaInput, failed);
 			} else {
 				if (!navigator.getUserMedia) {
 					navigator.getUserMedia = navigator.webkitGetUserMedia || navigator.mozGetUserMedia;
 				}
 				if (!navigator.getUserMedia) {
+					GodotAudio.input_request = null;
 					GodotRuntime.error('getUserMedia not available.');
 					return 1;
 				}
 				navigator.getUserMedia({
 					'audio': true,
-				}, gotMediaInput, function (e) {
-					GodotRuntime.print(e);
-				});
+				}, gotMediaInput, failed);
 			}
 			return 0;
 		},
@@ -1343,6 +1355,7 @@ const _GodotAudio = {
 		close_async: function (resolve, reject) {
 			const ctx = GodotAudio.ctx;
 			GodotAudio.ctx = null;
+			GodotAudio.input_request = null;
 			// Audio was not initialized.
 			if (!ctx) {
 				resolve();
@@ -1607,13 +1620,29 @@ const _GodotAudio = {
 	godot_audio_input_start__sig: 'i',
 	godot_audio_input_start: function () {
 		return GodotAudio.create_input(function (input) {
-			input.connect(GodotAudio.driver.get_node());
+			const driver = GodotAudio.driver;
+			const node = driver.get_node();
+			if (node) {
+				input.connect(node);
+			} else {
+				// addModule() may still be loading the capture destination.
+				driver.promise.then(function () {
+					if (GodotAudio.input === input && GodotAudio.driver === driver) {
+						input.connect(driver.get_node());
+					}
+				}).catch(function (error) {
+					if (GodotAudio.input === input) {
+						GodotRuntime.error('Failed connecting audio input.', error);
+					}
+				});
+			}
 		});
 	},
 
 	godot_audio_input_stop__proxy: 'sync',
 	godot_audio_input_stop__sig: 'v',
 	godot_audio_input_stop: function () {
+		GodotAudio.input_request = null;
 		if (GodotAudio.input) {
 			const tracks = GodotAudio.input['mediaStream']['getTracks']();
 			for (let i = 0; i < tracks.length; i++) {
@@ -2051,7 +2080,7 @@ const GodotAudioWorklet = {
 						rpos = 0;
 					}
 					if (to_write) {
-						buffer.set(recv_buf.subarray(high, to_write), rpos);
+						buffer.set(recv_buf.subarray(high, high + to_write), rpos);
 					}
 					in_callback(from, recv_buf.length);
 					rpos += to_write;
@@ -2071,7 +2100,7 @@ const GodotAudioWorklet = {
 					'data': [buffer, p_in_size],
 				});
 				node.port.onmessage = function (event) {
-					if (!GodotAudioWorklet.worklet) {
+					if (GodotAudioWorklet.worklet !== node || !GodotAudio.ctx) {
 						return;
 					}
 					if (event.data['cmd'] === 'read') {
@@ -2081,6 +2110,11 @@ const GodotAudioWorklet = {
 							GodotAudioWorklet.worklet.port
 						);
 					} else if (event.data['cmd'] === 'input') {
+						// Release a credit even when dropping stale or oversized capture.
+						node.port.postMessage({ 'cmd': 'input_ack' });
+						if (GodotAudio.ctx.currentTime - event.data['time'] > 0.1) {
+							return;
+						}
 						const buf = event.data['data'];
 						if (buf.length > p_in_size) {
 							GodotRuntime.error('Input chunk is too big');
