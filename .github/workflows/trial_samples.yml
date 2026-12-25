@@ -1,0 +1,59 @@
+name: Trial bake samples
+
+on:
+  push:
+    branches: [trial-samples-r18]
+
+permissions:
+  contents: read
+
+jobs:
+  bake:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            .github
+            webgpu_tests
+            webgpu_site/samples
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Get the release, the demos and a software Vulkan
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v4.7.2-webgpu.18 -R $env:GITHUB_REPOSITORY -p '*windows-editor.zip' -p 'godot.web.template_release.wasm32.nothreads.zip' -D C:\t
+          Expand-Archive (Get-Item C:\t\*editor.zip) C:\t\ed
+          git init -q C:\t\demos
+          git -C C:\t\demos fetch -q --depth 1 https://github.com/godotengine/godot-demo-projects.git b761b4cd5718a7118f2c95eb55f181d0a5f004f1
+          git -C C:\t\demos checkout -q FETCH_HEAD
+          $c = (Get-Item 'C:\Program Files\Google\Chrome\Application\chrome.exe').FullName
+          "CHROME=$c" >> $env:GITHUB_ENV
+          $v = Get-ChildItem (Split-Path $c) -Recurse -Include vk_swiftshader.dll, vk_swiftshader_icd.json, vulkan-1.dll
+          $v.FullName
+          mkdir C:\t\vk | Out-Null
+          $v | Copy-Item -Destination C:\t\vk
+          Copy-Item C:\t\vk\vulkan-1.dll C:\t\ed
+          reg add HKLM\SOFTWARE\Khronos\Vulkan\Drivers /v C:\t\vk\vk_swiftshader_icd.json /t REG_DWORD /d 0 /f
+      - name: Bake and run
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+          SWEEP_GPU_FLAGS: --enable-features=Vulkan --use-vulkan=swiftshader --use-angle=swiftshader --use-webgpu-adapter=swiftshader --disable-dawn-features=tiered_adapter_limits
+        run: python .github/trial_samples.py C:\t\ed\godot.windows.editor.x86_64.exe C:\t\godot.web.template_release.wasm32.nothreads.zip C:\t\demos C:\t\out ${{ matrix.shard }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: samples-${{ matrix.shard }}
+          path: |
+            C:\t\out\packs\
+            C:\t\out\shots\
+          retention-days: 7
