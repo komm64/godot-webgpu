@@ -266,6 +266,7 @@ The patch numbers below correspond to `thirdparty/spirv-cross-wgsl/patches/`.
 | 0023 | Keep values of rebuilt uniforms uniform, so that they can guard barriers. |
 | 0024 | Declare local arrays as private variables, which Firefox reads correctly on Intel. |
 | 0025 | Emulate 32-bit extended arithmetic (carry, borrow and extended multiplication). |
+| 0026 | Pack stage I/O variables that share a location or use `Component` into `vec4` members. |
 
 **Binding allocation.** The driver uses at most four groups. The container
 assigns dense binding numbers within each set across stages. Push constants
@@ -456,7 +457,9 @@ The table groups related files by their role relative to `4.7.2-stable`.
   A storage image cannot use buffer emulation in only some stages. A storage
   image array cannot mix formats in a compute variant. Storage buffers visible
   to the vertex stage are read-only. Arrays sized by a specialization constant
-  are only allowed in workgroup memory.
+  are only allowed in workgroup memory. WGSL has no `early_fragment_tests`
+  qualifier, so fragment shaders with side effects can still run on
+  depth-occluded fragments.
 - **Rasterisation.** Only points, lines, triangles and line and triangle
   strips are supported. Points and lines are one pixel wide. Wireframe is
   unavailable. Depth bias applies only to triangles. Depth clamp requires

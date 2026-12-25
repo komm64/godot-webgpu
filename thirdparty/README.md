@@ -1116,6 +1116,9 @@ Patches:
   they are passed by pointer, in shaders with barriers, and beyond the 8192 bytes WGSL allows.
 - `0025-extended-arithmetic.patch` (Godot-specific): emulate 32-bit `OpIAddCarry`, `OpISubBorrow`,
   `OpUMulExtended`, and `OpSMulExtended` on scalars and vectors with 16-bit half-word multiplication helpers.
+- `0026-varying-components.patch` (Godot-specific): pack stage I/O variables that share a location or
+  use a non-zero `Component` decoration into `vec4` struct members, with `packed_locations` and
+  `get_packed_locations()` to keep vertex outputs and fragment inputs in agreement.
 
 
 ## spirv-headers
