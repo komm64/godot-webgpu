@@ -181,6 +181,139 @@ const GPUTextureUsage = {};
         sweep.write_summary_md(self.root, [dict(result, name="still", export_ok=True)], None)
         self.assertIn("[first](shot.png)", (self.root / "summary.md").read_text())
 
+    def test_check_project_detection(self):
+        yes = self.root / "yes"
+        yes.mkdir()
+        (yes / "helper.gd").write_text('func f():\n\tprint("Thing check: passed")\n')
+        no = self.root / "no"
+        no.mkdir()
+        (no / "main.gd").write_text('func f():\n\tprint("ok")\n')
+        empty = self.root / "empty"
+        empty.mkdir()
+        self.assertTrue(sweep.is_check_project(yes))
+        self.assertFalse(sweep.is_check_project(no))
+        self.assertFalse(sweep.is_check_project(empty))
+
+        tests_root = Path(__file__).resolve().parents[1]
+        for name in ("render_state", "texture_access", "texture_array_upload", "texture_transfer", "vertex_streams"):
+            self.assertTrue(sweep.is_check_project(tests_root / name), name)
+        for name in ("readback_check", "gpu_churn", "depth_texture"):
+            self.assertFalse(sweep.is_check_project(tests_root / name), name)
+
+    def test_check_result_in_summary(self):
+        passed = sweep.map_check_json(
+            {"frames": 3, "result": "Render state check: passed", "first_errors": []}, self.root
+        )
+        warned = sweep.map_check_json(
+            {"frames": 3, "warnings": 1, "result": "Texture transfer check: passed",
+             "first_errors": ["[warn] ERROR: expected skip"]}, self.root
+        )
+        failed = sweep.map_check_json(
+            {"frames": 3, "js_errors": 1, "result": "Render state check: FAILED (a)",
+             "first_errors": ["Render state check: FAILED (a)", "FAILED: a: got 1 expected 2"]}, self.root
+        )
+        gpu_bad = sweep.map_check_json(
+            {"frames": 3, "gpu_errors": 1, "result": "Render state check: passed",
+             "first_errors": ["[gpu] validation error"]}, self.root
+        )
+        normal = sweep.map_check_json({"frames": 3, "first_errors": []}, self.root)
+        self.assertEqual(passed["result"], "Render state check: passed")
+        self.assertIsNone(normal["result"])
+
+        rows = [
+            dict(passed, name="passed", export_ok=True),
+            dict(warned, name="warned", export_ok=True),
+            dict(failed, name="failed", export_ok=True),
+            dict(gpu_bad, name="gpu_bad", export_ok=True),
+            dict(normal, name="normal", export_ok=True),
+        ]
+        sweep.write_summary_md(self.root, rows, None)
+        md = (self.root / "summary.md").read_text()
+        self.assertIn("| passed | ok | 3 (0) | - | 0 | 0 | - | Render state check: passed |", md)
+        self.assertIn("| warned | ok | 3 (0) | - | 0 | 0 | - | Texture transfer check: passed; [warn] ERROR: expected skip |", md)
+        self.assertIn("| failed | ok | 3 (0) | - | 0 | 1 | - | Render state check: FAILED (a); FAILED: a: got 1 expected 2 |", md)
+        self.assertIn("| gpu_bad | ok | 3 (0) | - | 1 | 0 | - | [gpu] validation error |", md)
+        self.assertIn("| normal | ok | 3 (0) | - | 0 | 0 | - | - |", md)
+
+    def test_check_result_evaluation(self):
+        runner = Path(__file__).with_name("check.mjs").read_text()
+        code = runner[runner.index("const WARNING_RE ="):runner.index("// A leak:")] + """
+const assert = require('node:assert/strict');
+
+// Engine ERROR: before passed becomes a warning; after passed stays an error.
+let out = evaluateErrors({
+    jsErrors: ['ERROR: intentional skip', '   at: fn (driver.cpp:1)', 'WARNING: mild'],
+    expectResult: true,
+    resultLine: 'Texture transfer check: passed',
+    resultErrorIdx: 2,
+});
+assert.equal(out.js_errors, 0);
+assert.equal(out.gpu_errors, 0);
+assert.equal(out.warnings, 2);
+assert.equal(out.result, 'Texture transfer check: passed');
+
+out = evaluateErrors({
+    jsErrors: ['ERROR: before', 'ERROR: after'],
+    expectResult: true,
+    resultLine: 'Texture transfer check: passed',
+    resultErrorIdx: 1,
+});
+assert.equal(out.js_errors, 1);
+assert.equal(out.warnings, 1);
+assert.deepEqual(out.first_errors, ['[js] ERROR: after', '[warn] ERROR: before']);
+
+// Uncaught JS exceptions and uncaptured WebGPU errors stay failures even before passed.
+out = evaluateErrors({
+    gpuErrors: ['Validation failed'],
+    uncaughtErrors: ['ERROR: uncaught boom'],
+    jsErrors: ['ERROR: intentional'],
+    expectResult: true,
+    resultLine: 'Render state check: passed',
+    resultErrorIdx: 1,
+});
+assert.equal(out.gpu_errors, 1);
+assert.equal(out.js_errors, 1);
+assert.equal(out.warnings, 1);
+
+// FAILED puts the result line and FAILED: lines first, ahead of earlier noise.
+out = evaluateErrors({
+    jsErrors: ['WARNING: noisy', 'ERROR: earlier error'],
+    expectResult: true,
+    resultLine: 'Render state check: FAILED (a, b)',
+    resultErrorIdx: 2,
+    failedLines: ['FAILED: a: got 1 expected 2', 'FAILED: b: got 3 expected 4'],
+});
+assert.equal(out.js_errors, 2);
+assert.equal(out.result, 'Render state check: FAILED (a, b)');
+assert.deepEqual(out.first_errors.slice(0, 3), [
+    'Render state check: FAILED (a, b)',
+    'FAILED: a: got 1 expected 2',
+    'FAILED: b: got 3 expected 4',
+]);
+
+// Missing result line is a failure with the expected message first.
+out = evaluateErrors({
+    jsErrors: ['WARNING: noisy'],
+    expectResult: true,
+    resultLine: null,
+});
+assert.equal(out.js_errors, 1);
+assert.equal(out.result, null);
+assert.equal(out.first_errors[0], 'No result line from the check project');
+
+// Without --expect-result, nothing changes and result is null.
+out = evaluateErrors({
+    jsErrors: ['ERROR: real error'],
+    expectResult: false,
+    resultLine: 'Render state check: passed',
+    resultErrorIdx: 1,
+});
+assert.equal(out.js_errors, 1);
+assert.equal(out.warnings, 0);
+assert.equal(out.result, null);
+"""
+        subprocess.run(["node", "-e", code], check=True)
+
     def test_forward_plus_fallback_is_an_error(self):
         runner = Path(__file__).with_name("check.mjs").read_text()
         code = runner[runner.index("const WARNING_RE ="):runner.index("// A leak:")] + """

@@ -156,6 +156,14 @@ FORWARD_PLUS_ONLY = {
 }
 
 
+def is_check_project(project_dir: Path) -> bool:
+    """Return True if any .gd script in project_dir prints a check result line."""
+    for script in project_dir.glob("*.gd"):
+        if script.is_file() and "check: passed" in script.read_text(encoding="utf-8", errors="replace"):
+            return True
+    return False
+
+
 def unsupported_reason(rel: str, forward_plus: bool = False) -> str | None:
     if rel in FORWARD_PLUS_ONLY and not forward_plus:
         return "needs Forward+ (fails on Mobile upstream too)"
@@ -552,6 +560,7 @@ def map_check_json(data: dict, out_dir: Path) -> dict:
         "env_errors": int(data.get("env_errors") or 0),
         "warnings": int(data.get("warnings") or 0),
         "first_errors": list(data.get("first_errors") or [])[:5],
+        "result": data.get("result"),
         "shot": shot_rel,
         "shot_source": data.get("shot_source"),
         "gpu_live": data.get("gpu_live"),
@@ -566,6 +575,7 @@ def run_check(
     max_seconds: float,
     shot_path: Path,
     out_dir: Path,
+    expect_result: bool = False,
 ) -> dict:
     cmd = [
         "node",
@@ -581,7 +591,9 @@ def run_check(
         "--shot",
         str(shot_path),
     ]
-    timeout_sec = int(max(seconds, max_seconds)) + 90
+    if expect_result:
+        cmd.append("--expect-result")
+    timeout_sec = int(max_seconds + seconds if expect_result else max(seconds, max_seconds)) + 90
     try:
         proc = subprocess.run(
             cmd,
@@ -804,6 +816,9 @@ def write_summary_md(out_dir: Path, results: list[dict], diffs: dict[str, dict] 
         errs = "; ".join(md_escape(e) for e in (item.get("first_errors") or [])[:5]) or "-"
         if item.get("skipped"):
             errs = item["skipped"]
+        elif item.get("result") and not is_failure(item):
+            res = md_escape(item["result"])
+            errs = res if errs == "-" else f"{res}; {errs}"
         if diffs is not None:
             diff = diffs.get(item["name"], {"status": "new", "reasons": []})
             status = diff["status"].upper()
@@ -922,6 +937,7 @@ def main(argv: list[str] | None = None) -> int:
 
     demos = discover_demos(demos_dir, args.filter)
     print(f"Discovered {len(demos)} demo(s) under {demos_dir}")
+    check_projects = {name for name, _, src_dir in demos if is_check_project(src_dir)}
     reasons = {name: unsupported_reason(rel, args.fork_forward_plus) for name, rel, _ in demos}
     skipped = {name: reason for name, reason in reasons.items() if reason}
     demos_to_export = [d for d in demos if d[0] not in skipped]
@@ -985,7 +1001,8 @@ def main(argv: list[str] | None = None) -> int:
             for visit in range(repeat):
                 entry_name = name if repeat == 1 else f"{name}#{visit}"
                 shot_path = shots_dir / (f"{name}.png" if repeat == 1 else f"{name}_{visit}.png")
-                print(f"[run] {entry_name} ({args.seconds}s)", flush=True)
+                expect_result = not safari and name in check_projects
+                print(f"[run] {entry_name} ({'check' if expect_result else f'{args.seconds}s'})", flush=True)
                 if safari:
                     check = run_safari_check(
                         check_safari_py, args.webdriver_port, url, args.seconds,
@@ -994,7 +1011,7 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     check = run_check(
                         check_mjs, args.cdp_port, url, args.seconds, args.max_seconds,
-                        shot_path, out_dir,
+                        shot_path, out_dir, expect_result=expect_result,
                     )
                 results.append(
                     {
@@ -1009,6 +1026,7 @@ def main(argv: list[str] | None = None) -> int:
                         "env_errors": check.get("env_errors", 0),
                         "warnings": check.get("warnings", 0),
                         "first_errors": check["first_errors"],
+                        "result": check.get("result"),
                         "shot": check["shot"],
                         "shot_source": check.get("shot_source"),
                         "gpu_live": check.get("gpu_live"),
