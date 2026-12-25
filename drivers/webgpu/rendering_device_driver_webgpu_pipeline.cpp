@@ -200,6 +200,16 @@ static WGPUBlendOperation _blend_op_to_wgpu(RDD::BlendOperation p_op) {
 	}
 }
 
+static WGPUBlendComponent _blend_component_to_wgpu(RDD::BlendOperation p_op, RDD::BlendFactor p_src, RDD::BlendFactor p_dst) {
+	WGPUBlendComponent component = WGPU_BLEND_COMPONENT_INIT;
+	component.operation = _blend_op_to_wgpu(p_op);
+	// Minimum and maximum ignore the factors, and WebGPU accepts only One there.
+	const bool ignores_factors = p_op == RDD::BLEND_OP_MINIMUM || p_op == RDD::BLEND_OP_MAXIMUM;
+	component.srcFactor = ignores_factors ? WGPUBlendFactor_One : _blend_factor_to_wgpu(p_src);
+	component.dstFactor = ignores_factors ? WGPUBlendFactor_One : _blend_factor_to_wgpu(p_dst);
+	return component;
+}
+
 static bool _primitive_to_wgpu(RDD::RenderPrimitive p_prim, WGPUPrimitiveTopology &r_topology, bool &r_is_strip) {
 	r_is_strip = false;
 	switch (p_prim) {
@@ -729,6 +739,9 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	const bool rounded = TEXTURE_SAMPLES_COUNT[p_multisample_state.sample_count] != sample_count;
 	const uint32_t sample_mask = (rounded || p_multisample_state.sample_mask.is_empty()) ? 0xFFFFFFFFU : p_multisample_state.sample_mask[0];
 	const bool alpha_to_coverage = p_multisample_state.enable_alpha_to_coverage;
+	if (p_multisample_state.enable_alpha_to_one) {
+		WARN_PRINT_ONCE("WebGPU: alpha to one is not supported.");
+	}
 
 	// Vertex format bindings.
 	LocalVector<VertexFormat::Binding> vertex_bindings;
@@ -796,7 +809,8 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	LocalVector<bool> color_target_has_blend;
 
 	const bool has_attachments = _subpass_has_attachments(*rp, sp);
-	const bool needs_empty_fragment = !has_fragment && has_attachments && !sp.color_references.is_empty();
+	// The pipeline must have the color targets of the pass. One without attachments gets a placeholder.
+	const bool needs_empty_fragment = !has_fragment && (!has_attachments || !sp.color_references.is_empty());
 	if (has_fragment || needs_empty_fragment) {
 		const uint32_t target_count = has_attachments ? sp.color_references.size() : 1;
 		color_targets.resize(target_count);
@@ -847,16 +861,19 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 			}
 			color_targets[p_target_idx].writeMask = mask;
 
-			if (p_ba.enable_blend) {
-				WGPUBlendState &bs = blend_states[p_target_idx];
-				bs.color.srcFactor = _blend_factor_to_wgpu(p_ba.src_color_blend_factor);
-				bs.color.dstFactor = _blend_factor_to_wgpu(p_ba.dst_color_blend_factor);
-				bs.color.operation = _blend_op_to_wgpu(p_ba.color_blend_op);
-				bs.alpha.srcFactor = _blend_factor_to_wgpu(p_ba.src_alpha_blend_factor);
-				bs.alpha.dstFactor = _blend_factor_to_wgpu(p_ba.dst_alpha_blend_factor);
-				bs.alpha.operation = _blend_op_to_wgpu(p_ba.alpha_blend_op);
-				color_target_has_blend[p_target_idx] = true;
+			// WebGPU rejects a blend state on formats that can't blend. Other APIs ignore it on integer ones.
+			const WGPUTextureFormat format = color_targets[p_target_idx].format;
+			if (!p_ba.enable_blend || _wgpu_format_is_uint(format) || _wgpu_format_is_sint(format)) {
+				return;
 			}
+			if (!features.float32_blendable && (format == WGPUTextureFormat_R32Float || format == WGPUTextureFormat_RG32Float || format == WGPUTextureFormat_RGBA32Float)) {
+				WARN_PRINT_ONCE("WebGPU: this device cannot blend 32-bit float color attachments. Draws replace their contents instead.");
+				return;
+			}
+			WGPUBlendState &bs = blend_states[p_target_idx];
+			bs.color = _blend_component_to_wgpu(p_ba.color_blend_op, p_ba.src_color_blend_factor, p_ba.dst_color_blend_factor);
+			bs.alpha = _blend_component_to_wgpu(p_ba.alpha_blend_op, p_ba.src_alpha_blend_factor, p_ba.dst_alpha_blend_factor);
+			color_target_has_blend[p_target_idx] = true;
 		};
 
 		// Slot i is color target i; p_color_attachments[i] is the framebuffer

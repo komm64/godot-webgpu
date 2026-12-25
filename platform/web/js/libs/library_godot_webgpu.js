@@ -36,7 +36,8 @@ const GodotWebGPU = {
 		// runtime destroys emdawnwebgpu's event table, so a completion that
 		// arrives later must not enter the module: it reads out of bounds.
 		addAtExit('_emwgpuOnCreateComputePipelineCompleted = _emwgpuOnCreateRenderPipelineCompleted = '
-			+ '_emwgpuOnMapAsyncCompleted = _emwgpuOnPopErrorScopeCompleted = _emwgpuOnWorkDoneCompleted = () => {};');
+			+ '_emwgpuOnMapAsyncCompleted = _emwgpuOnPopErrorScopeCompleted = _emwgpuOnWorkDoneCompleted = () => {};'
+			+ 'GodotWebGPU.exited = true;');
 		return 'GodotWebGPU.detectJSPI(); GodotWebGPU.patchViewUsage(); GodotWebGPU.wrapCallbacks();';
 	},
 	$GodotWebGPU: {
@@ -50,6 +51,7 @@ const GodotWebGPU = {
 		suspended: false,
 		nested: 0,
 		getRawFunc: null,
+		exited: false,
 
 		// Runs before createWasm(), in threads too. Safari 26 has WebGPU but no JSPI: nothing suspends
 		// there, so imports stay as they are and exports only have to return a promise.
@@ -89,7 +91,7 @@ const GodotWebGPU = {
 		// An error in a promise only reaches 'unhandledrejection'. Throw it where window.onerror sees it,
 		// as without JSPI. emscripten_force_exit() throws an ExitStatus, which is no error.
 		rethrow: function (p_err) {
-			if (p_err.name !== 'ExitStatus') {
+			if (p_err?.name !== 'ExitStatus') { // A promise can also be rejected without a reason.
 				queueMicrotask(() => {
 					throw p_err;
 				});
@@ -279,6 +281,18 @@ const GodotWebGPU = {
 	godot_js_webgpu_has_feature__sig: 'ipp',
 	godot_js_webgpu_has_feature: function (p_device, p_name) {
 		return WebGPU.getJsObject(p_device).features.has(GodotRuntime.parseString(p_name)) ? 1 : 0;
+	},
+
+	// emdawnwebgpu can't report the loss of a device that the page created. As with its own completions,
+	// p_callback may run during a wait: it can end the wait, but must not run scripts.
+	godot_js_webgpu_on_device_lost__deps: ['$WebGPU'],
+	godot_js_webgpu_on_device_lost__sig: 'vppp',
+	godot_js_webgpu_on_device_lost: function (p_device, p_callback, p_userdata) {
+		WebGPU.getJsObject(p_device).lost.then(() => {
+			if (!GodotWebGPU.exited) {
+				GodotWebGPU.getRawFunc(p_callback)(p_userdata);
+			}
+		});
 	},
 
 	// Browsers without extended tone mapping ignore the member and would clip HDR to SDR.

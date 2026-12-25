@@ -460,6 +460,7 @@ bool RenderingShaderContainerWebGPU::get_webgpu_manifest(WebGPUShaderManifest &r
 		ERR_FAIL_COND_V(ud.wgpu_binding >= MAX_BINDING || ud.binding_count > MAX_BINDING - ud.wgpu_binding, false);
 		ERR_FAIL_COND_V(ud.binding_stages_offset > stages_count || ud.binding_count > stages_count - ud.binding_stages_offset, false);
 		ERR_FAIL_COND_V(ud.depth_alias_binding != UINT32_MAX && ud.depth_alias_binding >= MAX_BINDING, false);
+		ERR_FAIL_COND_V(ud.storage_format >= RDC::DATA_FORMAT_MAX, false);
 		ERR_FAIL_COND_V(RDC::UniformType(ud.rd_type) == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE && (ud.binding_count % 2) != 0, false);
 	}
 

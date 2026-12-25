@@ -58,6 +58,7 @@ extern "C" void godot_js_webgpu_release();
 extern "C" int godot_js_webgpu_buffer_read_sync(WGPUDevice p_device, WGPUBuffer p_buffer, uint32_t p_offset, uint32_t p_size, uint8_t *p_dst); // Same, through a canvas.
 extern "C" int godot_js_webgpu_has_feature(WGPUDevice p_device, const char *p_name); // library_godot_webgpu.js.
 extern "C" void godot_js_webgpu_next_view_swizzle(const char *p_code); // Same, consumed by the next createView.
+extern "C" void godot_js_webgpu_on_device_lost(WGPUDevice p_device, void (*p_callback)(void *), void *p_userdata); // Same, calls back at most once.
 
 static void _work_done_callback(WGPUQueueWorkDoneStatus p_status, void *p_userdata1, void *p_userdata2) {
 	RenderingDeviceDriverWebGPU::_on_work_done(p_status, static_cast<RenderingDeviceDriverWebGPU::WorkDoneContext *>(p_userdata1));
@@ -171,15 +172,44 @@ void RenderingDeviceDriverWebGPU::_on_work_done(WGPUQueueWorkDoneStatus p_status
 	driver->_drain_retire_list(driver->device_lost);
 	driver->_prune_completed_submissions(p_ctx);
 	driver->_ensure_retirement_progress();
-	if (driver->awaited_generation != 0 && (driver->device_lost || driver->completed_generation >= driver->awaited_generation)) {
-		driver->awaited_generation = 0;
+	driver->_release_waits();
+	memdelete(p_ctx);
+}
+
+// Lets go on what waits for a generation that is done. After a device loss nothing has to wait.
+void RenderingDeviceDriverWebGPU::_release_waits() {
+	if (awaited_generation != 0 && (device_lost || completed_generation >= awaited_generation)) {
+		awaited_generation = 0;
 		godot_js_webgpu_resume();
 	}
-	if (driver->held_generation != 0 && (driver->device_lost || driver->completed_generation >= driver->held_generation)) {
-		driver->held_generation = 0;
+	if (held_generation != 0 && (device_lost || completed_generation >= held_generation)) {
+		held_generation = 0;
 		godot_js_webgpu_release();
 	}
-	memdelete(p_ctx);
+	if (device_lost && awaited_pipeline_jobs > 0) {
+		// The jobs can still finish, and must not resume a second time.
+		for (PipelineJob *job : pipeline_jobs) {
+			job->awaited = false;
+		}
+		awaited_pipeline_jobs = 0;
+		godot_js_webgpu_resume();
+	}
+}
+
+// The browser reports finished work as successful after a loss too, so only this tells them apart.
+void RenderingDeviceDriverWebGPU::_on_device_lost(void *p_ctx) {
+	WorkDoneContext *ctx = static_cast<WorkDoneContext *>(p_ctx);
+	RenderingDeviceDriverWebGPU *driver = ctx->driver;
+	memdelete(ctx);
+	if (!driver) {
+		return; // The engine is done with the device.
+	}
+	driver->device_lost_context = nullptr;
+	if (!driver->device_lost) {
+		driver->device_lost = true;
+		ERR_PRINT("WebGPU: the device was lost. Nothing can be rendered until the page is reloaded.");
+	}
+	driver->_release_waits();
 }
 
 void RenderingDeviceDriverWebGPU::_destroy_and_release(RetiredResource::Kind p_kind, void *p_handle) {
@@ -299,7 +329,8 @@ Error RenderingDeviceDriverWebGPU::_submit_and_signal(Fence *p_fence, WGPUComman
 		if (p_cmd_buf) {
 			wgpuCommandBufferRelease(p_cmd_buf);
 		}
-		ERR_FAIL_V_MSG(FAILED, "WebGPU: cannot submit because the device was lost.");
+		ERR_PRINT_ONCE("WebGPU: cannot submit because the device was lost."); // Not in every frame.
+		return FAILED;
 	}
 	WGPUQueue queue = context_driver ? context_driver->wgpu_queue() : nullptr;
 	if (!queue) {
@@ -388,8 +419,10 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 	features.bgra8unorm_storage = wgpuDeviceHasFeature(device, WGPUFeatureName_BGRA8UnormStorage) != 0;
 	features.depth32float_stencil8 = wgpuDeviceHasFeature(device, WGPUFeatureName_Depth32FloatStencil8) != 0;
 	features.texture_compression_bc = wgpuDeviceHasFeature(device, WGPUFeatureName_TextureCompressionBC) != 0;
+	features.texture_compression_bc_sliced_3d = wgpuDeviceHasFeature(device, WGPUFeatureName_TextureCompressionBCSliced3D) != 0;
 	features.texture_compression_etc2 = wgpuDeviceHasFeature(device, WGPUFeatureName_TextureCompressionETC2) != 0;
 	features.texture_compression_astc = wgpuDeviceHasFeature(device, WGPUFeatureName_TextureCompressionASTC) != 0;
+	features.texture_compression_astc_sliced_3d = wgpuDeviceHasFeature(device, WGPUFeatureName_TextureCompressionASTCSliced3D) != 0;
 	features.timestamp_query = wgpuDeviceHasFeature(device, WGPUFeatureName_TimestampQuery) != 0;
 	features.indirect_first_instance = wgpuDeviceHasFeature(device, WGPUFeatureName_IndirectFirstInstance) != 0;
 	features.depth_clip_control = wgpuDeviceHasFeature(device, WGPUFeatureName_DepthClipControl) != 0;
@@ -414,6 +447,10 @@ Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t 
 	fdm_capabilities = FragmentDensityMapCapabilities();
 
 	_push_ring_init();
+
+	device_lost_context = memnew(WorkDoneContext);
+	device_lost_context->driver = this;
+	godot_js_webgpu_on_device_lost(device, _on_device_lost, device_lost_context);
 
 	return OK;
 }
@@ -1432,6 +1469,10 @@ static uint32_t _wgpu_format_channel_count(WGPUTextureFormat p_format) {
 		case WGPUTextureFormat_R32Float:
 		case WGPUTextureFormat_R32Uint:
 		case WGPUTextureFormat_R32Sint:
+		case WGPUTextureFormat_BC4RUnorm:
+		case WGPUTextureFormat_BC4RSnorm:
+		case WGPUTextureFormat_EACR11Unorm:
+		case WGPUTextureFormat_EACR11Snorm:
 			return 1;
 		case WGPUTextureFormat_RG8Unorm:
 		case WGPUTextureFormat_RG8Snorm:
@@ -1443,7 +1484,14 @@ static uint32_t _wgpu_format_channel_count(WGPUTextureFormat p_format) {
 		case WGPUTextureFormat_RG32Float:
 		case WGPUTextureFormat_RG32Uint:
 		case WGPUTextureFormat_RG32Sint:
+		case WGPUTextureFormat_BC5RGUnorm:
+		case WGPUTextureFormat_BC5RGSnorm:
+		case WGPUTextureFormat_EACRG11Unorm:
+		case WGPUTextureFormat_EACRG11Snorm:
 			return 2;
+		case WGPUTextureFormat_RG11B10Ufloat:
+		case WGPUTextureFormat_RGB9E5Ufloat:
+			return 3;
 		default:
 			return 4;
 	}
@@ -1635,6 +1683,12 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 			break;
 		default:
 			ERR_FAIL_V_MSG(TextureID(), vformat("WebGPU: invalid texture type %d.", int(p_format.texture_type)));
+	}
+
+	if (dim == WGPUTextureDimension_3D && wgpu_format >= WGPUTextureFormat_BC1RGBAUnorm && wgpu_format <= WGPUTextureFormat_ASTC12x12UnormSrgb) {
+		const bool supported = (wgpu_format <= WGPUTextureFormat_BC7RGBAUnormSrgb && features.texture_compression_bc_sliced_3d) ||
+				(wgpu_format >= WGPUTextureFormat_ASTC4x4Unorm && features.texture_compression_astc_sliced_3d);
+		ERR_FAIL_COND_V_MSG(!supported, TextureID(), vformat("WebGPU: this device cannot create 3D textures with the compressed format %s. Use an uncompressed format.", FORMAT_NAMES[p_format.format]));
 	}
 
 	WGPUTextureUsage wgpu_usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
@@ -2376,7 +2430,8 @@ Error RenderingDeviceDriverWebGPU::fence_wait(FenceID p_fence) {
 
 	_register_work_done(fence->generation);
 	if (device_lost) {
-		ERR_FAIL_V_MSG(FAILED, "WebGPU: fence_wait failed because the device was lost.");
+		ERR_PRINT_ONCE("WebGPU: fence_wait failed because the device was lost.");
+		return FAILED;
 	}
 	if (completed_generation >= fence->generation) {
 		return _resolve_readbacks(fence->generation);
@@ -3612,7 +3667,7 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 			}
 			const uint32_t slice = (dyn_idx < slot.dynamic_slices.size()) ? slot.dynamic_slices[dyn_idx] : b.buffer->slice;
 			dyn_idx++;
-			if (b.has_dynamic_offset) {
+			if (shader->has_dynamic_offset(g, b_idx)) {
 				dyn_offsets.push_back(uint32_t(uint64_t(slice) * b.buffer->slice_stride));
 			}
 		}
@@ -3807,7 +3862,7 @@ bool RenderingDeviceDriverWebGPU::_prepare_compute_dispatch(ReplayState &r_state
 			}
 			const uint32_t slice = (dyn_idx < slot.dynamic_slices.size()) ? slot.dynamic_slices[dyn_idx] : b.buffer->slice;
 			dyn_idx++;
-			if (b.has_dynamic_offset) {
+			if (shader->has_dynamic_offset(g, b_idx)) {
 				dyn_offsets.push_back(uint32_t(uint64_t(slice) * b.buffer->slice_stride));
 			}
 		}
@@ -3953,7 +4008,19 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 					if (err != OK) {
 						return err;
 					}
-					wgpuCommandEncoderCopyBufferToBuffer(r_state.encoder, src->gpu, src_off, dst->gpu, dst_off, copy_size);
+					if (src == dst) {
+						// WebGPU rejects copies within one buffer, also between separate ranges.
+						WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+						desc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+						desc.size = copy_size;
+						WGPUBuffer temporary = wgpuDeviceCreateBuffer(device, &desc);
+						ERR_FAIL_NULL_V(temporary, FAILED);
+						wgpuCommandEncoderCopyBufferToBuffer(r_state.encoder, src->gpu, src_off, temporary, 0, copy_size);
+						wgpuCommandEncoderCopyBufferToBuffer(r_state.encoder, temporary, 0, dst->gpu, dst_off, copy_size);
+						_retire_resource(RetiredResource::KIND_BUFFER, temporary, submitted_generation + 1);
+					} else {
+						wgpuCommandEncoderCopyBufferToBuffer(r_state.encoder, src->gpu, src_off, dst->gpu, dst_off, copy_size);
+					}
 					if (dst->readback) {
 						_queue_readback(dst, dst_off, copy_size);
 					}
@@ -4476,7 +4543,11 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 			} break;
 
 			case WebGPUCommandList::CmdType::BIND_VERTEX_BUFFERS: {
-				ERR_FAIL_COND_V(cmd.data_count > MIN(limits.maxVertexBuffers, ReplayState::MAX_VERTEX_BUFFERS), ERR_INVALID_DATA);
+				if (cmd.data_count > MIN(limits.maxVertexBuffers, ReplayState::MAX_VERTEX_BUFFERS)) {
+					// No pipeline exists for so many either, so only these draws are left out.
+					ERR_PRINT_ONCE(vformat("WebGPU: a draw needs %d vertex buffers, but this device has %d.", cmd.data_count, limits.maxVertexBuffers));
+					break;
+				}
 				r_state.vertex_count = MAX(r_state.vertex_count, cmd.data_count);
 				const WebGPUCommandList::VertexBufferBinding *bindings = p_cmd_list.get_array<WebGPUCommandList::VertexBufferBinding>(cmd.data_offset);
 				for (uint32_t b = 0; b < cmd.data_count; b++) {
@@ -4804,7 +4875,7 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 			for (WebGPUCommandList &list : lists) {
 				ids.push_back(CommandBufferID(&list));
 			}
-			ERR_FAIL_COND_MSG(_execute(ids, nullptr, false, &writes) != OK, "WebGPU: transfer submission failed.");
+			ERR_FAIL_COND_MSG(_execute(ids, nullptr, false, &writes) != OK && !device_lost, "WebGPU: transfer submission failed.");
 		});
 		return OK;
 	}
@@ -4815,7 +4886,8 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 
 Error RenderingDeviceDriverWebGPU::_execute(VectorView<CommandBufferID> p_cmd_buffers, Fence *p_fence, bool p_present, const LocalVector<StagingWrite> *p_writes) {
 	if (device_lost) {
-		ERR_FAIL_V_MSG(FAILED, "WebGPU: cannot execute commands because the device was lost.");
+		ERR_PRINT_ONCE("WebGPU: cannot execute commands because the device was lost.");
+		return FAILED;
 	}
 	WGPUQueue queue = context_driver ? context_driver->wgpu_queue() : nullptr;
 	ERR_FAIL_NULL_V_MSG(queue, FAILED, "WebGPU: cannot execute commands without a valid queue.");
@@ -5027,7 +5099,8 @@ void RenderingDeviceDriverWebGPU::_swap_chain_configure(SwapChain *p_swap_chain)
 	config.usage = WGPUTextureUsage_RenderAttachment;
 	config.width = p_swap_chain->width;
 	config.height = p_swap_chain->height;
-	config.alphaMode = WGPUCompositeAlphaMode_Opaque;
+	// With per-pixel transparency the page shows through, as the desktop does on Windows.
+	config.alphaMode = OS::get_singleton()->is_layered_allowed() ? WGPUCompositeAlphaMode_Premultiplied : WGPUCompositeAlphaMode_Opaque;
 	config.presentMode = WGPUPresentMode_Fifo;
 	WGPUSurfaceColorManagement color_management = WGPU_SURFACE_COLOR_MANAGEMENT_INIT;
 	if (p_swap_chain->wgpu_format != p_swap_chain->sdr_format) { // HDR.
@@ -6451,6 +6524,9 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 		}
 	}
 	pending_submissions.clear();
+	if (device_lost_context) {
+		device_lost_context->driver = nullptr;
+	}
 	// Other rendering devices share the loop, so leave no hold behind.
 	if (held_generation != 0) {
 		godot_js_webgpu_release();
