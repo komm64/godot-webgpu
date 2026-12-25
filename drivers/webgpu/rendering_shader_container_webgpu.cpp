@@ -95,6 +95,7 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 		bool any_int = false;
 		bool any_comparison_sampler = false;
 		bool any_filtering_sampler = false;
+		bool used = false;
 		bool vertex_used = false;
 		uint32_t depth_stages = 0;
 		uint32_t non_depth_stages = 0;
@@ -348,9 +349,8 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 			acc.any_sampled |= usage.sampled;
 			acc.any_loaded |= usage.loaded;
 			if (!usage.used_elements.is_empty()) {
-				if (is_vertex_stage) {
-					acc.vertex_used = true;
-				}
+				acc.used = true;
+				acc.vertex_used |= is_vertex_stage;
 				if (rtype == RDC::UNIFORM_TYPE_TEXTURE || rtype == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE || rtype == RDC::UNIFORM_TYPE_INPUT_ATTACHMENT) {
 					if (usage.is_depth) {
 						acc.depth_stages |= stage_bit;
@@ -485,8 +485,8 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 					: uint32_t(WEBGPU_SAMPLER_KIND_FILTERING);
 		}
 
-		if ((rtype == RDC::UNIFORM_TYPE_STORAGE_BUFFER || rtype == RDC::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC) && acc.vertex_used) {
-			ud.writable = 0U;
+		if ((rtype == RDC::UNIFORM_TYPE_STORAGE_BUFFER || rtype == RDC::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC) && (acc.vertex_used || !acc.used)) {
+			ud.writable = 0U; // A writable binding that no stage uses would still clash with other uses in the pass.
 		}
 
 		if (rtype == RDC::UNIFORM_TYPE_IMAGE) {
