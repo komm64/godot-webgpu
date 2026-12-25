@@ -46,8 +46,9 @@ const LINEAR_FILTER_TOL := 1.0 / 128.0
 # Absolute tolerance for depth formats (1 step of D16_UNORM = 1/65535).
 const DEPTH_TOL := 1.0 / 65535.0
 # WebGPU stores 16-bit normalized render targets and storage images as half
-# floats (11-bit significand, rounding error <= 1/2048 on [-1, 1]).
-const WEB_NORM16_TOL := 1.0 / 2048.0
+# floats (11-bit significand). GPUs may truncate instead of rounding to nearest,
+# so the error is up to 1/2048 on [-1, 1], plus one step of the 16-bit readback.
+const WEB_NORM16_TOL := 1.0 / 2048.0 + 1.0 / 32767.0
 
 var _rd: RenderingDevice
 var _adapter_name := ""
