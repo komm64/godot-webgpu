@@ -13,4 +13,3 @@ struct WGPUBufferDescriptor { uint64_t usage; uint64_t size; };
 enum { WGPUBufferUsage_CopySrc = 4, WGPUBufferUsage_CopyDst = 8 };
 WGPUBuffer wgpuDeviceCreateBuffer(WGPUDevice device, const WGPUBufferDescriptor *desc);
 void wgpuCommandEncoderCopyBufferToBuffer(WGPUCommandEncoder encoder, WGPUBuffer src, uint64_t src_offset, WGPUBuffer dst, uint64_t dst_offset, uint64_t size);
-

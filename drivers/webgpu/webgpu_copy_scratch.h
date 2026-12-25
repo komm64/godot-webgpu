@@ -34,7 +34,12 @@
 
 #include <cstdint>
 
+// Intermediate storage for copies within one buffer, which WebGPU rejects.
+// Small copies share a buffer that is kept. Larger ones get a temporary buffer,
+// so that one big copy does not hold on to its memory.
 class WebGPUCopyScratch {
+	static constexpr uint64_t MAX_KEPT_SIZE = 1024 * 1024;
+
 	WGPUBuffer buffer = nullptr;
 	uint64_t capacity = 0;
 	uint64_t last_use = 0;
@@ -54,23 +59,29 @@ public:
 		if (p_size == 0) {
 			return true;
 		}
+		WGPUBuffer scratch = buffer;
 		if (p_size > capacity) {
 			WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
 			desc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
 			desc.size = p_size;
-			WGPUBuffer replacement = wgpuDeviceCreateBuffer(p_device, &desc);
-			if (!replacement) {
+			scratch = wgpuDeviceCreateBuffer(p_device, &desc);
+			if (!scratch) {
 				return false;
 			}
-			release(p_retire);
-			buffer = replacement;
-			capacity = p_size;
+			if (p_size <= MAX_KEPT_SIZE) {
+				release(p_retire);
+				buffer = scratch;
+				capacity = p_size;
+			}
 		}
-		last_use = p_generation;
 		// Copies execute in queue order. A later pair cannot overwrite the scratch before this pair reads it.
-		wgpuCommandEncoderCopyBufferToBuffer(p_encoder, p_buffer, p_src_offset, buffer, 0, p_size);
-		wgpuCommandEncoderCopyBufferToBuffer(p_encoder, buffer, 0, p_buffer, p_dst_offset, p_size);
+		wgpuCommandEncoderCopyBufferToBuffer(p_encoder, p_buffer, p_src_offset, scratch, 0, p_size);
+		wgpuCommandEncoderCopyBufferToBuffer(p_encoder, scratch, 0, p_buffer, p_dst_offset, p_size);
+		if (scratch == buffer) {
+			last_use = p_generation;
+		} else {
+			p_retire(scratch, p_generation);
+		}
 		return true;
 	}
 };
-
