@@ -479,8 +479,9 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 	p_shader->writable_image_bindings.resize(total_groups);
 	p_shader->buffer_image_bindings.resize(total_groups);
 
-	// Textures and samplers that no stage uses stay out of the layout: their declared type
-	// can't match every resource the engine binds there (depth textures, comparison samplers).
+	// Bindings that no stage uses stay out of the layout: the declared type can't match every
+	// resource the engine binds there (depth textures, comparison samplers), and a buffer in an
+	// unused binding would still clash with its other uses in the pass.
 	// Kept float texture slots are recorded so a depth texture bound there reads its float copy.
 	auto push_or_omit = [&](uint32_t p_group, const WGPUBindGroupLayoutEntry &p_entry) {
 		if (p_entry.visibility == WGPUShaderStage_None) {
@@ -526,7 +527,7 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 					entry.buffer.type = WGPUBufferBindingType_Uniform;
 					entry.buffer.hasDynamicOffset = use_dyn;
 					entry.buffer.minBindingSize = 0;
-					entries.push_back(entry);
+					push_or_omit(set_idx, entry);
 				} break;
 
 				case UNIFORM_TYPE_STORAGE_BUFFER:
@@ -541,10 +542,10 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 					WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 					entry.binding = ud.wgpu_binding;
 					entry.visibility = get_binding_vis(ud, 0);
-					entry.buffer.type = (ud.writable != 0) ? WGPUBufferBindingType_Storage : WGPUBufferBindingType_ReadOnlyStorage;
+					entry.buffer.type = (ud.layout_writable != 0) ? WGPUBufferBindingType_Storage : WGPUBufferBindingType_ReadOnlyStorage;
 					entry.buffer.hasDynamicOffset = use_dyn;
 					entry.buffer.minBindingSize = 0;
-					entries.push_back(entry);
+					push_or_omit(set_idx, entry);
 				} break;
 
 				case UNIFORM_TYPE_SAMPLER: {
@@ -610,17 +611,21 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 					const bool as_sampled = WebGPUStorageAccess(ud.storage_access) == WEBGPU_STORAGE_ACCESS_NONE;
 					const bool as_buffer = WebGPUStorageAccess(ud.storage_access) == WEBGPU_STORAGE_ACCESS_BUFFER;
 					const WGPUTextureFormat storage_fmt = _format_to_wgpu(DataFormat(ud.storage_format));
-					if (!as_sampled && !as_buffer && storage_fmt == WGPUTextureFormat_Undefined) {
-						ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' set %d binding %d uses unsupported storage image format %d.", shader_name, set_idx, ud.rd_binding, ud.storage_format));
-					}
 					const uint32_t count = MAX(1U, ud.binding_count);
 					bool is_used = false;
 					for (uint32_t j = 0; j < count; j++) {
 						WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 						entry.binding = ud.wgpu_binding + j;
 						entry.visibility = get_binding_vis(ud, j);
-						is_used = is_used || entry.visibility != WGPUShaderStage_None;
-						if (!features.component_swizzle && entry.visibility != WGPUShaderStage_None && !as_sampled && ud.storage_access != WEBGPU_STORAGE_ACCESS_READ_ONLY) {
+						if (entry.visibility == WGPUShaderStage_None) {
+							push_or_omit(set_idx, entry);
+							continue;
+						}
+						is_used = true;
+						if (!as_sampled && !as_buffer && storage_fmt == WGPUTextureFormat_Undefined) {
+							ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' set %d binding %d uses unsupported storage image format %d.", shader_name, set_idx, ud.rd_binding, ud.storage_format));
+						}
+						if (!features.component_swizzle && !as_sampled && ud.storage_access != WEBGPU_STORAGE_ACCESS_READ_ONLY) {
 							_bitset_set(p_shader->writable_image_bindings[set_idx], entry.binding);
 						}
 						if (as_sampled) {
@@ -628,10 +633,8 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 							entry.texture.viewDimension = _view_dim_to_wgpu(WebGPUTextureViewDim(ud.view_dimension));
 						} else if (as_buffer || !_storage_access_native(storage_fmt, _storage_access_to_wgpu(WebGPUStorageAccess(ud.storage_access)))) {
 							entry.buffer.type = WGPUBufferBindingType_Storage;
-							if (entry.visibility != WGPUShaderStage_None) {
-								_bitset_set(p_shader->buffer_image_bindings[set_idx], entry.binding);
-								p_shader->buffer_image_group_mask |= 1U << set_idx;
-							}
+							_bitset_set(p_shader->buffer_image_bindings[set_idx], entry.binding);
+							p_shader->buffer_image_group_mask |= 1U << set_idx;
 						} else {
 							entry.storageTexture.access = _storage_access_to_wgpu(WebGPUStorageAccess(ud.storage_access));
 							entry.storageTexture.format = storage_fmt;
@@ -988,15 +991,16 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 				}
 				if (ud.writable && !is_dyn_uniform) {
 					// WebGPU forbids one buffer in two writable slots of a group (Godot does it with
-					// placeholders, e.g. particles' unused emission buffer), so later slots get a stand-in.
+					// placeholders, e.g. particles' unused emission buffer), so later slots get a stand-in
+					// for shaders that write both.
 					for (const UniformSet::Binding &prev : uset->bindings) {
 						if (prev.type == UNIFORM_TYPE_STORAGE_BUFFER && prev.writable && prev.buffer == buf) {
-							buf = reinterpret_cast<Buffer *>(buffer_create(buf->size, BUFFER_USAGE_STORAGE_BIT, MEMORY_ALLOCATION_TYPE_GPU, 0).id);
-							if (!buf) {
+							b.stand_in = reinterpret_cast<Buffer *>(buffer_create(buf->size, BUFFER_USAGE_STORAGE_BIT, MEMORY_ALLOCATION_TYPE_GPU, 0).id);
+							if (!b.stand_in) {
 								uniform_set_free(UniformSetID(uset));
 								return UniformSetID();
 							}
-							uset->owned_buffers.push_back(buf);
+							uset->owned_buffers.push_back(b.stand_in);
 							break;
 						}
 					}
@@ -1475,6 +1479,9 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 			if (b.buffer) {
 				_mark_used(b.buffer);
 			}
+			if (b.stand_in) {
+				_mark_used(b.stand_in);
+			}
 		}
 		for (uint32_t i = 0; i < p_set->textures.size(); i++) {
 			Texture *tex = p_set->textures[i];
@@ -1522,12 +1529,25 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 		switch (b.type) {
 			case UNIFORM_TYPE_UNIFORM_BUFFER:
 			case UNIFORM_TYPE_STORAGE_BUFFER: {
+				const Buffer *buffer = b.buffer;
+				const Vector<RenderingShaderContainerWebGPU::UniformData> &uniforms = p_shader->manifest.uniform_sets[p_group];
+				if (b.stand_in && uniforms[i].layout_writable) {
+					for (uint32_t j = 0; j < i; j++) {
+						const UniformSet::Binding &prev = p_set->bindings[j];
+						if (prev.type == UNIFORM_TYPE_STORAGE_BUFFER && prev.buffer == buffer && uniforms[j].layout_writable && in_layout(prev.wgpu_binding)) {
+							buffer = b.stand_in;
+							break;
+						}
+					}
+				}
 				WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
 				e.binding = b.wgpu_binding;
-				e.buffer = b.buffer->gpu;
+				e.buffer = buffer->gpu;
 				e.offset = 0;
-				e.size = b.buffer->alloc_size;
-				bg_entries.push_back(e);
+				e.size = buffer->alloc_size;
+				if (in_layout(e.binding)) {
+					bg_entries.push_back(e);
+				}
 			} break;
 
 			case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC:
@@ -1538,7 +1558,9 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 				e.buffer = b.buffer->gpu;
 				e.offset = uint64_t(slice) * b.buffer->slice_stride;
 				e.size = b.buffer->slice_stride;
-				bg_entries.push_back(e);
+				if (in_layout(e.binding)) {
+					bg_entries.push_back(e);
+				}
 			} break;
 
 			case UNIFORM_TYPE_SAMPLER: {

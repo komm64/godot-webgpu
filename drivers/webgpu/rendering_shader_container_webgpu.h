@@ -38,7 +38,7 @@ class RenderingShaderContainerWebGPU : public RenderingShaderContainer {
 
 public:
 	// Increase it whenever the layout of the data below or the WGSL conventions change.
-	static constexpr uint32_t FORMAT_VERSION = 14;
+	static constexpr uint32_t FORMAT_VERSION = 15;
 	// The shared loader accepts containers with an older format version, but this driver only reads
 	// its own layout. The version is part of the format so that every other version is refused.
 	static constexpr uint32_t FORMAT_MAGIC = 0x57475000 + FORMAT_VERSION; // 'WGP' + version
@@ -65,7 +65,8 @@ public:
 		//   bindings [wgpu_binding + N, wgpu_binding + 2*N).
 		uint32_t binding_count = 0;
 		uint32_t stages = 0; // BitField<RDC::ShaderStage>
-		uint32_t writable = 0; // 0 or 1
+		uint32_t writable = 0; // 0 or 1, as declared. The same for all shaders that can share a uniform set.
+		uint32_t layout_writable = 0; // 0 or 1. Storage buffers are read-only if the vertex stage uses them.
 		uint32_t view_dimension = 0; // WebGPUTextureViewDim
 		uint32_t sample_kind = 0; // WebGPUTextureSampleKind
 		uint32_t sampler_kind = 0; // WebGPUSamplerKind

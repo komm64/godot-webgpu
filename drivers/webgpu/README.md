@@ -275,10 +275,12 @@ priority for a dynamic uniform slot. When dynamic slots run out, the driver
 binds static ranges instead.
 
 Unused resources cost slots and can force a layout type that does not match
-the supplied placeholder. Layouts therefore omit unused bindings and expose
-each remaining binding only to stages that use it. The driver checks per-stage
-counts against the device. Uniform sets cache bind groups by layout, slice
-and resource handles. Dynamic offsets are supplied at bind time.
+the supplied placeholder. A buffer bound a second time to an unused binding
+would clash with its use in the same pass. Layouts therefore omit unused
+bindings and expose each remaining binding only to stages that use it. The
+driver checks per-stage counts against the device. Uniform sets cache bind
+groups by layout, slice and resource handles. Dynamic offsets are supplied at
+bind time.
 
 Inter-stage locations have a separate limit. Each location must be below
 `maxInterStageShaderVariables`. Sparse locations can exceed it even when
