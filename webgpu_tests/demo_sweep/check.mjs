@@ -203,14 +203,18 @@ const INIT_SCRIPT = `(() => {
 })();`;
 
 function parseArgs(argv) {
-  const args = { seconds: 15, maxSeconds: 120 };
+  const args = { seconds: 15, maxSeconds: 120, expectResult: false };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     if (flag === '--help' || flag === '-h') {
       console.log(
-        'Usage: node check.mjs --cdp-port <port> --url <url> --shot <png> [--seconds 15] [--max-seconds 120]'
+        'Usage: node check.mjs --cdp-port <port> --url <url> --shot <png> [--seconds 15] [--max-seconds 120] [--expect-result]'
       );
       process.exit(0);
+    }
+    if (flag === '--expect-result') {
+      args.expectResult = true;
+      continue;
     }
     const val = argv[i + 1];
     if (flag === '--cdp-port') {
@@ -252,11 +256,15 @@ const GPU_LOG_RE = /^WebGPU error: /;
 // Only a warning for the engine, which says it when a page asked for Forward+
 // and the adapter has too few textures per stage. The wrong renderer ran.
 const FALLBACK_RE = /Defaulting to Mobile renderer/;
+const ENGINE_ERROR_RE = /^ERROR:/;
+const RESULT_RE = / check: (passed|FAILED)/;
+const FAILED_LINE_RE = /^FAILED:/;
 
-function classify(messages) {
+function classify(messages, downgradeBefore = 0) {
   const out = { errors: [], warnings: [], env: [], gpu: [] };
   let prev = null;
-  for (const text of messages) {
+  for (let i = 0; i < messages.length; i++) {
+    const text = messages[i];
     let kind;
     if (/^\s*at: /.test(text) && prev) {
       kind = prev; // location line of the previous message
@@ -264,7 +272,7 @@ function classify(messages) {
       kind = 'gpu';
     } else if (FALLBACK_RE.test(text)) {
       kind = 'errors';
-    } else if (WARNING_RE.test(text)) {
+    } else if (WARNING_RE.test(text) || (i < downgradeBefore && ENGINE_ERROR_RE.test(text))) {
       kind = 'warnings';
     } else if (ENV_RE.test(text) || STALL_RE.test(text)) {
       kind = 'env';
@@ -275,6 +283,59 @@ function classify(messages) {
     prev = kind;
   }
   return out;
+}
+
+function evaluateErrors({
+  gpuErrors = [],
+  jsErrors = [],
+  uncaughtErrors = [],
+  expectResult = false,
+  resultLine = null,
+  resultErrorIdx = 0,
+  failedLines = [],
+}) {
+  const match = expectResult && resultLine ? RESULT_RE.exec(resultLine) : null;
+  const passed = Boolean(match && match[1] === 'passed');
+  const failed = Boolean(match && match[1] === 'FAILED');
+  const missing = Boolean(expectResult && !match);
+
+  // Check projects may trigger engine ERROR: lines on purpose while testing
+  // invalid calls; only downgrade those before a passed line, never uncaught JS
+  // exceptions or uncaptured WebGPU errors.
+  const js = classify(jsErrors, passed ? resultErrorIdx : 0);
+  const uncaught = classify(uncaughtErrors, 0);
+  const gpuFromLogs = [...js.gpu, ...uncaught.gpu];
+  // Without the device hook (for example a device created before the init
+  // script), the driver's own log is the only record of GPU errors.
+  const gpuCount = gpuErrors.length || gpuFromLogs.length;
+  const gpuShown = gpuErrors.length ? gpuErrors : gpuFromLogs;
+
+  const checkHead = failed
+    ? [resultLine, ...failedLines]
+    : missing
+      ? ['No result line from the check project']
+      : [];
+  const checkSet = new Set(checkHead);
+  const otherErrors = [...js.errors, ...uncaught.errors].filter((m) => !checkSet.has(m));
+  const envErrors = [...js.env, ...uncaught.env];
+  const warnings = [...js.warnings, ...uncaught.warnings];
+
+  const firstErrors = [
+    ...checkHead,
+    ...gpuShown.map((m) => `[gpu] ${m}`),
+    ...otherErrors.map((m) => `[js] ${m}`),
+    ...envErrors.map((m) => `[env] ${m}`),
+    ...warnings.map((m) => `[warn] ${m}`),
+  ].slice(0, 5);
+
+  return {
+    gpu_errors: gpuCount,
+    js_errors: (failed || missing ? 1 : 0) + otherErrors.length,
+    env_errors: envErrors.length,
+    warnings: warnings.length,
+    first_errors: firstErrors,
+    result: expectResult ? resultLine : null,
+  };
 }
 
 // A leak: some type's live count grew by LEAK_MIN or more over the sampled
@@ -423,6 +484,11 @@ async function main() {
   }
 
   const jsErrors = [];
+  const uncaughtErrors = [];
+  const failedLines = [];
+  let resultLine = null;
+  let resultAt = null;
+  let resultErrorIdx = 0;
   let cdp = null;
   let shotWritten = null;
   let canvasSource = null;
@@ -432,9 +498,19 @@ async function main() {
     cdp = await connectCdp(target.webSocketDebuggerUrl);
 
     cdp.on('Runtime.consoleAPICalled', (params) => {
+      const text = (params.args || []).map(formatRemoteArg).join(' ').trim();
+      if (!text) return;
+      if (args.expectResult) {
+        if (resultLine === null && RESULT_RE.test(text)) {
+          resultLine = text.slice(0, 300);
+          resultAt = Date.now();
+          resultErrorIdx = jsErrors.length;
+        } else if (FAILED_LINE_RE.test(text)) {
+          failedLines.push(text.slice(0, 300));
+        }
+      }
       if (params.type === 'error' || params.type === 'assert') {
-        const text = (params.args || []).map(formatRemoteArg).join(' ').trim();
-        if (text) jsErrors.push(text.slice(0, 300));
+        jsErrors.push(text.slice(0, 300));
       }
     });
 
@@ -444,7 +520,7 @@ async function main() {
         (details.exception && details.exception.description) ||
         details.text ||
         'Uncaught exception';
-      jsErrors.push(String(text).slice(0, 300));
+      uncaughtErrors.push(String(text).slice(0, 300));
     });
 
     cdp.on('Log.entryAdded', (params) => {
@@ -463,18 +539,34 @@ async function main() {
     // Run for --seconds after the first frame. A page that is still loading or
     // translating shaders (main thread busy, so CDP calls time out) or waiting
     // for pipelines gets up to --max-seconds in total before it counts as stuck.
-    const deadline = Date.now() + Math.max(args.seconds, args.maxSeconds) * 1000;
+    // With --expect-result, stop shortly after the result line arrives instead
+    // of waiting --seconds, or fail after --max-seconds + --seconds.
+    const deadline = Date.now() + (args.expectResult
+      ? args.maxSeconds + args.seconds
+      : Math.max(args.seconds, args.maxSeconds)) * 1000;
     let firstFrameAt = null;
     let lastError = null;
     const liveSamples = [];
-    await sleep(Math.min(args.seconds, 5) * 1000);
+    let graceDone = false;
+    if (!args.expectResult) {
+      await sleep(Math.min(args.seconds, 5) * 1000);
+    }
     for (;;) {
+      if (args.expectResult && resultAt !== null && !graceDone) {
+        // Leave a short moment after the result line so late GPU errors land.
+        const wait = resultAt + 1000 - Date.now();
+        if (wait > 0) await sleep(wait);
+        graceDone = true;
+      }
       const now = Date.now();
       try {
+        const evalTimeout = args.expectResult && graceDone
+          ? 15000
+          : Math.max(1000, Math.min(15000, deadline - now));
         const evalRes = await cdp.send(
           'Runtime.evaluate',
           { expression: 'window.__sweep', returnByValue: true },
-          Math.max(1000, Math.min(15000, deadline - now))
+          evalTimeout
         );
         if (evalRes.result && evalRes.result.value && typeof evalRes.result.value === 'object') {
           sweep = evalRes.result.value;
@@ -488,8 +580,13 @@ async function main() {
       if (firstFrameAt !== null && Date.now() - firstFrameAt >= (args.seconds * 1000) / 2) {
         liveSamples.push({ t: Date.now(), live: { ...(sweep.live || {}) } });
       }
-      const ran = firstFrameAt !== null && Date.now() >= firstFrameAt + args.seconds * 1000;
-      if (ran || Date.now() >= deadline) break;
+      if (args.expectResult) {
+        if (graceDone || (resultAt === null && Date.now() >= deadline)) break;
+        if (resultAt !== null) continue;
+      } else {
+        const ran = firstFrameAt !== null && Date.now() >= firstFrameAt + args.seconds * 1000;
+        if (ran || Date.now() >= deadline) break;
+      }
       await sleep(1000);
     }
     if (lastError) jsErrors.push(lastError.slice(0, 300));
@@ -504,8 +601,9 @@ async function main() {
     // Retry a completed blank/error sample on another present.
     let canvas = null;
     try {
-      let polls = 60;
-      for (let attempt = 0; attempt < 6 && polls > 0; attempt++) {
+      let polls = args.expectResult ? 5 : 60;
+      const maxAttempts = args.expectResult ? 1 : 6;
+      for (let attempt = 0; attempt < maxAttempts && polls > 0; attempt++) {
         await cdp.send(
           'Runtime.evaluate',
           { expression: 'window.__sweep.canvas = null; window.__sweep.grabWanted = true' },
@@ -530,7 +628,7 @@ async function main() {
           continue;
         }
         if (!canvas || !canvas.png || got.sd > canvas.sd) canvas = got;
-        if (got.sd >= 0.5) break;
+        if (args.expectResult || got.sd >= 0.5) break;
       }
     } catch (err) {
       // Preserve a completed blank frame: an earlier image must not mask it.
@@ -544,7 +642,7 @@ async function main() {
           { expression: `(() => {
             const s = window.__sweep;
             const image = s.canvas?.png ? s.canvas :
-              [s.backup.warm, s.backup.first].find(i => i?.png && i.sd >= 0.5);
+              [s.backup.warm, s.backup.first].find(i => i?.png && (${Boolean(args.expectResult)} || i.sd >= 0.5));
             return { grabs: s.grabId || 0, wanted: !!s.grabWanted, image };
           })()`, returnByValue: true },
           15000
@@ -558,14 +656,18 @@ async function main() {
       } catch (err) {
         why += ` (${err.message})`;
       }
-      jsErrors.push(`Canvas not read: ${why}`.slice(0, 300));
+      if (!args.expectResult || !canvas || !canvas.png) {
+        jsErrors.push(`Canvas not read: ${why}`.slice(0, 300));
+      }
     }
     if (canvas && canvas.png) {
       fs.mkdirSync(path.dirname(args.shot), { recursive: true });
       fs.writeFileSync(args.shot, Buffer.from(canvas.png.split(',')[1], 'base64'));
       shotWritten = args.shot;
       canvasSource = canvas.source;
-      if (canvas.sd < 0.5) jsErrors.push(`Canvas is blank (one color) after the run (sd=${canvas.sd.toFixed(2)})`);
+      if (!args.expectResult && canvas.sd < 0.5) {
+        jsErrors.push(`Canvas is blank (one color) after the run (sd=${canvas.sd.toFixed(2)})`);
+      }
     }
 
     if (!shotWritten) try {
@@ -586,27 +688,26 @@ async function main() {
   }
 
   const gpuErrors = Array.isArray(sweep.gpu) ? sweep.gpu.map((m) => String(m).slice(0, 300)) : [];
-  const js = classify(jsErrors);
-  // Without the device hook (for example a device created before the init
-  // script), the driver's own log is the only record of GPU errors.
-  const gpuCount = gpuErrors.length || js.gpu.length;
-  const gpuShown = gpuErrors.length ? gpuErrors : js.gpu;
-  const firstErrors = [
-    ...gpuShown.map((m) => `[gpu] ${m}`),
-    ...js.errors.map((m) => `[js] ${m}`),
-    ...js.env.map((m) => `[env] ${m}`),
-    ...js.warnings.map((m) => `[warn] ${m}`),
-  ].slice(0, 5);
+  const verdict = evaluateErrors({
+    gpuErrors,
+    jsErrors,
+    uncaughtErrors,
+    expectResult: args.expectResult,
+    resultLine,
+    resultErrorIdx,
+    failedLines,
+  });
 
   const output = {
     first_frame_ms: typeof sweep.firstFrame === 'number' ? Math.round(sweep.firstFrame) : null,
     stable_frames: sweep.stableFrames || 0,
     frames: typeof sweep.frames === 'number' ? sweep.frames : 0,
-    gpu_errors: gpuCount,
-    js_errors: js.errors.length,
-    env_errors: js.env.length,
-    warnings: js.warnings.length,
-    first_errors: firstErrors,
+    gpu_errors: verdict.gpu_errors,
+    js_errors: verdict.js_errors,
+    env_errors: verdict.env_errors,
+    warnings: verdict.warnings,
+    first_errors: verdict.first_errors,
+    result: verdict.result,
     shot: shotWritten,
     shot_source: shotWritten ? (canvasSource || 'compositor') : null,
     gpu_live: sweep.live || null,
