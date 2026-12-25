@@ -120,6 +120,13 @@ const chrome = spawn(args.chrome, [
 	'--disable-background-timer-throttling', '--disable-renderer-backgrounding', 'about:blank',
 ], { stdio: ['ignore', 'ignore', 'pipe'] });
 
+// The tests that project/main.gd reports. A script error in a release template only
+// ends the function, without a message, so a missing report counts as a failure.
+const TESTS = [
+	'rendering device', 'texture readback in _ready', 'compute', 'picture',
+	'texture readback after the first frames', '60 frames of new meshes and textures',
+];
+
 const log = [];
 const problems = [];
 const passed = [];
@@ -262,6 +269,11 @@ if (how === 'done') {
 	await new Promise((resolve) => {
 		setTimeout(resolve, 1000);
 	});
+	for (const test of TESTS) {
+		if (![...passed, ...problems].some((line) => /^CHECK (PASS|FAIL) /.test(line) && line.slice(11).startsWith(`${test} |`))) {
+			problem(`No result from the test "${test}"`);
+		}
+	}
 } else if (how === 'timeout') {
 	problem(`Not finished after ${args.seconds} s`);
 }

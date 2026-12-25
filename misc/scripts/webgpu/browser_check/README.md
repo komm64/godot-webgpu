@@ -20,7 +20,7 @@ Chrome uses SwiftShader, whose 16 sampled textures per stage are too few for the
 screenshot can be black in headless Chrome. The check reads the picture back
 through the engine instead.
 
-Pull requests to `webgpu-driver` run it on Windows through
+Pull requests to `4.7` run it on Windows through
 `.github/workflows/webgpu_pr_check.yml`. It does not cover real GPUs, Vulkan or
 Metal, Firefox, Safari, GDExtensions, exports from the editor, shader baking or
 speed.

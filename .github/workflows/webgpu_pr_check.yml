@@ -1,6 +1,6 @@
 name: WebGPU PR Check
 
-# Builds the web template from a pull request to webgpu-driver, without and with
+# Builds the web template from a pull request to 4.7, without and with
 # threads, and runs misc/scripts/webgpu/browser_check in headless Chrome with
 # both RD renderers. "WebGPU PR check" at the end is the one job to look at (and
 # to require in branch rules): it also passes when nothing the check covers has
@@ -8,7 +8,7 @@ name: WebGPU PR Check
 
 on:
   pull_request:
-    branches: [webgpu-driver]
+    branches: ['4.7']
     # "edited" covers a base branch changed later. A new title or text starts it too.
     types: [opened, synchronize, reopened, edited]
 
