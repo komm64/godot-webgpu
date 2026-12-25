@@ -3,8 +3,9 @@
 Exercises vertex and fragment GLSL features and raster pipeline state through
 `RenderingDevice` (`gl_VertexIndex`/`gl_InstanceIndex` with indexed and
 instanced draws, `smooth`/`flat`/`noperspective` interpolation, packed varyings
-across 12 locations, `gl_FragCoord`, `gl_FrontFacing` with winding and culling,
-`gl_FragDepth` and `early_fragment_tests`, `discard` with storage side effects,
+across 12 locations, component-packed varyings and fragment outputs,
+`gl_FragCoord`, `gl_FrontFacing` with winding and culling, `gl_FragDepth`,
+`early_fragment_tests`, `discard` with storage side effects,
 multiple render targets of mixed formats with write mask and blending, screen
 derivatives, implicit LOD / `textureGrad` / `textureProj`, points/lines/strips,
 viewport/scissor/clipping/`gl_ClipDistance`, vertex
@@ -19,6 +20,9 @@ frame and prints `ok: <name>` or `FAILED: <name>: ...`, followed by
 `Raster language check: passed` or `Raster language check: FAILED (<names>)`.
 
 Notes on `RenderingDevice` coverage:
+- `early_fragment_tests`: skipped on the web because WGSL has no
+  `early_fragment_tests` qualifier, so occluded fragments can still run side
+  effects and increment the counter.
 - `frag_coord`: `RenderingDevice` sets the viewport via `draw_list_begin`'s 2D
   `region` `Rect2` and fixes `minDepth = 0.0`, `maxDepth = 1.0`, so a custom
   viewport depth range is not exposed and is left out.

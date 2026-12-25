@@ -48,9 +48,11 @@ func _ready() -> void:
 		{"name": "vertex_builtins", "fn": _check_vertex_builtins},
 		{"name": "interpolation", "fn": _check_interpolation},
 		{"name": "varying_packing", "fn": _check_varying_packing},
+		{"name": "varying_components", "fn": _check_varying_components},
 		{"name": "frag_coord", "fn": _check_frag_coord},
 		{"name": "front_facing", "fn": _check_front_facing},
 		{"name": "frag_depth", "fn": _check_frag_depth},
+		{"name": "early_fragment_tests", "fn": _check_early_fragment_tests},
 		{"name": "discard", "fn": _check_discard},
 		{"name": "multiple_targets", "fn": _check_multiple_targets},
 		{"name": "derivatives", "fn": _check_derivatives},
@@ -684,6 +686,110 @@ func _check_varying_packing() -> void:
 	_expect_f32_tex(tex, W, H, 4, exp_f, 0.0)
 
 
+# 3b. varying_components
+func _check_varying_components() -> void:
+	const W := 4
+	const H := 4
+
+	# Part A & E: vertex writes 3 variables at location 0, fragment reads only plain component 0
+	# and writes packed fragment outputs (vec3 at component 0 + float at component 3).
+	var tex_partial := _tex_2d(W, H, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT, COLOR_ATT)
+	var fb_partial := _keep(_rd.framebuffer_create([tex_partial]))
+	var fb_partial_fmt := _rd.framebuffer_get_format(fb_partial)
+
+	var sh_partial := _load_shader("res://varying_components_partial.glsl")
+	if not sh_partial.is_valid():
+		return
+	var pipe_partial := _make_pipeline(sh_partial, fb_partial_fmt, 1)
+
+	var dl_partial := _rd.draw_list_begin(
+		fb_partial, RenderingDevice.DRAW_CLEAR_COLOR_ALL, PackedColorArray([Color(0, 0, 0, 0)])
+	)
+	_rd.draw_list_bind_render_pipeline(dl_partial, pipe_partial)
+	_rd.draw_list_draw(dl_partial, false, 1, 3)
+	_rd.draw_list_end()
+
+	var exp_partial := PackedFloat32Array()
+	exp_partial.resize(W * H * 4)
+	for i in W * H:
+		exp_partial[i * 4 + 0] = 0.25
+		exp_partial[i * 4 + 1] = 0.5
+		exp_partial[i * 4 + 2] = 0.75
+		exp_partial[i * 4 + 3] = 0.875
+
+	# Part B, C & D: packed noperspective/smooth floats, packed vec2[2] arrays across two locations,
+	# and packed flat integers.
+	var tex_f := _tex_2d(W, H, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT, COLOR_ATT)
+	var tex_i := _tex_2d(W, H, RenderingDevice.DATA_FORMAT_R32G32B32A32_SINT, COLOR_ATT)
+	var fb_packed := _keep(_rd.framebuffer_create([tex_f, tex_i]))
+	var fb_packed_fmt := _rd.framebuffer_get_format(fb_packed)
+
+	var sh_packed := _load_shader("res://varying_components_packed.glsl")
+	if not sh_packed.is_valid():
+		return
+	var pipe_packed := _make_pipeline(sh_packed, fb_packed_fmt, 2)
+
+	var dl_packed := _rd.draw_list_begin(
+		fb_packed, RenderingDevice.DRAW_CLEAR_COLOR_ALL,
+		PackedColorArray([Color(0, 0, 0, 0), Color(0, 0, 0, 0)])
+	)
+	_rd.draw_list_bind_render_pipeline(dl_packed, pipe_packed)
+	_rd.draw_list_draw(dl_packed, false, 1, 3)
+	_rd.draw_list_end()
+
+	var exp_f := PackedFloat32Array()
+	exp_f.resize(W * H * 4)
+	var exp_i := PackedInt32Array()
+	exp_i.resize(W * H * 4)
+
+	for py in H:
+		for px in W:
+			var u := (float(px) + 0.5) / float(W)
+			var v := (float(py) + 0.5) / float(H)
+			var b1 := u * 0.5
+			var b2 := v * 0.5
+			var b0 := 1.0 - b1 - b2
+			var denom := b0 / 1.0 + b1 / 4.0 + b2 / 2.0
+
+			var np0 := b0 * 1.0 + b1 * 5.0 + b2 * 9.0
+			var np1 := b0 * 2.0 + b1 * 6.0 + b2 * (-2.0)
+			var np2 := b0 * (-4.0) + b1 * 0.0 + b2 * 8.0
+			var np3 := b0 * 0.5 + b1 * 4.5 + b2 * 2.5
+			var sm0 := (b0 * (0.0 / 1.0) + b1 * (4.0 / 4.0) + b2 * (8.0 / 2.0)) / denom
+			var sm2 := (b0 * (3.0 / 1.0) + b1 * (7.0 / 4.0) + b2 * (-1.0 / 2.0)) / denom
+
+			var base := (py * W + px) * 4
+			if py == 0:
+				exp_f[base + 0] = np0
+				exp_f[base + 1] = np1
+				exp_f[base + 2] = np2
+				exp_f[base + 3] = np3
+			elif py == 1:
+				exp_f[base + 0] = sm0
+				exp_f[base + 1] = sm2
+				exp_f[base + 2] = np0
+				exp_f[base + 3] = np3
+			elif py == 2:
+				exp_f[base + 0] = 11.5
+				exp_f[base + 1] = -12.25
+				exp_f[base + 2] = 21.25
+				exp_f[base + 3] = -22.5
+			else:
+				exp_f[base + 0] = 13.75
+				exp_f[base + 1] = -14.5
+				exp_f[base + 2] = 23.5
+				exp_f[base + 3] = -24.75
+
+			exp_i[base + 0] = -17
+			exp_i[base + 1] = 42
+			exp_i[base + 2] = -999
+			exp_i[base + 3] = 123456
+
+	_expect_f32_tex(tex_partial, W, H, 4, exp_partial, 0.0, "partial_and_frag_out")
+	_expect_f32_tex(tex_f, W, H, 4, exp_f, INTERP_TOL, "packed_float")
+	_expect_s32_tex(tex_i, W, H, 4, exp_i, "packed_flat_int")
+
+
 # 4. frag_coord
 func _check_frag_coord() -> void:
 	const W := 8
@@ -833,7 +939,19 @@ func _check_frag_depth() -> void:
 			exp_a[base + 2] = c.b
 			exp_a[base + 3] = c.a
 
-	# Part B: layout(early_fragment_tests) in; must not run on occluded left half.
+	_expect_f32_tex(col_a, W, H, 4, exp_a, 0.0, "frag_depth")
+
+
+# 6b. early_fragment_tests
+func _check_early_fragment_tests() -> void:
+	if OS.has_feature("web"):
+		_current_skip = "WGSL has no early_fragment_tests qualifier, so occluded fragments still run side effects"
+		return
+
+	const W := 4
+	const H := 4
+
+	# layout(early_fragment_tests) in; must not run on occluded left half.
 	var col_b := _tex_2d(W, H, RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM, COLOR_ATT)
 	var dep_b := _tex_2d(W, H, RenderingDevice.DATA_FORMAT_D32_SFLOAT, DEPTH_ATT)
 	var fb_b := _keep(_rd.framebuffer_create([col_b, dep_b]))
@@ -844,6 +962,10 @@ func _check_frag_depth() -> void:
 	if not sh_occ.is_valid() or not sh_early.is_valid():
 		return
 
+	var ds_less := RDPipelineDepthStencilState.new()
+	ds_less.enable_depth_test = true
+	ds_less.enable_depth_write = true
+	ds_less.depth_compare_operator = RenderingDevice.COMPARE_OP_LESS
 	var pipe_occ := _make_pipeline(sh_occ, fb_b_fmt, 1, RenderingDevice.RENDER_PRIMITIVE_TRIANGLES, RenderingDevice.INVALID_ID, null, ds_less)
 
 	var ds_early := RDPipelineDepthStencilState.new()
@@ -874,7 +996,6 @@ func _check_frag_depth() -> void:
 			else:
 				_set_rgba8_pixel(exp_b, W, px, py, 0, 255, 0, 255)
 
-	_expect_f32_tex(col_a, W, H, 4, exp_a, 0.0, "frag_depth")
 	_expect_rgba8(col_b, W, H, exp_b, "early_color")
 	_expect_u32_buf(cnt_buf, [8, 0, 0, 0], "early_counter")
 
