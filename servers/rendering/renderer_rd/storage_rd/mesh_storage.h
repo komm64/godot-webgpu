@@ -74,6 +74,8 @@ private:
 
 	// On a device with fewer vertex buffers than a mesh can have attributes, attributes
 	// stored in the same place share one, and all default values are in one buffer.
+	// Such a device also does not let an attribute be larger than its stride, so
+	// uncompressed surfaces with normals but no tangents get tangents when they are added.
 	bool share_vertex_bindings = false;
 	RID mesh_shared_default_rd_buffer;
 

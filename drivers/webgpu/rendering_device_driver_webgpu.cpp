@@ -1172,6 +1172,19 @@ bool RenderingDeviceDriverWebGPU::_encode_clear_color_pixel(DataFormat p_format,
 			r_pixel[3] = uint8_t(int8_t(integer.a));
 			r_pixel_size = 4;
 			return true;
+		case DATA_FORMAT_R4G4B4A4_UNORM_PACK16:
+		case DATA_FORMAT_B4G4R4A4_UNORM_PACK16:
+		case DATA_FORMAT_B5G6R5_UNORM_PACK16: {
+			// The texture is rgba8unorm. Round to the bits of the packed format first, so that
+			// it holds the same texels as after an upload.
+			const UnpackedFormat *unpacked = _get_unpacked_format(p_format);
+			for (uint32_t i = 0; i < 4; i++) {
+				const float max_value = float((1U << unpacked->bits[i]) - 1U);
+				r_pixel[i] = unpacked->bits[i] ? to_unorm8(Math::round(CLAMP(p_color[i], 0.0f, 1.0f) * max_value) / max_value) : 255;
+			}
+			r_pixel_size = 4;
+			return true;
+		}
 		case DATA_FORMAT_A2B10G10R10_UNORM_PACK32: {
 			uint32_t r = uint32_t(CLAMP(Math::round(CLAMP(p_color.r, 0.0f, 1.0f) * 1023.0f), 0.0f, 1023.0f));
 			uint32_t g = uint32_t(CLAMP(Math::round(CLAMP(p_color.g, 0.0f, 1.0f) * 1023.0f), 0.0f, 1023.0f));
@@ -4042,6 +4055,23 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 
 				const bool src_is_3d = (src->format.texture_type == TEXTURE_TYPE_3D);
 				const bool dst_is_3d = (dst->format.texture_type == TEXTURE_TYPE_3D);
+
+				// WebGPU copies directly only between formats that differ in nothing but sRGB.
+				// Vulkan copies the bits between all formats with texels of the same size, which
+				// takes a buffer here. An invalid copy would lose every command of the encoder.
+				const bool compatible = _are_formats_view_compatible(src->wgpu_format, dst->wgpu_format);
+				auto bit_copy_texel_size = [](const Texture *p_texture) -> uint32_t {
+					uint32_t bw = 1;
+					uint32_t bh = 1;
+					get_compressed_image_format_block_dimensions(p_texture->format.format, bw, bh);
+					if (bw > 1 || bh > 1 || p_texture->format.samples != TEXTURE_SAMPLES_1 || _get_unpacked_format(p_texture->format.format) ||
+							_wgpu_format_has_depth(p_texture->wgpu_format) || _wgpu_format_has_stencil(p_texture->wgpu_format)) {
+						return 0;
+					}
+					return get_image_format_pixel_size(p_texture->format.format);
+				};
+				const uint32_t texel_size = compatible ? 0 : bit_copy_texel_size(src);
+
 				for (uint32_t r = 0; r < cmd.data_count; r++) {
 					const TextureCopyRegion &reg = regions[r];
 					WGPUTexelCopyTextureInfo src_info = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
@@ -4064,6 +4094,26 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 					copy_size.width = uint32_t(reg.size.x);
 					copy_size.height = uint32_t(reg.size.y);
 					copy_size.depthOrArrayLayers = (src_is_3d || dst_is_3d) ? uint32_t(MAX(1, reg.size.z)) : MAX(1U, reg.src_subresources.layer_count);
+
+					if (!compatible) {
+						WGPUTexelCopyBufferInfo buf_info = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+						buf_info.layout.offset = 0;
+						buf_info.layout.bytesPerRow = STEPIFY(copy_size.width * texel_size, 256U);
+						buf_info.layout.rowsPerImage = copy_size.height;
+						WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+						desc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+						desc.size = uint64_t(buf_info.layout.bytesPerRow) * copy_size.height * copy_size.depthOrArrayLayers;
+						if (!texel_size || texel_size != bit_copy_texel_size(dst) || desc.size > limits.maxBufferSize) {
+							ERR_PRINT_ONCE(vformat("WebGPU: can't copy a texture of format %s to a texture of format %s.", FORMAT_NAMES[src->format.format], FORMAT_NAMES[dst->format.format]));
+							continue;
+						}
+						buf_info.buffer = wgpuDeviceCreateBuffer(device, &desc);
+						ERR_FAIL_NULL_V(buf_info.buffer, FAILED);
+						wgpuCommandEncoderCopyTextureToBuffer(r_state.encoder, &src_info, &buf_info, &copy_size);
+						wgpuCommandEncoderCopyBufferToTexture(r_state.encoder, &buf_info, &dst_info, &copy_size);
+						_retire_resource(RetiredResource::KIND_BUFFER, buf_info.buffer, submitted_generation + 1);
+						continue;
+					}
 
 					const bool depth = _wgpu_format_has_depth(src->wgpu_format);
 					const bool stencil = _wgpu_format_has_stencil(src->wgpu_format);
@@ -4177,6 +4227,17 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				Texture *src = reinterpret_cast<Texture *>(uintptr_t(cmd.resolve_texture.src_texture.id));
 				Texture *dst = reinterpret_cast<Texture *>(uintptr_t(cmd.resolve_texture.dst_texture.id));
 				ERR_CONTINUE(!src || !src->tex || !dst || !dst->tex);
+
+				// RenderingDevice lets textures of different sizes through. The invalid pass would
+				// lose every command of the encoder.
+				auto mip_size = [](const Texture *p_texture, uint32_t p_mip) {
+					return Size2i(MAX(1U, wgpuTextureGetWidth(p_texture->tex) >> p_mip), MAX(1U, wgpuTextureGetHeight(p_texture->tex) >> p_mip));
+				};
+				if (mip_size(src, cmd.resolve_texture.src_mipmap) != mip_size(dst, cmd.resolve_texture.dst_mipmap) || src->wgpu_format != dst->wgpu_format ||
+						src->format.samples == TEXTURE_SAMPLES_1 || dst->format.samples != TEXTURE_SAMPLES_1) {
+					ERR_PRINT_ONCE("WebGPU: a resolve requires a multisampled source and a single-sampled target of the same size and format.");
+					continue;
+				}
 
 				// As for clears, the levels and layers count from the original texture.
 				WGPUTextureViewDescriptor src_vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
