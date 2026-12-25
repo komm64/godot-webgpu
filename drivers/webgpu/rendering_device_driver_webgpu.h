@@ -497,6 +497,16 @@ private:
 		bool awaited = false;
 	};
 
+	// Tracks a synchronous pipeline creation's validation error scope so a failed
+	// handle is dropped from the pipeline cache once the browser reports the error.
+	struct SyncPipelineScope {
+		RenderingDeviceDriverWebGPU *driver = nullptr;
+		Pipeline *pipeline = nullptr;
+		WGPURenderPipeline *render_slot = nullptr;
+		WGPURenderPipeline render_handle = nullptr;
+		WGPUComputePipeline compute_handle = nullptr;
+	};
+
 	struct PushConstantRing {
 		WGPUBuffer gpu = nullptr;
 		uint64_t ring_id = 0;
@@ -728,6 +738,7 @@ private:
 	WorkDoneContext *device_lost_context = nullptr; // Owned by the callback, which can outlive the driver.
 	LocalVector<PendingSubmission> pending_submissions;
 	LocalVector<PipelineJob *> pipeline_jobs;
+	LocalVector<SyncPipelineScope *> sync_pipeline_scopes;
 	uint32_t awaited_pipeline_jobs = 0;
 	uint32_t started_pipeline_jobs = 0;
 	uint32_t max_background_pipeline_jobs = 0;
@@ -870,6 +881,7 @@ private:
 	void _end_subpass(ReplayState &r_state);
 	void _end_compute_pass(ReplayState &r_state);
 	static void _pipeline_job_finish(PipelineJob *p_job, WGPURenderPipeline p_render, WGPUComputePipeline p_compute, WGPUCreatePipelineAsyncStatus p_status, WGPUStringView p_message);
+	static void _sync_pipeline_scope_done(bool p_failed, void *p_userdata);
 	void _pipeline_job_queue(Pipeline *p_pipeline, const String &p_label, WGPURenderPipeline *p_render_slot = nullptr, WGPUIndexFormat p_strip_index_format = WGPUIndexFormat_Undefined);
 	void _pipeline_job_start(PipelineJob *p_job);
 	void _render_pipeline_job_start(PipelineJob *p_job, bool p_synchronous = false);

@@ -48,6 +48,8 @@ namespace {
 
 struct ErrorScopeContext {
 	String context_name;
+	void (*on_done)(bool p_failed, void *p_userdata) = nullptr;
+	void *userdata = nullptr;
 };
 
 static void _error_scope_callback(
@@ -61,9 +63,12 @@ static void _error_scope_callback(
 		return;
 	}
 
+	bool failed = false;
 	if (p_status != WGPUPopErrorScopeStatus_Success) {
+		failed = true;
 		ERR_PRINT(vformat("WebGPU: popErrorScope failed for %s (status %d).", ctx->context_name, int(p_status)));
 	} else if (p_type != WGPUErrorType_NoError) {
+		failed = true;
 		String msg;
 		if (p_message.data != nullptr) {
 			if (p_message.length == WGPU_STRLEN) {
@@ -75,14 +80,18 @@ static void _error_scope_callback(
 		ERR_PRINT(vformat("WebGPU: error in %s (type %d): %s", ctx->context_name, int(p_type), msg));
 	}
 
+	if (ctx->on_done) {
+		ctx->on_done(failed, ctx->userdata);
+	}
+
 	memdelete(ctx);
 }
 
-} // namespace
-
-void webgpu_pop_error_scope(WGPUDevice p_device, const String &p_context_name) {
+static void _webgpu_pop_error_scope(WGPUDevice p_device, const String &p_context_name, void (*p_on_done)(bool, void *), void *p_userdata) {
 	ErrorScopeContext *ctx = memnew(ErrorScopeContext);
 	ctx->context_name = p_context_name;
+	ctx->on_done = p_on_done;
+	ctx->userdata = p_userdata;
 
 	WGPUPopErrorScopeCallbackInfo cb = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
 	cb.mode = WGPUCallbackMode_AllowSpontaneous;
@@ -91,6 +100,12 @@ void webgpu_pop_error_scope(WGPUDevice p_device, const String &p_context_name) {
 	cb.userdata2 = nullptr;
 
 	wgpuDevicePopErrorScope(p_device, cb);
+}
+
+} // namespace
+
+void webgpu_pop_error_scope(WGPUDevice p_device, const String &p_context_name) {
+	_webgpu_pop_error_scope(p_device, p_context_name, nullptr, nullptr);
 }
 
 namespace {
@@ -466,6 +481,25 @@ void RenderingDeviceDriverWebGPU::_pipeline_job_finish(PipelineJob *p_job, WGPUR
 	memdelete(p_job);
 }
 
+void RenderingDeviceDriverWebGPU::_sync_pipeline_scope_done(bool p_failed, void *p_userdata) {
+	SyncPipelineScope *scope = static_cast<SyncPipelineScope *>(p_userdata);
+	if (scope->driver) {
+		scope->driver->sync_pipeline_scopes.erase(scope);
+		if (p_failed && scope->pipeline) {
+			if (scope->render_slot) {
+				if (scope->render_handle && *scope->render_slot == scope->render_handle) {
+					*scope->render_slot = nullptr;
+					scope->driver->_retire_resource(RetiredResource::KIND_RENDER_PIPELINE, scope->render_handle, scope->pipeline->last_use_generation);
+				}
+			} else if (scope->compute_handle && scope->pipeline->compute_pipeline == scope->compute_handle) {
+				scope->pipeline->compute_pipeline = nullptr;
+				scope->driver->_retire_resource(RetiredResource::KIND_COMPUTE_PIPELINE, scope->compute_handle, scope->pipeline->last_use_generation);
+			}
+		}
+	}
+	memdelete(scope);
+}
+
 void RenderingDeviceDriverWebGPU::_pipeline_await(const Pipeline *p_pipeline) {
 	DeviceScope scope(this);
 	const bool can_suspend = godot_js_webgpu_can_suspend();
@@ -676,7 +710,16 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_job_start(PipelineJob *p_job,
 	}
 
 	if (p_synchronous) {
-		*p_job->render_slot = wgpuDeviceCreateRenderPipeline(device, &desc);
+		wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
+		WGPURenderPipeline handle = wgpuDeviceCreateRenderPipeline(device, &desc);
+		*p_job->render_slot = handle;
+		SyncPipelineScope *scope = memnew(SyncPipelineScope);
+		scope->driver = this;
+		scope->pipeline = p_job->pipeline;
+		scope->render_slot = p_job->render_slot;
+		scope->render_handle = handle;
+		sync_pipeline_scopes.push_back(scope);
+		_webgpu_pop_error_scope(device, vformat("render pipeline '%s'", p_job->label), _sync_pipeline_scope_done, scope);
 		if (!p_job->pipeline->is_strip) {
 			_render_desc_free(p_job->pipeline);
 		}
@@ -1049,7 +1092,15 @@ void RenderingDeviceDriverWebGPU::_compute_pipeline_job_start(PipelineJob *p_job
 	desc.compute.constants = consts.is_empty() ? nullptr : consts.ptr();
 
 	if (p_synchronous) {
-		pipe->compute_pipeline = wgpuDeviceCreateComputePipeline(device, &desc);
+		wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
+		WGPUComputePipeline handle = wgpuDeviceCreateComputePipeline(device, &desc);
+		pipe->compute_pipeline = handle;
+		SyncPipelineScope *scope = memnew(SyncPipelineScope);
+		scope->driver = this;
+		scope->pipeline = pipe;
+		scope->compute_handle = handle;
+		sync_pipeline_scopes.push_back(scope);
+		_webgpu_pop_error_scope(device, vformat("compute pipeline '%s'", p_job->label), _sync_pipeline_scope_done, scope);
 		return;
 	}
 
@@ -1166,6 +1217,11 @@ void RenderingDeviceDriverWebGPU::_pipeline_free(PipelineID p_pipeline) {
 		} else {
 			memdelete(job);
 			pipeline_jobs.remove_at(i--);
+		}
+	}
+	for (SyncPipelineScope *scope : sync_pipeline_scopes) {
+		if (scope->pipeline == pipe) {
+			scope->pipeline = nullptr;
 		}
 	}
 	if (pipe->compute_pipeline) {

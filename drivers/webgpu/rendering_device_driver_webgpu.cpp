@@ -6617,6 +6617,11 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 	if (held_generation != 0) {
 		godot_js_webgpu_release();
 	}
+	for (SyncPipelineScope *scope : sync_pipeline_scopes) {
+		scope->driver = nullptr;
+		scope->pipeline = nullptr;
+	}
+	sync_pipeline_scopes.clear();
 	for (PipelineJob *job : pipeline_jobs) {
 		if (job->started) {
 			job->driver = nullptr;
