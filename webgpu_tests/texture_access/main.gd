@@ -54,6 +54,7 @@ func _ready() -> void:
 	var checks: Array[Dictionary] = [
 		{"name": "cpu_read", "fn": _check_cpu_read},
 		{"name": "view_swizzle", "fn": _check_view_swizzle},
+		{"name": "depth_aspect_swizzle", "fn": _check_depth_aspect_swizzle},
 		{"name": "srgb_shared_view", "fn": _check_srgb_shared_view},
 		{"name": "storage_read_write_r32_uint", "fn": _check_storage_rw_r32_uint},
 		{"name": "storage_read_write_r32_sint", "fn": _check_storage_rw_r32_sint},
@@ -393,6 +394,14 @@ func _check_view_swizzle() -> void:
 		rg8_exp[i * 4 + 2] = r
 		rg8_exp[i * 4 + 3] = g
 
+	# An upload-only RGBA texture cannot assume that every alpha-only swizzle means opaque.
+	var rgba_data := _repeat_bytes(PackedByteArray([32, 96, 160, 224]), 16)
+	var alpha_view := RDTextureView.new()
+	alpha_view.swizzle_a = RenderingDevice.TEXTURE_SWIZZLE_G
+	var alpha_green := _tex_2d(4, 4, RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM, SAMPLE_UPLOAD, [rgba_data], alpha_view)
+	alpha_view.swizzle_a = RenderingDevice.TEXTURE_SWIZZLE_ZERO
+	var alpha_zero := _tex_2d(4, 4, RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM, SAMPLE_UPLOAD, [rgba_data], alpha_view)
+
 	# Variant A: direct RDTextureView on texture_create.
 	var r8_direct := _tex_2d(4, 4, RenderingDevice.DATA_FORMAT_R8_UNORM, SAMPLE_UPLOAD, [r8_data], swizzle_r)
 	var rg8_direct := _tex_2d(4, 4, RenderingDevice.DATA_FORMAT_R8G8_UNORM, SAMPLE_UPLOAD, [rg8_data], swizzle_rg)
@@ -429,6 +438,8 @@ func _check_view_swizzle() -> void:
 	))
 
 	var cases: Array[Dictionary] = [
+		{"tex": alpha_green, "exp": _repeat_bytes(PackedByteArray([32, 96, 160, 96]), 16), "tag": "alpha_from_green"},
+		{"tex": alpha_zero, "exp": _repeat_bytes(PackedByteArray([32, 96, 160, 0]), 16), "tag": "alpha_zero"},
 		{"tex": r8_direct, "exp": r8_exp, "tag": "r8_direct"},
 		{"tex": rg8_direct, "exp": rg8_exp, "tag": "rg8_direct"},
 		{"tex": r8_shared, "exp": r8_exp, "tag": "r8_shared"},
@@ -449,6 +460,45 @@ func _check_view_swizzle() -> void:
 		_rd.compute_list_dispatch(cl, 4, 4, 1)
 		_rd.compute_list_end()
 		_expect_bytes(dst, c["exp"], 0, c["tag"])
+
+
+# D32F is the control: with native swizzles both views should sample the
+# forced red value; on adapters which ignore depth swizzles both read raw depth.
+func _check_depth_aspect_swizzle() -> void:
+	var usage := RenderingDevice.TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+	for format in [RenderingDevice.DATA_FORMAT_D32_SFLOAT, RenderingDevice.DATA_FORMAT_D32_SFLOAT_S8_UINT]:
+		if not _require_format(format, usage, str(format)):
+			return
+	if not _require_format(RenderingDevice.DATA_FORMAT_R32_SFLOAT, STORAGE_OUT, "R32_SFLOAT"):
+		return
+
+	var swizzle := RDTextureView.new()
+	swizzle.swizzle_r = RenderingDevice.TEXTURE_SWIZZLE_ONE
+	var state := RDSamplerState.new()
+	state.enable_compare = true
+	state.compare_op = RenderingDevice.COMPARE_OP_LESS
+	var sampler := _keep(_rd.sampler_create(state))
+	var bindings: Array[RDUniform] = []
+	for format in [RenderingDevice.DATA_FORMAT_D32_SFLOAT, RenderingDevice.DATA_FORMAT_D32_SFLOAT_S8_UINT]:
+		var base := _tex_2d(4, 4, format, usage)
+		var fb := _keep(_rd.framebuffer_create([base]))
+		_rd.draw_list_begin(fb, RenderingDevice.DRAW_CLEAR_ALL, PackedColorArray(), 0.25, 0)
+		_rd.draw_list_end()
+		var view := _keep(_rd.texture_create_shared(swizzle, base))
+		bindings.append(_uniform_sampler_tex(bindings.size(), sampler, view))
+	var dst := _tex_2d(4, 4, RenderingDevice.DATA_FORMAT_R32_SFLOAT, STORAGE_OUT)
+	bindings.append(_uniform_image(2, dst))
+	var shader := _load_shader("res://compare_depth_views.glsl")
+	var pipe := _keep(_rd.compute_pipeline_create(shader))
+	var uset := _keep(_rd.uniform_set_create(bindings, shader, 0))
+	var cl := _rd.compute_list_begin()
+	_rd.compute_list_bind_compute_pipeline(cl, pipe)
+	_rd.compute_list_bind_uniform_set(cl, uset, 0)
+	_rd.compute_list_dispatch(cl, 4, 4, 1)
+	_rd.compute_list_end()
+	var zero := PackedFloat32Array()
+	zero.resize(16)
+	_expect_floats(dst, zero, 0.0)
 
 
 # 3. R8G8B8A8_UNORM with STORAGE + SAMPLING and R8G8B8A8_SRGB shareable view.

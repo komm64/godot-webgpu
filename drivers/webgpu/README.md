@@ -154,14 +154,13 @@ require a four-byte aligned row pitch and buffer offset.
 
 **Swizzles.** A swizzle that restates the format's defaults is an identity.
 With `texture-component-swizzle`, the driver applies other swizzles to a
-sampled-only view. Without the feature (Firefox 162), a texture whose
-swizzle changes a colour channel, or that is a colour attachment, storage
-image or copy destination, gets a sampled copy with the swizzle applied.
-Section 6 describes how it stays current. If only alpha differs on a texture
-that is only uploaded to, the swizzle is ignored because expanded RGB data
-already has an alpha of 1. BC1 is the exception, as WebGPU has no opaque
-variant of it. The driver checks the uploaded blocks and makes the copy once
-one of them has transparent texels.
+sampled-only view, including the depth aspect of a depth-stencil texture.
+Without the feature, supported swizzles use a sampled copy (section 6).
+There is one shortcut for upload-only textures: if the only change is to
+force alpha to 1, the driver assumes RGB data was expanded with opaque alpha.
+This assumption does not apply when alpha is taken from another channel or
+forced to zero. For BC1 the driver checks the blocks and enables the copy
+when an upload contains transparent texels.
 
 **Multisampling.** Textures and pipelines use one sample or four. Every
 multisample request becomes 4x. Renderable single-sample 2D copy destinations

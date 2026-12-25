@@ -253,6 +253,8 @@ private:
 		uint64_t last_use_generation = 0;
 		uint64_t replay_batch = 0; // See _record_texture_used_in_batch().
 
+		WGPUTextureView create_sampled_view(WGPUTexture p_texture, const WGPUTextureViewDescriptor &p_desc) const;
+
 		_FORCE_INLINE_ bool reads_swizzled_copy() const {
 			return swizzled_copy && (!copy_if_transparent || (owner ? owner : this)->transparent_texels);
 		}

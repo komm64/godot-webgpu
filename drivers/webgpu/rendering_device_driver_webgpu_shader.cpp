@@ -1345,7 +1345,7 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 				vd.mipLevelCount = p_tex->mip_count;
 				vd.baseArrayLayer = p_tex->base_layer;
 				vd.arrayLayerCount = p_tex->layer_count;
-				p_tex->depth_view = wgpuTextureCreateView(p_tex->tex, &vd);
+				p_tex->depth_view = p_tex->create_sampled_view(p_tex->tex, vd);
 			}
 			return p_tex->depth_view;
 		}
