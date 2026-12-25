@@ -3435,7 +3435,7 @@ void RenderingDeviceDriverWebGPU::_begin_attachment_pass(ReplayState &r_state, c
 	if (r_state.has_scissor) {
 		_apply_scissor(r_state);
 	}
-	if (r_state.has_blend_constants) {
+	if (r_state.has_blend_constants && r_state.render_pipeline && !r_state.render_pipeline->has_static_blend_constant && r_state.render_pipeline->uses_blend_constant) {
 		_set_blend_constant(r_state, r_state.blend_constant);
 	}
 	if (r_state.has_stencil_reference) {
@@ -3537,10 +3537,14 @@ void RenderingDeviceDriverWebGPU::_apply_index_buffer(ReplayState &r_state) {
 }
 
 void RenderingDeviceDriverWebGPU::_set_blend_constant(ReplayState &r_state, const WGPUColor &p_color) {
+	// WebGPU has only one constant factor; broadcast A when colours use constant alpha.
+	const WGPUColor color = (r_state.render_pipeline && r_state.render_pipeline->blend_constant_is_alpha)
+			? WGPUColor{ p_color.a, p_color.a, p_color.a, p_color.a }
+			: p_color;
 	const WGPUColor &bound = r_state.bound_blend_constant;
-	if (bound.r != p_color.r || bound.g != p_color.g || bound.b != p_color.b || bound.a != p_color.a) {
-		wgpuRenderPassEncoderSetBlendConstant(r_state.pass_encoder, &p_color);
-		r_state.bound_blend_constant = p_color;
+	if (bound.r != color.r || bound.g != color.g || bound.b != color.b || bound.a != color.a) {
+		wgpuRenderPassEncoderSetBlendConstant(r_state.pass_encoder, &color);
+		r_state.bound_blend_constant = color;
 	}
 }
 
@@ -3599,6 +3603,11 @@ bool RenderingDeviceDriverWebGPU::_prepare_render_draw(ReplayState &r_state, boo
 		if (pipe->has_static_blend_constant) {
 			// As in Vulkan and D3D12, this replaces a constant set earlier in the pass.
 			r_state.blend_constant = { double(pipe->blend_constant.r), double(pipe->blend_constant.g), double(pipe->blend_constant.b), double(pipe->blend_constant.a) };
+			r_state.has_blend_constants = true;
+			if (pipe->uses_blend_constant) {
+				_set_blend_constant(r_state, r_state.blend_constant);
+			}
+		} else if (pipe->uses_blend_constant && r_state.has_blend_constants) {
 			_set_blend_constant(r_state, r_state.blend_constant);
 		}
 	}
@@ -4678,7 +4687,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				const Color &c = cmd.blend_constants.constants;
 				WGPUColor wgpu_c = { double(c.r), double(c.g), double(c.b), double(c.a) };
 				r_state.blend_constant = wgpu_c;
-				if (r_state.pass_encoder) {
+				if (r_state.pass_encoder && r_state.render_pipeline && !r_state.render_pipeline->has_static_blend_constant && r_state.render_pipeline->uses_blend_constant) {
 					_set_blend_constant(r_state, wgpu_c);
 				}
 				r_state.has_blend_constants = true;

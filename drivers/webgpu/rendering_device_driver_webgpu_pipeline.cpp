@@ -215,11 +215,23 @@ static WGPUBlendOperation _blend_op_to_wgpu(RDD::BlendOperation p_op) {
 	}
 }
 
+static bool _blend_op_uses_factors(RDD::BlendOperation p_op) {
+	return p_op != RDD::BLEND_OP_MINIMUM && p_op != RDD::BLEND_OP_MAXIMUM;
+}
+
+static bool _blend_factor_is_constant_color(RDD::BlendFactor p_factor) {
+	return p_factor == RDD::BLEND_FACTOR_CONSTANT_COLOR || p_factor == RDD::BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+}
+
+static bool _blend_factor_is_constant_alpha(RDD::BlendFactor p_factor) {
+	return p_factor == RDD::BLEND_FACTOR_CONSTANT_ALPHA || p_factor == RDD::BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+}
+
 static WGPUBlendComponent _blend_component_to_wgpu(RDD::BlendOperation p_op, RDD::BlendFactor p_src, RDD::BlendFactor p_dst) {
 	WGPUBlendComponent component = WGPU_BLEND_COMPONENT_INIT;
 	component.operation = _blend_op_to_wgpu(p_op);
 	// Minimum and maximum ignore the factors, and WebGPU accepts only One there.
-	const bool ignores_factors = p_op == RDD::BLEND_OP_MINIMUM || p_op == RDD::BLEND_OP_MAXIMUM;
+	const bool ignores_factors = !_blend_op_uses_factors(p_op);
 	component.srcFactor = ignores_factors ? WGPUBlendFactor_One : _blend_factor_to_wgpu(p_src);
 	component.dstFactor = ignores_factors ? WGPUBlendFactor_One : _blend_factor_to_wgpu(p_dst);
 	return component;
@@ -795,6 +807,12 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	}
 
 	// Depth / stencil state (only if the subpass has a depth/stencil attachment).
+	const bool is_polygon = topology == WGPUPrimitiveTopology_TriangleList || topology == WGPUPrimitiveTopology_TriangleStrip;
+	// Points and lines are always front faces; back_op applies only when triangles cull front faces.
+	const PipelineDepthStencilState::StencilOperationState &stencil_op =
+			(is_polygon && p_rasterization_state.cull_mode == POLYGON_CULL_FRONT)
+			? p_depth_stencil_state.back_op
+			: p_depth_stencil_state.front_op;
 	bool has_depth_stencil = false;
 	WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
 	const AttachmentReference &ds_ref = sp.depth_stencil_reference;
@@ -815,7 +833,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 				ds.depthCompare = WGPUCompareFunction_Undefined;
 			}
 
-			if (p_rasterization_state.depth_bias_enabled && (topology == WGPUPrimitiveTopology_TriangleList || topology == WGPUPrimitiveTopology_TriangleStrip)) {
+			if (p_rasterization_state.depth_bias_enabled && is_polygon) {
 				ds.depthBias = int32_t(p_rasterization_state.depth_bias_constant_factor);
 				ds.depthBiasSlopeScale = p_rasterization_state.depth_bias_slope_factor;
 				ds.depthBiasClamp = p_rasterization_state.depth_bias_clamp;
@@ -832,8 +850,21 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 				ds.stencilBack.depthFailOp = _stencil_op_to_wgpu(p_depth_stencil_state.back_op.depth_fail);
 				ds.stencilBack.passOp = _stencil_op_to_wgpu(p_depth_stencil_state.back_op.pass);
 
-				ds.stencilReadMask = p_depth_stencil_state.front_op.compare_mask;
-				ds.stencilWriteMask = p_depth_stencil_state.front_op.write_mask;
+				ds.stencilReadMask = stencil_op.compare_mask;
+				ds.stencilWriteMask = stencil_op.write_mask;
+
+				if (is_polygon && p_rasterization_state.cull_mode == POLYGON_CULL_DISABLED) {
+					const PipelineDepthStencilState::StencilOperationState &front = p_depth_stencil_state.front_op;
+					const PipelineDepthStencilState::StencilOperationState &back = p_depth_stencil_state.back_op;
+					const bool back_compares = back.compare != COMPARE_OP_ALWAYS && back.compare != COMPARE_OP_NEVER;
+					const bool back_writes = back.fail != STENCIL_OP_KEEP || back.pass != STENCIL_OP_KEEP || back.depth_fail != STENCIL_OP_KEEP;
+					const bool back_uses_ref = back_compares || back.fail == STENCIL_OP_REPLACE || back.pass == STENCIL_OP_REPLACE || back.depth_fail == STENCIL_OP_REPLACE;
+					if ((back_compares && front.compare_mask != back.compare_mask) ||
+							(back_writes && front.write_mask != back.write_mask) ||
+							(back_uses_ref && front.reference != back.reference)) {
+						WARN_PRINT_ONCE("WebGPU: stencil reference and masks are shared by both faces; using the front face values.");
+					}
+				}
 			} else {
 				ds.stencilFront.compare = WGPUCompareFunction_Always;
 				ds.stencilFront.failOp = WGPUStencilOperation_Keep;
@@ -851,6 +882,9 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	LocalVector<WGPUColorTargetState> color_targets;
 	LocalVector<WGPUBlendState> blend_states;
 	LocalVector<bool> color_target_has_blend;
+	bool uses_constant_color = false;
+	bool uses_constant_alpha = false;
+	bool uses_alpha_constant = false;
 
 	const bool has_attachments = _subpass_has_attachments(*rp, sp);
 	// The pipeline must have the color targets of the pass. One without attachments gets a placeholder.
@@ -918,6 +952,16 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 			bs.color = _blend_component_to_wgpu(p_ba.color_blend_op, p_ba.src_color_blend_factor, p_ba.dst_color_blend_factor);
 			bs.alpha = _blend_component_to_wgpu(p_ba.alpha_blend_op, p_ba.src_alpha_blend_factor, p_ba.dst_alpha_blend_factor);
 			color_target_has_blend[p_target_idx] = true;
+
+			if (_blend_op_uses_factors(p_ba.color_blend_op)) {
+				uses_constant_color = uses_constant_color || _blend_factor_is_constant_color(p_ba.src_color_blend_factor) || _blend_factor_is_constant_color(p_ba.dst_color_blend_factor);
+				uses_constant_alpha = uses_constant_alpha || _blend_factor_is_constant_alpha(p_ba.src_color_blend_factor) || _blend_factor_is_constant_alpha(p_ba.dst_color_blend_factor);
+			}
+			if (_blend_op_uses_factors(p_ba.alpha_blend_op)) {
+				uses_alpha_constant = uses_alpha_constant ||
+						_blend_factor_is_constant_color(p_ba.src_alpha_blend_factor) || _blend_factor_is_constant_alpha(p_ba.src_alpha_blend_factor) ||
+						_blend_factor_is_constant_color(p_ba.dst_alpha_blend_factor) || _blend_factor_is_constant_alpha(p_ba.dst_alpha_blend_factor);
+			}
 		};
 
 		// Slot i is color target i; p_color_attachments[i] is the framebuffer
@@ -930,13 +974,19 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 		}
 	}
 
+	if (uses_constant_color && uses_constant_alpha) {
+		WARN_PRINT_ONCE("WebGPU: blending colours with both constant colour and constant alpha factors in one pipeline is not supported; using the constant colour.");
+	}
+
 	Pipeline *pipe = memnew(Pipeline);
 	pipe->is_compute = false;
 	pipe->is_strip = is_strip;
 	pipe->enable_stencil = has_depth_stencil && _wgpu_format_has_stencil(ds.format) && p_depth_stencil_state.enable_stencil;
-	pipe->stencil_reference = p_depth_stencil_state.front_op.reference;
+	pipe->stencil_reference = stencil_op.reference;
 	pipe->sample_count = sample_count;
 	pipe->has_static_blend_constant = !p_dynamic_state.has_flag(DYNAMIC_STATE_BLEND_CONSTANTS);
+	pipe->uses_blend_constant = uses_constant_color || uses_constant_alpha || uses_alpha_constant;
+	pipe->blend_constant_is_alpha = uses_constant_alpha && !uses_constant_color;
 	pipe->blend_constant = p_blend_state.blend_constant;
 	pipe->shader = shader;
 
