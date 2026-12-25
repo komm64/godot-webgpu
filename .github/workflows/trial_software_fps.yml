@@ -1,0 +1,86 @@
+name: Trial software GPU frame times
+
+on:
+  push:
+    branches: [trial-software-fps]
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [v4.7.2-webgpu.17, v4.7.2-webgpu.18]
+        demo: [3d/platformer, 3d/lights_and_shadows, 3d/material_testers, 3d/squash_the_creeps]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: webgpu_tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download ${{ matrix.tag }} -R ${{ github.repository }} -p godot.web.template_release.wasm32.nothreads.zip -D template
+          curl -sSLo /tmp/godot.zip https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/Godot_v4.7.2-stable_linux.x86_64.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          git init -q /tmp/demos
+          git -C /tmp/demos fetch -q --depth 1 https://github.com/godotengine/godot-demo-projects.git b761b4cd5718a7118f2c95eb55f181d0a5f004f1
+          git -C /tmp/demos checkout -q FETCH_HEAD
+          python3 - <<'P'
+          p = 'webgpu_tests/demo_sweep/check.mjs'
+          s = open(p).read()
+          def r(a, b):
+              global s
+              assert s.count(a) == 1, a
+              s = s.replace(a, b)
+          r("  window.__sweep = sweep;\n", """  window.__sweep = sweep;
+            sweep.times = []; sweep.pipes = []; sweep.submits = 0;
+            for (const n of ['createRenderPipelineAsync', 'createComputePipelineAsync', 'createRenderPipeline', 'createComputePipeline']) {
+              const o = GPUDevice.prototype[n];
+              GPUDevice.prototype[n] = function (d) {
+                const e = [n.replace('create', '').replace('Pipeline', ''), Math.round(performance.now()), 0];
+                sweep.pipes.push(e);
+                const x = o.call(this, d);
+                if (x instanceof Promise) x.then(() => { e[2] = Math.round(performance.now()); }, () => { e[2] = -1; });
+                else e[2] = Math.round(performance.now());
+                return x;
+              };
+            }
+            const os = GPUQueue.prototype.submit;
+            GPUQueue.prototype.submit = function (a) { sweep.submits++; return os.call(this, a); };
+          """)
+          r("    sweep.frames++;\n", "    sweep.frames++; sweep.times.push(Math.round(now));\n")
+          r("  const output = {\n", "  fs.writeFileSync('/tmp/times.json', JSON.stringify({ times: sweep.times, pipes: sweep.pipes, submits: sweep.submits }));\n  const output = {\n")
+          open(p, 'w').write(s)
+          P
+          python3 webgpu_tests/demo_sweep/sweep.py --godot /tmp/godot/Godot_v4.7.2-stable_linux.x86_64 \
+            --template template/*.zip --demos /tmp/demos --out /tmp/sweep --chrome "$(command -v google-chrome)" \
+            --seconds 180 --max-seconds 330 --filter ${{ matrix.demo }} || true
+          python3 - <<'P'
+          import json
+          d = json.load(open('/tmp/times.json'))
+          t, p = d['times'], d['pipes']
+          print('RES frames', len(t), 'first', t[0] if t else None, 'submits', d['submits'])
+          print('RES per 10 s', [sum(1 for x in t if t[0] + i * 10000 <= x < t[0] + (i + 1) * 10000) for i in range(18)] if t else [])
+          for k in sorted({x[0] for x in p}):
+              q = [x for x in p if x[0] == k]
+              e = [x[2] for x in q if x[2] > 0]
+              print('RES pipes', k, 'asked', len(q), 'done', len(e), 'last asked', max(x[1] for x in q), 'last done', max(e, default=None))
+          P
+          cp /tmp/times.json /tmp/sweep/ || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: times-${{ matrix.tag }}-${{ strategy.job-index }}
+          path: |
+            /tmp/sweep/times.json
+            /tmp/sweep/results.json
+            /tmp/sweep/shots/
+          retention-days: 7
