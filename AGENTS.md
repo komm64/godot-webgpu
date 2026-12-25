@@ -6,7 +6,8 @@ Godot's own rules are in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 > **This file does not permit anyone to merge.** Automatic merging is not set up.
 > Until the owner turns it on, "green" and "yellow" pull requests are also merged
-> by the owner, or by a session the owner told to do so.
+> by the owner, or by the owner's coordinating session once the owner has answered
+> it directly. An approval passed on by anyone else is none.
 
 ## How changes go in
 

@@ -9,6 +9,8 @@ name: WebGPU PR Check
 on:
   pull_request:
     branches: [webgpu-driver]
+    # "edited" covers a base branch changed later. A new title or text starts it too.
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
@@ -31,8 +33,10 @@ jobs:
 
       - name: Look for changes that reach the web template
         id: diff
+        shell: bash # With pipefail, so that a failed diff fails the job.
         run: |
-          git diff --name-only HEAD^1 HEAD | tee changed.txt
+          # Without --no-renames, a file moved out of the driver lists only its new place.
+          git diff --name-only --no-renames HEAD^1 HEAD | tee changed.txt
           # Documentation, other platforms and the editor don't end up in the template.
           if grep -vE '\.md$|^(doc|editor|tests|misc/logo)/|^platform/(android|ios|linuxbsd|macos|visionos|windows)/|^\.github/(ISSUE_TEMPLATE|CODEOWNERS)|^misc/scripts/webgpu/(adapter_report|jspi_probe|binding_audit)' changed.txt; then
             echo "build=true" >> "$GITHUB_OUTPUT"
@@ -119,6 +123,8 @@ jobs:
         run: |
           echo "changes=$CHANGES needed=$NEEDED build=$BUILD browser=$BROWSER"
           [ "$CHANGES" = success ]
-          if [ "$NEEDED" = true ]; then
-            [ "$BUILD" = success ] && [ "$BROWSER" = success ]
-          fi
+          case "$NEEDED" in
+            true) [ "$BUILD" = success ] && [ "$BROWSER" = success ] ;;
+            false) ;;
+            *) exit 1 ;;
+          esac
