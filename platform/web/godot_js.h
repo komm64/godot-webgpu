@@ -140,6 +140,7 @@ extern void godot_js_display_vk_hide();
 #ifdef WEBGPU_ENABLED
 // WebGPU
 extern int godot_js_webgpu_is_suspended();
+extern void godot_js_webgpu_callback_return(int p_value);
 extern int godot_js_webgpu_has_hdr_canvas();
 extern void godot_js_webgpu_loop_start(void (*p_callback)());
 #endif

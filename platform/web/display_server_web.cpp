@@ -228,12 +228,18 @@ void DisplayServerWeb::_key_callback(const String &p_key_event_code, const Strin
 // Mouse
 
 int DisplayServerWeb::mouse_button_callback(int p_pressed, int p_button, double p_x, double p_y, int p_modifiers) {
+	// A release after a press outside the canvas belongs to the page, also when the event is deferred.
+	static uint32_t canvas_buttons = 0;
+	const uint32_t button_bit = 1U << (p_button & 31);
+	const bool used = p_pressed || (canvas_buttons & button_bit);
+	canvas_buttons = p_pressed ? (canvas_buttons | button_bit) : (canvas_buttons & ~button_bit);
+
 	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_mouse_button_callback).call_deferred(p_pressed, p_button, p_x, p_y, p_modifiers);
-		return true;
+		return web_callback_return(used);
 	}
 
-	return _mouse_button_callback(p_pressed, p_button, p_x, p_y, p_modifiers);
+	return web_callback_return(_mouse_button_callback(p_pressed, p_button, p_x, p_y, p_modifiers));
 }
 
 int DisplayServerWeb::_mouse_button_callback(int p_pressed, int p_button, double p_x, double p_y, int p_modifiers) {
@@ -638,10 +644,10 @@ Point2i DisplayServerWeb::mouse_get_position() const {
 int DisplayServerWeb::mouse_wheel_callback(int p_delta_mode, double p_delta_x, double p_delta_y) {
 	if (web_callback_must_defer()) {
 		callable_mp_static(DisplayServerWeb::_mouse_wheel_callback).call_deferred(p_delta_mode, p_delta_x, p_delta_y);
-		return true;
+		return web_callback_return(true);
 	}
 
-	return _mouse_wheel_callback(p_delta_mode, p_delta_x, p_delta_y);
+	return web_callback_return(_mouse_wheel_callback(p_delta_mode, p_delta_x, p_delta_y));
 }
 
 int DisplayServerWeb::_mouse_wheel_callback(int p_delta_mode, double p_delta_x, double p_delta_y) {
