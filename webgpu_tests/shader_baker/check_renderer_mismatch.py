@@ -8,6 +8,7 @@ platform. No export templates are required for --export-pack.
 
 import argparse
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -21,7 +22,13 @@ def run(editor, root, *, bake, headless=False):
         'rendering_device/driver.web="webgpu"\n',
         encoding="utf-8",
     )
-    (project / "main.tscn").write_text('[gd_scene format=3]\n[node name="Main" type="Node"]\n', encoding="utf-8")
+    (project / "main.tscn").write_text(
+        '[gd_scene load_steps=3 format=3]\n[sub_resource type="Shader" id="1"]\n'
+        'code = "shader_type canvas_item; void fragment() { COLOR = vec4(0.2, 0.4, 0.6, 1.0); }"\n'
+        '[sub_resource type="ShaderMaterial" id="2"]\nshader = SubResource("1")\n'
+        '[node name="Main" type="ColorRect"]\nmaterial = SubResource("2")\n',
+        encoding="utf-8",
+    )
     (project / "export_presets.cfg").write_text(
         '[preset.0]\nname="Web"\nplatform="Web"\nexport_filter="all_resources"\ninclude_filter=""\nexclude_filter=""\n'
         f'[preset.0.options]\nshader_baker/enabled={"true" if bake else "false"}\n',
@@ -34,7 +41,8 @@ def run(editor, root, *, bake, headless=False):
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600,
     )
     assert p.returncode == 0 and pack.is_file(), p.stdout
-    assert not any(project.glob(".godot/exported/*/shader_baker")), "A skipped bake created a shader cache"
+    canvas = re.search(rb"shader_cache/CanvasShaderRD/[^\0]+\.webgpu\.cache", pack.read_bytes())
+    assert bool(canvas) == (bake and not headless), f"Baked canvas shaders in the pack: {bool(canvas)}\n{p.stdout}"
     return p.stdout
 
 
@@ -50,8 +58,8 @@ def main():
         log = run(editor, root, bake=True)
         assert 'export uses the "mobile" renderer' in log and "--rendering-method mobile" in log, log
         log = run(editor, root, bake=False)
-        assert "Shader baker skipped:" not in log and "Shader baker requires" not in log, log
-    print("PASS: enabled headless and mismatched exports warn; disabled baking stays quiet.")
+        assert "--rendering-method" not in log and "Shader baker requires" not in log, log
+    print("PASS: headless and mismatched exports warn, a mismatched one still packs canvas shaders, disabled baking stays quiet.")
 
 
 if __name__ == "__main__":

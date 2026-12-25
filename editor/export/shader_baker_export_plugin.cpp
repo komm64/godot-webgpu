@@ -100,12 +100,11 @@ bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportP
 		return false;
 	}
 
-	// Built-in shaders come from the running editor, not the export preset.
+	// The scene shaders come from the running renderer, not from the export preset. Canvas and effect shaders are the same for every RenderingDevice renderer, so bake anyway.
 	const String export_method = get_export_preset()->get_project_setting("rendering/renderer/rendering_method");
 	const String editor_method = OS::get_singleton()->get_current_rendering_method();
-	if (editor_method != export_method) {
-		WARN_PRINT(vformat("Shader baker skipped: the export uses the \"%s\" renderer but the editor runs \"%s\". Run the editor with --rendering-method %s to bake shaders.", export_method, editor_method, export_method));
-		return false;
+	if (export_method != "gl_compatibility" && editor_method != export_method) {
+		WARN_PRINT(vformat("The export uses the \"%s\" renderer but the editor runs \"%s\", so the project won't find the baked 3D scene shaders and compiles them at run time. Run the editor with --rendering-method %s to bake them.", export_method, editor_method, export_method));
 	}
 
 	if (!_initialize_container_format(p_platform, get_export_preset())) {
