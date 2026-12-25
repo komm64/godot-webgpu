@@ -542,7 +542,7 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 					WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 					entry.binding = ud.wgpu_binding;
 					entry.visibility = get_binding_vis(ud, 0);
-					entry.buffer.type = (ud.writable != 0) ? WGPUBufferBindingType_Storage : WGPUBufferBindingType_ReadOnlyStorage;
+					entry.buffer.type = (ud.layout_writable != 0) ? WGPUBufferBindingType_Storage : WGPUBufferBindingType_ReadOnlyStorage;
 					entry.buffer.hasDynamicOffset = use_dyn;
 					entry.buffer.minBindingSize = 0;
 					push_or_omit(set_idx, entry);
@@ -992,7 +992,7 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 				if (ud.writable && !is_dyn_uniform) {
 					// WebGPU forbids one buffer in two writable slots of a group (Godot does it with
 					// placeholders, e.g. particles' unused emission buffer), so later slots get a stand-in
-					// for shaders that use an earlier one as well.
+					// for shaders that write both.
 					for (const UniformSet::Binding &prev : uset->bindings) {
 						if (prev.type == UNIFORM_TYPE_STORAGE_BUFFER && prev.writable && prev.buffer == buf) {
 							b.stand_in = reinterpret_cast<Buffer *>(buffer_create(buf->size, BUFFER_USAGE_STORAGE_BIT, MEMORY_ALLOCATION_TYPE_GPU, 0).id);
@@ -1530,10 +1530,11 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 			case UNIFORM_TYPE_UNIFORM_BUFFER:
 			case UNIFORM_TYPE_STORAGE_BUFFER: {
 				const Buffer *buffer = b.buffer;
-				if (b.stand_in) {
+				const Vector<RenderingShaderContainerWebGPU::UniformData> &uniforms = p_shader->manifest.uniform_sets[p_group];
+				if (b.stand_in && uniforms[i].layout_writable) {
 					for (uint32_t j = 0; j < i; j++) {
 						const UniformSet::Binding &prev = p_set->bindings[j];
-						if (prev.type == UNIFORM_TYPE_STORAGE_BUFFER && prev.writable && prev.buffer == buffer && in_layout(prev.wgpu_binding)) {
+						if (prev.type == UNIFORM_TYPE_STORAGE_BUFFER && prev.buffer == buffer && uniforms[j].layout_writable && in_layout(prev.wgpu_binding)) {
 							buffer = b.stand_in;
 							break;
 						}

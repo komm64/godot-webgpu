@@ -364,7 +364,7 @@ private:
 			uint32_t depth_alias_binding = UINT32_MAX; // Float alias of a depth texture (see the README).
 			bool writable = false;
 			Buffer *buffer = nullptr;
-			Buffer *stand_in = nullptr; // Replaces the buffer if the layout has it in an earlier writable slot.
+			Buffer *stand_in = nullptr; // Replaces the buffer if the layout has it in two writable slots.
 			uint32_t texture_offset = 0;
 			uint32_t texture_count = 0;
 			uint32_t sampler_offset = 0;

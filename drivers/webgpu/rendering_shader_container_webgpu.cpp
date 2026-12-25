@@ -483,8 +483,8 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 					: uint32_t(WEBGPU_SAMPLER_KIND_FILTERING);
 		}
 
-		if ((rtype == RDC::UNIFORM_TYPE_STORAGE_BUFFER || rtype == RDC::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC) && acc.vertex_used) {
-			ud.writable = 0U;
+		if ((rtype == RDC::UNIFORM_TYPE_STORAGE_BUFFER || rtype == RDC::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC) && !acc.vertex_used) {
+			ud.layout_writable = ud.writable;
 		}
 
 		if (rtype == RDC::UNIFORM_TYPE_IMAGE) {
