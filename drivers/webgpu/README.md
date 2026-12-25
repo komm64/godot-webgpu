@@ -267,6 +267,7 @@ The patch numbers below correspond to `thirdparty/spirv-cross-wgsl/patches/`.
 | 0024 | Declare local arrays as private variables, which Firefox reads correctly on Intel. |
 | 0025 | Emulate 32-bit extended arithmetic (carry, borrow and extended multiplication). |
 | 0026 | Pack stage I/O variables that share a location or use `Component` into `vec4` members. |
+| 0027 | Return 0 for an empty signed bit field, which Metal can return as -1. |
 
 **Binding allocation.** The driver uses at most four groups. The container
 assigns dense binding numbers within each set across stages. Push constants

@@ -5888,6 +5888,15 @@ void CompilerWGSL::emit_bitfield_op(const Instruction &instruction)
 		}
 		expr = join("extractBits(", base, ", ", to_unsigned_expression(ops[3], 1), ", ",
 		            to_unsigned_expression(ops[4], 1), ")");
+		// Metal sign-extends an empty signed field to -1 on some GPUs, while SPIR-V and WGSL define it as 0.
+		auto *count = maybe_get<SPIRConstant>(ops[4]);
+		if (opcode == OpBitFieldSExtract && (!count || count->specialization || count->scalar() == 0))
+		{
+			auto value_type = base_type;
+			value_type.basetype = input_type;
+			expr = join("select(", expr, ", ", type_to_glsl(value_type), "(), (",
+			            to_unsigned_expression(ops[4], 1), ") == 0u)");
+		}
 		if (out_type.basetype != input_type)
 			expr = bitcast_expression(out_type, input_type, expr);
 		forward = should_forward(ops[2]) && should_forward(ops[3]) && should_forward(ops[4]);

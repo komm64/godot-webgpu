@@ -1119,6 +1119,8 @@ Patches:
 - `0026-varying-components.patch` (Godot-specific): pack stage I/O variables that share a location or
   use a non-zero `Component` decoration into `vec4` struct members, with `packed_locations` and
   `get_packed_locations()` to keep vertex outputs and fragment inputs in agreement.
+- `0027-empty-signed-bit-fields.patch` (Godot-specific): return 0 for `OpBitFieldSExtract` with a count of 0,
+  for which Metal returns -1 on some GPUs.
 
 
 ## spirv-headers
