@@ -192,6 +192,14 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		 */
 		onExit: null,
 		/**
+		 * Called when the active WebGPU device is lost. Custom shells can use this
+		 * callback to tell the player to reload the page. Not called after exit.
+		 *
+		 * @memberof EngineConfig
+		 * @type {?function(Object)}
+		 */
+		onWebGPUDeviceLost: null,
+		/**
 		 * A callback function for displaying download progress.
 		 *
 		 * The function is called once per frame while downloading files, so the usage of ``requestAnimationFrame()``
@@ -298,6 +306,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		this.args = parse('args', this.args);
 		this.onExecute = parse('onExecute', this.onExecute);
 		this.onExit = parse('onExit', this.onExit);
+		this.onWebGPUDeviceLost = parse('onWebGPUDeviceLost', this.onWebGPUDeviceLost);
 	};
 
 	/**
@@ -380,6 +389,14 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		}
 		locale = locale.replace('-', '_');
 		const onExit = this.onExit;
+		let onDeviceLost = this.onWebGPUDeviceLost;
+		if (this.renderingDriver === 'webgpu' && this.preinitializedWebGPUDevice && typeof onDeviceLost === 'function') {
+			this.preinitializedWebGPUDevice.lost.then(function (info) {
+				if (onDeviceLost) {
+					onDeviceLost(info);
+				}
+			});
+		}
 
 		// Godot configuration.
 		return {
@@ -392,6 +409,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 			'focusCanvas': this.focusCanvas,
 			'onExecute': this.onExecute,
 			'onExit': function (p_code) {
+				onDeviceLost = null;
 				cleanup(); // We always need to call the cleanup callback to free memory.
 				if (typeof (onExit) === 'function') {
 					onExit(p_code);

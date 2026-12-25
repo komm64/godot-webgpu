@@ -199,6 +199,14 @@ const engine = new Engine(GODOT_CONFIG);
 	} else {
 		setStatusMode('progress');
 		engine.startGame({
+			'onWebGPUDeviceLost': function () {
+				// The startup overlay is detached once the game is running.
+				if (!statusOverlay.isConnected) {
+					document.body.appendChild(statusOverlay);
+				}
+				initializing = true;
+				displayFailureNotice('The graphics device was lost. Reload the page to restart the game.');
+			},
 			'onProgress': function (current, total) {
 				if (current > 0 && total > 0) {
 					statusProgress.value = current;
