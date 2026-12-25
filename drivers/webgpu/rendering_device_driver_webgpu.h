@@ -227,6 +227,7 @@ private:
 	struct SampledCopy;
 	struct Texture {
 		SampledCopy *sampled_copy = nullptr;
+		SampledCopy *filterable_copy = nullptr; // A float16 copy only for Float layout slots.
 		WGPUTexture tex = nullptr;
 		WGPUTextureView view = nullptr;
 		WGPUTextureView depth_view = nullptr; // Depth aspect of a depth-stencil view, for sampling.
@@ -296,8 +297,8 @@ private:
 		// Per group, a bitset of texture and sampler bindings that no stage uses. They are
 		// left out of the layout, so bind groups for it must leave them out too.
 		LocalVector<LocalVector<uint64_t>> omitted_bindings;
-		// Per group, a bitset of texture bindings whose layout entry is (unfilterable) float.
-		// A depth texture bound there is replaced by its float copy.
+		// Per group, a bitset of texture bindings whose layout entry requires filterable float.
+		// A depth texture or an unsupported float32 texture reads a filterable copy there.
 		LocalVector<LocalVector<uint64_t>> float_texture_bindings;
 		// Float aliases of depth textures that are only read under a condition.
 		struct ConditionalAlias {
@@ -927,7 +928,10 @@ private:
 	bool _prepare_compute_dispatch(ReplayState &r_state);
 	void _replay_clear_attachments(ReplayState &r_state, const AttachmentClear *p_clears, uint32_t p_clear_count, const Rect2i *p_rects, uint32_t p_rect_count, const Subpass *p_target = nullptr);
 	void _clear_pipelines_shutdown();
-	SampledCopy *_sampled_copy_get(Texture *p_tex);
+	bool _needs_filterable_float_copy(const Texture *p_tex) const;
+	bool _binding_uses_filterable_float_copy(const Shader *p_shader, uint32_t p_group, uint32_t p_binding, const Texture *p_tex) const;
+	bool _binding_uses_sampled_copy(const Shader *p_shader, uint32_t p_group, uint32_t p_binding, const Texture *p_tex) const;
+	SampledCopy *_sampled_copy_get(Texture *p_tex, bool p_filterable_float);
 	WGPUTextureView _sampled_placeholder_view(WGPUTextureViewDimension p_dimension);
 	static uint32_t _unread_alias_mask(const Shader *p_shader, VectorView<PipelineSpecializationConstant> p_constants);
 	void _request_sampled_copies(const Pipeline *p_pipeline, const UniformSet *const *p_sets, const LocalVector<uint8_t> &p_push_constants);
