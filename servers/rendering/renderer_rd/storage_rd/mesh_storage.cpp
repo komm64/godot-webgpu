@@ -276,6 +276,33 @@ void MeshStorage::mesh_set_blend_shape_count(RID p_mesh, int p_blend_shape_count
 	mesh->blend_shape_count = p_blend_shape_count;
 }
 
+// Inserts the next vertex's normal after every normal, as its tangent, and zeros after the last one. The data has one
+// block for the mesh, or one per blend shape, and each has all positions first and then all normals.
+static Vector<uint8_t> _add_tangents_to_normals(const Vector<uint8_t> &p_data, uint32_t p_block_size, uint32_t p_vertex_count) {
+	const uint32_t normals_size = p_vertex_count * sizeof(uint16_t) * 2;
+	const uint32_t positions_size = p_block_size - normals_size;
+	const uint32_t block_count = p_data.size() / p_block_size;
+
+	Vector<uint8_t> new_data;
+	new_data.resize(p_data.size() + block_count * normals_size);
+	const uint8_t *src = p_data.ptr();
+	uint8_t *dst = new_data.ptrw();
+
+	for (uint32_t i = 0; i < block_count; i++) {
+		memcpy(dst, src, positions_size);
+		const uint32_t *normals = (const uint32_t *)(src + positions_size);
+		uint32_t *normals_tangents = (uint32_t *)(dst + positions_size);
+		for (uint32_t j = 0; j < p_vertex_count; j++) {
+			normals_tangents[j * 2 + 0] = normals[j];
+			normals_tangents[j * 2 + 1] = j + 1 < p_vertex_count ? normals[j + 1] : 0;
+		}
+		src += p_block_size;
+		dst += p_block_size + normals_size;
+	}
+
+	return new_data;
+}
+
 /// Returns stride
 void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::SurfaceData &p_surface) {
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
@@ -385,6 +412,20 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 						(RSE::ARRAY_FLAG_FORMAT_CURRENT_VERSION >> RSE::ARRAY_FLAG_FORMAT_VERSION_SHIFT) & RSE::ARRAY_FLAG_FORMAT_VERSION_MASK));
 	}
 #endif
+
+	if (share_vertex_bindings && new_surface.vertex_data.size() && !(new_surface.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) && (new_surface.format & RSE::ARRAY_FORMAT_NORMAL) && !(new_surface.format & RSE::ARRAY_FORMAT_TANGENT)) {
+		// The trick used for these surfaces below reads past the stride, which this device does not allow.
+		// So store what it would read as real tangents. The surface keeps this layout: mesh_get_surface() returns it
+		// and mesh_surface_update_vertex_region() expects it.
+		// Blend shapes get the same: the skeleton shader decodes every tangent to a unit vector, so there is no
+		// value for "no change", and it blends normals without looking at the tangents.
+		const uint32_t block_size = new_surface.vertex_data.size();
+		// Only debug builds have checked the sizes above.
+		ERR_FAIL_COND(block_size / (sizeof(uint16_t) * 2) < new_surface.vertex_count || new_surface.blend_shape_data.size() % block_size != 0);
+		new_surface.vertex_data = _add_tangents_to_normals(new_surface.vertex_data, block_size, new_surface.vertex_count);
+		new_surface.blend_shape_data = _add_tangents_to_normals(new_surface.blend_shape_data, block_size, new_surface.vertex_count);
+		new_surface.format |= RSE::ARRAY_FORMAT_TANGENT;
+	}
 
 	Mesh::Surface *s = memnew(Mesh::Surface);
 

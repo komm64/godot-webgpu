@@ -12,7 +12,9 @@ not drawn. Run it with both Forward+ and Mobile, because Forward+ reads more
 attributes.
 
 Each cell is one mesh with twelve bands, one per attribute. Green is correct,
-red is a wrong value.
+red is a wrong value. The two "raw" cells in the lower row have normals but no
+tangents, which only `RenderingServer.mesh_add_surface()` can make. WebGPU cannot
+read them as they are stored, so `MeshStorage` adds tangents there.
 
 - On the desktop the project quits by itself, with exit code 1 on a failure.
   `-- --save` also writes `user://vertex_streams.png`.

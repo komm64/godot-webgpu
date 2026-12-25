@@ -57,6 +57,10 @@ func _ready() -> void:
 	plain.material_override = green
 	_place("plain", plain)
 
+	_add("raw normal", _remove_tangents(_mesh(true, false)), {tangent = false})
+	var blended := _add("raw blend shape", _remove_tangents(_blend_mesh()), {tangent = false})
+	blended.set_blend_shape_value(1, 1.0)
+
 	var flat := MeshInstance2D.new()
 	flat.mesh = _mesh(true, false)
 	flat.material = ShaderMaterial.new()
@@ -96,7 +100,8 @@ func _add(label: String, mesh: Mesh, parameters: Dictionary) -> MeshInstance3D:
 
 
 func _place(label: String, node: Node3D) -> void:
-	var cell := Vector2(-3.95 + 0.88 * _cells.size(), -0.5)
+	# Eight cells in the middle row, the rest in the row below.
+	var cell := Vector2(-3.95 + 0.88 * (_cells.size() % 8), -0.5 if _cells.size() < 8 else -1.5)
 	_cells[label] = cell
 	node.position = Vector3(cell.x, cell.y, 0.0)
 	add_child(node)
@@ -135,6 +140,51 @@ func _mesh(full: bool, skin: bool, flags := 0, primitive := Mesh.PRIMITIVE_TRIAN
 			for index: int in [0, 1, 2, 0, 2, 3]:
 				tool.add_index(band * 4 + index)
 	return tool.commit(null, flags)
+
+
+## A mesh with wrong normals. Its first blend shape keeps them, its second one has the right ones.
+func _blend_mesh() -> ArrayMesh:
+	var source := _mesh(true, false)
+	var arrays := source.surface_get_arrays(0)
+	var right := []
+	right.resize(Mesh.ARRAY_MAX)
+	for array: int in [Mesh.ARRAY_VERTEX, Mesh.ARRAY_NORMAL, Mesh.ARRAY_TANGENT]:
+		right[array] = arrays[array]
+	var wrong_normals: PackedVector3Array = arrays[Mesh.ARRAY_NORMAL].duplicate()
+	wrong_normals.fill(Vector3.UP)
+	arrays[Mesh.ARRAY_NORMAL] = wrong_normals
+	var wrong := right.duplicate()
+	wrong[Mesh.ARRAY_NORMAL] = wrong_normals
+	var mesh := ArrayMesh.new()
+	mesh.blend_shape_mode = Mesh.BLEND_SHAPE_MODE_NORMALIZED
+	mesh.add_blend_shape("wrong")
+	mesh.add_blend_shape("right")
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [wrong, right], {}, source.surface_get_format(0))
+	return mesh
+
+
+## Replaces the surface with one that has normals but no tangents. Only raw data can do that,
+## because surfaces made from arrays always get tangents.
+func _remove_tangents(mesh: ArrayMesh) -> ArrayMesh:
+	var surface := RenderingServer.mesh_get_surface(mesh.get_rid(), 0)
+	surface.format &= ~Mesh.ARRAY_FORMAT_TANGENT
+	surface.vertex_data = _strip_tangents(surface.vertex_data, surface.vertex_count)
+	if surface.has("blend_shape_data"):
+		surface.blend_shape_data = _strip_tangents(surface.blend_shape_data, surface.vertex_count)
+	RenderingServer.mesh_clear(mesh.get_rid())
+	RenderingServer.mesh_add_surface(mesh.get_rid(), surface)
+	return mesh
+
+
+## The data has one block, or one per blend shape: 12 bytes per position, then 4 per normal and 4 per tangent.
+func _strip_tangents(data: PackedByteArray, vertex_count: int) -> PackedByteArray:
+	var stripped := PackedByteArray()
+	for block in range(0, data.size(), vertex_count * 20):
+		var normals := block + vertex_count * 12
+		stripped.append_array(data.slice(block, normals))
+		for vertex in vertex_count:
+			stripped.append_array(data.slice(normals + vertex * 8, normals + vertex * 8 + 4))
+	return stripped
 
 
 func _check(flat: MeshInstance2D) -> void:
