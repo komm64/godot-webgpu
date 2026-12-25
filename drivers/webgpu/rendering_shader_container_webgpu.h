@@ -42,6 +42,8 @@ public:
 	// The shared loader accepts containers with an older format version, but this driver only reads
 	// its own layout. The version is part of the format so that every other version is refused.
 	static constexpr uint32_t FORMAT_MAGIC = 0x57475000 + FORMAT_VERSION; // 'WGP' + version
+	// WebGPU has no multiview: the translator reads gl_ViewIndex from this override.
+	static constexpr uint32_t VIEW_INDEX_CONSTANT_ID = 65535;
 
 	struct HeaderData {
 		uint32_t push_constant_group = UINT32_MAX;

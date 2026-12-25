@@ -37,6 +37,7 @@
 #include <thirdparty/spirv-reflect/spirv_reflect.h>
 
 #include <cstring>
+#include <string>
 
 static WebGPUTextureViewDim _spv_reflect_view_dim(const SpvReflectImageTraits &p_image) {
 	switch (p_image.dim) {
@@ -91,8 +92,10 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 	struct UniformAccum {
 		bool any_sampled = false;
 		bool any_loaded = false;
-		bool any_depth = false;
+		bool any_int = false;
 		bool any_comparison_sampler = false;
+		uint32_t depth_stages = 0;
+		uint32_t non_depth_stages = 0;
 		WebGPUTextureViewDim view_dim = WEBGPU_VIEW_DIM_UNDEFINED;
 		WebGPUTextureSampleKind sample_kind = WEBGPU_SAMPLE_KIND_NONE;
 		WebGPUStorageAccess storage_access = WEBGPU_STORAGE_ACCESS_NONE;
@@ -106,6 +109,13 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 
 	if (p_shader.uniform_sets.size() > MAX_BIND_GROUPS) {
 		ERR_FAIL_V_MSG(false, vformat("WebGPU: Shader '%s' uses %d uniform sets, exceeding the maximum of %d bind groups.", name_str, p_shader.uniform_sets.size(), MAX_BIND_GROUPS));
+	}
+	if (p_shader.has_multiview) {
+		for (const ReflectSpecializationConstant &sc : p_shader.specialization_constants) {
+			if (sc.constant_id == VIEW_INDEX_CONSTANT_ID) {
+				ERR_FAIL_V_MSG(false, vformat("WebGPU: Shader '%s' uses gl_ViewIndex together with specialization constant %d, which is reserved for the view index.", name_str, VIEW_INDEX_CONSTANT_ID));
+			}
+		}
 	}
 
 	// Step 1: Dense binding allocation across all sets (union across stages).
@@ -314,8 +324,17 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 			UniformAccum &acc = accums[u_flat_idx];
 			acc.any_sampled |= usage.sampled;
 			acc.any_loaded |= usage.loaded;
-			acc.any_depth |= usage.is_depth;
 			acc.any_comparison_sampler |= usage.is_comparison_sampler;
+			if (!usage.used_elements.is_empty() && (rtype == RDC::UNIFORM_TYPE_TEXTURE || rtype == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE || rtype == RDC::UNIFORM_TYPE_INPUT_ATTACHMENT)) {
+				if (usage.is_depth) {
+					acc.depth_stages |= stage_bit;
+				} else {
+					acc.non_depth_stages |= stage_bit;
+				}
+				if (usage.sample_kind == WEBGPU_SAMPLE_KIND_SINT || usage.sample_kind == WEBGPU_SAMPLE_KIND_UINT) {
+					acc.any_int = true;
+				}
+			}
 			if (usage.view_dim != WEBGPU_VIEW_DIM_UNDEFINED) {
 				acc.view_dim = usage.view_dim;
 			}
@@ -367,13 +386,47 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 		}
 
 		if (rtype == RDC::UNIFORM_TYPE_TEXTURE || rtype == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE || rtype == RDC::UNIFORM_TYPE_INPUT_ATTACHMENT) {
+			if (acc.depth_stages != 0 && acc.non_depth_stages != 0) {
+				// One binding cannot be both texture_depth_* and texture_*<f32> in the same layout;
+				// route non-depth stages to the reserved float alias binding when one exists.
+				bool redirected = ud.depth_alias_binding != UINT32_MAX && ud.multisampled == 0 && !acc.any_int;
+				if (redirected) {
+					const std::string old_attr = "@group(" + std::to_string(options.remaps[i].wgpu_group) + ") @binding(" + std::to_string(ud.wgpu_binding) + ") var ";
+					const std::string new_attr = "@group(" + std::to_string(options.remaps[i].wgpu_group) + ") @binding(" + std::to_string(ud.depth_alias_binding) + ") var ";
+					for (int64_t s = 0; s < shaders.size(); s++) {
+						const uint32_t stage_bit = 1U << uint32_t(shaders[s].shader_stage);
+						if ((acc.non_depth_stages & stage_bit) == 0) {
+							continue;
+						}
+						Shader &shader = shaders.ptrw()[s];
+						std::string wgsl(reinterpret_cast<const char *>(shader.code_compressed_bytes.ptr()), shader.code_compressed_bytes.size());
+						const size_t pos = wgsl.find(old_attr);
+						if (pos == std::string::npos) {
+							redirected = false;
+							break;
+						}
+						wgsl.replace(pos, old_attr.size(), new_attr);
+						shader.code_compressed_bytes.resize(wgsl.size());
+						memcpy(shader.code_compressed_bytes.ptrw(), wgsl.data(), wgsl.size());
+						shader.code_decompressed_size = uint32_t(wgsl.size());
+						wgpu_binding_stages.ptrw()[ud.binding_stages_offset] &= ~stage_bit;
+						ud.depth_alias_stages |= stage_bit;
+						ud.depth_alias_condition = WebGPUCondition();
+					}
+				}
+				if (!redirected) {
+					ERR_PRINT(vformat("WebGPU: shader '%s' uses the texture at set %d binding %d as depth in only some of its stages, which is not supported.", name_str, options.remaps[i].rd_set, ud.rd_binding));
+					return false;
+				}
+			}
+
 			const WebGPUTextureSampleKind base_kind = (acc.sample_kind != WEBGPU_SAMPLE_KIND_NONE)
 					? acc.sample_kind
 					: WebGPUTextureSampleKind(ud.sample_kind);
 
 			if (base_kind == WEBGPU_SAMPLE_KIND_SINT || base_kind == WEBGPU_SAMPLE_KIND_UINT) {
 				ud.sample_kind = uint32_t(base_kind);
-			} else if (acc.any_depth) {
+			} else if (acc.depth_stages != 0) {
 				ud.sample_kind = uint32_t(WEBGPU_SAMPLE_KIND_DEPTH);
 			} else if (ud.multisampled != 0) {
 				ud.sample_kind = uint32_t(WEBGPU_SAMPLE_KIND_UNFILTERABLE_FLOAT);

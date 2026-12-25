@@ -424,7 +424,7 @@ private:
 
 	// WebGPU has no multiview: the translator reads gl_ViewIndex from this override and
 	// the driver replays a multiview pass once per view.
-	static constexpr uint32_t VIEW_INDEX_CONSTANT_ID = 65535;
+	static constexpr uint32_t VIEW_INDEX_CONSTANT_ID = RenderingShaderContainerWebGPU::VIEW_INDEX_CONSTANT_ID;
 	static constexpr uint32_t MAX_EMULATED_VIEWS = 4;
 
 	struct Pipeline {
