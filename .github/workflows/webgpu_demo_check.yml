@@ -75,6 +75,7 @@ jobs:
           done
 
       - name: Run demos
+        id: normal_sweep
         run: |
           python3 webgpu_tests/demo_sweep/sweep.py --strict \
             --godot /tmp/godot/Godot_v${GODOT_VERSION}_linux.x86_64 \
@@ -89,6 +90,8 @@ jobs:
             --filter checks/
 
       - name: Check Mobile materials with the minimum WebGPU texture budget
+        # An ordinary demo failure must not suppress the independent texture-limit check.
+        if: ${{ !cancelled() && (steps.normal_sweep.outcome == 'success' || steps.normal_sweep.outcome == 'failure') }}
         env:
           SWEEP_MIN_TEXTURE_LIMIT: '1'
         run: |
