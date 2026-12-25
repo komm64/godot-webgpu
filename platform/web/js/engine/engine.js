@@ -154,6 +154,49 @@ const Engine = (function () {
 		return engine.gpuPromise;
 	}
 
+	// Keep the automatic pack and arguments local to a successful launch.
+	function startRuntime(me, args, pack = null) {
+		if (!me.rtenv) {
+			return Promise.reject(new Error('The engine must be initialized before it can be started'));
+		}
+
+		let config = {};
+		try {
+			config = me.config.getGodotConfig(function () {
+				me.rtenv = null;
+			});
+		} catch (e) {
+			return Promise.reject(e);
+		}
+		// Godot configuration.
+		me.rtenv['initConfig'](config);
+
+		// Preload GDExtension libraries.
+		if (me.config.gdextensionLibs.length > 0 && !me.rtenv['loadDynamicLibrary']) {
+			return Promise.reject(new Error('GDExtension libraries are not supported by this engine version. '
+				+ 'Enable "Extensions Support" for your export preset and/or build your custom template with "dlink_enabled=yes".'));
+		}
+		return new Promise(function (resolve, reject) {
+			for (const file of preloader.preloadedFiles) {
+				me.rtenv['copyToFS'](file.path, file.buffer);
+			}
+			preloader.preloadedFiles.length = 0; // Clear memory
+			if (pack) {
+				me.rtenv['copyToFS'](pack.path, pack.buffer);
+			}
+			// Read by RenderingContextDriverWebGPU::initialize().
+			me.rtenv['preinitializedWebGPUDevice'] = me.config.preinitializedWebGPUDevice;
+			me.rtenv['webgpuAdapterInfo'] = me.config.webgpuAdapterInfo;
+			// Under JSPI (-sJSPI=1), callMain wraps main() via WebAssembly.promising()
+			// and returns a Promise; await it before treating startup as complete.
+			Promise.resolve(me.rtenv['callMain'](args)).then(function () {
+				initPromise = null;
+				me.installServiceWorker();
+				resolve();
+			}, reject);
+		});
+	}
+
 	/**
 	 * Safe Engine constructor, creates a new prototype for every new instance to avoid prototype pollution.
 	 * @ignore
@@ -201,7 +244,16 @@ const Engine = (function () {
 					});
 				}
 				preloader.setProgressFunc(this.config.onProgress);
-				initPromise = doInit(loadPromise);
+				const request = loadPromise;
+				initPromise = doInit(request).catch(function (err) {
+					// A streaming load can resolve at the headers and fail later when
+					// instantiating its body. A new launch needs a fresh response.
+					if (loadPromise === request) {
+						Engine.unload();
+					}
+					initPromise = null;
+					throw err;
+				});
 				return initPromise;
 			},
 
@@ -242,42 +294,7 @@ const Engine = (function () {
 				const me = this;
 				// The device request runs alongside the engine download.
 				return Promise.all([requestGPU(me), me.init()]).then(function () {
-					if (!me.rtenv) {
-						return Promise.reject(new Error('The engine must be initialized before it can be started'));
-					}
-
-					let config = {};
-					try {
-						config = me.config.getGodotConfig(function () {
-							me.rtenv = null;
-						});
-					} catch (e) {
-						return Promise.reject(e);
-					}
-					// Godot configuration.
-					me.rtenv['initConfig'](config);
-
-					// Preload GDExtension libraries.
-					if (me.config.gdextensionLibs.length > 0 && !me.rtenv['loadDynamicLibrary']) {
-						return Promise.reject(new Error('GDExtension libraries are not supported by this engine version. '
-							+ 'Enable "Extensions Support" for your export preset and/or build your custom template with "dlink_enabled=yes".'));
-					}
-					return new Promise(function (resolve, reject) {
-						for (const file of preloader.preloadedFiles) {
-							me.rtenv['copyToFS'](file.path, file.buffer);
-						}
-						preloader.preloadedFiles.length = 0; // Clear memory
-						// Read by RenderingContextDriverWebGPU::initialize().
-						me.rtenv['preinitializedWebGPUDevice'] = me.config.preinitializedWebGPUDevice;
-						me.rtenv['webgpuAdapterInfo'] = me.config.webgpuAdapterInfo;
-						// Under JSPI (-sJSPI=1), callMain wraps main() via WebAssembly.promising()
-						// and returns a Promise; await it before treating startup as complete.
-						Promise.resolve(me.rtenv['callMain'](me.config.args)).then(function () {
-							initPromise = null;
-							me.installServiceWorker();
-							resolve();
-						}, reject);
-					});
+					return startRuntime(me, me.config.args.slice());
 				});
 			},
 
@@ -296,18 +313,17 @@ const Engine = (function () {
 			 */
 			startGame: function (override) {
 				this.config.update(override);
-				// Add main-pack argument.
 				const exe = this.config.executable;
 				const pack = this.config.mainPack || `${exe}.pck`;
-				this.config.args = ['--main-pack', pack].concat(this.config.args);
+				const args = ['--main-pack', pack].concat(this.config.args);
 				// Start and init with execName as loadPath if not inited.
 				const me = this;
 				return Promise.all([
 					requestGPU(me),
 					me.init(exe),
-					me.preloadFile(pack, pack),
-				]).then(function () {
-					return me.start.apply(me);
+					preloader.loadPromise(pack, me.config.fileSizes[pack]),
+				]).then(function (results) {
+					return startRuntime(me, args, { path: pack, buffer: results[2] });
 				});
 			},
 
