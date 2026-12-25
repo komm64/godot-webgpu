@@ -113,10 +113,13 @@ const gpuFlags = {
 	win32: ['--ignore-gpu-blocklist'],
 	linux: ['--enable-features=Vulkan', '--use-angle=vulkan', '--use-vulkan=native'],
 }[process.platform] ?? [];
+// Chrome records call stacks for a random sample of the allocations and crashes
+// when that happens on a JSPI stack, which this engine runs on.
+const stackSampling = '--disable-features=HeapProfilerReporting,GwpAsanMalloc,GwpAsanPartitionAlloc';
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-check-'));
 const chrome = spawn(args.chrome, [
 	'--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
-	'--enable-unsafe-webgpu', ...gpuFlags, '--no-first-run', '--disable-extensions', '--disable-sync',
+	'--enable-unsafe-webgpu', ...gpuFlags, stackSampling, '--no-first-run', '--disable-extensions', '--disable-sync',
 	'--disable-background-timer-throttling', '--disable-renderer-backgrounding', 'about:blank',
 ], { stdio: ['ignore', 'ignore', 'pipe'] });
 
