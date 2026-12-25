@@ -155,6 +155,16 @@ FORWARD_PLUS_ONLY = {
     "compute/post_shader",  # Mobile's color buffer can't be a storage image.
 }
 
+# Check projects for Forward+ features. They always run with Forward+.
+FORWARD_PLUS_CHECKS = {
+    "checks_compositor_effects",
+    "checks_godot_shaders",
+    "checks_lights_and_materials",
+    "checks_scene_effects",
+    "checks_skies_and_content",
+    "checks_viewports_and_settings",
+}
+
 
 def is_check_project(project_dir: Path) -> bool:
     """Return True if any .gd script in project_dir prints a check result line."""
@@ -348,7 +358,7 @@ def export_demo(
         shutil.rmtree(web_dir)
 
     shutil.copytree(src_dir, work_dir, ignore=shutil.ignore_patterns(".godot", ".git"))
-    renderer = "forward_plus" if fork_forward_plus else "mobile"
+    renderer = "forward_plus" if fork_forward_plus or name in FORWARD_PLUS_CHECKS else "mobile"
     patch_project_godot(work_dir / "project.godot", renderer)
     write_export_presets(work_dir / "export_presets.cfg", template_abs, bake=bake)
     web_dir.mkdir(parents=True, exist_ok=True)

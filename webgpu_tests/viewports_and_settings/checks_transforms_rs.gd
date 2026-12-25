@@ -186,7 +186,8 @@ static func check_container_and_window_scale(ctx) -> void:
 	win.content_scale_mode = Window.CONTENT_SCALE_MODE_CANVAS_ITEMS
 	win.content_scale_size = Vector2i(orig_img_size.x / 2, orig_img_size.y / 2)
 	var img_ci: Image = await ctx.read_viewport(win, ctx.SETTLE_FRAMES + 2)
-	ctx.expect_size("win_canvas_items_size", img_ci, orig_img_size)
+	# The aspect is kept, so an odd window size loses its last row or column.
+	ctx.expect_size("win_canvas_items_size", img_ci, win.content_scale_size * 2)
 	ctx.expect_pixel_rgb("win_canvas_items_in", img_ci, 180, 45, c_scale)
 	ctx.expect_pixel_rgb("win_canvas_items_out", img_ci, 300, 45, c_win_bg)
 
