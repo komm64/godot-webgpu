@@ -115,7 +115,15 @@ const INIT_SCRIPT = `(() => {
         adapter.__sweepWrapped = true;
         const origRequestDevice = adapter.requestDevice.bind(adapter);
         adapter.requestDevice = async function (...dArgs) {
+          // Exercise the minimum WebGPU texture budget even on a higher-tier adapter.
+          if (window.__sweepMinTextureLimit) {
+            const desc = dArgs[0] ?? {};
+            dArgs[0] = { ...desc, requiredLimits: { ...desc.requiredLimits, maxSampledTexturesPerShaderStage: 16 } };
+          }
           const device = await origRequestDevice(...dArgs);
+          if (window.__sweepMinTextureLimit && device.limits.maxSampledTexturesPerShaderStage !== 16) {
+            throw new Error('The minimum-texture-limit test requires exactly 16 sampled textures per stage');
+          }
           if (device && !device.__sweepWrapped) {
             device.__sweepWrapped = true;
             device.addEventListener('uncapturederror', (e) => {
@@ -533,7 +541,8 @@ async function main() {
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
     await cdp.send('Log.enable');
-    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: INIT_SCRIPT });
+    const init = process.env.SWEEP_MIN_TEXTURE_LIMIT === '1' ? 'window.__sweepMinTextureLimit = true;\n' + INIT_SCRIPT : INIT_SCRIPT;
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: init });
     await cdp.send('Page.navigate', { url: args.url });
 
     // Run for --seconds after the first frame. A page that is still loading or

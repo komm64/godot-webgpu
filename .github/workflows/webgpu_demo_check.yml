@@ -88,6 +88,16 @@ jobs:
             --filter 3d/particles --filter 3d/material_testers --filter readback_check --filter gpu_churn \
             --filter checks/
 
+      - name: Check Mobile materials with the minimum WebGPU texture budget
+        env:
+          SWEEP_MIN_TEXTURE_LIMIT: '1'
+        run: |
+          python3 webgpu_tests/demo_sweep/sweep.py --strict \
+            --godot /tmp/godot/Godot_v${GODOT_VERSION}_linux.x86_64 \
+            --template "$(ls template/*.zip | head -1)" \
+            --demos /tmp/demos --out /tmp/sweep-min-textures \
+            --seconds 10 --max-seconds 240 --filter 3d/material_testers
+
       - name: Summary
         if: always()
         run: test -f /tmp/sweep/summary.md && tee -a "$GITHUB_STEP_SUMMARY" < /tmp/sweep/summary.md || true
@@ -101,6 +111,8 @@ jobs:
             /tmp/sweep/summary.md
             /tmp/sweep/results.json
             /tmp/sweep/shots/
+            /tmp/sweep-min-textures/summary.md
+            /tmp/sweep-min-textures/results.json
           if-no-files-found: ignore
           retention-days: 14
 
