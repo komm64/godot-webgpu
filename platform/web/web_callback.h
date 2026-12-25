@@ -63,3 +63,11 @@ inline bool web_callback_must_defer() {
 	return false;
 #endif
 }
+
+// A promising WebAssembly export returns a Promise, so pass the return value to JS before returning.
+inline int web_callback_return(int p_value) {
+#ifdef WEBGPU_ENABLED
+	godot_js_webgpu_callback_return(p_value);
+#endif
+	return p_value;
+}

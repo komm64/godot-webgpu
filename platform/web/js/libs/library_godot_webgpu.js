@@ -50,6 +50,7 @@ const GodotWebGPU = {
 		active: true, // main() already runs under WebAssembly.promising.
 		suspended: false,
 		nested: 0,
+		returned: undefined,
 		getRawFunc: null,
 		exited: false,
 
@@ -106,18 +107,23 @@ const GodotWebGPU = {
 				return (...args) => {
 					if (this.active) {
 						this.nested++;
+						const prev = this.returned;
 						try {
 							return raw(...args);
 						} finally {
+							this.returned = prev;
 							this.nested--;
 						}
 					}
 					if (!promising) {
 						promising = this.promising(raw);
 					}
+					this.returned = undefined;
 					const promise = this.enter(promising, args);
+					const returned = this.returned;
+					this.returned = undefined;
 					promise.catch(this.rethrow);
-					return promise;
+					return returned !== undefined ? returned : promise;
 				};
 			};
 		},
@@ -323,6 +329,12 @@ const GodotWebGPU = {
 
 	godot_js_webgpu_is_suspended__sig: 'i',
 	godot_js_webgpu_is_suspended: () => (GodotWebGPU.suspended ? 1 : 0),
+
+	godot_js_webgpu_callback_return__proxy: 'sync',
+	godot_js_webgpu_callback_return__sig: 'vi',
+	godot_js_webgpu_callback_return: function (p_value) {
+		GodotWebGPU.returned = p_value;
+	},
 
 	// False in a WebGPU callback or another task that did not enter the engine.
 	godot_js_webgpu_is_active__sig: 'i',
