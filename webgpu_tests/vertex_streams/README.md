@@ -21,3 +21,8 @@ read them as they are stored, so `MeshStorage` adds tangents there.
 - `-- --motion`, or `index.html?motion` in the browser, shows the motion vectors
   instead and checks nothing. Compare the picture with a native renderer: only
   the skinned mesh moves.
+
+The host-side regression probe for deferred vertex-buffer allocation failure runs with
+`python3 webgpu_tests/vertex_streams/test_replay_binding.py` and a C++17 compiler.
+It checks that an ignored bind leaves the same slot bound after a subpass restart,
+while an explicit unbind still clears it.
