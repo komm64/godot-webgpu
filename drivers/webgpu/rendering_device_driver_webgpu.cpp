@@ -31,6 +31,7 @@
 #include "rendering_device_driver_webgpu.h"
 
 #include "rendering_context_driver_webgpu.h"
+#include "webgpu_texture_compression.h"
 
 #include "core/config/project_settings.h"
 #include "core/io/marshalls.h"
@@ -924,13 +925,14 @@ WGPUTextureFormat RenderingDeviceDriverWebGPU::_format_to_wgpu(DataFormat p_form
 	if (fmt == WGPUTextureFormat_Depth32FloatStencil8 && !features.depth32float_stencil8) {
 		return WGPUTextureFormat_Undefined;
 	}
-	if (fmt >= WGPUTextureFormat_BC1RGBAUnorm && fmt <= WGPUTextureFormat_BC7RGBAUnormSrgb && !features.texture_compression_bc) {
+	const WebGPUTextureCompression compression = webgpu_texture_compression(fmt);
+	if (compression == WebGPUTextureCompression::BC && !features.texture_compression_bc) {
 		return WGPUTextureFormat_Undefined;
 	}
-	if (fmt >= WGPUTextureFormat_ETC2RGB8Unorm && fmt <= WGPUTextureFormat_EACRG11Snorm && !features.texture_compression_etc2) {
+	if (compression == WebGPUTextureCompression::ETC2 && !features.texture_compression_etc2) {
 		return WGPUTextureFormat_Undefined;
 	}
-	if (fmt >= WGPUTextureFormat_ASTC4x4Unorm && fmt <= WGPUTextureFormat_ASTC12x12UnormSrgb && !features.texture_compression_astc) {
+	if (compression == WebGPUTextureCompression::ASTC && !features.texture_compression_astc) {
 		return WGPUTextureFormat_Undefined;
 	}
 	return fmt;
@@ -1704,9 +1706,11 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 			ERR_FAIL_V_MSG(TextureID(), vformat("WebGPU: invalid texture type %d.", int(p_format.texture_type)));
 	}
 
-	if (dim == WGPUTextureDimension_3D && wgpu_format >= WGPUTextureFormat_BC1RGBAUnorm && wgpu_format <= WGPUTextureFormat_ASTC12x12UnormSrgb) {
-		const bool supported = (wgpu_format <= WGPUTextureFormat_BC7RGBAUnormSrgb && features.texture_compression_bc_sliced_3d) ||
-				(wgpu_format >= WGPUTextureFormat_ASTC4x4Unorm && features.texture_compression_astc_sliced_3d);
+	if (dim == WGPUTextureDimension_3D) {
+		const WebGPUTextureCompression compression = webgpu_texture_compression(wgpu_format);
+		const bool supported = compression == WebGPUTextureCompression::NONE ||
+				(compression == WebGPUTextureCompression::BC && features.texture_compression_bc_sliced_3d) ||
+				(compression == WebGPUTextureCompression::ASTC && features.texture_compression_astc_sliced_3d);
 		ERR_FAIL_COND_V_MSG(!supported, TextureID(), vformat("WebGPU: this device cannot create 3D textures with the compressed format %s. Use an uncompressed format.", FORMAT_NAMES[p_format.format]));
 	}
 
