@@ -141,6 +141,10 @@ The driver reports 256-byte transfer alignment and row pitch steps.
 Texture-to-texture copies of combined depth and stencil always copy both
 aspects, even for a depth request. A stencil-only request is rejected.
 Buffer transfers select one aspect.
+Copies between different colour formats with texels of the same size go through
+a buffer. Compressed, packed 16-bit, 16-bit normalised and multisampled textures
+cannot take that path. The driver skips such copies, and resolves between
+different sizes, because one invalid command loses the whole encoder.
 
 Packed 16-bit colour formats and 16-bit normalised formats use wider physical
 formats. Upload and readback share one compute conversion,
