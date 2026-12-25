@@ -1460,6 +1460,13 @@ static void _view_usage_for_format(WGPUTextureViewDescriptor &r_desc, WGPUTextur
 	}
 }
 
+WGPUTextureView RenderingDeviceDriverWebGPU::Texture::create_sampled_view(WGPUTexture p_texture, const WGPUTextureViewDescriptor &p_desc) const {
+	if (needs_shader_swizzle) {
+		godot_js_webgpu_next_view_swizzle(swizzle);
+	}
+	return wgpuTextureCreateView(p_texture, &p_desc);
+}
+
 WGPUTextureAspect RenderingDeviceDriverWebGPU::_default_aspect_for_format(DataFormat p_format) {
 	return WGPUTextureAspect_All;
 }
@@ -1578,10 +1585,10 @@ void RenderingDeviceDriverWebGPU::_set_view_swizzle(Texture *p_tex, const Textur
 	} else if (_integer_or_stencil_format(format) || _wgpu_format_has_depth(format) || p_tex->format.samples != TEXTURE_SAMPLES_1 || p_tex->view_dim == WGPUTextureViewDimension_1D) {
 		WARN_PRINT_ONCE("WebGPU: without texture-component-swizzle, non-default swizzles on integer, depth/stencil, multisampled or 1D textures are ignored.");
 	} else {
-		// Uploaded RGB already has an opaque alpha. Only what the GPU writes or copies can differ from it, and
+		// Only an alpha-to-one swizzle can be redundant for uploaded RGB. What the GPU writes or copies can differ from it, and
 		// BC1, which WebGPU always samples with its transparent texels. Those are rare in an RGB
 		// texture, and the copy takes eight times its memory, so it waits until an upload has any.
-		const bool needed = (changed & 7U) || (p_tex->format.usage_bits & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_STORAGE_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT));
+		const bool needed = (changed & 7U) || swizzle[3] != TEXTURE_SWIZZLE_ONE || (p_tex->format.usage_bits & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_STORAGE_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT));
 		p_tex->copy_if_transparent = !needed && _is_bc1(format);
 		p_tex->swizzled_copy = needed || p_tex->copy_if_transparent;
 	}
@@ -1801,10 +1808,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 		WGPUTexture wgpu_tex = wgpuDeviceCreateTexture(device, &tex_desc);
 		ERR_FAIL_NULL_MSG(wgpu_tex, "WebGPU: failed to create texture.");
 		_view_usage_for_format(view_desc, wgpu_tex, wgpu_format);
-		if (tex->needs_shader_swizzle) {
-			godot_js_webgpu_next_view_swizzle(tex->swizzle);
-		}
-		WGPUTextureView wgpu_view = wgpuTextureCreateView(wgpu_tex, &view_desc);
+		WGPUTextureView wgpu_view = tex->create_sampled_view(wgpu_tex, view_desc);
 		if (!wgpu_view) {
 			wgpuTextureDestroy(wgpu_tex);
 			wgpuTextureRelease(wgpu_tex);
@@ -1866,10 +1870,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::_create_shared_view(Texture *p_share
 	_on_device([=]() mutable {
 		ERR_FAIL_NULL(owner->tex);
 		_view_usage_for_format(p_desc, owner->tex, wgpuTextureGetFormat(owner->tex));
-		if (p_shared->needs_shader_swizzle) {
-			godot_js_webgpu_next_view_swizzle(p_shared->swizzle);
-		}
-		WGPUTextureView wgpu_view = wgpuTextureCreateView(owner->tex, &p_desc);
+		WGPUTextureView wgpu_view = p_shared->create_sampled_view(owner->tex, p_desc);
 		ERR_FAIL_NULL_MSG(wgpu_view, "WebGPU: failed to create shared texture view.");
 		p_shared->tex = owner->tex;
 		p_shared->view = wgpu_view;
@@ -3065,10 +3066,7 @@ WGPUTextureView RenderingDeviceDriverWebGPU::_create_layer_view(const Texture *p
 		vd.format = _format_to_wgpu(p_tex->view_format);
 		_view_usage_for_format(vd, p_tex->tex, wgpuTextureGetFormat(p_tex->tex));
 	}
-	if (p_sampled && p_tex->needs_shader_swizzle) {
-		godot_js_webgpu_next_view_swizzle(p_tex->swizzle);
-	}
-	return wgpuTextureCreateView(p_tex->tex, &vd);
+	return p_sampled ? p_tex->create_sampled_view(p_tex->tex, vd) : wgpuTextureCreateView(p_tex->tex, &vd);
 }
 
 WGPUTextureView RenderingDeviceDriverWebGPU::_attachment_view(Texture *p_tex, const ReplayState &p_state) {

@@ -1,7 +1,9 @@
 # Texture access check
 
 Exercises `RenderingDevice` texture views, swizzles, sRGB shared views,
-read-write storage images (2D, array layers, and mip slices), depth texture
+alpha-only swizzles on uploaded RGBA, swizzled depth-only versus combined
+depth-stencil comparison samples, read-write storage images (2D, array layers,
+and mip slices), depth texture
 copies, partial and full texture clears, odd-sized texture updates, buffer
 range operations, and set 3 bindings with push constants, comparing readback
 bytes with fixed expected values.
