@@ -250,6 +250,7 @@ protected:
 	void emit_uniform_block(const SPIRVariable &var, const std::string &attributes);
 	void emit_uniform_copies(const SPIRFunction &func);
 	std::unordered_map<uint32_t, std::string> uniform_loads; // Functions that read a uniform with a raw host layout.
+	std::unordered_set<uint32_t> uniform_copy_hooks; // Function IDs whose fixup hook is already installed.
 	void emit_push_constant_block(const SPIRVariable &var) override;
 	void emit_uniform(const SPIRVariable &var) override;
 	void replace_illegal_names() override;

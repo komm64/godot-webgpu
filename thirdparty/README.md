@@ -1123,6 +1123,8 @@ Patches:
   for which Metal returns -1 on some GPUs.
 - `0028-texture-usage-dataflow.patch` (Godot-specific): distinguish fetched and sampled textures by
   reachable SPIR-V operations, including when a texture is passed to a helper function.
+- `0029-uniform-copy-hooks-and-uses.patch` (Godot-specific): register the raw-uniform local copy hook
+  only once per function and use typed per-function variable references instead of literal word matching.
 
 
 ## spirv-headers
