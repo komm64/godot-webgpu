@@ -3583,7 +3583,10 @@ RenderForwardMobile::RenderForwardMobile() {
 	const bool low_texture_budget = RD::get_singleton()->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) <= 16;
 	if (low_texture_budget) {
 		defines += "\n#define AREA_LIGHTS_DISABLED\n";
-		print_verbose("Mobile renderer: Area lights disabled and lightmaps limited to one per pass (16 or fewer textures per shader stage).");
+		// PCSS reads shadow depth without a comparison, requiring an additional
+		// texture binding on WebGPU. Keep the existing PCF fallback on this tier.
+		defines += "\n#define SHADOW_ATLAS_RAW_DEPTH_DISABLED\n";
+		print_verbose("Mobile renderer: Area lights disabled, lightmaps limited to one per pass, and local shadows use PCF (16 or fewer textures per shader stage).");
 	}
 
 	bool specular_occlusion = GLOBAL_GET("rendering/reflections/specular_occlusion/enabled");
