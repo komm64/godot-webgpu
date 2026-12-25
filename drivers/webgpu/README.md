@@ -438,7 +438,11 @@ The table groups related files by their role relative to `4.7.2-stable`.
   project sets other values. HDR output is reported as unsupported in browsers
   without extended tone mapping or without `getConfiguration()` on the canvas
   context.
-- **Resources.** `texture_create_from_extension()` always fails. Direct
+- **Resources.** `texture_create_from_extension()` imports a `GPUTexture` of the
+  page. The page creates it on the engine's device and stores it in the `Map`
+  `globalThis.GodotWebGPUExternalTextures`; the map key is the `image` argument.
+  Format, layers and mipmaps must match. The page keeps ownership: freeing the
+  RID does not destroy the texture. The call works on the main thread only. Direct
   CPU-readable textures are unsupported. Use buffer readback. Incompatible
   shared formats support reads through RD's copy fallback. Writes through
   that copy do not update the owner. `buffer_set_texel_format()` stores the

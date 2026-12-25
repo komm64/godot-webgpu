@@ -228,6 +228,9 @@ void RenderingDeviceDriverWebGPU::_destroy_and_release(RetiredResource::Kind p_k
 			wgpuTextureDestroy(tex);
 			wgpuTextureRelease(tex);
 		} break;
+		case RetiredResource::KIND_EXTERNAL_TEXTURE: {
+			wgpuTextureRelease(static_cast<WGPUTexture>(p_handle));
+		} break;
 		case RetiredResource::KIND_TEXTURE_VIEW: {
 			WGPUTextureView view = static_cast<WGPUTextureView>(p_handle);
 			wgpuTextureViewRelease(view);
@@ -1826,7 +1829,105 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 }
 
 RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_from_extension(uint64_t p_native_texture, TextureType p_type, DataFormat p_format, uint32_t p_array_layers, bool p_depth_stencil, uint32_t p_mipmaps) {
-	ERR_FAIL_V_MSG(TextureID(), "WebGPU: texture_create_from_extension is not supported.");
+	ERR_FAIL_NULL_V_MSG(device, TextureID(), "WebGPU: device is not initialized.");
+	ERR_FAIL_COND_V_MSG(!Thread::is_main_thread(), TextureID(), "WebGPU: browser textures can only be imported on the main thread.");
+	ERR_FAIL_COND_V_MSG(p_native_texture == 0 || p_native_texture > UINT32_MAX, TextureID(), "WebGPU: the key of a browser texture must be between 1 and 4294967295.");
+
+	WGPUTextureViewDimension view_dim = WGPUTextureViewDimension_Undefined;
+	switch (p_type) {
+		case TEXTURE_TYPE_1D:
+			view_dim = WGPUTextureViewDimension_1D;
+			break;
+		case TEXTURE_TYPE_2D:
+			view_dim = WGPUTextureViewDimension_2D;
+			break;
+		case TEXTURE_TYPE_3D:
+			view_dim = WGPUTextureViewDimension_3D;
+			break;
+		case TEXTURE_TYPE_CUBE:
+			view_dim = WGPUTextureViewDimension_Cube;
+			break;
+		case TEXTURE_TYPE_1D_ARRAY:
+		case TEXTURE_TYPE_2D_ARRAY:
+			view_dim = WGPUTextureViewDimension_2DArray;
+			break;
+		case TEXTURE_TYPE_CUBE_ARRAY:
+			view_dim = WGPUTextureViewDimension_CubeArray;
+			break;
+		default:
+			ERR_FAIL_V_MSG(TextureID(), vformat("WebGPU: invalid texture type %d.", int(p_type)));
+	}
+
+	DeviceScope scope(this);
+	// The page makes the GPUTexture on the engine's device (Module.preinitializedWebGPUDevice)
+	// and registers it in this Map under an integer key.
+	WGPUTexture imported = (WGPUTexture)(uintptr_t)EM_ASM_PTR({
+		const textures = globalThis["GodotWebGPUExternalTextures"];
+		const texture = textures instanceof Map ? textures.get($0 >>> 0) : null;
+		return texture ? WebGPU["importJsTexture"](texture) : 0;
+	}, uint32_t(p_native_texture));
+	ERR_FAIL_NULL_V_MSG(imported, TextureID(), vformat("WebGPU: globalThis.GodotWebGPUExternalTextures has no texture for key %d.", p_native_texture));
+
+	const WGPUTextureFormat wgpu_format = wgpuTextureGetFormat(imported);
+	const WGPUTextureDimension dim = wgpuTextureGetDimension(imported);
+	const uint32_t depth_or_layers = wgpuTextureGetDepthOrArrayLayers(imported);
+	const uint32_t layers = dim == WGPUTextureDimension_3D ? 1 : depth_or_layers;
+	const uint32_t mipmaps = wgpuTextureGetMipLevelCount(imported);
+	const WGPUTextureDimension expected_dim = p_type == TEXTURE_TYPE_1D ? WGPUTextureDimension_1D : (p_type == TEXTURE_TYPE_3D ? WGPUTextureDimension_3D : WGPUTextureDimension_2D);
+	if (wgpu_format != _format_to_wgpu(p_format) || dim != expected_dim || layers != p_array_layers || mipmaps != p_mipmaps) {
+		wgpuTextureRelease(imported);
+		ERR_FAIL_V_MSG(TextureID(), vformat("WebGPU: the browser texture does not match the request (format %d/%d, dimension %d/%d, layers %d/%d, mipmaps %d/%d).",
+				int(wgpu_format), int(_format_to_wgpu(p_format)), int(dim), int(expected_dim), layers, p_array_layers, mipmaps, p_mipmaps));
+	}
+
+	WGPUTextureViewDescriptor view_desc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+	view_desc.format = wgpu_format;
+	view_desc.dimension = view_dim;
+	view_desc.mipLevelCount = mipmaps;
+	view_desc.arrayLayerCount = layers;
+	view_desc.aspect = _default_aspect_for_format(p_format);
+	WGPUTextureView view = wgpuTextureCreateView(imported, &view_desc);
+	if (!view) {
+		wgpuTextureRelease(imported);
+		ERR_FAIL_V_MSG(TextureID(), "WebGPU: failed to create a view of the browser texture.");
+	}
+
+	const WGPUTextureUsage usage = wgpuTextureGetUsage(imported);
+	Texture *tex = memnew(Texture);
+	tex->is_external = true;
+	tex->tex = imported;
+	tex->view = view;
+	tex->format.format = p_format;
+	tex->format.width = wgpuTextureGetWidth(imported);
+	tex->format.height = wgpuTextureGetHeight(imported);
+	tex->format.depth = dim == WGPUTextureDimension_3D ? depth_or_layers : 1;
+	tex->format.array_layers = layers;
+	tex->format.mipmaps = mipmaps;
+	tex->format.texture_type = p_type;
+	tex->format.samples = wgpuTextureGetSampleCount(imported) > 1 ? TEXTURE_SAMPLES_4 : TEXTURE_SAMPLES_1;
+	if (usage & WGPUTextureUsage_TextureBinding) {
+		tex->format.usage_bits |= TEXTURE_USAGE_SAMPLING_BIT;
+	}
+	if (usage & WGPUTextureUsage_RenderAttachment) {
+		tex->format.usage_bits |= p_depth_stencil ? TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+	}
+	if (usage & WGPUTextureUsage_StorageBinding) {
+		tex->format.usage_bits |= TEXTURE_USAGE_STORAGE_BIT;
+	}
+	if (usage & WGPUTextureUsage_CopySrc) {
+		tex->format.usage_bits |= TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+	}
+	if (usage & WGPUTextureUsage_CopyDst) {
+		tex->format.usage_bits |= TEXTURE_USAGE_CAN_COPY_TO_BIT | TEXTURE_USAGE_CAN_UPDATE_BIT;
+	}
+	tex->wgpu_format = wgpu_format;
+	tex->view_format = p_format;
+	tex->view_dim = view_dim;
+	tex->mip_count = mipmaps;
+	tex->layer_count = layers;
+	tex->usage = usage;
+	// alloc_size stays 0: the memory belongs to the page.
+	return TextureID(tex);
 }
 
 RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_shared(TextureID p_original_texture, const TextureView &p_view) {
@@ -1965,7 +2066,7 @@ void RenderingDeviceDriverWebGPU::_texture_free(TextureID p_texture) {
 		} else {
 			total_memory_used = 0;
 		}
-		_retire_resource(RetiredResource::KIND_TEXTURE, tex->tex, tex->last_use_generation);
+		_retire_resource(tex->is_external ? RetiredResource::KIND_EXTERNAL_TEXTURE : RetiredResource::KIND_TEXTURE, tex->tex, tex->last_use_generation);
 	}
 	memdelete(tex);
 }
