@@ -1,5 +1,5 @@
 const Preloader = /** @constructor */ function () { // eslint-disable-line no-unused-vars
-	function getTrackedResponse(response, load_status) {
+	function getTrackedResponse(response, load_status, raw) {
 		function onloadprogress(reader, controller) {
 			return reader.read().then(function (result) {
 				if (load_status.done) {
@@ -19,24 +19,27 @@ const Preloader = /** @constructor */ function () { // eslint-disable-line no-un
 		const reader = response.body.getReader();
 		return new Response(new ReadableStream({
 			start: function (controller) {
-				onloadprogress(reader, controller).then(function () {
+				return onloadprogress(reader, controller).then(function () {
 					controller.close();
+				}, function (err) {
+					// A raw Response already belongs to its consumer. Buffered loads
+					// can still retry, so keep their progress animation alive.
+					if (raw) {
+						load_status.done = true;
+					}
+					controller.error(err);
 				});
 			},
 		}), { headers: response.headers });
 	}
 
-	function loadFetch(file, tracker, fileSize, raw) {
-		tracker[file] = {
-			total: fileSize || 0,
-			loaded: 0,
-			done: false,
-		};
+	function loadFetch(file, status, raw) {
+		status.loaded = 0;
 		return fetch(file).then(function (response) {
 			if (!response.ok) {
 				return Promise.reject(new Error(`Failed loading file '${file}'`));
 			}
-			const tr = getTrackedResponse(response, tracker[file]);
+			const tr = getTrackedResponse(response, status, raw);
 			if (raw) {
 				return Promise.resolve(tr);
 			}
@@ -101,7 +104,12 @@ const Preloader = /** @constructor */ function () { // eslint-disable-line no-un
 	};
 
 	this.loadPromise = function (file, fileSize, raw = false) {
-		return retry(loadFetch.bind(null, file, loadingFiles, fileSize, raw), DOWNLOAD_ATTEMPTS_MAX);
+		const status = { total: fileSize || 0, loaded: 0, done: false };
+		loadingFiles[file] = status;
+		return retry(loadFetch.bind(null, file, status, raw), DOWNLOAD_ATTEMPTS_MAX).catch(function (err) {
+			status.done = true;
+			throw err;
+		});
 	};
 
 	this.preloadedFiles = [];
