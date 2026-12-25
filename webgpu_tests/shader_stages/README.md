@@ -3,7 +3,8 @@
 Exercises `RenderingDevice` raster shaders whose vertex and fragment stages use
 the same bindings differently: mixed plain and comparison sampling of a depth
 texture across stages, a shared storage buffer written only in the fragment
-stage or read in both stages without `readonly`, and an unused storage image.
+stage or read in both stages without `readonly`, an unused storage image, and
+buffers that are also bound to an unused binding.
 
 Run the project with Vulkan (`--rendering-driver vulkan`), which is the
 reference, or export it with the WebGPU template and run it in the browser.

@@ -1,6 +1,7 @@
 extends Node
 ## RenderingDevice shader stage binding checks: mixed depth/plain sampling,
-## shared storage buffers across vertex and fragment stages, and unused storage images.
+## shared storage buffers across vertex and fragment stages, unused storage images
+## and buffers that are also bound to an unused binding.
 
 const COLOR_ATT := (
 	RenderingDevice.TEXTURE_USAGE_COLOR_ATTACHMENT_BIT
@@ -36,6 +37,7 @@ func _ready() -> void:
 		{"name": "buffer_written_in_fragment", "fn": _check_buffer_written_in_fragment},
 		{"name": "buffer_read_in_both", "fn": _check_buffer_read_in_both},
 		{"name": "unused_image", "fn": _check_unused_image},
+		{"name": "unused_buffer", "fn": _check_unused_buffer},
 	]
 
 	for check in checks:
@@ -361,3 +363,36 @@ func _check_unused_image() -> void:
 	_rd.draw_list_end()
 
 	_expect_bytes(color_tex, _rgba_fill(64, 128, 192, 255, 16))
+
+
+# 7. Compute shaders that write or only read a buffer, which is bound to an unused binding as well.
+func _check_unused_buffer() -> void:
+	var shader_write := _load_shader("res://unused_buffer_write.glsl")
+	var shader_read := _load_shader("res://unused_buffer_read.glsl")
+	if not shader_write.is_valid() or not shader_read.is_valid():
+		return
+	var pipe_write := _keep(_rd.compute_pipeline_create(shader_write))
+	var pipe_read := _keep(_rd.compute_pipeline_create(shader_read))
+
+	var values := _keep(_rd.storage_buffer_create(16, PackedInt32Array([1, 2, 3, 4]).to_byte_array()))
+	var result := _keep(_rd.storage_buffer_create(16))
+	var set_write := _keep(_rd.uniform_set_create(
+		[_uniform_storage_buffer(0, values), _uniform_storage_buffer(1, values)], shader_write, 0
+	))
+	var set_read := _keep(_rd.uniform_set_create(
+		[_uniform_storage_buffer(0, values), _uniform_storage_buffer(1, values), _uniform_storage_buffer(2, result)],
+		shader_read, 0
+	))
+
+	var cl := _rd.compute_list_begin()
+	_rd.compute_list_bind_compute_pipeline(cl, pipe_write)
+	_rd.compute_list_bind_uniform_set(cl, set_write, 0)
+	_rd.compute_list_dispatch(cl, 1, 1, 1)
+	_rd.compute_list_add_barrier(cl)
+	_rd.compute_list_bind_compute_pipeline(cl, pipe_read)
+	_rd.compute_list_bind_uniform_set(cl, set_read, 0)
+	_rd.compute_list_dispatch(cl, 1, 1, 1)
+	_rd.compute_list_end()
+
+	_expect_buffer_bytes(values, PackedInt32Array([101, 103, 105, 107]).to_byte_array(), "values")
+	_expect_buffer_bytes(result, PackedInt32Array([202, 206, 210, 214]).to_byte_array(), "result")

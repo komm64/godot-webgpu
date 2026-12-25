@@ -479,8 +479,9 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 	p_shader->writable_image_bindings.resize(total_groups);
 	p_shader->buffer_image_bindings.resize(total_groups);
 
-	// Textures and samplers that no stage uses stay out of the layout: their declared type
-	// can't match every resource the engine binds there (depth textures, comparison samplers).
+	// Bindings that no stage uses stay out of the layout: the declared type can't match every
+	// resource the engine binds there (depth textures, comparison samplers), and a buffer in an
+	// unused binding would still clash with its other uses in the pass.
 	// Kept float texture slots are recorded so a depth texture bound there reads its float copy.
 	auto push_or_omit = [&](uint32_t p_group, const WGPUBindGroupLayoutEntry &p_entry) {
 		if (p_entry.visibility == WGPUShaderStage_None) {
@@ -526,7 +527,7 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 					entry.buffer.type = WGPUBufferBindingType_Uniform;
 					entry.buffer.hasDynamicOffset = use_dyn;
 					entry.buffer.minBindingSize = 0;
-					entries.push_back(entry);
+					push_or_omit(set_idx, entry);
 				} break;
 
 				case UNIFORM_TYPE_STORAGE_BUFFER:
@@ -544,7 +545,7 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 					entry.buffer.type = (ud.writable != 0) ? WGPUBufferBindingType_Storage : WGPUBufferBindingType_ReadOnlyStorage;
 					entry.buffer.hasDynamicOffset = use_dyn;
 					entry.buffer.minBindingSize = 0;
-					entries.push_back(entry);
+					push_or_omit(set_idx, entry);
 				} break;
 
 				case UNIFORM_TYPE_SAMPLER: {
@@ -1529,7 +1530,9 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 				e.buffer = b.buffer->gpu;
 				e.offset = 0;
 				e.size = b.buffer->alloc_size;
-				bg_entries.push_back(e);
+				if (in_layout(e.binding)) {
+					bg_entries.push_back(e);
+				}
 			} break;
 
 			case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC:
@@ -1540,7 +1543,9 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 				e.buffer = b.buffer->gpu;
 				e.offset = uint64_t(slice) * b.buffer->slice_stride;
 				e.size = b.buffer->slice_stride;
-				bg_entries.push_back(e);
+				if (in_layout(e.binding)) {
+					bg_entries.push_back(e);
+				}
 			} break;
 
 			case UNIFORM_TYPE_SAMPLER: {
