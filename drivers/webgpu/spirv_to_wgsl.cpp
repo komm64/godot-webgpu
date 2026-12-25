@@ -193,56 +193,6 @@ static void _parse_wgsl_texture_type(const std::string &p_type, WebGPUResourceUs
 	}
 }
 
-// Scans emitted WGSL after the texture declaration to classify whether the texture
-// is used with textureLoad vs sampling (or passed to another function).
-static void _scan_wgsl_texture_usage(const std::string &p_wgsl, size_t p_search_start, const std::string &p_name, bool &r_sampled, bool &r_loaded) {
-	size_t pos = p_search_start;
-	while ((pos = p_wgsl.find(p_name, pos)) != std::string::npos) {
-		const size_t end = pos + p_name.size();
-		const bool left_ok = (pos == 0) || !_is_ident_char(p_wgsl[pos - 1]);
-		const bool right_ok = (end >= p_wgsl.size()) || !_is_ident_char(p_wgsl[end]);
-		if (left_ok && right_ok) {
-			// Walk backwards past whitespace to find the enclosing call's '(' and function name.
-			size_t k = pos;
-			int depth = 0;
-			while (k > 0) {
-				k--;
-				const char c = p_wgsl[k];
-				if (c == ')') {
-					depth++;
-				} else if (c == '(') {
-					if (depth == 0) {
-						break;
-					}
-					depth--;
-				}
-			}
-			if (p_wgsl[k] == '(') {
-				size_t fn_end = k;
-				while (fn_end > 0 && std::isspace(static_cast<unsigned char>(p_wgsl[fn_end - 1]))) {
-					fn_end--;
-				}
-				size_t fn_start = fn_end;
-				while (fn_start > 0 && _is_ident_char(p_wgsl[fn_start - 1])) {
-					fn_start--;
-				}
-				const std::string fn = p_wgsl.substr(fn_start, fn_end - fn_start);
-				if (fn == "textureLoad") {
-					r_loaded = true;
-				} else if (fn == "textureDimensions" || fn == "textureNumLevels" || fn == "textureNumLayers" || fn == "textureNumSamples") {
-					// Metadata query only; does not require filtering.
-				} else {
-					// textureSample*, textureGather*, or a helper function call.
-					r_sampled = true;
-				}
-			} else {
-				r_sampled = true;
-			}
-		}
-		pos = end;
-	}
-}
-
 static uint64_t _binding_key(uint32_t p_set, uint32_t p_binding) {
 	return (uint64_t(p_set) << 32) | uint64_t(p_binding);
 }
@@ -420,20 +370,18 @@ Error webgpu_spirv_to_wgsl(
 					usage.storage_access = WEBGPU_STORAGE_ACCESS_BUFFER;
 				}
 			} else if (tr.has_texture && !usage.used_elements.is_empty()) {
-				bool parsed_type = false;
 				for (uint32_t u_i = 0; u_i < usage.used_elements.size(); u_i++) {
 					const uint32_t elem = usage.used_elements[u_i];
 					std::string var_name;
 					std::string var_type;
 					size_t decl_end = 0;
 					if (_find_wgsl_var_decl(wgsl, tr.wgpu_group, tr.wgpu_binding + elem, var_name, var_type, decl_end)) {
-						if (!parsed_type) {
-							_parse_wgsl_texture_type(var_type, usage);
-							parsed_type = true;
-						}
+						_parse_wgsl_texture_type(var_type, usage);
 						if (!tr.is_storage_image && !usage.is_depth && !usage.multisampled && usage.sample_kind == WEBGPU_SAMPLE_KIND_FLOAT) {
-							_scan_wgsl_texture_usage(wgsl, decl_end, var_name, usage.sampled, usage.loaded);
+							usage.sampled = compiler.is_texture_sampled(tr.var_id);
+							usage.loaded = compiler.is_texture_loaded(tr.var_id);
 						}
+						break;
 					}
 				}
 			}

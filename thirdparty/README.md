@@ -1121,6 +1121,8 @@ Patches:
   `get_packed_locations()` to keep vertex outputs and fragment inputs in agreement.
 - `0027-empty-signed-bit-fields.patch` (Godot-specific): return 0 for `OpBitFieldSExtract` with a count of 0,
   for which Metal returns -1 on some GPUs.
+- `0028-texture-usage-dataflow.patch` (Godot-specific): distinguish fetched and sampled textures by
+  reachable SPIR-V operations, including when a texture is passed to a helper function.
 
 
 ## spirv-headers

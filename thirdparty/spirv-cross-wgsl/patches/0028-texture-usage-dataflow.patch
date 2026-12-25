@@ -1,0 +1,231 @@
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+index aa7da46..75a8636 100644
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -161,6 +161,7 @@ string CompilerWGSL::compile()
+ 	analyze_workgroup_uniform_loads();
+ 	prepare_buffer_layouts();
+ 	analyze_active_resources();
++	analyze_texture_usage();
+ 	if (!depth_alias_bindings.empty())
+ 		analyze_definitions();
+ 	ir.for_each_typed_id<SPIRFunction>([&](uint32_t, SPIRFunction &func) {
+@@ -3650,6 +3651,186 @@ bool CompilerWGSL::is_resource_array_element_active(VariableID id, uint32_t elem
+ 	return itr->second.count(element) != 0;
+ }
+ 
++bool CompilerWGSL::is_texture_sampled(VariableID id) const
++{
++	return sampled_textures.count(id) != 0;
++}
++
++bool CompilerWGSL::is_texture_loaded(VariableID id) const
++{
++	return loaded_textures.count(id) != 0;
++}
++
++void CompilerWGSL::analyze_texture_usage()
++{
++	sampled_textures.clear();
++	loaded_textures.clear();
++	if (ir.is_library_module)
++		return;
++
++	auto is_texture_type = [&](uint32_t type_id) {
++		auto &type = get<SPIRType>(type_id);
++		return type.basetype == SPIRType::Image || type.basetype == SPIRType::SampledImage;
++	};
++	unordered_set<uint32_t> textures;
++	for (auto id : active_resource_vars)
++		if (is_texture_type(get<SPIRVariable>(id).basetype))
++			textures.insert(id);
++	if (textures.empty())
++		return;
++
++	// Gather dependency edges from all reachable blocks before resolving image operations.
++	// A formal parameter depends on its corresponding argument at every call site. The
++	// direction matters: two different arguments to a load-only helper are both loaded,
++	// but neither inherits an unrelated sampling operation on the other argument.
++	struct TextureUsageHandler : OpcodeHandler
++	{
++		CompilerWGSL &wgsl;
++		unordered_map<uint32_t, SmallVector<uint32_t>> sources;
++		unordered_set<uint32_t> seen_functions;
++		unordered_set<uint32_t> sampled;
++		unordered_set<uint32_t> loaded;
++
++		explicit TextureUsageHandler(CompilerWGSL &compiler_) : OpcodeHandler(compiler_), wgsl(compiler_) {}
++
++		bool is_texture_type(uint32_t type_id) const
++		{
++			auto &type = wgsl.get<SPIRType>(type_id);
++			return type.basetype == SPIRType::Image || type.basetype == SPIRType::SampledImage;
++		}
++
++		bool follow_function_call(const SPIRFunction &func) override
++		{
++			return seen_functions.insert(func.self).second;
++		}
++
++		void set_current_block(const SPIRBlock &block) override
++		{
++			for (auto &phi : block.phi_variables)
++				if (is_texture_type(wgsl.get<SPIRVariable>(phi.function_variable).basetype))
++					sources[phi.function_variable].push_back(phi.local_variable);
++		}
++
++		bool handle(Op op, const uint32_t *args, uint32_t length) override
++		{
++			switch (op)
++			{
++			case OpLoad:
++			case OpCopyObject:
++			case OpCopyLogical:
++			case OpSampledImage:
++			case OpImage:
++			case OpAccessChain:
++			case OpInBoundsAccessChain:
++			case OpPtrAccessChain:
++			case OpInBoundsPtrAccessChain:
++				if (length >= 3 && is_texture_type(args[0]))
++					sources[args[1]].push_back(args[2]);
++				break;
++
++			case OpSelect:
++				if (length >= 5 && is_texture_type(args[0]))
++				{
++					sources[args[1]].push_back(args[3]);
++					sources[args[1]].push_back(args[4]);
++				}
++				break;
++
++			case OpVariable:
++				if (length >= 4 && is_texture_type(args[0]))
++					sources[args[1]].push_back(args[3]);
++				break;
++
++			case OpStore:
++				if (length >= 2)
++					if (auto *var = wgsl.maybe_get<SPIRVariable>(args[0]))
++						if (is_texture_type(var->basetype))
++							sources[args[0]].push_back(args[1]);
++				break;
++
++			case OpFunctionCall:
++			{
++				auto &func = wgsl.get<SPIRFunction>(args[2]);
++				for (uint32_t i = 0; i < length - 3; i++)
++					if (is_texture_type(func.arguments[i].type))
++						sources[func.arguments[i].id].push_back(args[3 + i]);
++				if (is_texture_type(args[0]))
++					for (auto block_id : func.blocks)
++					{
++						auto &block = wgsl.get<SPIRBlock>(block_id);
++						if (block.terminator == SPIRBlock::Return && block.return_value)
++							sources[args[1]].push_back(block.return_value);
++					}
++				break;
++			}
++
++			case OpImageFetch:
++			case OpImageRead:
++			case OpImageSparseFetch:
++			case OpImageSparseRead:
++				loaded.insert(args[2]);
++				break;
++
++			case OpImageSampleExplicitLod:
++			case OpImageSampleProjExplicitLod:
++			case OpImageSampleDrefExplicitLod:
++			case OpImageSampleProjDrefExplicitLod:
++			case OpImageSampleImplicitLod:
++			case OpImageSampleProjImplicitLod:
++			case OpImageSampleDrefImplicitLod:
++			case OpImageSampleProjDrefImplicitLod:
++			case OpImageGather:
++			case OpImageDrefGather:
++			case OpImageSparseSampleImplicitLod:
++			case OpImageSparseSampleExplicitLod:
++			case OpImageSparseSampleDrefImplicitLod:
++			case OpImageSparseSampleDrefExplicitLod:
++			case OpImageSparseSampleProjImplicitLod:
++			case OpImageSparseSampleProjExplicitLod:
++			case OpImageSparseSampleProjDrefImplicitLod:
++			case OpImageSparseSampleProjDrefExplicitLod:
++			case OpImageSparseGather:
++			case OpImageSparseDrefGather:
++				sampled.insert(args[2]);
++				break;
++
++			default:
++				break;
++			}
++			return true;
++		}
++	};
++	TextureUsageHandler handler(*this);
++	traverse_all_reachable_opcodes(get<SPIRFunction>(ir.default_entry_point), handler);
++
++	auto collect = [&](const unordered_set<uint32_t> &roots, unordered_set<uint32_t> &result) {
++		unordered_set<uint32_t> visited;
++		vector<uint32_t> work(roots.begin(), roots.end());
++		bool resolved = true;
++		while (!work.empty())
++		{
++			auto id = work.back();
++			work.pop_back();
++			if (!visited.insert(id).second)
++				continue;
++			if (textures.count(id))
++				result.insert(id);
++			auto itr = handler.sources.find(id);
++			if (itr != handler.sources.end())
++				work.insert(work.end(), itr->second.begin(), itr->second.end());
++			else if (!textures.count(id))
++				resolved = false;
++		}
++		return resolved && (roots.empty() || !result.empty());
++	};
++
++	// Never mark a possibly filtered texture unfilterable if an unsupported alias
++	// obscured the origin of a sampling operation.
++	if (!collect(handler.sampled, sampled_textures))
++		sampled_textures.insert(textures.begin(), textures.end());
++	collect(handler.loaded, loaded_textures);
++}
++
+ void CompilerWGSL::analyze_active_resources()
+ {
+ 	active_resource_vars.clear();
+diff --git a/spirv_wgsl.hpp b/spirv_wgsl.hpp
+index dcc81ff..69620b6 100644
+--- a/spirv_wgsl.hpp
++++ b/spirv_wgsl.hpp
+@@ -197,6 +197,10 @@ public:
+ 	bool is_resource_active(VariableID id) const;
+ 	bool is_resource_array_element_active(VariableID id, uint32_t element) const;
+ 
++	// Query per-texture access, including accesses through function parameters.
++	bool is_texture_sampled(VariableID id) const;
++	bool is_texture_loaded(VariableID id) const;
++
+ 	// Returns the inter-stage varying locations (vertex outputs or fragment inputs) that need vec4
+ 	// packing because more than one variable uses them or a variable has a non-zero Component decoration.
+ 	std::unordered_set<uint32_t> get_packed_locations() const;
+@@ -306,6 +310,7 @@ private:
+ 
+ 	void emit_resources();
+ 	void analyze_active_resources();
++	void analyze_texture_usage();
+ 	void resolve_binding_conflicts();
+ 	std::string binding_attributes(uint32_t var_id, bool sampler_part = false, uint32_t binding_offset = 0);
+ 	uint32_t get_resource_array_size(const SPIRType &type, uint32_t var_id) const;
+@@ -481,6 +486,8 @@ private:
+ 	// Active resources and expanded resource-array elements reachable from the entry point.
+ 	std::unordered_set<VariableID> active_resource_vars;
+ 	std::unordered_map<VariableID, std::unordered_set<uint32_t>> active_resource_array_elements;
++	std::unordered_set<uint32_t> sampled_textures;
++	std::unordered_set<uint32_t> loaded_textures;
+ 
+ 	struct ResourceArrayAccess
+ 	{
