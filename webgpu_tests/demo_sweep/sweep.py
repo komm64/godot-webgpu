@@ -484,6 +484,9 @@ def launch_chrome(chrome_exe: str, cdp_port: int, profile_dir: Path) -> subproce
         f"--user-data-dir={win_abs_path(profile_dir)}",
         "--enable-unsafe-webgpu",
         *GPU_FLAGS,
+        # Chrome records call stacks for a random sample of the allocations and
+        # crashes when that happens on a JSPI stack, which this engine runs on.
+        "--disable-features=HeapProfilerReporting,GwpAsanMalloc,GwpAsanPartitionAlloc",
         "--no-first-run",
         # A fresh Edge profile installs the signed-in user's synced extensions,
         # whose onboarding tabs push the demo tab to the background, where its
