@@ -100,7 +100,12 @@ jobs:
 
       - name: Summary
         if: always()
-        run: test -f /tmp/sweep/summary.md && tee -a "$GITHUB_STEP_SUMMARY" < /tmp/sweep/summary.md || true
+        run: |
+          test -f /tmp/sweep/summary.md && tee -a "$GITHUB_STEP_SUMMARY" < /tmp/sweep/summary.md || true
+          if [ -f /tmp/sweep-min-textures/summary.md ]; then
+            printf '\n## Minimum sampled texture budget\n\n' | tee -a "$GITHUB_STEP_SUMMARY"
+            tee -a "$GITHUB_STEP_SUMMARY" < /tmp/sweep-min-textures/summary.md
+          fi
 
       - name: Upload results
         if: always()

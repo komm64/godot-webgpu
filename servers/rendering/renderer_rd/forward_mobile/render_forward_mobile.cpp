@@ -3580,9 +3580,10 @@ RenderForwardMobile::RenderForwardMobile() {
 
 	// The LTC lookup textures and area light atlas leave too few slots for material
 	// textures on devices with only 16 sampled textures per stage.
-	if (RD::get_singleton()->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) <= 16) {
+	const bool low_texture_budget = RD::get_singleton()->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) <= 16;
+	if (low_texture_budget) {
 		defines += "\n#define AREA_LIGHTS_DISABLED\n";
-		print_verbose("Mobile renderer: Area lights disabled (16 or fewer textures per shader stage).");
+		print_verbose("Mobile renderer: Area lights disabled and lightmaps limited to one per pass (16 or fewer textures per shader stage).");
 	}
 
 	bool specular_occlusion = GLOBAL_GET("rendering/reflections/specular_occlusion/enabled");
@@ -3591,8 +3592,9 @@ RenderForwardMobile::RenderForwardMobile() {
 	}
 
 	{
-		//lightmaps
-		scene_state.max_lightmaps = MAX_LIGHTMAPS;
+		// Each lightmap also reserves one shadowmask texture. Eight lightmaps would
+		// consume the entire minimum texture budget even before lighting or materials.
+		scene_state.max_lightmaps = low_texture_budget ? 1 : MAX_LIGHTMAPS;
 		defines += "\n#define MAX_LIGHTMAP_TEXTURES " + itos(scene_state.max_lightmaps) + "\n";
 		defines += "\n#define MAX_LIGHTMAPS " + itos(scene_state.max_lightmaps) + "\n";
 

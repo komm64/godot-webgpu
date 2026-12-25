@@ -137,8 +137,10 @@ A manual run of `komm64 WebGPU Release` builds and checks, but never publishes.
    `variant/extensions_support` must match it.
 
 Forward+ needs an adapter with at least 48 sampled textures per shader stage
-and falls back to Mobile below that. A shader that uses more textures than the
-adapter allows per stage fails to load.
+and falls back to Mobile below that. On devices limited to 16 sampled textures
+per stage, Mobile disables area lights and supports only one lightmap (with its
+shadowmask) per pass to leave room for material textures. A shader that uses
+more textures than the adapter allows per stage fails to load.
 
 The page needs `renderingDriver: "webgpu"` in `GODOT_CONFIG`; this fork's
 editor writes it. With a stock Godot 4.7 editor, set the renderer in
