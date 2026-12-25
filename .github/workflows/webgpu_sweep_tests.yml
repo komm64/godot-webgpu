@@ -5,8 +5,9 @@ on:
     branches: ['4.7']
     paths:
       - '.github/workflows/webgpu_sweep_tests.yml'
-      - 'platform/web/js/libs/library_godot_webgpu.js'
+      - 'platform/web/js/**'
       - 'webgpu_tests/demo_sweep/**'
+      - 'webgpu_tests/js/**'
 
 permissions:
   contents: read
@@ -20,9 +21,16 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
-            platform/web/js/libs
+            platform/web/js
             webgpu_tests/demo_sweep
+            webgpu_tests/js
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - run: python3 webgpu_tests/demo_sweep/test_sweep.py -v
+      - name: Web loader and library tests
+        run: |
+          for t in webgpu_tests/js/*.test.mjs; do
+            echo "== $t"
+            node "$t"
+          done

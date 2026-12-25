@@ -72,10 +72,7 @@ const Engine = (function () {
 		if (typeof navigator === 'undefined' || !navigator.gpu) {
 			return Promise.reject(new Error('WebGPU is not available in this browser.'));
 		}
-		return navigator.gpu.requestAdapter().then(function (adapter) {
-			if (!adapter) {
-				return Promise.reject(new Error('WebGPU is not available in this browser.'));
-			}
+		function requestDevice(adapter, withFeatures) {
 			const requiredLimits = {};
 			if (adapter.limits) {
 				const proto = Object.getPrototypeOf(adapter.limits);
@@ -91,7 +88,7 @@ const Engine = (function () {
 					}
 				}
 			}
-			const requiredFeatures = adapter.features ? Array.from(adapter.features) : [];
+			const requiredFeatures = (withFeatures && adapter.features) ? Array.from(adapter.features) : [];
 			const info = adapter.info || {};
 			const adapterInfo = {
 				'vendor': info.vendor || '',
@@ -113,6 +110,20 @@ const Engine = (function () {
 					device: device,
 					adapterInfo: adapterInfo,
 				};
+			});
+		}
+		return navigator.gpu.requestAdapter().then(function (adapter) {
+			if (!adapter) {
+				return Promise.reject(new Error('WebGPU is not available in this browser.'));
+			}
+			return requestDevice(adapter, true).catch(function (err) {
+				console.warn('WebGPU device request failed, trying again without optional features:', err); // eslint-disable-line no-console
+				// An adapter gives only one device, even if the request fails.
+				return navigator.gpu.requestAdapter().then(function (newAdapter) {
+					return requestDevice(newAdapter, false);
+				}).catch(function () {
+					return Promise.reject(err);
+				});
 			});
 		});
 	};
