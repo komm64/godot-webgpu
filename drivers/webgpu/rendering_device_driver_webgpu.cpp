@@ -1656,17 +1656,20 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 	uint32_t height = p_format.height;
 
 	switch (p_format.texture_type) {
-		case TEXTURE_TYPE_1D:
+		case TEXTURE_TYPE_1D: {
 			ERR_FAIL_COND_V_MSG(p_format.mipmaps > 1, TextureID(), vformat("WebGPU: 1D textures support only 1 mipmap level, got %d.", p_format.mipmaps));
 			ERR_FAIL_COND_V_MSG(p_format.usage_bits & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT), TextureID(), "WebGPU: 1D textures cannot be render attachments.");
-			ERR_FAIL_COND_V_MSG(_wgpu_format_has_depth(wgpu_format) || _wgpu_format_has_stencil(wgpu_format) ||
-					(wgpu_format >= WGPUTextureFormat_BC1RGBAUnorm && wgpu_format <= WGPUTextureFormat_ASTC12x12UnormSrgb), TextureID(), "WebGPU: 1D textures require an uncompressed color format.");
+			uint32_t block_width = 1;
+			uint32_t block_height = 1;
+			get_compressed_image_format_block_dimensions(p_format.format, block_width, block_height);
+			ERR_FAIL_COND_V_MSG(_wgpu_format_has_depth(wgpu_format) || _wgpu_format_has_stencil(wgpu_format) || block_width > 1 || block_height > 1,
+					TextureID(), "WebGPU: 1D textures require an uncompressed color format.");
 			dim = WGPUTextureDimension_1D;
 			view_dim = WGPUTextureViewDimension_1D;
 			height = 1;
 			depth_or_layers = 1;
 			view_layer_count = 1;
-			break;
+		} break;
 		case TEXTURE_TYPE_2D:
 			dim = WGPUTextureDimension_2D;
 			view_dim = WGPUTextureViewDimension_2D;

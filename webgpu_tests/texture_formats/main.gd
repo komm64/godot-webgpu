@@ -2451,7 +2451,16 @@ func _check_webgpu_texture_shapes() -> void:
 	fmt.format = RenderingDevice.DATA_FORMAT_D32_SFLOAT
 	_expect_invalid_texture(fmt, "1D depth texture")
 
+	for compressed in [RenderingDevice.DATA_FORMAT_BC1_RGB_UNORM_BLOCK,
+			RenderingDevice.DATA_FORMAT_ETC2_R8G8B8_UNORM_BLOCK,
+			RenderingDevice.DATA_FORMAT_ASTC_4x4_UNORM_BLOCK]:
+		if _rd.texture_is_format_supported_for_usage(compressed, fmt.usage_bits):
+			fmt.format = compressed
+			_expect_invalid_texture(fmt, "compressed 1D format %d" % compressed)
+
 	fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+	_keep(_rd.texture_create(fmt, RDTextureView.new()), "ordinary sampled 1D texture")
+
 	fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_COLOR_ATTACHMENT_BIT
 	fmt.texture_type = RenderingDevice.TEXTURE_TYPE_2D_ARRAY
 	fmt.array_layers = 2
