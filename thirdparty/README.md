@@ -1114,6 +1114,13 @@ Patches:
 - `0024-local-arrays-as-private.patch` (Godot-specific): emit function local arrays which are not initialized
   as private variables, because Firefox reads wrong values from them on some Intel GPUs. Arrays stay local when
   they are passed by pointer, in shaders with barriers, and beyond the 8192 bytes WGSL allows.
+- `0025-extended-arithmetic.patch` (Godot-specific): emulate 32-bit `OpIAddCarry`, `OpISubBorrow`,
+  `OpUMulExtended`, and `OpSMulExtended` on scalars and vectors with 16-bit half-word multiplication helpers.
+- `0026-varying-components.patch` (Godot-specific): pack stage I/O variables that share a location or
+  use a non-zero `Component` decoration into `vec4` struct members, with `packed_locations` and
+  `get_packed_locations()` to keep vertex outputs and fragment inputs in agreement.
+- `0027-empty-signed-bit-fields.patch` (Godot-specific): return 0 for `OpBitFieldSExtract` with a count of 0,
+  for which Metal returns -1 on some GPUs.
 
 
 ## spirv-headers

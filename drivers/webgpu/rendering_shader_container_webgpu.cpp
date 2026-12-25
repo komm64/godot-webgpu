@@ -264,6 +264,29 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 	shaders.resize(stages.size());
 	uint32_t actual_push_constant_stages = 0;
 
+	// Determine inter-stage varying locations packed in either vertex outputs or fragment inputs,
+	// so both stages declare the same vec4 type for them.
+	for (uint32_t i = 0; i < stages.size(); i++) {
+		const RDC::ShaderStage stage = stages[i].shader_stage;
+		if (stage != RDC::SHADER_STAGE_VERTEX && stage != RDC::SHADER_STAGE_FRAGMENT) {
+			continue;
+		}
+		const Span<uint32_t> spirv = stages[i].spirv();
+		LocalVector<uint32_t> stage_packed;
+		String error;
+		const Error err = webgpu_spirv_packed_locations(spirv.ptr(), spirv.size(), stage_packed, error);
+		if (err != OK) {
+			ERR_PRINT(vformat("WebGPU: Failed to inspect SPIR-V varyings for shader '%s' stage %s: %s", name_str, RDC::SHADER_STAGE_NAMES[stage], error));
+			return false;
+		}
+		for (uint32_t j = 0; j < stage_packed.size(); j++) {
+			const uint32_t loc = stage_packed[j];
+			if (options.packed_locations.find(loc) == -1) {
+				options.packed_locations.push_back(loc);
+			}
+		}
+	}
+
 	LocalVector<uint32_t> stage_order;
 	stage_order.reserve(stages.size());
 	for (uint32_t i = 0; i < stages.size(); i++) {

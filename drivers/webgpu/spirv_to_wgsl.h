@@ -103,6 +103,7 @@ struct WebGPUBindingRemap {
 
 struct WebGPUSpirvToWgslOptions {
 	LocalVector<WebGPUBindingRemap> remaps;
+	LocalVector<uint32_t> packed_locations;
 	uint32_t push_constant_group = 0;
 	uint32_t push_constant_binding = 0;
 };
@@ -125,6 +126,14 @@ struct WebGPUResourceUsage {
 	// For non-array resources, contains {0} if referenced and is empty if unused.
 	LocalVector<uint32_t> used_elements;
 };
+
+// Collects inter-stage varying locations (vertex outputs or fragment inputs) that need
+// vec4 packing because more than one variable uses them or a variable uses a non-zero component.
+Error webgpu_spirv_packed_locations(
+		const uint32_t *p_spirv_words,
+		size_t p_word_count,
+		LocalVector<uint32_t> &r_locations,
+		String &r_error);
 
 // Translates SPIR-V words into WGSL source with explicit dense binding remaps
 // and extracts per-resource usage metadata from the translator output.

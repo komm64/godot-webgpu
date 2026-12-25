@@ -125,6 +125,10 @@ public:
 		// WGSL has no atomic operations on images, and only few formats support read_write access. If enabled,
 		// images that need either are emitted as storage buffers instead, see is_buffer_image().
 		bool unsupported_images_as_buffers = false;
+
+		// Inter-stage varying locations (vertex outputs and fragment inputs) to pack into a 4-component
+		// vector even when this stage alone would not need it, so that both stages agree on the type.
+		std::unordered_set<uint32_t> packed_locations;
 	};
 
 	explicit CompilerWGSL(std::vector<uint32_t> spirv_)
@@ -192,6 +196,10 @@ public:
 
 	bool is_resource_active(VariableID id) const;
 	bool is_resource_array_element_active(VariableID id, uint32_t element) const;
+
+	// Returns the inter-stage varying locations (vertex outputs or fragment inputs) that need vec4
+	// packing because more than one variable uses them or a variable has a non-zero Component decoration.
+	std::unordered_set<uint32_t> get_packed_locations() const;
 
 	std::string compile() override;
 
@@ -273,12 +281,27 @@ private:
 
 	struct StageIOMember
 	{
+		struct Component
+		{
+			std::string lhs;
+			uint32_t type_id = 0;
+			uint32_t component = 0;
+			uint32_t vecsize = 0;
+		};
+
 		std::string lhs; // Expression of the private variable (or a sub-element of it).
 		std::string name; // Member name in the entry point I/O struct.
 		uint32_t type_id = 0; // SPIR-V type of the private variable sub-element.
 		std::string attributes; // @location, @builtin, @interpolate, etc.
 		std::string wgsl_type; // Type of the I/O struct member.
 		uint32_t sort_key = 0;
+		uint32_t location = 0;
+		uint32_t component = 0;
+		bool is_builtin = false;
+		bool has_blend_src = false;
+		uint32_t blend_src = 0;
+		std::string interp; // Interpolation attributes, used to validate packed locations.
+		SmallVector<Component> packed; // Non-empty when this member packs a location into a vec4.
 	};
 
 	void emit_resources();
@@ -301,9 +324,12 @@ private:
 	void emit_entry_point_wrapper();
 	void emit_helper_functions();
 	void collect_stage_io(StorageClass storage, SmallVector<StageIOMember> &members);
+	void collect_packed_location_slots(uint32_t type_id, uint32_t &location, uint32_t component,
+	                                   std::unordered_map<uint32_t, uint32_t> &location_counts,
+	                                   std::unordered_set<uint32_t> &packed) const;
 	void add_stage_io_member(SmallVector<StageIOMember> &members, const std::string &lhs, const std::string &name,
-	                         uint32_t type_id, uint32_t &location, const Bitset &flags, StorageClass storage,
-	                         bool flat_required);
+	                         uint32_t type_id, uint32_t &location, uint32_t component, const Bitset &flags,
+	                         StorageClass storage, bool flat_required);
 	void add_stage_io_builtin(SmallVector<StageIOMember> &members, BuiltIn builtin, uint32_t type_id,
 	                          StorageClass storage, bool invariant);
 	std::string interpolation_attributes(const Bitset &flags, const SPIRType &type, StorageClass storage,
@@ -355,6 +381,7 @@ private:
 	                         SPIRType::BaseType input_type, bool unordered, bool sign_invariant = false);
 	void emit_isnan_isinf(uint32_t result_type, uint32_t id, uint32_t op0, bool is_nan);
 	void emit_bitfield_op(const Instruction &instruction);
+	void emit_extended_arithmetic_op(const Instruction &instruction);
 	void emit_select_op(uint32_t result_type, uint32_t id, uint32_t cond, uint32_t true_value, uint32_t false_value);
 	void require_enable(bool &flag);
 	std::string get_entry_point_wrapper_name() const;
@@ -405,6 +432,7 @@ private:
 	bool requires_inverse_2x2 = false;
 	bool requires_inverse_3x3 = false;
 	bool requires_inverse_4x4 = false;
+	bool requires_umul_hi[4] = {};
 	bool requires_f16 = false;
 	bool requires_subgroups = false;
 	bool requires_clip_distances = false;

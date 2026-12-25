@@ -39,6 +39,7 @@
 #include <exception>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 static_assert(WEBGPU_BUFFER_IMAGE_TEXEL_OFFSET == SPIRV_CROSS_NAMESPACE::CompilerWGSL::buffer_image_texel_offset);
 
@@ -280,6 +281,9 @@ Error webgpu_spirv_to_wgsl(
 		wgsl_opts.unsupported_images_as_buffers = true;
 		wgsl_opts.push_constant_group = p_options.push_constant_group;
 		wgsl_opts.push_constant_binding = p_options.push_constant_binding;
+		for (uint32_t i = 0; i < p_options.packed_locations.size(); i++) {
+			wgsl_opts.packed_locations.insert(p_options.packed_locations[i]);
+		}
 		compiler.set_wgsl_options(wgsl_opts);
 
 		// RD shaders target Vulkan clip space (+Y down); WebGPU's is +Y up.
@@ -455,6 +459,55 @@ Error webgpu_spirv_to_wgsl(
 		}
 
 		r_wgsl = String::utf8(wgsl.c_str(), static_cast<int>(wgsl.size()));
+		return OK;
+	} catch (const std::exception &e) {
+		r_error = String::utf8(e.what());
+		return FAILED;
+	} catch (...) {
+		r_error = "Unknown SPIRV-Cross WGSL translator exception.";
+		return FAILED;
+	}
+}
+
+Error webgpu_spirv_packed_locations(
+		const uint32_t *p_spirv_words,
+		size_t p_word_count,
+		LocalVector<uint32_t> &r_locations,
+		String &r_error) {
+	r_locations.clear();
+	r_error = String();
+
+	if (p_spirv_words == nullptr || p_word_count < 5) {
+		r_error = "Invalid SPIR-V input: fewer than 5 words.";
+		return ERR_INVALID_PARAMETER;
+	}
+
+	// Variables can only share a location with a Component decoration. Most shaders have none,
+	// so look for it before parsing the module once more.
+	bool has_component = false;
+	for (size_t i = 5; i < p_word_count && !has_component;) {
+		const uint32_t op = p_spirv_words[i] & 0xFFFF;
+		const uint32_t length = p_spirv_words[i] >> 16;
+		if (length == 0 || op == spv::OpFunction) {
+			break; // Decorations come before the first function.
+		}
+		const size_t decoration = i + (op == spv::OpMemberDecorate ? 3 : 2);
+		if ((op == spv::OpDecorate || op == spv::OpMemberDecorate) && decoration < p_word_count) {
+			has_component = p_spirv_words[decoration] == spv::DecorationComponent;
+		}
+		i += length;
+	}
+	if (!has_component) {
+		return OK;
+	}
+
+	try {
+		SPIRV_CROSS_NAMESPACE::CompilerWGSL compiler(p_spirv_words, p_word_count);
+		const std::unordered_set<uint32_t> packed = compiler.get_packed_locations();
+		r_locations.reserve(static_cast<uint32_t>(packed.size()));
+		for (uint32_t loc : packed) {
+			r_locations.push_back(loc);
+		}
 		return OK;
 	} catch (const std::exception &e) {
 		r_error = String::utf8(e.what());

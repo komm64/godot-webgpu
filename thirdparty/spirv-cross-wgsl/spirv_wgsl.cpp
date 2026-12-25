@@ -352,6 +352,20 @@ void CompilerWGSL::emit_header()
 	emit_helper_functions();
 }
 
+static const char *const umul_hi_names[4] = {
+	"spvUMulHigh",
+	"spvUMulHigh2",
+	"spvUMulHigh3",
+	"spvUMulHigh4",
+};
+
+static const char *const umul_hi_types[4] = {
+	"u32",
+	"vec2u",
+	"vec3u",
+	"vec4u",
+};
+
 void CompilerWGSL::emit_helper_functions()
 {
 	for (auto &function : bitcast_16bit_functions)
@@ -450,6 +464,29 @@ void CompilerWGSL::emit_helper_functions()
 		          "a30 * b04 - a31 * b02 + a33 * b00, a21 * b02 - a20 * b04 - a23 * b00,");
 		statement("    a11 * b07 - a10 * b09 - a12 * b06, a00 * b09 - a01 * b07 + a02 * b06, "
 		          "a31 * b01 - a30 * b03 - a32 * b00, a20 * b03 - a21 * b01 + a22 * b00) * (1.0f / det);");
+		end_scope();
+		statement("");
+	}
+
+	for (uint32_t i = 0; i < 4; i++)
+	{
+		if (!requires_umul_hi[i])
+			continue;
+		const char *type = umul_hi_types[i];
+		string mask = i == 0 ? "0xffffu" : join(type, "(0xffffu)");
+		string shift = i == 0 ? "16u" : join(type, "(16u)");
+		statement("fn ", umul_hi_names[i], "(a : ", type, ", b : ", type, ") -> ", type);
+		begin_scope();
+		statement("let al = a & ", mask, ";");
+		statement("let ah = a >> ", shift, ";");
+		statement("let bl = b & ", mask, ";");
+		statement("let bh = b >> ", shift, ";");
+		statement("let p0 = al * bl;");
+		statement("let p1 = ah * bl;");
+		statement("let p2 = al * bh;");
+		statement("let p3 = ah * bh;");
+		statement("let mid = (p0 >> ", shift, ") + (p1 & ", mask, ") + (p2 & ", mask, ");");
+		statement("return p3 + (p1 >> ", shift, ") + (p2 >> ", shift, ") + (mid >> ", shift, ");");
 		end_scope();
 		statement("");
 	}
@@ -4397,19 +4434,18 @@ string CompilerWGSL::interpolation_attributes(const Bitset &flags, const SPIRTyp
 	return "";
 }
 
-void CompilerWGSL::add_stage_io_member(SmallVector<StageIOMember> &members, const string &lhs, const string &name,
-                                       uint32_t type_id, uint32_t &location, const Bitset &flags, StorageClass storage,
-                                       bool flat_required)
+void CompilerWGSL::collect_packed_location_slots(uint32_t type_id, uint32_t &location, uint32_t component,
+                                                 unordered_map<uint32_t, uint32_t> &location_counts,
+                                                 unordered_set<uint32_t> &packed) const
 {
 	auto &type = get<SPIRType>(type_id);
 
 	if (!type.array.empty())
 	{
 		if (!type.array_size_literal.back())
-			SPIRV_CROSS_THROW("Stage I/O arrays must have a literal size in WGSL.");
+			return;
 		for (uint32_t i = 0; i < type.array.back(); i++)
-			add_stage_io_member(members, join(lhs, "[", i, "]"), join(name, "_", i), type.parent_type, location, flags,
-			                    storage, flat_required);
+			collect_packed_location_slots(type.parent_type, location, component, location_counts, packed);
 		return;
 	}
 
@@ -4419,11 +4455,10 @@ void CompilerWGSL::add_stage_io_member(SmallVector<StageIOMember> &members, cons
 		{
 			if (has_member_decoration(type.self, i, DecorationLocation))
 				location = get_member_decoration(type.self, i, DecorationLocation);
-			Bitset member_flags = flags;
-			member_flags.merge_or(get_member_decoration_bitset(type.self, i));
-			auto member_name = to_member_name(type, i);
-			add_stage_io_member(members, join(lhs, ".", member_name), join(name, "_", member_name),
-			                    type.member_types[i], location, member_flags, storage, flat_required);
+			uint32_t member_component = has_member_decoration(type.self, i, DecorationComponent) ?
+			                                get_member_decoration(type.self, i, DecorationComponent) :
+			                                0;
+			collect_packed_location_slots(type.member_types[i], location, member_component, location_counts, packed);
 		}
 		return;
 	}
@@ -4431,8 +4466,89 @@ void CompilerWGSL::add_stage_io_member(SmallVector<StageIOMember> &members, cons
 	if (type.columns > 1)
 	{
 		for (uint32_t i = 0; i < type.columns; i++)
-			add_stage_io_member(members, join(lhs, "[", i, "]"), join(name, "_", i), type.parent_type, location, flags,
-			                    storage, flat_required);
+			collect_packed_location_slots(type.parent_type, location, component, location_counts, packed);
+		return;
+	}
+
+	if (++location_counts[location] > 1 || component != 0)
+		packed.insert(location);
+	location++;
+}
+
+unordered_set<uint32_t> CompilerWGSL::get_packed_locations() const
+{
+	unordered_set<uint32_t> packed;
+	if (ir.is_library_module)
+		return packed;
+
+	auto &execution = get_entry_point();
+	StorageClass storage;
+	if (execution.model == ExecutionModelVertex)
+		storage = StorageClassOutput;
+	else if (execution.model == ExecutionModelFragment)
+		storage = StorageClassInput;
+	else
+		return packed;
+
+	unordered_map<uint32_t, uint32_t> location_counts;
+	ir.for_each_typed_id<SPIRVariable>(
+	    [&](uint32_t, const SPIRVariable &var)
+	    {
+		    auto &type = this->get<SPIRType>(var.basetype);
+		    if (var.storage != storage || !type.pointer || !interface_variable_exists_in_entry_point(var.self))
+			    return;
+
+		    auto &data_type = get_variable_data_type(var);
+		    if (has_decoration(var.self, DecorationBuiltIn) || is_builtin_type(data_type))
+			    return;
+
+		    uint32_t location = get_decoration(var.self, DecorationLocation);
+		    uint32_t component = get_decoration(var.self, DecorationComponent);
+		    collect_packed_location_slots(get_variable_data_type_id(var), location, component, location_counts, packed);
+	    });
+
+	return packed;
+}
+
+void CompilerWGSL::add_stage_io_member(SmallVector<StageIOMember> &members, const string &lhs, const string &name,
+                                       uint32_t type_id, uint32_t &location, uint32_t component, const Bitset &flags,
+                                       StorageClass storage, bool flat_required)
+{
+	auto &type = get<SPIRType>(type_id);
+
+	if (!type.array.empty())
+	{
+		if (!type.array_size_literal.back())
+			SPIRV_CROSS_THROW("Stage I/O arrays must have a literal size in WGSL.");
+		for (uint32_t i = 0; i < type.array.back(); i++)
+			add_stage_io_member(members, join(lhs, "[", i, "]"), join(name, "_", i), type.parent_type, location,
+			                    component, flags, storage, flat_required);
+		return;
+	}
+
+	if (type.basetype == SPIRType::Struct)
+	{
+		for (uint32_t i = 0; i < uint32_t(type.member_types.size()); i++)
+		{
+			if (has_member_decoration(type.self, i, DecorationLocation))
+				location = get_member_decoration(type.self, i, DecorationLocation);
+			uint32_t member_component = has_member_decoration(type.self, i, DecorationComponent) ?
+			                                get_member_decoration(type.self, i, DecorationComponent) :
+			                                0;
+			Bitset member_flags = flags;
+			member_flags.merge_or(get_member_decoration_bitset(type.self, i));
+			auto member_name = to_member_name(type, i);
+			add_stage_io_member(members, join(lhs, ".", member_name), join(name, "_", member_name),
+			                    type.member_types[i], location, member_component, member_flags, storage, flat_required);
+		}
+		return;
+	}
+
+	if (type.columns > 1)
+	{
+		for (uint32_t i = 0; i < type.columns; i++)
+			add_stage_io_member(members, join(lhs, "[", i, "]"), join(name, "_", i), type.parent_type, location,
+			                    component, flags, storage, flat_required);
 		return;
 	}
 
@@ -4445,8 +4561,10 @@ void CompilerWGSL::add_stage_io_member(SmallVector<StageIOMember> &members, cons
 	member.type_id = type_id;
 	member.wgsl_type = type_to_glsl(type);
 	member.sort_key = location * 2;
-	member.attributes = join("@location(", location, ") ");
-	member.attributes += interpolation_attributes(flags, type, storage, flat_required);
+	member.location = location;
+	member.component = component;
+	member.interp = interpolation_attributes(flags, type, storage, flat_required);
+	member.attributes = join("@location(", location, ") ", member.interp);
 	members.push_back(std::move(member));
 	location++;
 }
@@ -4504,6 +4622,7 @@ void CompilerWGSL::add_stage_io_builtin(SmallVector<StageIOMember> &members, Bui
 	member.type_id = type_id;
 	member.wgsl_type = wgsl_builtin_type(builtin);
 	member.sort_key = 0x10000 + uint32_t(builtin);
+	member.is_builtin = true;
 	member.attributes = join("@builtin(", name, ") ");
 	if (invariant && builtin == BuiltInPosition)
 		member.attributes += "@invariant ";
@@ -4559,6 +4678,7 @@ void CompilerWGSL::collect_stage_io(StorageClass storage, SmallVector<StageIOMem
 		    else
 		    {
 			    uint32_t location = get_decoration(var.self, DecorationLocation);
+			    uint32_t component = get_decoration(var.self, DecorationComponent);
 			    auto flags = get_decoration_bitset(var.self);
 			    if (storage == StorageClassOutput && get_entry_point().model == ExecutionModelFragment &&
 			        has_decoration(var.self, DecorationIndex))
@@ -4567,8 +4687,8 @@ void CompilerWGSL::collect_stage_io(StorageClass storage, SmallVector<StageIOMem
 			    }
 			    auto name = to_name(var.self);
 			    size_t first = members.size();
-			    add_stage_io_member(members, name, name, get_variable_data_type_id(var), location, flags, storage,
-			                        false);
+			    add_stage_io_member(members, name, name, get_variable_data_type_id(var), location, component, flags,
+			                        storage, false);
 
 			    if (requires_dual_source_blending && has_decoration(var.self, DecorationIndex))
 			    {
@@ -4577,6 +4697,8 @@ void CompilerWGSL::collect_stage_io(StorageClass storage, SmallVector<StageIOMem
 				    {
 					    members[i].attributes += join("@blend_src(", index, ") ");
 					    members[i].sort_key += index;
+					    members[i].has_blend_src = true;
+					    members[i].blend_src = index;
 				    }
 			    }
 		    }
@@ -4585,12 +4707,120 @@ void CompilerWGSL::collect_stage_io(StorageClass storage, SmallVector<StageIOMem
 	stable_sort(members.begin(), members.end(),
 	            [](const StageIOMember &a, const StageIOMember &b) { return a.sort_key < b.sort_key; });
 
-	for (size_t i = 1; i < members.size(); i++)
+	auto &execution = get_entry_point();
+	bool is_vertex_input = execution.model == ExecutionModelVertex && storage == StorageClassInput;
+	bool is_inter_stage = (execution.model == ExecutionModelVertex && storage == StorageClassOutput) ||
+	                      (execution.model == ExecutionModelFragment && storage == StorageClassInput);
+
+	unordered_set<string> used_member_names;
+	for (auto &m : members)
+		used_member_names.insert(m.name);
+
+	SmallVector<StageIOMember> result;
+	result.reserve(members.size());
+
+	size_t i = 0;
+	while (i < members.size())
 	{
-		if (members[i].sort_key < 0x10000 && members[i].sort_key == members[i - 1].sort_key)
-			SPIRV_CROSS_THROW("Multiple stage inputs or outputs at the same location (Component decoration) are not "
-			                  "supported in WGSL.");
+		if (members[i].is_builtin)
+		{
+			result.push_back(std::move(members[i]));
+			i++;
+			continue;
+		}
+
+		size_t end = i + 1;
+		while (end < members.size() && !members[end].is_builtin && members[end].sort_key == members[i].sort_key)
+			end++;
+
+		size_t count = end - i;
+		uint32_t loc = members[i].location;
+		bool any_nonzero_component = false;
+		for (size_t k = i; k < end; k++)
+			if (members[k].component != 0)
+				any_nonzero_component = true;
+
+		if (is_vertex_input)
+		{
+			if (count > 1 || any_nonzero_component)
+				SPIRV_CROSS_THROW("Multiple stage inputs or outputs at the same location (Component decoration) are "
+				                  "not supported in WGSL.");
+			result.push_back(std::move(members[i]));
+			i = end;
+			continue;
+		}
+
+		bool force_packed = is_inter_stage && wgsl_options.packed_locations.count(loc) != 0;
+		if (count == 1 && !any_nonzero_component && !force_packed)
+		{
+			result.push_back(std::move(members[i]));
+			i = end;
+			continue;
+		}
+
+		auto &first_type = get<SPIRType>(members[i].type_id);
+		const string &first_interp = members[i].interp;
+		bool used_comp[4] = {};
+		SmallVector<StageIOMember::Component> packed_components;
+
+		for (size_t k = i; k < end; k++)
+		{
+			auto &m = members[k];
+			auto &t = get<SPIRType>(m.type_id);
+			if (t.basetype != first_type.basetype || t.width != first_type.width)
+				SPIRV_CROSS_THROW(join("Stage I/O variables at location ", loc, " must have the same scalar type."));
+			if (m.interp != first_interp)
+				SPIRV_CROSS_THROW(
+				    join("Stage I/O variables at location ", loc, " must have the same interpolation."));
+			if (m.component >= 4 || m.component + t.vecsize > 4)
+				SPIRV_CROSS_THROW(
+				    join("Stage I/O variable at location ", loc, " exceeds the four components of a location."));
+			for (uint32_t c = m.component; c < m.component + t.vecsize; c++)
+			{
+				if (used_comp[c])
+					SPIRV_CROSS_THROW(
+					    join("Multiple stage I/O variables occupy component ", c, " of location ", loc, "."));
+				used_comp[c] = true;
+			}
+			packed_components.push_back({ m.lhs, m.type_id, m.component, t.vecsize });
+		}
+
+		sort(packed_components.begin(), packed_components.end(),
+		     [](const StageIOMember::Component &a, const StageIOMember::Component &b) {
+			     return a.component < b.component;
+		     });
+
+		SPIRType vec4_type = first_type;
+		vec4_type.vecsize = 4;
+		vec4_type.columns = 1;
+		vec4_type.array.clear();
+
+		StageIOMember packed_member;
+		packed_member.location = loc;
+		packed_member.sort_key = members[i].sort_key;
+		packed_member.has_blend_src = members[i].has_blend_src;
+		packed_member.blend_src = members[i].blend_src;
+		packed_member.type_id = members[i].type_id;
+		packed_member.wgsl_type = type_to_glsl(vec4_type);
+		packed_member.interp = first_interp;
+		packed_member.attributes = join("@location(", loc, ") ", first_interp);
+		if (packed_member.has_blend_src)
+			packed_member.attributes += join("@blend_src(", packed_member.blend_src, ") ");
+
+		string base_name = packed_member.has_blend_src ? join("spvLocation", loc, "_", packed_member.blend_src) :
+		                                                 join("spvLocation", loc);
+		string candidate = base_name;
+		uint32_t suffix = 0;
+		while (used_member_names.count(candidate))
+			candidate = join(base_name, "_", suffix++);
+		used_member_names.insert(candidate);
+		packed_member.name = candidate;
+		packed_member.packed = std::move(packed_components);
+		result.push_back(std::move(packed_member));
+		i = end;
 	}
+
+	members = std::move(result);
 }
 
 void CompilerWGSL::emit_entry_point_wrapper()
@@ -4697,6 +4927,18 @@ void CompilerWGSL::emit_entry_point_wrapper()
 
 	for (auto &m : inputs)
 	{
+		if (!m.packed.empty())
+		{
+			for (auto &c : m.packed)
+			{
+				string value = join("stage_input.", m.name);
+				if (c.vecsize < 4)
+					value += join(".", string(swizzle_components + c.component, c.vecsize));
+				statement(c.lhs, " = ", value, ";");
+			}
+			continue;
+		}
+
 		string value = join("stage_input.", m.name);
 		if (m.type_id != 0)
 		{
@@ -4714,6 +4956,55 @@ void CompilerWGSL::emit_entry_point_wrapper()
 		statement("var stage_output : SPIRV_Cross_Output;");
 		for (auto &m : outputs)
 		{
+			if (!m.packed.empty())
+			{
+				if (m.packed.size() == 1 && m.packed[0].component == 0 && m.packed[0].vecsize == 4)
+				{
+					statement("stage_output.", m.name, " = ", m.packed[0].lhs, ";");
+				}
+				else
+				{
+					auto &scalar_type = get<SPIRType>(m.type_id);
+					const char *zero = nullptr;
+					switch (scalar_type.basetype)
+					{
+					case SPIRType::Float:
+						zero = "0.0f";
+						break;
+					case SPIRType::Half:
+						zero = "0.0h";
+						break;
+					case SPIRType::Int:
+					case SPIRType::Short:
+						zero = "0i";
+						break;
+					case SPIRType::UInt:
+					case SPIRType::UShort:
+						zero = "0u";
+						break;
+					default:
+						SPIRV_CROSS_THROW(join("Packed stage I/O type ", base_type_name(scalar_type),
+						                       " is not supported in WGSL."));
+					}
+					string args[4] = { zero, zero, zero, zero };
+					for (auto &c : m.packed)
+					{
+						if (c.vecsize == 1)
+						{
+							args[c.component] = c.lhs;
+						}
+						else
+						{
+							for (uint32_t k = 0; k < c.vecsize; k++)
+								args[c.component + k] = join(c.lhs, ".", swizzle_components[k]);
+						}
+					}
+					statement("stage_output.", m.name, " = ", m.wgsl_type, "(", args[0], ", ", args[1], ", ", args[2],
+					          ", ", args[3], ");");
+				}
+				continue;
+			}
+
 			if (m.lhs.empty())
 				continue;
 			auto &type = get<SPIRType>(m.type_id);
@@ -5597,6 +5888,15 @@ void CompilerWGSL::emit_bitfield_op(const Instruction &instruction)
 		}
 		expr = join("extractBits(", base, ", ", to_unsigned_expression(ops[3], 1), ", ",
 		            to_unsigned_expression(ops[4], 1), ")");
+		// Metal sign-extends an empty signed field to -1 on some GPUs, while SPIR-V and WGSL define it as 0.
+		auto *count = maybe_get<SPIRConstant>(ops[4]);
+		if (opcode == OpBitFieldSExtract && (!count || count->specialization || count->scalar() == 0))
+		{
+			auto value_type = base_type;
+			value_type.basetype = input_type;
+			expr = join("select(", expr, ", ", type_to_glsl(value_type), "(), (",
+			            to_unsigned_expression(ops[4], 1), ") == 0u)");
+		}
 		if (out_type.basetype != input_type)
 			expr = bitcast_expression(out_type, input_type, expr);
 		forward = should_forward(ops[2]) && should_forward(ops[3]) && should_forward(ops[4]);
@@ -5624,6 +5924,100 @@ void CompilerWGSL::emit_bitfield_op(const Instruction &instruction)
 	}
 
 	emit_op(result_type, id, expr, forward);
+}
+
+void CompilerWGSL::emit_extended_arithmetic_op(const Instruction &instruction)
+{
+	auto ops = stream(instruction);
+	auto opcode = static_cast<Op>(instruction.op);
+	uint32_t result_type = ops[0];
+	uint32_t result_id = ops[1];
+	uint32_t op0 = ops[2];
+	uint32_t op1 = ops[3];
+
+	auto &type = get<SPIRType>(result_type);
+	if (type.basetype != SPIRType::Struct || type.member_types.size() != 2)
+		SPIRV_CROSS_THROW("Extended arithmetic is not supported in WGSL.");
+
+	auto &elem_type = get<SPIRType>(type.member_types[0]);
+	auto &elem_type1 = get<SPIRType>(type.member_types[1]);
+	if (elem_type.width != 32 || (elem_type.basetype != SPIRType::UInt && elem_type.basetype != SPIRType::Int) ||
+	    elem_type.vecsize < 1 || elem_type.vecsize > 4 || elem_type.columns != 1 || !elem_type.array.empty() ||
+	    elem_type1.basetype != elem_type.basetype || elem_type1.width != elem_type.width ||
+	    elem_type1.vecsize != elem_type.vecsize)
+		SPIRV_CROSS_THROW("Extended arithmetic is not supported in WGSL.");
+
+	bool is_signed = opcode == OpSMulExtended;
+	SPIRType op_type = elem_type;
+	op_type.basetype = is_signed ? SPIRType::Int : SPIRType::UInt;
+
+	auto &type0 = expression_type(op0);
+	auto &type1 = expression_type(op1);
+	string expr0 = bitcast_expression(op_type, type0.basetype, to_unpacked_expression(op0));
+	string expr1 = bitcast_expression(op_type, type1.basetype, to_unpacked_expression(op1));
+
+	emit_uninitialized_temporary_expression(result_type, result_id);
+	string res = to_expression(result_id);
+	string m0 = join(res, ".", to_member_name(type, 0));
+	string m1 = join(res, ".", to_member_name(type, 1));
+	string a = join(res, "_a");
+	string b = join(res, "_b");
+
+	// Bind operands to temporaries so each expression is evaluated once.
+	statement("let ", a, " = ", expr0, ";");
+	statement("let ", b, " = ", expr1, ";");
+
+	switch (opcode)
+	{
+	case OpIAddCarry:
+	{
+		string low = join(res, "_low");
+		statement("let ", low, " = ", a, " + ", b, ";");
+		statement(m0, " = ", bitcast_expression(elem_type, SPIRType::UInt, low), ";");
+		const char *zero = elem_type.basetype == SPIRType::Int ? "0i" : "0u";
+		const char *one = elem_type.basetype == SPIRType::Int ? "1i" : "1u";
+		statement(m1, " = select(", splat(elem_type, zero), ", ", splat(elem_type, one), ", ", low, " < ", a, ");");
+		break;
+	}
+
+	case OpISubBorrow:
+	{
+		statement(m0, " = ", bitcast_expression(elem_type, SPIRType::UInt, join(a, " - ", b)), ";");
+		const char *zero = elem_type.basetype == SPIRType::Int ? "0i" : "0u";
+		const char *one = elem_type.basetype == SPIRType::Int ? "1i" : "1u";
+		statement(m1, " = select(", splat(elem_type, zero), ", ", splat(elem_type, one), ", ", a, " < ", b, ");");
+		break;
+	}
+
+	case OpUMulExtended:
+	{
+		require_enable(requires_umul_hi[elem_type.vecsize - 1]);
+		const char *hi_fn = umul_hi_names[elem_type.vecsize - 1];
+		statement(m0, " = ", bitcast_expression(elem_type, SPIRType::UInt, join(a, " * ", b)), ";");
+		statement(m1, " = ", bitcast_expression(elem_type, SPIRType::UInt, join(hi_fn, "(", a, ", ", b, ")")), ";");
+		break;
+	}
+
+	case OpSMulExtended:
+	{
+		require_enable(requires_umul_hi[elem_type.vecsize - 1]);
+		const char *hi_fn = umul_hi_names[elem_type.vecsize - 1];
+		SPIRType utype = elem_type;
+		utype.basetype = SPIRType::UInt;
+		string ua = bitcast_expression(utype, SPIRType::Int, a);
+		string ub = bitcast_expression(utype, SPIRType::Int, b);
+		string uhi = bitcast_expression(op_type, SPIRType::UInt, join(hi_fn, "(", ua, ", ", ub, ")"));
+		string zero = splat(op_type, "0i");
+		string hi = join(uhi, " - select(", zero, ", ", b, ", ", a, " < ", zero, ") - select(", zero, ", ", a, ", ", b,
+		                 " < ", zero, ")");
+		statement(m0, " = ", bitcast_expression(elem_type, SPIRType::Int, join(a, " * ", b)), ";");
+		statement(m1, " = ", bitcast_expression(elem_type, SPIRType::Int, hi), ";");
+		break;
+	}
+
+	default:
+		break;
+	}
 }
 
 string CompilerWGSL::constant_op_expression(const SPIRConstantOp &cop)
@@ -6525,7 +6919,8 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
 	case OpSMulExtended:
 	case OpIAddCarry:
 	case OpISubBorrow:
-		SPIRV_CROSS_THROW("Extended arithmetic is not supported in WGSL.");
+		emit_extended_arithmetic_op(instruction);
+		break;
 
 	case OpExtInst:
 	{
