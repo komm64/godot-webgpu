@@ -484,6 +484,7 @@ void RenderingDeviceDriverWebGPU::_pipeline_job_finish(PipelineJob *p_job, WGPUR
 void RenderingDeviceDriverWebGPU::_sync_pipeline_scope_done(bool p_failed, void *p_userdata) {
 	SyncPipelineScope *scope = static_cast<SyncPipelineScope *>(p_userdata);
 	if (scope->driver) {
+		DeviceScope device_scope(scope->driver, false);
 		scope->driver->sync_pipeline_scopes.erase(scope);
 		if (p_failed && scope->pipeline) {
 			if (scope->render_slot) {
