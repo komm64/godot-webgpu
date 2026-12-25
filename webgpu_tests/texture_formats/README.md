@@ -25,6 +25,10 @@ the active driver reports as supported holds and returns the expected values:
     4, 8, and 16 byte/texel formats, both fetched and read back.
 12. `texture_types` — 1D (if supported), 2D array, cube, cube array, and 3D
     textures of `R8G8B8A8_UNORM`.
+13. `webgpu_texture_shapes` — on WebGPU only: invalid 1D and multisampled
+    descriptors (including supported compressed formats) must return an empty
+    RID; a plain sampled 1D texture and a multisampled 2D render
+    target must remain valid. The invalid cases deliberately emit engine errors.
 
 Run with Vulkan (`--rendering-driver vulkan`), which is the reference, or
 export with the WebGPU template. Each check prints a `skipped formats` summary
@@ -61,3 +65,7 @@ Notes on what is left out:
 
 - On the desktop the project quits by itself with exit code 0 on pass or 1 on failure.
 - On the web it keeps running so the console output stays readable.
+
+The host-side `python3 webgpu_tests/texture_formats/test_texture_shapes.py`
+check also exercises the driver's 1D descriptor gate using reordered mock
+WebGPU enums and the engine's actual compressed block classification.
