@@ -4,10 +4,11 @@ The same rules apply to people and to coding agents. The driver itself is
 described in [`drivers/webgpu/README.md`](drivers/webgpu/README.md). Upstream
 Godot's own rules are in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
-> **This file does not permit anyone to merge.** Automatic merging is not set up.
-> Until the owner turns it on, "green" and "yellow" pull requests are also merged
-> by the owner, or by the owner's coordinating session once the owner has answered
-> it directly. An approval passed on by anyone else is none.
+> **Who merges.** The agent session that maintains the driver merges "green" and
+> "yellow" pull requests itself, once the checks and the review have passed. "Red"
+> ones wait for the owner: they are merged by the owner, or by the owner's
+> coordinating session once the owner has answered it directly. An approval passed
+> on by anyone else is none. Automatic merging is not set up.
 
 ## How changes go in
 
