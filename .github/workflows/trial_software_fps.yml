@@ -10,13 +10,16 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        tag: [v4.7.2-webgpu.17, v4.7.2-webgpu.18]
-        demo: [3d/lights_and_shadows]
-        variant: [base, dual, noshadow]
+        include:
+          - { demo: 3d/lights_and_shadows, variant: base }
+          - { demo: 3d/lights_and_shadows, variant: dual }
+          - { demo: 3d/lights_and_shadows, variant: noshadow }
+          - { demo: 3d/squash_the_creeps, variant: base }
+          - { demo: 3d/platformer, variant: base }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -28,7 +31,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download ${{ matrix.tag }} -R ${{ github.repository }} -p godot.web.template_release.wasm32.nothreads.zip -D template
+          echo "RES cpu $(lscpu | grep -m1 'Model name' | cut -d: -f2 | xargs) x$(nproc)"
+          for v in 17 18; do gh release download v4.7.2-webgpu.$v -R ${{ github.repository }} -p godot.web.template_release.wasm32.nothreads.zip -D template$v; done
           curl -sSLo /tmp/godot.zip https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/Godot_v4.7.2-stable_linux.x86_64.zip
           unzip -q /tmp/godot.zip -d /tmp/godot
           git init -q /tmp/demos
@@ -87,10 +91,13 @@ jobs:
           r("  const output = {\n", "  fs.writeFileSync('/tmp/times.json', JSON.stringify({ times: sweep.times, pipes: sweep.pipes, submits: sweep.submits, counts: sweep.counts, sizes: sweep.count.sizes }));\n  const output = {\n")
           open(p, 'w').write(s)
           P
+          for run in 17a 18a 18b 17b; do
+          rm -f /tmp/times.json
+          echo "RES == $run"
           python3 webgpu_tests/demo_sweep/sweep.py --godot /tmp/godot/Godot_v4.7.2-stable_linux.x86_64 \
-            --template template/*.zip --demos /tmp/demos --out /tmp/sweep --chrome "$(command -v google-chrome)" \
+            --template template${run:0:2}/*.zip --demos /tmp/demos --out /tmp/sweep/$run --chrome "$(command -v google-chrome)" \
             --seconds 110 --max-seconds 260 --filter ${{ matrix.demo }} || true
-          python3 - <<'P'
+          python3 - <<'P' || echo 'RES no data'
           import json
           d = json.load(open('/tmp/times.json'))
           t, p = d['times'], d['pipes']
@@ -107,13 +114,14 @@ jobs:
               e = [x[2] for x in q if x[2] > 0]
               print('RES pipes', k, 'asked', len(q), 'done', len(e), 'last asked', max(x[1] for x in q), 'last done', max(e, default=None))
           P
-          cp /tmp/times.json /tmp/sweep/ || true
+          cp /tmp/times.json /tmp/sweep/$run/ || true
+          done
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: times-${{ matrix.tag }}-${{ matrix.variant }}-${{ strategy.job-index }}
+          name: times-${{ strategy.job-index }}
           path: |
-            /tmp/sweep/times.json
-            /tmp/sweep/results.json
-            /tmp/sweep/shots/
+            /tmp/sweep/*/times.json
+            /tmp/sweep/*/results.json
+            /tmp/sweep/*/shots/
           retention-days: 7
