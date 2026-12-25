@@ -24,19 +24,21 @@ layout(set = 0, binding = 1, std430) writeonly buffer OutBuf {
 	uint data[8];
 } out_buf;
 
+// WGSL allows override-sized arrays only in workgroup memory; single invocation needs no barrier.
+shared float shared_arr[SC_ARR_LEN];
+
 void main() {
 	int bool_sel = SC_BOOL ? inp.in_a : inp.in_b;
 	int int_res = SC_INT + inp.in_i;
 	uint uint_res = SC_UINT ^ inp.in_u;
 	float float_res = SC_FLOAT * inp.in_f;
 
-	float local_arr[SC_ARR_LEN];
 	for (int i = 0; i < SC_ARR_LEN; i++) {
-		local_arr[i] = inp.arr_vals[i] * float(i + 1);
+		shared_arr[i] = inp.arr_vals[i] * float(i + 1);
 	}
 	float arr_sum = 0.0;
 	for (int i = 0; i < SC_ARR_LEN; i++) {
-		arr_sum += local_arr[i];
+		arr_sum += shared_arr[i];
 	}
 
 	int loop_sum = 0;

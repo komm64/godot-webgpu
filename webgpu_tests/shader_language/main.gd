@@ -437,8 +437,7 @@ func _check_bit_functions() -> void:
 		0x40000001, -4, -100000, -100000,
 	]
 
-	var inp := PackedByteArray()
-	inp.resize(u.size() * 4 + s.size() * 4)
+	var inp := _zero_bytes(272)
 	var off := 0
 	for v in u:
 		inp.encode_u32(off, v)
@@ -446,6 +445,36 @@ func _check_bit_functions() -> void:
 	for v in s:
 		inp.encode_s32(off, v)
 		off += 4
+	# u4_a (144..159), u4_b (160..175)
+	var u4_a := [0xFFFFFFFF, 0, 0x80000000, 0x12345678]
+	var u4_b := [0xFFFFFFFF, 0xFEDCBA98, 0x80000000, 0x9ABCDEF0]
+	for i in 4:
+		inp.encode_u32(144 + i * 4, u4_a[i])
+		inp.encode_u32(160 + i * 4, u4_b[i])
+	# u3_a (176..187), s_min (188), u3_b (192..203), u_zero (204)
+	var u3_a := [200, 5, 5]
+	var u3_b := [100, 5, 10]
+	for i in 3:
+		inp.encode_u32(176 + i * 4, u3_a[i])
+		inp.encode_u32(192 + i * 4, u3_b[i])
+	inp.encode_s32(188, _to_s32(0x80000000))
+	inp.encode_u32(204, 0)
+	# u2_a (208..215), u2_b (216..223), i2_a (224..231), i2_b (232..239)
+	inp.encode_u32(208, 0xFFFFFFFF)
+	inp.encode_u32(212, 100)
+	inp.encode_u32(216, 1)
+	inp.encode_u32(220, 200)
+	inp.encode_s32(224, _to_s32(0x80000000))
+	inp.encode_s32(228, -123456789)
+	inp.encode_s32(232, -1)
+	inp.encode_s32(236, 987654321)
+	# lcg_seed (240..247), lcg_mult (248..255), lcg_inc (256..263)
+	inp.encode_u32(240, 0x12345678)
+	inp.encode_u32(244, 0x9ABCDEF0)
+	inp.encode_u32(248, 0x4C957F2D)
+	inp.encode_u32(252, 0x5851F42D)
+	inp.encode_u32(256, 0xF767814F)
+	inp.encode_u32(260, 0x14057B7E)
 
 	var specs: Array[Dictionary] = []
 	_add_u32(specs, "bf_ext_u", 0xA9)
@@ -504,6 +533,44 @@ func _check_bit_functions() -> void:
 	_add_s32(specs, "imul_lsb0", -4)
 	_add_s32(specs, "imul_msb1", 2)
 	_add_s32(specs, "imul_lsb1", 1410065408)
+
+	_add_u32(specs, "umul_zero_msb", 0)
+	_add_u32(specs, "umul_zero_lsb", 0)
+	_add_s32(specs, "imul_min_neg1_msb", 0)
+	_add_s32(specs, "imul_min_neg1_lsb", _to_s32(0x80000000))
+	_add_s32(specs, "imul_min_min_msb", 0x40000000)
+	_add_s32(specs, "imul_min_min_lsb", 0)
+	_add_s32(specs, "imul_zero_msb", 0)
+	_add_s32(specs, "imul_zero_lsb", 0)
+
+	_add_u32(specs, "uadd_v2_sum_x", 0)
+	_add_u32(specs, "uadd_v2_sum_y", 300)
+	_add_u32(specs, "uadd_v2_c_x", 1)
+	_add_u32(specs, "uadd_v2_c_y", 0)
+
+	_add_u32(specs, "usub_v3_d_x", 100)
+	_add_u32(specs, "usub_v3_d_y", 0)
+	_add_u32(specs, "usub_v3_d_z", 0xFFFFFFFB)
+	_add_u32(specs, "usub_v3_b_x", 0)
+	_add_u32(specs, "usub_v3_b_y", 0)
+	_add_u32(specs, "usub_v3_b_z", 1)
+
+	_add_u32(specs, "umul_v4_msb_x", 0xFFFFFFFE)
+	_add_u32(specs, "umul_v4_msb_y", 0)
+	_add_u32(specs, "umul_v4_msb_z", 0x40000000)
+	_add_u32(specs, "umul_v4_msb_w", 0x0B00EA4E)
+	_add_u32(specs, "umul_v4_lsb_x", 1)
+	_add_u32(specs, "umul_v4_lsb_y", 0)
+	_add_u32(specs, "umul_v4_lsb_z", 0)
+	_add_u32(specs, "umul_v4_lsb_w", 0x242D2080)
+
+	_add_s32(specs, "imul_v2_msb_x", 0)
+	_add_s32(specs, "imul_v2_msb_y", -28389653)
+	_add_s32(specs, "imul_v2_lsb_x", _to_s32(0x80000000))
+	_add_s32(specs, "imul_v2_lsb_y", 67153019)
+
+	_add_u32(specs, "lcg4_hi", 0xB618E764)
+	_add_u32(specs, "lcg4_lo", 0x7E3767AC)
 
 	var out_buf := _dispatch_simple("res://bit_functions.glsl", inp, specs.size() * 4)
 	_expect_buffer_specs(out_buf, specs)

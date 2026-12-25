@@ -15,3 +15,5 @@ check SPIR-V to WGSL translation. Each check runs in its own frame and prints
 
 - On the desktop the project quits by itself with exit code 0 on pass or 1 on failure.
 - On the web it keeps running so the console output stays readable.
+
+Arrays in function scope sized by a specialization constant are left out because WGSL cannot express them.

@@ -172,7 +172,7 @@ void main() {
 	out_buf.data[o++] = uint(p.c.x);
 	out_buf.data[o++] = uint(p.c.y);
 
-	// 7. Ternary with vectors (10 values: 21..30).
+	// 7. Ternary with vectors (11 values: 21..31).
 	vec4 tv_true = (inp.cond_a > inp.cond_b) ? inp.t_va : inp.t_vb;
 	vec4 tv_false = (inp.cond_a < inp.cond_b) ? inp.t_va : inp.t_vb;
 	ivec3 itv = (inp.cond_a == inp.cond_b) ? inp.t_iva : inp.t_ivb;
@@ -188,7 +188,7 @@ void main() {
 	out_buf.data[o++] = uint(itv.y);
 	out_buf.data[o++] = uint(itv.z);
 
-	// 8. Short-circuit && / || with side effect on right side (8 values: 31..38 -> wait: o was 32!).
+	// 8. Short-circuit && / || with side effect on right side (8 values: 32..39).
 	int sc_cnt = 0;
 	bool r0 = (inp.sc_false != 0) && bump(sc_cnt, true);
 	int c0 = sc_cnt;

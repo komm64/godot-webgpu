@@ -455,7 +455,8 @@ The table groups related files by their role relative to `4.7.2-stable`.
 - **Shaders.** Sparse varying locations can exceed the limit in section 6.
   A storage image cannot use buffer emulation in only some stages. A storage
   image array cannot mix formats in a compute variant. Storage buffers visible
-  to the vertex stage are read-only.
+  to the vertex stage are read-only. Arrays sized by a specialization constant
+  are only allowed in workgroup memory.
 - **Rasterisation.** Only points, lines, triangles and line and triangle
   strips are supported. Points and lines are one pixel wide. Wireframe is
   unavailable. Depth bias applies only to triangles. Depth clamp requires
