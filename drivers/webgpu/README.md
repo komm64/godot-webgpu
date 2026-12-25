@@ -449,12 +449,15 @@ The table groups related files by their role relative to `4.7.2-stable`.
   the `sliced-3d` device features, and ETC2 has none. Integer targets never
   blend, 32-bit float ones only with `float32-blendable`.
 - **Sampling.** Samplers require normalised coordinates. Border clamp and
-  mirror clamp fall back to edge clamp. LOD bias is ignored. Filtering 32-bit
+  mirror clamp fall back to edge clamp. LOD bias is ignored. Shaders can only
+  fetch texels from integer textures, not sample them. Filtering 32-bit
   float colour textures has no emulation without `float32-filterable`.
   Depth textures in float copy slots cannot be 1D or 3D. Without
   `texture-component-swizzle`, swizzles of integer, depth, multisampled and
   1D textures are ignored with a warning. An opaque alpha swizzle does not
   affect other alpha values uploaded to an uncompressed RGBA texture.
+- **Vertex data.** Strides and offsets must be multiples of 4, and 8-bit and
+  16-bit formats with three components do not exist.
 - **Shaders.** Sparse varying locations can exceed the limit in section 6.
   A storage image cannot use buffer emulation in only some stages. A storage
   image array cannot mix formats in a compute variant. Storage buffers visible
