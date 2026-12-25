@@ -45,13 +45,18 @@ const PACKED_56_TOL := 1.0 / 255.0
 const LINEAR_FILTER_TOL := 1.0 / 128.0
 # Absolute tolerance for depth formats (1 step of D16_UNORM = 1/65535).
 const DEPTH_TOL := 1.0 / 65535.0
+# WebGPU stores 16-bit normalized render targets and storage images as half
+# floats (11-bit significand, rounding error <= 1/2048 on [-1, 1]).
+const WEB_NORM16_TOL := 1.0 / 2048.0
 
 var _rd: RenderingDevice
+var _adapter_name := ""
 var _resources: Array[RID] = []
 var _failed_checks: Array[String] = []
 var _current_name := ""
 var _check_errors: Array[String] = []
 var _check_skipped: Array[String] = []
+var _check_skip_reason := ""
 var _pending := 0
 var _expected_count := 0
 var _require_readback := true
@@ -66,6 +71,7 @@ func _ready() -> void:
 			get_tree().quit(1)
 		return
 
+	_adapter_name = RenderingServer.get_video_adapter_name()
 	_formats = _build_format_table()
 
 	var checks: Array[Dictionary] = [
@@ -87,6 +93,7 @@ func _ready() -> void:
 		_current_name = check["name"]
 		_check_errors = []
 		_check_skipped = []
+		_check_skip_reason = ""
 		_pending = 0
 		_expected_count = 0
 		_require_readback = check["readback"]
@@ -109,7 +116,7 @@ func _ready() -> void:
 func _run_check(fn: Callable) -> void:
 	_rd = RenderingServer.get_rendering_device()
 	fn.call()
-	if _require_readback and _expected_count == 0 and _check_errors.is_empty():
+	if _check_skip_reason.is_empty() and _require_readback and _expected_count == 0 and _check_errors.is_empty():
 		_fail_item("check", "no readback queued (all formats unsupported?)")
 	if _pending == 0:
 		call_deferred("_finish_check")
@@ -138,6 +145,10 @@ func _fail_item(label: String, detail: String) -> void:
 
 
 func _finish_check() -> void:
+	if not _check_skip_reason.is_empty():
+		print("skipped: %s: %s" % [_current_name, _check_skip_reason])
+		_check_done = true
+		return
 	var skip_text := "none" if _check_skipped.is_empty() else ", ".join(_check_skipped)
 	print("skipped formats (%s): %s" % [_current_name, skip_text])
 	if _check_errors.is_empty():
@@ -979,6 +990,17 @@ func _float_close(got: float, want: float, is_srgb_rgb: bool, abs_tol_override: 
 	return absf(got - want) <= maxf(EXACT_REL_TOL * absf(want), 1e-7)
 
 
+func _web_norm16_tol(fmt: Dictionary) -> float:
+	if not OS.has_feature("web"):
+		return -1.0
+	match fmt["id"]:
+		RenderingDevice.DATA_FORMAT_R16_UNORM, RenderingDevice.DATA_FORMAT_R16_SNORM, \
+		RenderingDevice.DATA_FORMAT_R16G16_UNORM, RenderingDevice.DATA_FORMAT_R16G16_SNORM, \
+		RenderingDevice.DATA_FORMAT_R16G16B16A16_UNORM, RenderingDevice.DATA_FORMAT_R16G16B16A16_SNORM:
+			return WEB_NORM16_TOL
+	return -1.0
+
+
 func _fmt_vec4(v: Array[float]) -> String:
 	return "(%.6f, %.6f, %.6f, %.6f)" % [v[0], v[1], v[2], v[3]]
 
@@ -1496,6 +1518,8 @@ func _on_rt_readback(actual: PackedByteArray, fmt: Dictionary, label: String, ex
 		_done_one()
 		return
 	var is_srgb: bool = (fmt["kind"] == "srgb")
+	# On the web, 16-bit normalized targets may be backed by half floats.
+	var tol_override := _web_norm16_tol(fmt)
 	for idx in 16:
 		if is_int:
 			var got := _decode_texel_int(fmt, actual, idx)
@@ -1506,7 +1530,7 @@ func _on_rt_readback(actual: PackedByteArray, fmt: Dictionary, label: String, ex
 			var got := _decode_texel_float(fmt, actual, idx)
 			var bad := false
 			for ch in 4:
-				if not _float_close(got[ch], expected[ch], is_srgb and ch < 3, -1.0):
+				if not _float_close(got[ch], expected[ch], is_srgb and ch < 3, tol_override):
 					bad = true
 					break
 			if bad:
@@ -1587,6 +1611,8 @@ func _on_storage_readback(actual: PackedByteArray, fmt: Dictionary, fname: Strin
 		_fail_item(fname, "readback size %d, expected %d" % [actual.size(), expected_size])
 		_done_one()
 		return
+	# On the web, 16-bit normalized storage images may be backed by half floats.
+	var tol_override := _web_norm16_tol(fmt)
 	for idx in 16:
 		if is_int:
 			var got := _decode_texel_int(fmt, actual, idx)
@@ -1599,7 +1625,7 @@ func _on_storage_readback(actual: PackedByteArray, fmt: Dictionary, fname: Strin
 			var want: Array[float] = expected[idx]
 			var bad := false
 			for ch in 4:
-				if not _float_close(got[ch], want[ch], false, -1.0):
+				if not _float_close(got[ch], want[ch], false, tol_override):
 					bad = true
 					break
 			if bad:
@@ -1949,6 +1975,9 @@ func _compressed_cases() -> Array[Dictionary]:
 
 
 func _check_compressed() -> void:
+	if _adapter_name.to_lower().contains("swiftshader"):
+		_check_skip_reason = "SwiftShader returns wrong decoded data for compressed block formats"
+		return
 	var shader := _load_shader_version("res://fetch_2d.glsl", &"float_tex")
 	if not shader.is_valid():
 		return

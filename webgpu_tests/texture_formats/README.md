@@ -48,6 +48,11 @@ Notes on what is left out:
   attachment blending (`VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT`), so the
   additive blend pass skips integer formats (blending undefined/disabled) and
   32-bit float formats (blending optional in Vulkan and WebGPU).
+- `render_target` and `storage_write`: on the web, 16-bit normalized formats
+  (`R16*`, `R16G16*`, `R16G16B16A16*` UNORM/SNORM) allow a tolerance of 1/2048
+  because WebGPU may back them with half floats.
+- `compressed` prints `skipped:` on SwiftShader, whose software decoder returns
+  wrong data for block-compressed formats.
 - `mips_and_layers` readback: for the 5x3 array texture, mip 2 (1x1) is verified
   by compute `texelFetch` but left out of the `texture_get_data_async` byte
   comparison because stock Godot 4.7.2 computes `height >> mip` without

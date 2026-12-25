@@ -111,6 +111,7 @@ func _ready() -> void:
 		{"name": "blend_factors", "fn": _check_blend_factors},
 		{"name": "blend_ops", "fn": _check_blend_ops},
 		{"name": "blend_constant_alpha", "fn": _check_blend_constant_alpha},
+		{"name": "blend_constant_dynamic", "fn": _check_blend_constant_dynamic},
 		{"name": "blend_per_target", "fn": _check_blend_per_target},
 		{"name": "depth_compare", "fn": _check_depth_compare},
 		{"name": "depth_clear_and_load", "fn": _check_depth_clear_and_load},
@@ -118,6 +119,7 @@ func _ready() -> void:
 		{"name": "stencil_ops", "fn": _check_stencil_ops},
 		{"name": "stencil_two_sided", "fn": _check_stencil_two_sided},
 		{"name": "stencil_two_sided_masks", "fn": _check_stencil_two_sided_masks},
+		{"name": "stencil_culled_front", "fn": _check_stencil_culled_front},
 		{"name": "depth_bias", "fn": _check_depth_bias},
 		{"name": "multisample", "fn": _check_multisample},
 		{"name": "sample_mask", "fn": _check_sample_mask},
@@ -286,7 +288,8 @@ func _make_pipeline(
 	rast: RDPipelineRasterizationState = null,
 	ms: RDPipelineMultisampleState = null,
 	ds: RDPipelineDepthStencilState = null,
-	bs: RDPipelineColorBlendState = null
+	bs: RDPipelineColorBlendState = null,
+	dynamic_state_flags: int = 0
 ) -> RID:
 	var r_state := rast
 	if r_state == null:
@@ -301,7 +304,7 @@ func _make_pipeline(
 			b_state.attachments.append(RDPipelineColorBlendStateAttachment.new())
 	return _keep(_rd.render_pipeline_create(
 		shader, fb_fmt, RenderingDevice.INVALID_ID, RenderingDevice.RENDER_PRIMITIVE_TRIANGLES,
-		r_state, m_state, d_state, b_state
+		r_state, m_state, d_state, b_state, dynamic_state_flags
 	))
 
 
@@ -861,6 +864,140 @@ func _check_blend_constant_alpha() -> void:
 	_run_blend_table(cases, BLEND_DST)
 
 
+# 3b. blend_constant_dynamic
+func _check_blend_constant_dynamic() -> void:
+	var fmt_id := _pick_float_blend_format()
+	if fmt_id == RenderingDevice.DATA_FORMAT_MAX:
+		_current_skip = "neither R16G16B16A16_SFLOAT nor R32G32B32A32_SFLOAT is supported"
+		return
+	var shader := _load_shader("res://solid.glsl")
+	if not shader.is_valid():
+		return
+
+	const W := 7
+	const H := 1
+	var tex := _tex_2d(W, H, fmt_id, COLOR_ATT)
+	var fb := _keep(_rd.framebuffer_create([tex]))
+	var fb_fmt := _rd.framebuffer_get_format(fb)
+
+	var c1 := BLEND_CONST
+	var c2 := Color(6.0 / 32.0, 18.0 / 32.0, 30.0 / 32.0, 10.0 / 32.0)
+
+	# Static blend_constant differs from c1/c2 so ignoring DYNAMIC_STATE_BLEND_CONSTANTS fails.
+	var bs_color := _make_blend_state(
+		RenderingDevice.BLEND_FACTOR_CONSTANT_COLOR,
+		RenderingDevice.BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR,
+		RenderingDevice.BLEND_OP_ADD,
+		RenderingDevice.BLEND_FACTOR_CONSTANT_COLOR,
+		RenderingDevice.BLEND_FACTOR_ZERO,
+		RenderingDevice.BLEND_OP_ADD,
+		Color(0.0, 0.0, 0.0, 0.0)
+	)
+	var bs_alpha := _make_blend_state(
+		RenderingDevice.BLEND_FACTOR_CONSTANT_ALPHA,
+		RenderingDevice.BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA,
+		RenderingDevice.BLEND_OP_ADD,
+		RenderingDevice.BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA,
+		RenderingDevice.BLEND_FACTOR_ZERO,
+		RenderingDevice.BLEND_OP_ADD,
+		Color(0.0, 0.0, 0.0, 0.0)
+	)
+	var dyn := RenderingDevice.DYNAMIC_STATE_BLEND_CONSTANTS
+	var p_color := _make_pipeline(shader, fb_fmt, 1, null, null, null, bs_color, dyn)
+	var p_alpha := _make_pipeline(shader, fb_fmt, 1, null, null, null, bs_alpha, dyn)
+
+	var pc := _pack_solid_pc(BLEND_SRC)
+	var dl := _rd.draw_list_begin(fb, RenderingDevice.DRAW_CLEAR_COLOR_ALL, PackedColorArray([BLEND_DST]))
+
+	# 0: constant colour, set before binding.
+	_rd.draw_list_enable_scissor(dl, Rect2(0, 0, 1, 1))
+	_rd.draw_list_set_blend_constants(dl, c1)
+	_rd.draw_list_bind_render_pipeline(dl, p_color)
+	_rd.draw_list_set_push_constant(dl, pc, pc.size())
+	_rd.draw_list_draw(dl, false, 1, 3)
+
+	# 1: switch colour -> alpha without setting the constant again.
+	_rd.draw_list_enable_scissor(dl, Rect2(1, 0, 1, 1))
+	_rd.draw_list_bind_render_pipeline(dl, p_alpha)
+	_rd.draw_list_set_push_constant(dl, pc, pc.size())
+	_rd.draw_list_draw(dl, false, 1, 3)
+
+	# 2: switch alpha -> colour without setting the constant again.
+	_rd.draw_list_enable_scissor(dl, Rect2(2, 0, 1, 1))
+	_rd.draw_list_bind_render_pipeline(dl, p_color)
+	_rd.draw_list_set_push_constant(dl, pc, pc.size())
+	_rd.draw_list_draw(dl, false, 1, 3)
+
+	# 3: constant colour, set after binding.
+	_rd.draw_list_enable_scissor(dl, Rect2(3, 0, 1, 1))
+	_rd.draw_list_set_blend_constants(dl, c2)
+	_rd.draw_list_set_push_constant(dl, pc, pc.size())
+	_rd.draw_list_draw(dl, false, 1, 3)
+
+	# 4: constant alpha, set after binding.
+	_rd.draw_list_enable_scissor(dl, Rect2(4, 0, 1, 1))
+	_rd.draw_list_bind_render_pipeline(dl, p_alpha)
+	_rd.draw_list_set_blend_constants(dl, c1)
+	_rd.draw_list_set_push_constant(dl, pc, pc.size())
+	_rd.draw_list_draw(dl, false, 1, 3)
+
+	# 5: constant alpha, updated while the same pipeline stays bound.
+	_rd.draw_list_enable_scissor(dl, Rect2(5, 0, 1, 1))
+	_rd.draw_list_set_blend_constants(dl, c2)
+	_rd.draw_list_set_push_constant(dl, pc, pc.size())
+	_rd.draw_list_draw(dl, false, 1, 3)
+
+	_rd.draw_list_disable_scissor(dl)
+	_rd.draw_list_end()
+
+	# 6: constant alpha, set before any pipeline is bound in a new draw list.
+	var dl2 := _rd.draw_list_begin(fb, RenderingDevice.DRAW_DEFAULT_ALL)
+	_rd.draw_list_enable_scissor(dl2, Rect2(6, 0, 1, 1))
+	_rd.draw_list_set_blend_constants(dl2, c1)
+	_rd.draw_list_bind_render_pipeline(dl2, p_alpha)
+	_rd.draw_list_set_push_constant(dl2, pc, pc.size())
+	_rd.draw_list_draw(dl2, false, 1, 3)
+	_rd.draw_list_disable_scissor(dl2)
+	_rd.draw_list_end()
+
+	var exp_color_c1 := _eval_blend(
+		BLEND_SRC, BLEND_DST, c1,
+		RenderingDevice.BLEND_FACTOR_CONSTANT_COLOR, RenderingDevice.BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, RenderingDevice.BLEND_OP_ADD,
+		RenderingDevice.BLEND_FACTOR_CONSTANT_COLOR, RenderingDevice.BLEND_FACTOR_ZERO, RenderingDevice.BLEND_OP_ADD
+	)
+	var exp_color_c2 := _eval_blend(
+		BLEND_SRC, BLEND_DST, c2,
+		RenderingDevice.BLEND_FACTOR_CONSTANT_COLOR, RenderingDevice.BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, RenderingDevice.BLEND_OP_ADD,
+		RenderingDevice.BLEND_FACTOR_CONSTANT_COLOR, RenderingDevice.BLEND_FACTOR_ZERO, RenderingDevice.BLEND_OP_ADD
+	)
+	var exp_alpha_c1 := _eval_blend(
+		BLEND_SRC, BLEND_DST, c1,
+		RenderingDevice.BLEND_FACTOR_CONSTANT_ALPHA, RenderingDevice.BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA, RenderingDevice.BLEND_OP_ADD,
+		RenderingDevice.BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA, RenderingDevice.BLEND_FACTOR_ZERO, RenderingDevice.BLEND_OP_ADD
+	)
+	var exp_alpha_c2 := _eval_blend(
+		BLEND_SRC, BLEND_DST, c2,
+		RenderingDevice.BLEND_FACTOR_CONSTANT_ALPHA, RenderingDevice.BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA, RenderingDevice.BLEND_OP_ADD,
+		RenderingDevice.BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA, RenderingDevice.BLEND_FACTOR_ZERO, RenderingDevice.BLEND_OP_ADD
+	)
+
+	var expected: Array[Dictionary] = [
+		{"name": "color_before_bind", "px": 0, "want": exp_color_c1},
+		{"name": "switch_color_to_alpha", "px": 1, "want": exp_alpha_c1},
+		{"name": "switch_alpha_to_color", "px": 2, "want": exp_color_c1},
+		{"name": "color_after_bind", "px": 3, "want": exp_color_c2},
+		{"name": "alpha_after_bind", "px": 4, "want": exp_alpha_c1},
+		{"name": "alpha_updated_bound", "px": 5, "want": exp_alpha_c2},
+		{"name": "alpha_before_bind", "px": 6, "want": exp_alpha_c1},
+	]
+	_queue_readback(tex, func(actual: PackedByteArray) -> void:
+		for c in expected:
+			var got := _decode_float_pixel(actual, fmt_id, W, c["px"], 0)
+			if not _color_matches(got, c["want"], 0.0):
+				_record_case_error(c["name"], _fmt_color(got), _fmt_color(c["want"]))
+	)
+
+
 # 4. blend_per_target
 func _check_blend_per_target() -> void:
 	const W := 2
@@ -1404,7 +1541,7 @@ func _run_two_sided_stencil(cases: Array[Dictionary]) -> void:
 			init_pipes[iv] = _make_stencil_set_pipeline(shader, fb_fmt, iv)
 
 		var rast := RDPipelineRasterizationState.new()
-		rast.cull_mode = RenderingDevice.POLYGON_CULL_DISABLED
+		rast.cull_mode = c.get("cull_mode", RenderingDevice.POLYGON_CULL_DISABLED)
 		rast.front_face = c["front_face"]
 
 		var ds := RDPipelineDepthStencilState.new()
@@ -1459,20 +1596,27 @@ func _run_two_sided_stencil(cases: Array[Dictionary]) -> void:
 			var c: Dictionary = cases[i]
 			for winding in 2:
 				var is_front: bool = (winding == 0) if (c["front_face"] == RenderingDevice.POLYGON_FRONT_FACE_CLOCKWISE) else (winding == 1)
-				var cmp_op: RenderingDevice.CompareOperator = c["f_cmp"] if is_front else c["b_cmp"]
-				var cmask: int = c["f_cmask"] if is_front else c["b_cmask"]
-				var wmask: int = c["f_wmask"] if is_front else c["b_wmask"]
-				var ref_v: int = c["f_ref"] if is_front else c["b_ref"]
-				var s_pass := _eval_compare(cmp_op, float(ref_v & cmask), float(c["init"] & cmask))
-				var d_pass := _eval_compare(c["depth_op"], 0.5, 0.5)
-				var chosen_op: RenderingDevice.StencilOperation
-				if not s_pass:
-					chosen_op = c["f_fail"] if is_front else c["b_fail"]
-				elif not d_pass:
-					chosen_op = c["f_dfail"] if is_front else c["b_dfail"]
-				else:
-					chosen_op = c["f_pass"] if is_front else c["b_pass"]
-				var want_s := _eval_stencil_op(chosen_op, c["init"], ref_v, wmask)
+				var cull_mode: RenderingDevice.PolygonCullMode = c.get("cull_mode", RenderingDevice.POLYGON_CULL_DISABLED)
+				var culled: bool = (
+					(cull_mode == RenderingDevice.POLYGON_CULL_FRONT and is_front)
+					or (cull_mode == RenderingDevice.POLYGON_CULL_BACK and not is_front)
+				)
+				var want_s: int = c["init"]
+				if not culled:
+					var cmp_op: RenderingDevice.CompareOperator = c["f_cmp"] if is_front else c["b_cmp"]
+					var cmask: int = c["f_cmask"] if is_front else c["b_cmask"]
+					var wmask: int = c["f_wmask"] if is_front else c["b_wmask"]
+					var ref_v: int = c["f_ref"] if is_front else c["b_ref"]
+					var s_pass := _eval_compare(cmp_op, float(ref_v & cmask), float(c["init"] & cmask))
+					var d_pass := _eval_compare(c["depth_op"], 0.5, 0.5)
+					var chosen_op: RenderingDevice.StencilOperation
+					if not s_pass:
+						chosen_op = c["f_fail"] if is_front else c["b_fail"]
+					elif not d_pass:
+						chosen_op = c["f_dfail"] if is_front else c["b_dfail"]
+					else:
+						chosen_op = c["f_pass"] if is_front else c["b_pass"]
+					want_s = _eval_stencil_op(chosen_op, c["init"], ref_v, wmask)
 				var got_px := _decode_rgba8_pixel(actual, w, i, winding)
 				var wlabel := "CW" if winding == 0 else "CCW"
 				if got_px.x != want_s:
@@ -1529,6 +1673,9 @@ func _check_stencil_two_sided() -> void:
 
 # 9b. stencil_two_sided_masks (different front/back references and masks)
 func _check_stencil_two_sided_masks() -> void:
+	if OS.has_feature("web"):
+		_current_skip = "WebGPU shares one stencil reference and mask pair across both faces"
+		return
 	var cases: Array[Dictionary] = [
 		{
 			"name": "diff_reference",
@@ -1561,6 +1708,43 @@ func _check_stencil_two_sided_masks() -> void:
 			"b_pass": RenderingDevice.STENCIL_OP_REPLACE, "b_fail": RenderingDevice.STENCIL_OP_KEEP, "b_dfail": RenderingDevice.STENCIL_OP_KEEP,
 		},
 	]
+	_run_two_sided_stencil(cases)
+
+
+# 9c. stencil_culled_front (different front/back state with one face culled)
+func _check_stencil_culled_front() -> void:
+	var base_cases: Array[Dictionary] = [
+		{
+			"name": "masks_and_ref",
+			"front_face": RenderingDevice.POLYGON_FRONT_FACE_CLOCKWISE,
+			"depth_op": RenderingDevice.COMPARE_OP_ALWAYS,
+			"init": 0xA6,
+			"f_cmp": RenderingDevice.COMPARE_OP_EQUAL, "f_cmask": 0x0F, "f_wmask": 0x3C, "f_ref": 0x56,
+			"f_pass": RenderingDevice.STENCIL_OP_REPLACE, "f_fail": RenderingDevice.STENCIL_OP_INVERT, "f_dfail": RenderingDevice.STENCIL_OP_KEEP,
+			"b_cmp": RenderingDevice.COMPARE_OP_GREATER, "b_cmask": 0xF0, "b_wmask": 0x0F, "b_ref": 0xC3,
+			"b_pass": RenderingDevice.STENCIL_OP_REPLACE, "b_fail": RenderingDevice.STENCIL_OP_ZERO, "b_dfail": RenderingDevice.STENCIL_OP_KEEP,
+		},
+		{
+			"name": "ops_and_masks",
+			"front_face": RenderingDevice.POLYGON_FRONT_FACE_CLOCKWISE,
+			"depth_op": RenderingDevice.COMPARE_OP_ALWAYS,
+			"init": 0x5A,
+			"f_cmp": RenderingDevice.COMPARE_OP_EQUAL, "f_cmask": 0x0F, "f_wmask": 0xF0, "f_ref": 0x8A,
+			"f_pass": RenderingDevice.STENCIL_OP_INVERT, "f_fail": RenderingDevice.STENCIL_OP_ZERO, "f_dfail": RenderingDevice.STENCIL_OP_KEEP,
+			"b_cmp": RenderingDevice.COMPARE_OP_LESS, "b_cmask": 0xF0, "b_wmask": 0x0F, "b_ref": 0x3E,
+			"b_pass": RenderingDevice.STENCIL_OP_INCREMENT_AND_CLAMP, "b_fail": RenderingDevice.STENCIL_OP_ZERO, "b_dfail": RenderingDevice.STENCIL_OP_KEEP,
+		},
+	]
+	var cases: Array[Dictionary] = []
+	for bc in base_cases:
+		var cf := bc.duplicate()
+		cf["name"] = "cull_front_" + bc["name"]
+		cf["cull_mode"] = RenderingDevice.POLYGON_CULL_FRONT
+		cases.append(cf)
+		var cb := bc.duplicate()
+		cb["name"] = "cull_back_" + bc["name"]
+		cb["cull_mode"] = RenderingDevice.POLYGON_CULL_BACK
+		cases.append(cb)
 	_run_two_sided_stencil(cases)
 
 
