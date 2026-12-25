@@ -991,15 +991,16 @@ RDD::UniformSetID RenderingDeviceDriverWebGPU::uniform_set_create(VectorView<Bou
 				}
 				if (ud.writable && !is_dyn_uniform) {
 					// WebGPU forbids one buffer in two writable slots of a group (Godot does it with
-					// placeholders, e.g. particles' unused emission buffer), so later slots get a stand-in.
+					// placeholders, e.g. particles' unused emission buffer), so later slots get a stand-in
+					// for shaders that use an earlier one as well.
 					for (const UniformSet::Binding &prev : uset->bindings) {
 						if (prev.type == UNIFORM_TYPE_STORAGE_BUFFER && prev.writable && prev.buffer == buf) {
-							buf = reinterpret_cast<Buffer *>(buffer_create(buf->size, BUFFER_USAGE_STORAGE_BIT, MEMORY_ALLOCATION_TYPE_GPU, 0).id);
-							if (!buf) {
+							b.stand_in = reinterpret_cast<Buffer *>(buffer_create(buf->size, BUFFER_USAGE_STORAGE_BIT, MEMORY_ALLOCATION_TYPE_GPU, 0).id);
+							if (!b.stand_in) {
 								uniform_set_free(UniformSetID(uset));
 								return UniformSetID();
 							}
-							uset->owned_buffers.push_back(buf);
+							uset->owned_buffers.push_back(b.stand_in);
 							break;
 						}
 					}
@@ -1478,6 +1479,9 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 			if (b.buffer) {
 				_mark_used(b.buffer);
 			}
+			if (b.stand_in) {
+				_mark_used(b.stand_in);
+			}
 		}
 		for (uint32_t i = 0; i < p_set->textures.size(); i++) {
 			Texture *tex = p_set->textures[i];
@@ -1525,11 +1529,21 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 		switch (b.type) {
 			case UNIFORM_TYPE_UNIFORM_BUFFER:
 			case UNIFORM_TYPE_STORAGE_BUFFER: {
+				const Buffer *buffer = b.buffer;
+				if (b.stand_in) {
+					for (uint32_t j = 0; j < i; j++) {
+						const UniformSet::Binding &prev = p_set->bindings[j];
+						if (prev.type == UNIFORM_TYPE_STORAGE_BUFFER && prev.writable && prev.buffer == buffer && in_layout(prev.wgpu_binding)) {
+							buffer = b.stand_in;
+							break;
+						}
+					}
+				}
 				WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
 				e.binding = b.wgpu_binding;
-				e.buffer = b.buffer->gpu;
+				e.buffer = buffer->gpu;
 				e.offset = 0;
-				e.size = b.buffer->alloc_size;
+				e.size = buffer->alloc_size;
 				if (in_layout(e.binding)) {
 					bg_entries.push_back(e);
 				}

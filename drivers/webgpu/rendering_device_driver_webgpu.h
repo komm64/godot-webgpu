@@ -364,6 +364,7 @@ private:
 			uint32_t depth_alias_binding = UINT32_MAX; // Float alias of a depth texture (see the README).
 			bool writable = false;
 			Buffer *buffer = nullptr;
+			Buffer *stand_in = nullptr; // Replaces the buffer if the layout has it in an earlier writable slot.
 			uint32_t texture_offset = 0;
 			uint32_t texture_count = 0;
 			uint32_t sampler_offset = 0;
@@ -392,7 +393,7 @@ private:
 		LocalVector<Texture *> textures;
 		LocalVector<Sampler *> samplers;
 		LocalVector<Buffer *> dynamic_buffers;
-		LocalVector<Buffer *> owned_buffers; // Stand-ins for a buffer bound to two writable slots.
+		LocalVector<Buffer *> owned_buffers; // See Binding::stand_in.
 		LocalVector<CachedBindGroup> cached_groups;
 		uint64_t cache_lru_counter = 0;
 		uint64_t resources_marked_batch = 0;

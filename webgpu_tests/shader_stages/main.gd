@@ -377,7 +377,8 @@ func _check_unused_buffer() -> void:
 	var values := _keep(_rd.storage_buffer_create(16, PackedInt32Array([1, 2, 3, 4]).to_byte_array()))
 	var result := _keep(_rd.storage_buffer_create(16))
 	var set_write := _keep(_rd.uniform_set_create(
-		[_uniform_storage_buffer(0, values), _uniform_storage_buffer(1, values)], shader_write, 0
+		[_uniform_storage_buffer(0, values), _uniform_storage_buffer(1, values), _uniform_storage_buffer(2, values)],
+		shader_write, 0
 	))
 	var set_read := _keep(_rd.uniform_set_create(
 		[_uniform_storage_buffer(0, values), _uniform_storage_buffer(1, values), _uniform_storage_buffer(2, result)],
