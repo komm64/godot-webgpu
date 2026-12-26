@@ -46,6 +46,7 @@ for (const [name, opts, missing] of [
 	['non-threaded WebGPU unavailable', { gpu: false, threads: false }, /WebGPU/],
 	['missing WebGPU and isolation', { gpu: false }, /WebGPU[\s\S]+Cross-Origin Isolation/],
 	['insecure context and missing isolation', { secure: false }, /Secure Context/],
+	['non-threaded WebGPU in an insecure context', { gpu: false, threads: false, secure: false }, /WebGPU[\s\S]+Secure Context/],
 	['isolation headers disabled in the export', { headers: false }, /Cross-Origin Isolation/],
 	['SharedArrayBuffer missing despite isolation', { isolated: true, sharedBuffer: false }, /SharedArrayBuffer/],
 ]) {
