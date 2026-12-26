@@ -179,7 +179,8 @@ exported resources and scenes. The browser translates a material built in code.
 - Rendering runs on the main thread.
 - HDR output needs a browser and a screen that support it. The browser does not
   tell how bright the screen is.
-- Measured GPU times are always zero.
+- Measured GPU times need a browser with `timestamp-query` and are zero without it.
+  Browsers round them to about 0.1 ms.
 - There is no wireframe mode. Points and lines are one pixel wide.
 - A running game cannot recover when the browser loses the GPU device.
 

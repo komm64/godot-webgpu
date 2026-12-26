@@ -186,6 +186,7 @@ private:
 			KIND_BIND_GROUP,
 			KIND_RENDER_PIPELINE,
 			KIND_COMPUTE_PIPELINE,
+			KIND_QUERY_SET,
 		};
 
 		uint64_t generation = 0;
@@ -215,6 +216,7 @@ private:
 		// Download buffer: what the GPU wrote is copied back into `cpu`, see _resolve_readbacks()
 		// and, without JSPI, _start_readbacks().
 		bool readback = false;
+		bool readback_optional = false; // RD can go on without the data, see _needs_readback().
 		ReadbackContext *running_readback = nullptr; // Only without JSPI.
 #ifdef DEBUG_ENABLED
 		uint64_t last_frame_mapped = UINT64_MAX;
@@ -635,6 +637,16 @@ private:
 		bool in_buffer = false; // The buffer holds the current contents, not the texture.
 	};
 
+	// Timestamps. The shadow of the download buffer keeps the last results that arrived.
+	struct QueryPool {
+		uint32_t count = 0; // Without the spare query, see _write_timestamp().
+		WGPUQuerySet query_set = nullptr;
+		WGPUBuffer resolve_buffer = nullptr;
+		Buffer *results = nullptr;
+		uint64_t last_use_generation = 0;
+	};
+	static constexpr uint32_t MAX_QUERY_SET_SIZE = 4096; // In the WebGPU specification.
+
 	struct StagingWrite {
 		Buffer *buffer = nullptr;
 		uint64_t offset = 0;
@@ -718,6 +730,10 @@ private:
 
 		LocalVector<BufferImage *> buffer_images; // In use by the current render or compute pass.
 
+		QueryPool *query_pool = nullptr; // Set while written timestamps are not resolved.
+		uint32_t first_query = 0;
+		uint32_t last_query = 0;
+
 		LocalVector<uint8_t> push_constants_data;
 		bool push_constants_dirty = false;
 		Shader *last_push_shader = nullptr;
@@ -778,6 +794,7 @@ private:
 	static void _on_readback_mapped(WGPUMapAsyncStatus p_status, ReadbackContext *p_ctx);
 	void _warn_indirect_first_instance() const;
 	void _queue_readback(Buffer *p_buffer, uint64_t p_offset, uint64_t p_size);
+	bool _needs_readback(uint64_t p_generation) const;
 	Error _resolve_readbacks(uint64_t p_generation);
 
 	// Reusable per-submission scratch storage (no per-frame heap allocation beyond growth).
@@ -948,6 +965,9 @@ private:
 	void _buffer_images_collect(ReplayState &r_state, const Shader *p_shader, const UniformSet *const *p_sets);
 	void _buffer_images_copy(ReplayState &r_state, bool p_to_buffer);
 	void _free_buffer_image(Texture *p_tex);
+	QueryPool *_query_pool_get(QueryPoolID p_pool_id) const;
+	void _write_timestamp(ReplayState &r_state, QueryPool *p_pool, uint32_t p_index);
+	void _resolve_timestamps(ReplayState &r_state);
 	Error _replay_command_buffer(ReplayState &r_state, const WebGPUCommandList &p_cmd_list);
 
 	static void _destroy_and_release(RetiredResource::Kind p_kind, void *p_handle);
