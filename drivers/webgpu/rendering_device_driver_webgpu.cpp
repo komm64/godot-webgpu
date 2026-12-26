@@ -2177,6 +2177,10 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 	if (_storage_texel_size(fmt)) {
 		usage.set_flag(TEXTURE_USAGE_STORAGE_BIT);
 	}
+	// Shaders access images with atomic operations as buffers.
+	if (fmt == WGPUTextureFormat_R32Uint || fmt == WGPUTextureFormat_R32Sint) {
+		usage.set_flag(TEXTURE_USAGE_STORAGE_ATOMIC_BIT);
+	}
 	switch (fmt) {
 		case WGPUTextureFormat_RGBA8UnormSrgb:
 		case WGPUTextureFormat_BGRA8UnormSrgb:
