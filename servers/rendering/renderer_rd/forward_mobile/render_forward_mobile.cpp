@@ -999,9 +999,6 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		merge_transparent_pass = true; // we ignore our screen/depth texture here
 		using_subpass_post_process = false; // not applicable at all for reflection probes.
 		samplers = RendererRD::MaterialStorage::get_singleton()->samplers_rd_get_default();
-
-		// Indicate pipelines for reflection probes are required.
-		global_pipeline_data_required.use_reflection_probes = true;
 	} else if (rb_data.is_valid()) {
 		// setup rendering to render buffer
 		screen_size = p_render_data->render_buffers->get_internal_size();
@@ -1713,7 +1710,7 @@ void RenderForwardMobile::_render_shadow_append(RID p_framebuffer, const PagedAr
 void RenderForwardMobile::_render_shadow_process() {
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	if (scene_state.instance_buffer[RENDER_LIST_SECONDARY].get_size(0u) > 0u) {
-		rd->buffer_flush(scene_state.instance_buffer[RENDER_LIST_SECONDARY]._get(0u));
+		rd->buffer_flush(scene_state.instance_buffer[RENDER_LIST_SECONDARY]._get(0u), render_list[RENDER_LIST_SECONDARY].elements.size() * sizeof(SceneState::InstanceData));
 	}
 
 	//render shadows one after the other, so this can be done un-barriered and the driver can optimize (as well as allow us to run compute at the same time)
@@ -2208,7 +2205,7 @@ void RenderForwardMobile::_fill_instance_data(RenderListType p_render_list, uint
 	}
 
 	if (p_update_buffer && element_total > 0u) {
-		RenderingDevice::get_singleton()->buffer_flush(scene_state.instance_buffer[p_render_list]._get(0u));
+		RenderingDevice::get_singleton()->buffer_flush(scene_state.instance_buffer[p_render_list]._get(0u), (p_offset + element_total) * sizeof(SceneState::InstanceData));
 	}
 }
 
@@ -2925,6 +2922,7 @@ void RenderForwardMobile::_update_global_pipeline_data_requirements_from_light_s
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 	global_pipeline_data_required.use_shadow_cubemaps = light_storage->get_shadow_cubemaps_used();
 	global_pipeline_data_required.use_shadow_dual_paraboloid = light_storage->get_shadow_dual_paraboloid_used();
+	global_pipeline_data_required.use_reflection_probes = light_storage->get_reflection_probes_used();
 }
 
 void RenderForwardMobile::_geometry_instance_add_surface_with_material(GeometryInstanceForwardMobile *ginstance, uint32_t p_surface, SceneShaderForwardMobile::MaterialData *p_material, uint32_t p_material_id, uint32_t p_shader_id, RID p_mesh) {
@@ -3633,14 +3631,26 @@ RenderForwardMobile::RenderForwardMobile() {
 		defines += "\n#define USE_VERTEX_LIGHTING\n";
 	}
 
+	// The LTC lookup textures and area light atlas leave too few slots for material
+	// textures on devices with only 16 sampled textures per stage.
+	const bool low_texture_budget = RD::get_singleton()->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) <= 16;
+	if (low_texture_budget) {
+		defines += "\n#define AREA_LIGHTS_DISABLED\n";
+		// PCSS reads shadow depth without a comparison, requiring an additional
+		// texture binding on WebGPU. Keep the existing PCF fallback on this tier.
+		defines += "\n#define SHADOW_ATLAS_RAW_DEPTH_DISABLED\n";
+		print_verbose("Mobile renderer: Area lights disabled, lightmaps limited to one per pass, and local shadows use PCF (16 or fewer textures per shader stage).");
+	}
+
 	bool specular_occlusion = GLOBAL_GET("rendering/reflections/specular_occlusion/enabled");
 	if (!specular_occlusion) {
 		defines += "\n#define SPECULAR_OCCLUSION_DISABLED\n";
 	}
 
 	{
-		//lightmaps
-		scene_state.max_lightmaps = MAX_LIGHTMAPS;
+		// Each lightmap also reserves one shadowmask texture. Eight lightmaps would
+		// consume the entire minimum texture budget even before lighting or materials.
+		scene_state.max_lightmaps = low_texture_budget ? 1 : MAX_LIGHTMAPS;
 		defines += "\n#define MAX_LIGHTMAP_TEXTURES " + itos(scene_state.max_lightmaps) + "\n";
 		defines += "\n#define MAX_LIGHTMAPS " + itos(scene_state.max_lightmaps) + "\n";
 

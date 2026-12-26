@@ -1,0 +1,21 @@
+config_version=5
+
+[application]
+
+config/name="[godot-webgpu] Compositor effect check"
+run/main_scene="res://main.tscn"
+
+[display]
+
+window/size/viewport_width=480
+window/size/viewport_height=180
+
+[rendering]
+
+renderer/rendering_method="forward_plus"
+renderer/rendering_method.web="forward_plus"
+anti_aliasing/quality/msaa_2d=0
+anti_aliasing/quality/msaa_3d=0
+anti_aliasing/quality/screen_space_aa=0
+anti_aliasing/quality/use_taa=false
+anti_aliasing/quality/use_debanding=false

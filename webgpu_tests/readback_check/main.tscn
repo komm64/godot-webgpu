@@ -1,0 +1,13 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://main.gd" id="1"]
+[ext_resource type="Script" path="res://transfers.gd" id="2"]
+
+[node name="Main" type="ColorRect"]
+offset_right = 256.0
+offset_bottom = 256.0
+color = Color(0.2, 0.4, 0.8, 1)
+script = ExtResource("1")
+
+[node name="Transfers" type="Node" parent="."]
+script = ExtResource("2")

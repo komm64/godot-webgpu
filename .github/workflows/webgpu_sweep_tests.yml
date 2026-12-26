@@ -1,0 +1,36 @@
+name: WebGPU Sweep Tests
+
+on:
+  pull_request:
+    branches: ['4.8']
+    paths:
+      - '.github/workflows/webgpu_sweep_tests.yml'
+      - 'platform/web/js/**'
+      - 'misc/dist/html/**'
+      - 'webgpu_tests/**'
+
+permissions:
+  contents: read
+
+jobs:
+  sweep-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            platform/web/js
+            misc/dist/html
+            webgpu_tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python3 webgpu_tests/demo_sweep/test_sweep.py -v
+      - name: Web loader and library tests
+        run: |
+          for t in webgpu_tests/js/*.test.mjs; do
+            echo "== $t"
+            node "$t"
+          done

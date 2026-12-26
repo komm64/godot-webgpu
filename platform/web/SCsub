@@ -65,6 +65,9 @@ if env["javascript_eval"]:
 if env["target"] == "editor":
     sys_env.AddJSLibraries(["js/libs/library_godot_editor_debugger.js"])
 
+if env["webgpu"]:
+    sys_env.AddJSLibraries(["js/libs/library_godot_webgpu.js"])
+
 for lib in sys_env["JS_LIBS"]:
     sys_env.Append(LINKFLAGS=["--js-library", lib.abspath])
 for js in sys_env["JS_PRE"]:

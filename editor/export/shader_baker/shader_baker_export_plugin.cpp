@@ -33,14 +33,17 @@
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
+#include "core/os/os.h"
 #include "core/string/string_builder.h"
 #include "core/version.h"
 #include "editor/editor_node.h"
+#include "editor/file_system/editor_file_system.h"
 #include "scene/3d/label_3d.h"
 #include "scene/3d/sprite_3d.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/rendering_shader_container.h"
+#include "servers/rendering/shader_preprocessor.h"
 
 // Ensure that AlphaCut is the same between the two classes so we can share the code to detect transparency.
 static_assert(ENUM_MEMBERS_EQUAL(SpriteBase3D::ALPHA_CUT_DISABLED, Label3D::ALPHA_CUT_DISABLED));
@@ -80,8 +83,107 @@ void ShaderBakerExportPlugin::_cleanup_container_format() {
 	}
 }
 
+String ShaderBakerExportPlugin::_get_shader_cache_directory() const {
+	return get_export_base_path().path_join("shader_baker").path_join(shader_cache_platform_name).path_join(shader_container_driver);
+}
+
+String ShaderBakerDependencies::shader_fingerprint(const String &p_path) {
+	// EditorFileSystem does not report #include edges. Resolve them with the
+	// same preprocessor as Shader::set_code (including nested/conditional ones).
+	Error err;
+	const String code = FileAccess::get_file_as_string(p_path, &err);
+	if (err != OK) {
+		return String();
+	}
+	if (!code.contains("#")) {
+		return code.md5_text();
+	}
+
+	ShaderPreprocessor preprocessor;
+	String expanded;
+	HashSet<Ref<ShaderInclude>> includes;
+	if (preprocessor.preprocess(code, p_path, expanded, &includes) != OK) {
+		return String();
+	}
+	// An open editor may still hold a stale ShaderInclude. Do not pair that
+	// expansion with newer bytes on disk or persist it as a reusable row.
+	for (const Ref<ShaderInclude> &include : includes) {
+		if (!include->get_path().has_extension("gdshaderinc") ||
+				FileAccess::get_file_as_string(include->get_path(), &err) != include->get_code() || err != OK) {
+			return String();
+		}
+	}
+	return code.md5_text() + expanded.md5_text();
+}
+
+String ShaderBakerExportPlugin::_get_dependency_hash(const String &p_path) {
+	// An unchanged scene may reference a changed external material or shader include.
+	// Follow the editor's resolved dependencies, once per visited path even for cycles.
+	RBSet<String> seen;
+	LocalVector<String> pending;
+	pending.push_back(p_path);
+	while (!pending.is_empty()) {
+		String path = pending[pending.size() - 1];
+		pending.remove_at(pending.size() - 1);
+		if (seen.has(path)) {
+			continue;
+		}
+		seen.insert(path);
+		int index = -1;
+		EditorFileSystemDirectory *dir = EditorFileSystem::get_singleton()->find_file(path, &index);
+		if (dir) {
+			for (const String &dep : dir->get_file_deps(index)) {
+				pending.push_back(dep);
+			}
+		}
+		// Fingerprint each dependency once per export, even across shared scenes.
+		if (!dependency_hashes.has(path)) {
+			String hash = path.has_extension("gdshader") ? ShaderBakerDependencies::shader_fingerprint(path) : FileAccess::get_md5(path);
+			if (FileAccess::exists(path + ".import")) {
+				const String import_hash = FileAccess::get_md5(path + ".import");
+				if (import_hash.is_empty() || hash.is_empty()) {
+					return String();
+				}
+				hash += import_hash;
+			}
+			dependency_hashes[path] = hash;
+		}
+		if (dependency_hashes[path].is_empty()) {
+			return String();
+		}
+	}
+	StringBuilder fingerprint;
+	for (const String &path : seen) {
+		fingerprint.append(path);
+		fingerprint.append(dependency_hashes[path]);
+	}
+	return fingerprint.as_string().md5_text();
+}
+
+bool ShaderBakerExportPlugin::_can_reuse_customized_file(const String &p_path, const String &p_data) {
+	const String directory = _get_shader_cache_directory();
+	return ShaderBakerDependencies::can_reuse(p_data, _get_dependency_hash(p_path), shader_container_driver, [&](const String &p_file) {
+		// Missing blobs are normal cache misses; get_size() alone logs an error.
+		const String path = directory.path_join(p_file);
+		return FileAccess::exists(path) && FileAccess::get_size(path) > 0;
+	});
+}
+
+void ShaderBakerExportPlugin::_reuse_customized_file(const String &p_data) {
+	dependencies.reuse(p_data);
+}
+
+void ShaderBakerExportPlugin::_begin_customize_file() {
+	has_untracked_shader = false;
+	dependencies.begin_file();
+}
+
+String ShaderBakerExportPlugin::_end_customize_file(const String &p_path) {
+	return has_untracked_shader ? String() : dependencies.end_file(_get_dependency_hash(p_path));
+}
+
 bool ShaderBakerExportPlugin::_initialize_cache_directory() {
-	shader_cache_export_path = get_export_base_path().path_join("shader_baker").path_join(shader_cache_platform_name).path_join(shader_container_driver);
+	shader_cache_export_path = _get_shader_cache_directory();
 
 	if (!DirAccess::dir_exists_absolute(shader_cache_export_path)) {
 		Error err = DirAccess::make_dir_recursive_absolute(shader_cache_export_path);
@@ -92,8 +194,21 @@ bool ShaderBakerExportPlugin::_initialize_cache_directory() {
 }
 
 bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportPlatform> &p_platform, const Vector<String> &p_features) {
+	const Ref<EditorExportPreset> preset = get_export_preset();
+	const String export_method = preset->get_project_setting("rendering/renderer/rendering_method");
+	const String editor_method = OS::get_singleton()->get_current_rendering_method();
+
 	if (!_is_active(p_features)) {
+		// Check the option, not the feature: the Web platform leaves the feature out when the renderers differ.
+		if (!preset->is_dedicated_server() && bool(preset->get("shader_baker/enabled")) && export_method != "gl_compatibility") {
+			WARN_PRINT(vformat("No shaders were baked. The export uses the \"%s\" renderer. Run the editor with --rendering-method %s and without --headless to bake them.", export_method, export_method));
+		}
 		return false;
+	}
+
+	// The scene shaders come from the running renderer, not from the export preset. Canvas and effect shaders are the same for every RenderingDevice renderer, so bake anyway.
+	if (export_method != "gl_compatibility" && editor_method != export_method) {
+		WARN_PRINT(vformat("The export uses the \"%s\" renderer but the editor runs \"%s\", so the project won't find the baked 3D scene shaders and compiles them at run time. Run the editor with --rendering-method %s to bake them.", export_method, editor_method, export_method));
 	}
 
 	if (!_initialize_container_format(p_platform, get_export_preset())) {
@@ -101,6 +216,7 @@ bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportP
 	}
 
 	if (Engine::get_singleton()->is_generate_spirv_debug_info_enabled()) {
+		_cleanup_container_format();
 		WARN_PRINT("Shader baker can't generate a compatible shader when run with --generate-spirv-debug-info. Restart the editor without this argument if you want to bake shaders.");
 		return false;
 	}
@@ -116,6 +232,9 @@ bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportP
 	to_hash.append(GODOT_VERSION_NUMBER);
 	to_hash.append("[GodotVersionHash]");
 	to_hash.append(GODOT_VERSION_HASH);
+	to_hash.append("[ShaderDependenciesV2]");
+	to_hash.append(shader_cache_platform_name);
+	to_hash.append(shader_container_driver);
 	to_hash.append("[Renderer]");
 	to_hash.append(shader_cache_renderer_name);
 	customization_configuration_hash = to_hash.as_string().hash64();
@@ -183,7 +302,8 @@ bool ShaderBakerExportPlugin::_begin_customize_scenes(const Ref<EditorExportPlat
 
 void ShaderBakerExportPlugin::_end_customize_resources() {
 	if (!_initialize_cache_directory()) {
-		return;
+		// Still join the workers and discard this export's ownership records.
+		tasks_cancelled = true;
 	}
 
 	// Run a progress bar that waits for all shader baking tasks to finish.
@@ -239,35 +359,45 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 	}
 
 	if (!tasks_cancelled) {
-		String file_cache_path = shader_cache_export_path.path_join("file_cache");
-		Ref<FileAccess> cache_list_access = FileAccess::open(file_cache_path, FileAccess::READ_WRITE);
-		if (cache_list_access.is_null()) {
-			cache_list_access = FileAccess::open(file_cache_path, FileAccess::WRITE);
-		}
-
-		if (cache_list_access.is_valid()) {
-			String cache_list_line;
-			while (cache_list_line = cache_list_access->get_line(), !cache_list_line.is_empty()) {
-				// Only add if it wasn't already added.
-				if (!shader_paths_processed.has(cache_list_line)) {
-					PackedByteArray cache_file_bytes = FileAccess::get_file_as_bytes(shader_cache_export_path.path_join(cache_list_line));
-					if (!cache_file_bytes.is_empty()) {
-						add_file(shader_cache_user_dir.path_join(cache_list_line), cache_file_bytes, false);
-					}
-				}
-
-				shader_paths_processed.erase(cache_list_line);
+		// The old flat manifest has no ownership information. Only replay paths
+		// requested by current cache hits, preferring freshly baked groups.
+		dependencies.pack_reused([&](const String &p_path) {
+			PackedByteArray bytes = FileAccess::get_file_as_bytes(shader_cache_export_path.path_join(p_path));
+			if (bytes.is_empty()) {
+				return false;
 			}
+			add_file(shader_cache_user_dir.path_join(p_path), bytes, false);
+			return true;
+		});
 
-			for (const String &shader_path : shader_paths_processed) {
-				cache_list_access->store_line(shader_path);
+		Ref<FileAccess> manifest = FileAccess::open(shader_cache_export_path.path_join("file_cache"), FileAccess::WRITE);
+		if (manifest.is_valid()) {
+			for (const String &path : dependencies.get_live()) {
+				manifest->store_line(path);
 			}
-
-			cache_list_access->close();
 		}
 	}
 
-	shader_paths_processed.clear();
+	_clear_bake();
+}
+
+void ShaderBakerExportPlugin::_export_end() {
+	// A failed export can return before _end_customize_resources(). Do not let
+	// its tasks or dependencies carry over into the next export.
+	if (shader_container_format) {
+		tasks_cancelled = true;
+		for (const ShaderGroupItem &group_item : shader_group_items) {
+			for (WorkerThreadPool::TaskID task_id : group_item.variant_tasks) {
+				WorkerThreadPool::get_singleton()->wait_for_task_completion(task_id);
+			}
+		}
+		_clear_bake();
+	}
+}
+
+void ShaderBakerExportPlugin::_clear_bake() {
+	dependencies.clear();
+	dependency_hashes.clear();
 	shader_work_results.clear();
 	shader_group_items.clear();
 
@@ -277,6 +407,16 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 Ref<Resource> ShaderBakerExportPlugin::_customize_resource(const Ref<Resource> &p_resource, const String &p_path) {
 	RendererRD::MaterialStorage *singleton = RendererRD::MaterialStorage::get_singleton();
 	DEV_ASSERT(singleton != nullptr);
+
+	Ref<ShaderMaterial> shader_material = p_resource;
+	if (shader_material.is_valid()) {
+		const Ref<Shader> shader = shader_material->get_shader();
+		// Embedded or generated code can include files without a standalone
+		// .gdshader in the dependency graph. Revisit only the affected owner.
+		if (shader.is_valid() && (shader->is_built_in() || !shader->get_path().has_extension("gdshader")) && shader->get_code().contains("#")) {
+			has_untracked_shader = true;
+		}
+	}
 
 	Ref<Material> material = p_resource;
 	if (material.is_valid()) {
@@ -383,11 +523,11 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 		}
 
 		String cache_path = p_shader->version_get_cache_file_relative_path(p_version, i, shader_container_driver);
-		if (shader_paths_processed.has(cache_path)) {
+		// Capture ownership before global compilation deduplication.
+		if (!dependencies.record(cache_path)) {
 			continue;
 		}
 
-		shader_paths_processed.insert(cache_path);
 		groups_to_compile.insert(i);
 
 		group_items[i].cache_path = cache_path;
@@ -425,7 +565,7 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 void ShaderBakerExportPlugin::_process_work_item(WorkItem p_work_item) {
 	if (!tasks_cancelled) {
 		// Only process the item if the tasks haven't been cancelled by the user yet.
-		Vector<RD::ShaderStageSPIRVData> spirv_data = ShaderRD::compile_stages(p_work_item.stage_sources, p_work_item.dynamic_buffers);
+		Vector<RD::ShaderStageSPIRVData> spirv_data = ShaderRD::compile_stages(p_work_item.stage_sources, p_work_item.dynamic_buffers, shader_container_format);
 		if (unlikely(spirv_data.is_empty())) {
 			ERR_PRINT("Unable to retrieve SPIR-V data for shader.");
 		} else {

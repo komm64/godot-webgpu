@@ -1,0 +1,33 @@
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -3279,9 +3279,17 @@
+ 			    if (builtin == BuiltInClipDistance)
+ 				    clip_distance_count =
+ 				        get_variable_data_type(var).array.empty() ? 1 : get_variable_data_type(var).array.back();
++			    string init;
++			    if (builtin == BuiltInPointCoord)
++				    init = " = vec2f(0.5)";
++			    else if (builtin == BuiltInViewIndex && var.storage == StorageClassInput)
++			    {
++				    // The driver renders a multiview pass once per view, with a pipeline that sets this.
++				    statement("@id(65535) override godot_view_index : u32 = 0u;");
++				    init = join(" = ", type_to_glsl(get_variable_data_type(var)), "(godot_view_index)");
++			    }
+ 			    statement("var<private> ", builtin_to_glsl(builtin, var.storage), " : ",
+-			              type_to_glsl(get_variable_data_type(var)),
+-			              builtin == BuiltInPointCoord ? " = vec2f(0.5)" : "", ";");
++			              type_to_glsl(get_variable_data_type(var)), init, ";");
+ 			    emitted = true;
+ 		    }
+ 		    else if (is_builtin_type(get_variable_data_type(var)))
+@@ -3443,6 +3451,9 @@
+ 		// Points are always one pixel in WGSL, so gl_PointCoord is the pixel center (see the private variable).
+ 		if (builtin == BuiltInPointCoord && storage == StorageClassInput)
+ 			return;
++		// WGSL has no multiview; the private variable reads the godot_view_index override instead.
++		if (builtin == BuiltInViewIndex && storage == StorageClassInput)
++			return;
+ 		if (builtin == BuiltInClipDistance)
+ 		{
+ 			warn(WGSL_WARNING_IGNORED_BUILTIN,

@@ -1,0 +1,17 @@
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 1) in;
+layout(push_constant, scalar) uniform ScalarPush {
+	uint head;
+	ivec4 cross_vector;
+	float tail;
+} pc;
+layout(set = 0, binding = 0, std430) buffer Results { uint words[6]; } dst;
+void main() {
+	dst.words[0] = pc.head;
+	dst.words[1] = uint(pc.cross_vector.x);
+	dst.words[2] = uint(pc.cross_vector.y);
+	dst.words[3] = uint(pc.cross_vector.z);
+	dst.words[4] = uint(pc.cross_vector.w);
+	dst.words[5] = floatBitsToUint(pc.tail);
+}

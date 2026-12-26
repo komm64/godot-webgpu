@@ -1,0 +1,81 @@
+name: komm64 WebGPU Release
+
+# A pushed tag v*-webgpu* builds and publishes one release with all five
+# archives. Tags with -alpha, -beta or -rc become pre-releases, which GitHub
+# never shows as "Latest". A manual run builds and verifies, but never publishes.
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*-webgpu*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webgpu-release|${{ github.event_name }}|${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  templates:
+    if: ${{ !github.event.deleted }}
+    strategy:
+      fail-fast: false
+      matrix:
+        threads: ['no', 'yes']
+        dlink: ['no', 'yes']
+    uses: ./.github/workflows/komm64-webgpu-web-build.yml
+    with:
+      threads: ${{ matrix.threads }}
+      dlink: ${{ matrix.dlink }}
+
+  editor:
+    if: ${{ !github.event.deleted }}
+    uses: ./.github/workflows/komm64-webgpu-editor-build.yml
+
+  verify:
+    needs: [templates, editor]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: webgpu-*
+          path: candidates
+
+      - name: Verify all five archives and assemble the manifest
+        run: |
+          python3 .github/scripts/webgpu_release.py collect
+          cat release/manifest.json
+
+      - uses: ./.github/actions/upload-artifact
+        with:
+          name: release
+          path: release/
+
+  publish:
+    needs: verify
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: release
+
+      - name: Publish one complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Recheck the remote tag after the builds, including annotated tags.
+          git fetch --no-tags --depth=1 origin "$GITHUB_REF"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
+          prerelease=
+          case "$GITHUB_REF_NAME" in *-alpha*|*-beta*|*-rc*) prerelease=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" release/* --verify-tag --generate-notes $prerelease

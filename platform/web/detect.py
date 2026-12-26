@@ -81,6 +81,8 @@ def get_flags():
         "target": "template_debug",
         "builtin_pcre2_with_jit": False,
         "rendering_device": False,
+        # The WebGPU driver turns "rendering_device" back on, without Vulkan.
+        "vulkan": False,
         # Embree is heavy and requires too much memory (GH-70621).
         "module_raycast_enabled": False,
         # Use -Os to prioritize optimizing for reduced file size. This is
@@ -91,6 +93,7 @@ def get_flags():
         # run-time performance.
         # Note that this overrides the "auto" behavior for target/dev_build.
         "optimize": "size",
+        "supported": ["webgpu"],
     }
 
 
@@ -250,6 +253,20 @@ def configure(env: "SConsEnvironment"):
         # Disables the use of *glGetProcAddress() which is inefficient.
         # See https://emscripten.org/docs/tools_reference/settings_reference.html#gl-enable-get-proc-address
         env.Append(LINKFLAGS=["-sGL_ENABLE_GET_PROC_ADDRESS=0"])
+
+    if env["webgpu"]:
+        env.Append(CPPDEFINES=["WEBGPU_ENABLED"])
+        # Pass --use-port=emdawnwebgpu to both CCFLAGS (for headers) and LINKFLAGS (for JS glue).
+        # The port defaults to -O0 with assertions. That emits its class RefCounted, and the linker
+        # merges the constructor with that of Godot's RefCounted. -O2 inlines it.
+        env.Append(CCFLAGS=["--use-port=emdawnwebgpu"])
+        env.Append(LINKFLAGS=["--use-port=emdawnwebgpu:opt_level=2"])
+        # JSPI: emscripten wraps main() with WebAssembly.promising(); the frame loop in
+        # library_godot_webgpu.js wraps each frame itself (README section 5).
+        env.Append(LINKFLAGS=["-sJSPI=1"])
+        if env["proxy_to_pthread"]:
+            print_warning("WebGPU support requires proxy_to_pthread=no, disabling proxy to pthread.")
+            env["proxy_to_pthread"] = False
 
     if env["javascript_eval"]:
         env.Append(CPPDEFINES=["JAVASCRIPT_EVAL_ENABLED"])

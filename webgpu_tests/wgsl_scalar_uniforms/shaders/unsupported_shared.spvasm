@@ -1,0 +1,47 @@
+; One Block type is used by both Uniform and StorageBuffer. A logical UBO-only
+; declaration would silently change the layout of the physical storage buffer.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %u %s %dst
+OpExecutionMode %main LocalSize 1 1 1
+OpName %Shared "Shared"
+OpMemberName %Shared 0 "head"
+OpMemberName %Shared 1 "cross_vector"
+OpDecorate %Shared Block
+OpMemberDecorate %Shared 0 Offset 0
+OpMemberDecorate %Shared 1 Offset 4
+OpDecorate %u DescriptorSet 0
+OpDecorate %u Binding 0
+OpDecorate %s DescriptorSet 0
+OpDecorate %s Binding 1
+OpDecorate %Out Block
+OpMemberDecorate %Out 0 Offset 0
+OpDecorate %dst DescriptorSet 0
+OpDecorate %dst Binding 2
+%void = OpTypeVoid
+%function = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%v4uint = OpTypeVector %uint 4
+%Shared = OpTypeStruct %uint %v4uint
+%Out = OpTypeStruct %v4uint
+%pU = OpTypePointer Uniform %Shared
+%pS = OpTypePointer StorageBuffer %Shared
+%pO = OpTypePointer StorageBuffer %Out
+%u = OpVariable %pU Uniform
+%s = OpVariable %pS StorageBuffer
+%dst = OpVariable %pO StorageBuffer
+%pUV = OpTypePointer Uniform %v4uint
+%pSV = OpTypePointer StorageBuffer %v4uint
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%main = OpFunction %void None %function
+%entry = OpLabel
+%uPtr = OpAccessChain %pUV %u %one
+%sPtr = OpAccessChain %pSV %s %one
+%uVal = OpLoad %v4uint %uPtr
+%sVal = OpLoad %v4uint %sPtr
+%sum = OpIAdd %v4uint %uVal %sVal
+%outPtr = OpAccessChain %pSV %dst %zero
+OpStore %outPtr %sum
+OpReturn
+OpFunctionEnd

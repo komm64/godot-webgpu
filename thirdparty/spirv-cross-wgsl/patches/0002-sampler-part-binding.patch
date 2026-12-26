@@ -1,0 +1,54 @@
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+index 18116462184..1445b26b0a9 100644
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -2660,6 +2660,11 @@ void CompilerWGSL::emit_constants_and_structs()
+ 		statement("");
+ }
+ 
++void CompilerWGSL::set_sampler_part_binding(VariableID id, uint32_t binding)
++{
++	sampler_part_bindings[id] = binding;
++}
++
+ string CompilerWGSL::binding_attributes(uint32_t var_id, bool sampler_part)
+ {
+ 	uint32_t group = get_decoration(var_id, DecorationDescriptorSet);
+@@ -2673,7 +2678,13 @@ string CompilerWGSL::binding_attributes(uint32_t var_id, bool sampler_part)
+ 			binding = itr->second;
+ 	}
+ 	else if (sampler_part)
+-		binding += wgsl_options.combined_sampler_binding_offset;
++	{
++		auto itr = sampler_part_bindings.find(var_id);
++		if (itr != sampler_part_bindings.end())
++			binding = itr->second;
++		else
++			binding += wgsl_options.combined_sampler_binding_offset;
++	}
+ 
+ 	return join("@group(", group, ") @binding(", binding, ") ");
+ }
+diff --git a/spirv_wgsl.hpp b/spirv_wgsl.hpp
+index 77c5bf4ea9f..a4e4f2d0966 100644
+--- a/spirv_wgsl.hpp
++++ b/spirv_wgsl.hpp
+@@ -135,6 +135,8 @@ public:
+ 		wgsl_options = opts;
+ 	}
+ 
++	void set_sampler_part_binding(VariableID id, uint32_t binding);
++
+ 	std::string compile() override;
+ 
+ 	// Warnings produced by the last call to compile(). Disabled warnings are not reported.
+@@ -319,6 +321,9 @@ private:
+ 	std::unordered_map<uint32_t, uint32_t> resolved_bindings;
+ 	std::unordered_map<uint32_t, uint32_t> resolved_sampler_bindings;
+ 
++	// Explicit bindings for the sampler part of combined image samplers, set by set_sampler_part_binding().
++	std::unordered_map<uint32_t, uint32_t> sampler_part_bindings;
++
+ 	// WGSL has no 16-bit integers. If they are only used as truncated intermediates of int to float conversions,
+ 	// they are carried in 32-bit integers.
+ 	bool lower_transient_16bit_integers = false;

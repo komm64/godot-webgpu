@@ -81,21 +81,31 @@ void cleanup_after_sync() {
 void main_loop_callback() {
 #ifndef PROXY_TO_PTHREAD_ENABLED
 	uint64_t current_ticks = os->get_ticks_usec();
+	int max_fps = Engine::get_singleton()->get_max_fps();
+	static int last_max_fps = 0;
+	if (max_fps != last_max_fps) {
+		target_ticks = current_ticks;
+		last_max_fps = max_fps;
+	}
+	// Allow a quarter frame of requestAnimationFrame jitter, so a frame that
+	// arrives slightly early is drawn instead of delayed to the next refresh.
+	const uint64_t jitter = max_fps > 0 ? 250000 / max_fps : 0;
 #endif
 
 	bool force_draw = DisplayServerWeb::get_singleton()->check_size_force_redraw();
 	if (force_draw) {
 		Main::force_redraw();
 #ifndef PROXY_TO_PTHREAD_ENABLED
-	} else if (current_ticks < target_ticks) {
+	} else if (max_fps > 0 && current_ticks + jitter < target_ticks) {
 		return; // Skip frame.
 #endif
 	}
 
 #ifndef PROXY_TO_PTHREAD_ENABLED
-	int max_fps = Engine::get_singleton()->get_max_fps();
 	if (max_fps > 0) {
-		if (current_ticks - target_ticks > 1000000) {
+		// The deadline can be ahead of an early frame inside the jitter window, so
+		// compare before subtracting. Rebase on forced draws: they must not add delay.
+		if (force_draw || (current_ticks > target_ticks && current_ticks - target_ticks > 1000000)) {
 			// When the window loses focus, we stop getting updates and accumulate delay.
 			// For this reason, if the difference is too big, we reset target ticks to the current ticks.
 			target_ticks = current_ticks;
@@ -105,11 +115,21 @@ void main_loop_callback() {
 #endif
 
 	if (os->main_loop_iterate()) {
+#ifdef WEBGPU_ENABLED
+		godot_js_webgpu_loop_start(exit_callback); // Cleanup waits for the GPU, so it needs this loop too.
+#else
 		emscripten_cancel_main_loop(); // Cancel current loop and set the cleanup one.
 		emscripten_set_main_loop(exit_callback, -1, false);
+#endif
 		godot_js_os_finish_async(cleanup_after_sync);
 	}
 }
+
+#ifdef WEBGPU_ENABLED
+extern "C" EMSCRIPTEN_KEEPALIVE void godot_web_frame() {
+	main_loop_callback();
+}
+#endif
 
 void print_web_header() {
 	// Emscripten.
@@ -173,10 +193,16 @@ extern EMSCRIPTEN_KEEPALIVE int godot_web_main(int argc, char *argv[]) {
 		SceneTree::get_singleton()->get_root()->emit_signal(SNAME("files_dropped"), ps);
 	}
 #endif
+#ifdef WEBGPU_ENABLED
+	// The first frame runs from the loop, not here: a frame can suspend (JSPI), and two
+	// suspended wasm stacks would share one C shadow stack and corrupt each other.
+	godot_js_webgpu_loop_start(godot_web_frame);
+#else
 	emscripten_set_main_loop(main_loop_callback, -1, false);
 	// Immediately run the first iteration.
 	// We are inside an animation frame, we want to immediately draw on the newly setup canvas.
 	main_loop_callback();
+#endif
 
 	return os->get_exit_code();
 }

@@ -1,0 +1,11 @@
+# https://godot-webgpu.komm64.com
+name = "godot-webgpu-samples"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "godot-webgpu.komm64.com", custom_domain = true }]
+
+[assets]
+directory = "../../../site"
+binding = "ASSETS"

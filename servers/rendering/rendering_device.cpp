@@ -1502,12 +1502,12 @@ uint8_t *RenderingDevice::buffer_persistent_map_advance(RID p_buffer) {
 	return driver->buffer_persistent_map_advance(buffer->driver_id, frames_drawn);
 }
 
-void RenderingDevice::buffer_flush(RID p_buffer) {
+void RenderingDevice::buffer_flush(RID p_buffer, uint32_t p_used_size) {
 	ERR_RENDER_THREAD_GUARD();
 
 	Buffer *buffer = _get_buffer_from_owner(p_buffer);
 	ERR_FAIL_NULL_MSG(buffer, "Buffer argument is not a valid buffer of any type.");
-	driver->buffer_flush(buffer->driver_id);
+	driver->buffer_flush(buffer->driver_id, p_used_size);
 }
 
 RID RenderingDevice::storage_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p_data, BitField<StorageBufferUsage> p_usage, BitField<BufferCreationBits> p_creation_bits) {
@@ -2626,8 +2626,15 @@ void RenderingDevice::_texture_create_reinterpret_buffer(Texture *p_texture) {
 	uint64_t row_pitch_step = driver->api_trait_get(RDD::API_TRAIT_TEXTURE_DATA_ROW_PITCH_STEP);
 	uint64_t transfer_alignment = driver->api_trait_get(RDD::API_TRAIT_TEXTURE_TRANSFER_ALIGNMENT);
 	uint32_t pixel_bytes = get_image_format_pixel_size(p_texture->format);
-	uint32_t row_pitch = STEPIFY(p_texture->width * pixel_bytes, row_pitch_step);
-	uint64_t buffer_size = STEPIFY(pixel_bytes * row_pitch * p_texture->height * p_texture->depth, transfer_alignment);
+
+	// Must hold every mipmap of every layer. See _texture_copy_shared().
+	uint64_t buffer_size = 0;
+	for (uint32_t i = 0; i < p_texture->mipmaps; i++) {
+		uint64_t row_pitch = STEPIFY(uint64_t(MAX(1U, p_texture->width >> i)) * pixel_bytes, row_pitch_step);
+		buffer_size += STEPIFY(row_pitch * MAX(1U, p_texture->height >> i) * MAX(1U, p_texture->depth >> i), transfer_alignment);
+	}
+	buffer_size *= p_texture->layers;
+
 	p_texture->shared_fallback->buffer = driver->buffer_create(buffer_size, RDD::BUFFER_USAGE_TRANSFER_FROM_BIT | RDD::BUFFER_USAGE_TRANSFER_TO_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
 	buffer_memory.add(driver->buffer_get_allocation_size(p_texture->shared_fallback->buffer));
 
@@ -5152,6 +5159,13 @@ bool RenderingDevice::render_pipeline_is_valid(RID p_pipeline) {
 	_THREAD_SAFE_METHOD_
 
 	return render_pipeline_owner.owns(p_pipeline);
+}
+
+bool RenderingDevice::render_pipeline_is_ready(RID p_pipeline) {
+	const RenderPipeline *pipeline = render_pipeline_owner.get_or_null(p_pipeline);
+	ERR_FAIL_NULL_V(pipeline, false);
+
+	return driver->render_pipeline_is_ready(pipeline->driver_id);
 }
 
 RID RenderingDevice::compute_pipeline_create(RID p_shader, const Vector<PipelineSpecializationConstant> &p_specialization_constants) {

@@ -1113,6 +1113,99 @@ Versions of this SDK do not have to match the `vulkan` section, as this SDK is r
 to generate Metal source from Vulkan SPIR-V.
 
 
+## spirv-cross-wgsl
+
+- Upstream: https://github.com/Ludicon/spirv-cross-wgsl
+- Version: git (1eefa795159ab2f4a46eeb31f02ca50dae614d9f, 2026)
+- License: Apache-2.0 or Expat
+
+Files extracted from upstream source:
+
+- The core files (`spirv_cfg`, `spirv_common`, `spirv_cross`, `spirv_cross_containers`,
+  `spirv_cross_error_handling`, `spirv_cross_parsed_ir`, `spirv_parser`), `spirv_glsl`,
+  `spirv_wgsl`, `spirv.hpp`, `GLSL.std.450.h`, `NonSemanticShaderDebugInfo100.h`
+- `LICENSE` and `LICENSES/`
+
+The WebGPU driver builds it in its own namespace (`SPIRV_CROSS_NAMESPACE_OVERRIDE`), so it does
+not clash with `thirdparty/spirv-cross` used by the Metal driver.
+
+Patches:
+
+- `0001-storage-16bit-norm-formats.patch` (Godot-specific): declare the 16-bit unorm/snorm
+  storage image formats as `rgba16float`, which the WebGPU driver uses to back them.
+- `0002-sampler-part-binding.patch` (Godot-specific): add `CompilerWGSL::set_sampler_part_binding`
+  so the WebGPU shader container can assign explicit dense bindings for the sampler part of
+  combined image samplers.
+- `0003-resource-arrays-subpass.patch` (Godot-specific): expand texture/sampler/storage-image
+  arrays to individual consecutive WGSL bindings with dynamic indexing lowered to a `switch`,
+  and support `DimSubpassData` / `subpassLoad` via `textureLoad` with `@builtin(position)`.
+- `0004-omit-unused-resources.patch` (Godot-specific): add `omit_unused_resources` option and
+  `is_resource_active` / `is_resource_array_element_active` queries to `CompilerWGSL`, using
+  active-interface and reachable `OpAccessChain` analysis so only referenced resources and
+  expanded array elements are emitted in WGSL and counted per stage.
+- `0005-unreachable-return.patch` (Godot-specific): emit a zero-value `return` where a switch case leads to an
+  `OpUnreachable` block in a value-returning function, which WGSL requires.
+- `0006-subpass-input-not-storage.patch` (Godot-specific): do not treat `subpassInput` (sampled == 2,
+  `DimSubpassData`) as a storage image; it is read with `textureLoad` on a sampled texture.
+- `0007-depth-alias.patch` (Godot-specific): `set_depth_alias_binding` gives a depth image a float
+  alias binding (`<name>_float`); non-comparison samples of the image read the alias, so a
+  filtering sampler shared with them stays valid. `is_depth_alias_used` reports whether it was emitted.
+- `0008-point-coord.patch` (Godot-specific): WGSL has no `gl_PointCoord`; read it as a private
+  `vec2f(0.5)` instead of failing the shader (WebGPU points are always one pixel).
+- `0009-view-index.patch` (Godot-specific): WGSL has no multiview; read `gl_ViewIndex` from the
+  `@id(65535) override godot_view_index` (default 0). The WebGPU driver renders a multiview pass
+  once per view with a pipeline that sets it.
+- `0010-half-derivatives.patch` (Godot-specific): WGSL derivatives (`dpdx`, `fwidth`, ...) take
+  only f32; take the derivative of an f16 value in f32 and convert the result back.
+- `0011-single-invocation-subgroups.patch` (Godot-specific): `emulate_subgroups` lowers subgroup operations as if
+  every subgroup had one invocation, which is always valid; WGSL requires uniform control flow for the
+  native ones. Helper invocations read as false, since WGSL already discards their side effects.
+- `0012-read-only-storage-images.patch` (Godot-specific): `read_only_storage_images_as_sampled` emits storage
+  images that are only read as sampled textures, which need no storage format or slot, and
+  `default_float_storage_image_format` gives a format to those declared without one.
+- `0013-16bit-integers.patch` (Godot-specific): carry 16-bit integers in 32-bit ones, wrapping the results
+  that can leave the 16-bit range, and emit helper functions for bitcasts from and to them.
+- `0014-workgroup-uniform-load.patch` (Godot-specific): emit `workgroupUniformLoad` for loads of workgroup
+  variables that decide whether a barrier is reached, which WGSL requires to be uniform.
+- `0015-atomic-images.patch` (Godot-specific): `unsupported_images_as_buffers` emits images used with atomic operations
+  as storage buffers that the caller fills from and copies back to the image (see `is_buffer_image`).
+- `0016-depth-alias-parameters.patch` (Godot-specific): pass the float alias of a depth image along to functions
+  that sample it without a comparison.
+- `0017-unread-images.patch` (Godot-specific): declare storage images that the shader never reads as `write`,
+  since only few formats support `read_write`.
+- `0018-read-write-images.patch` (Godot-specific): extend `unsupported_images_as_buffers` to images that are read and
+  written in a format without `read_write` access, such as `rg16float` and `rg32float`.
+- `0019-depth-alias-condition.patch` (Godot-specific): `get_depth_alias_condition` tells which bits of a
+  specialization constant or push constant guard every read of the float alias of a depth image.
+- `0020-bounded-loops.patch` (Godot-specific): write loops as `for` loops that count up to a literal, the only form
+  which Tint can prove finite.
+- `0021-portable-uniforms-and-half-bitcasts.patch` (Godot-specific): reconstruct tightly packed uniform
+  blocks from aligned vectors and use WGSL packing functions for half-float bitcasts.
+- `0022-wgsl-correctness.patch` (Godot-specific): preserve 16-bit integer extension, compute gradients
+  before dynamic resource switches, reject unsupported storage textures and track image reads
+  independently of block order.
+- `0023-uniform-copies-in-functions.patch` (Godot-specific): load the uniform blocks of `0021` into a local
+  variable of every function which reads them, so that barriers can depend on them.
+- `0024-local-arrays-as-private.patch` (Godot-specific): emit function local arrays which are not initialized
+  as private variables, because Firefox reads wrong values from them on some Intel GPUs. Arrays stay local when
+  they are passed by pointer, in shaders with barriers, and beyond the 8192 bytes WGSL allows.
+- `0025-extended-arithmetic.patch` (Godot-specific): emulate 32-bit `OpIAddCarry`, `OpISubBorrow`,
+  `OpUMulExtended`, and `OpSMulExtended` on scalars and vectors with 16-bit half-word multiplication helpers.
+- `0026-varying-components.patch` (Godot-specific): pack stage I/O variables that share a location or
+  use a non-zero `Component` decoration into `vec4` struct members, with `packed_locations` and
+  `get_packed_locations()` to keep vertex outputs and fragment inputs in agreement.
+- `0027-empty-signed-bit-fields.patch` (Godot-specific): return 0 for `OpBitFieldSExtract` with a count of 0,
+  for which Metal returns -1 on some GPUs.
+- `0028-texture-usage-dataflow.patch` (Godot-specific): distinguish fetched and sampled textures by
+  reachable SPIR-V operations, including when a texture is passed to a helper function.
+- `0029-uniform-copy-hooks-and-uses.patch` (Godot-specific): register the raw-uniform local copy hook
+  only once per function and use typed per-function variable references instead of literal word matching.
+- `0030-scalar-uniform-word-crossings.patch` (Godot-specific): reconstruct simple scalar-layout root uniform
+  blocks as logical values and assemble vectors spanning more than one raw vec4.
+- `0031-workgroup-inputs-as-parameters.patch` (Godot-specific): pass `gl_WorkGroupID` and `gl_NumWorkGroups`
+  to the entry point function as parameters, so that branches on them may guard barriers.
+
+
 ## spirv-headers
 
 - Upstream: https://github.com/KhronosGroup/SPIRV-Headers
