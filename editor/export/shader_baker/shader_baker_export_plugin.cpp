@@ -102,7 +102,7 @@ String ShaderBakerDependencies::shader_fingerprint(const String &p_path) {
 	ShaderPreprocessor preprocessor;
 	String expanded;
 	HashSet<Ref<ShaderInclude>> includes;
-	if (preprocessor.preprocess(code, p_path, expanded, nullptr, nullptr, nullptr, &includes) != OK) {
+	if (preprocessor.preprocess(code, p_path, expanded, &includes) != OK) {
 		return String();
 	}
 	// An open editor may still hold a stale ShaderInclude. Do not pair that
