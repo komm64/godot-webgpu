@@ -273,6 +273,7 @@ The patch numbers below correspond to `thirdparty/spirv-cross-wgsl/patches/`.
 | 0028 | Tell fetched textures from sampled ones, also through function calls. |
 | 0029 | Copy a rebuilt uniform once per function, and only where it is used. |
 | 0030 | Reconstruct simple scalar-layout uniform roots and vectors crossing raw vec4 boundaries. |
+| 0031 | Pass the workgroup ID and count as parameters, so that they can guard barriers. |
 
 **Binding allocation.** The driver uses at most four groups. The container
 assigns dense binding numbers within each set across stages. Push constants
@@ -466,7 +467,8 @@ The table groups related files by their role relative to `4.8-stable`.
   the `sliced-3d` device features, and ETC2 has none. Integer targets never
   blend, 32-bit float ones only with `float32-blendable`.
 - **Sampling.** Samplers require normalised coordinates. Border clamp and
-  mirror clamp fall back to edge clamp. LOD bias is ignored. Shaders can only
+  mirror clamp fall back to edge clamp, so screen-space contact shadows can
+  differ near the edges of the screen. LOD bias is ignored. Shaders can only
   fetch texels from integer textures, not sample them. Filtering 32-bit
   float colour textures without `float32-filterable` uses a half-float
   sampled copy (single-sampled 2D, array, cube or 3D views only).

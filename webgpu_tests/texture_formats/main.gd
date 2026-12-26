@@ -2474,6 +2474,29 @@ func _check_webgpu_texture_shapes() -> void:
 	fmt.mipmaps = 1
 	_keep(_rd.texture_create(fmt, RDTextureView.new()), "ordinary multisampled 2D attachment")
 
+	# Only 4x exists, only for attachments, and not for every format.
+	const COLOR := RenderingDevice.TEXTURE_USAGE_COLOR_ATTACHMENT_BIT
+	const DEPTH := RenderingDevice.TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+	const STORAGE := RenderingDevice.TEXTURE_USAGE_STORAGE_BIT
+	const SAMPLED := RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+	for item in [
+		["rgba8 color", RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM, COLOR, true],
+		["rgba16f color and sampled", RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, COLOR | SAMPLED, true],
+		["d32 depth", RenderingDevice.DATA_FORMAT_D32_SFLOAT, DEPTH, true],
+		["rgba8 sampled only", RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM, SAMPLED, false],
+		["rgba8 color and storage", RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM, COLOR | STORAGE, false],
+		["r32ui color", RenderingDevice.DATA_FORMAT_R32_UINT, COLOR, false],
+		["rgba32f color", RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT, COLOR, false],
+	]:
+		fmt.format = item[1]
+		fmt.usage_bits = item[2]
+		fmt.samples = RenderingDevice.TEXTURE_SAMPLES_8
+		var expected := RenderingDevice.TEXTURE_SAMPLES_4 if item[3] else RenderingDevice.TEXTURE_SAMPLES_1
+		var samples := _rd.texture_get_nearest_supported_samples(fmt)
+		if samples != expected:
+			_fail_item(item[0], "nearest sample count is %d, expected %d" % [samples, expected])
+		_keep(_rd.texture_create(fmt, RDTextureView.new()), "%s with 8 samples requested" % item[0])
+
 
 func _expect_invalid_texture(fmt: RDTextureFormat, label: String) -> void:
 	var rid := _rd.texture_create(fmt, RDTextureView.new())

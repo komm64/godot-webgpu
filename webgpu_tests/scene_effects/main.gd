@@ -32,6 +32,7 @@ func _ready() -> void:
 	var checks: Array[Dictionary] = [
 		{"name": "ssao_and_ssil", "fn": ChecksScreenSpace.check_ssao_and_ssil},
 		{"name": "ssr", "fn": ChecksScreenSpace.check_ssr},
+		{"name": "contact_shadows", "fn": ChecksScreenSpace.check_contact_shadows},
 		{"name": "glow", "fn": ChecksScreenSpace.check_glow},
 		{"name": "volumetric_fog", "fn": ChecksScreenSpace.check_volumetric_fog},
 		{"name": "sdfgi", "fn": ChecksGISky.check_sdfgi},

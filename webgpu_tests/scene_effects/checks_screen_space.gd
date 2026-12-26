@@ -12,6 +12,9 @@ const SSIL_FAR_TOL := 0.03
 const SSR_REFLECT_MARGIN := 0.35
 const SSR_FAR_TOL := 0.03
 
+const CONTACT_SHADOW_MARGIN := 0.20
+const CONTACT_SHADOW_FAR_TOL := 0.03
+
 const GLOW_ADDITIVE_NEAR_MARGIN := 0.40
 const GLOW_SCREEN_NEAR_MARGIN := 0.40
 const GLOW_SOFTLIGHT_NEAR_MARGIN := 0.06
@@ -215,6 +218,66 @@ static func check_ssr(ctx) -> bool:
 	env.ssr_enabled = false
 	var img_restored: Image = await ctx.read_viewport(vp)
 	ctx.expect_images_close("ssr_off_restored", img_restored, img_off, ctx.TOL_8BIT)
+	return true
+
+
+static func check_contact_shadows(ctx) -> bool:
+	const SETTING := "rendering/lights_and_shadows/contact_shadow/"
+	var vp: SubViewport = ctx.make_viewport(Vector2i(128, 96))
+	ctx.add_world_env(vp, ctx.make_flat_env(Color(0.05, 0.05, 0.08, 1.0)))
+	vp.add_child(ctx.make_persp_camera(50.0, Vector3(0.0, 2.5, 3.5), Vector3.ZERO))
+
+	var matte: StandardMaterial3D = ctx.make_diffuse_mat(Color(0.85, 0.85, 0.85, 1.0))
+	var floor_mi := MeshInstance3D.new()
+	var floor_mesh := PlaneMesh.new()
+	floor_mesh.size = Vector2(12.0, 12.0)
+	floor_mi.mesh = floor_mesh
+	floor_mi.material_override = matte
+	vp.add_child(floor_mi)
+
+	# Without a shadow map shadow, all darkening comes from the screen-space effect.
+	var box := MeshInstance3D.new()
+	var box_mesh := BoxMesh.new()
+	box_mesh.size = Vector3(0.4, 0.4, 0.4)
+	box.mesh = box_mesh
+	box.position = Vector3(0.0, 0.2, 0.0)
+	box.material_override = matte
+	box.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	vp.add_child(box)
+
+	# The light comes from the left, so the shadow falls to the right of the box.
+	var light := DirectionalLight3D.new()
+	light.transform = Transform3D().looking_at(Vector3(1.0, -0.8, 0.0), Vector3.UP)
+	light.shadow_enabled = true
+	light.shadow_contact_shadows_blur = 0.0
+	vp.add_child(light)
+
+	var img_off: Image = await ctx.read_viewport(vp)
+	ctx.expect_all_pixels_valid("contact_off_valid", img_off)
+
+	ProjectSettings.set_setting(SETTING + "surface_thickness", 0.1)
+	ProjectSettings.set_setting(SETTING + "enabled", true)
+	for length in 3:
+		ProjectSettings.set_setting(SETTING + "shadow_length", length)
+		var img_on: Image = await ctx.read_viewport(vp, 8)
+		ctx.expect_all_pixels_valid("contact_on_valid_%d" % length, img_on)
+		var drop: float = ctx.luma(ctx.sample_avg(img_off, 71, 44, 1)) - ctx.luma(ctx.sample_avg(img_on, 71, 44, 1))
+		ctx.expect_true(
+			"contact_shadow_length_%d" % length,
+			drop >= CONTACT_SHADOW_MARGIN,
+			"drop %.4f" % drop,
+			">= %.4f" % CONTACT_SHADOW_MARGIN
+		)
+		ctx.expect_color_rgb(
+			"contact_far_unchanged_%d" % length,
+			ctx.sample_avg(img_on, 20, 50, 1),
+			ctx.sample_avg(img_off, 20, 50, 1),
+			CONTACT_SHADOW_FAR_TOL
+		)
+
+	ProjectSettings.set_setting(SETTING + "enabled", false)
+	var img_restored: Image = await ctx.read_viewport(vp)
+	ctx.expect_images_close("contact_off_restored", img_restored, img_off, ctx.TOL_8BIT)
 	return true
 
 

@@ -28,7 +28,9 @@ the active driver reports as supported holds and returns the expected values:
 13. `webgpu_texture_shapes` — on WebGPU only: invalid 1D and multisampled
     descriptors (including supported compressed formats) must return an empty
     RID; a plain sampled 1D texture and a multisampled 2D render
-    target must remain valid. The invalid cases deliberately emit engine errors.
+    target must remain valid. The nearest supported sample count must be 4 for
+    formats and usages with multisampling and 1 for others. The invalid cases
+    deliberately emit engine errors.
 
 Run with Vulkan (`--rendering-driver vulkan`), which is the reference, or
 export with the WebGPU template. Each check prints a `skipped formats` summary

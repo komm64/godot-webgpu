@@ -1706,6 +1706,15 @@ void CompilerWGSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 			var->parameter = &arg;
 	}
 
+	if (is_entry_point && get_entry_point().model == ExecutionModelGLCompute)
+	{
+		// These parameters hide the private variables of the same name, see take_workgroup_inputs().
+		SmallVector<StageIOMember> inputs;
+		collect_stage_io(StorageClassInput, inputs);
+		for (auto &m : take_workgroup_inputs(inputs))
+			arglist.push_back(join(m.lhs, " : ", type_to_glsl(get<SPIRType>(m.type_id))));
+	}
+
 	decl += merge(arglist);
 	decl += ")";
 
@@ -5143,6 +5152,23 @@ void CompilerWGSL::collect_stage_io(StorageClass storage, SmallVector<StageIOMem
 	members = std::move(result);
 }
 
+// WGSL treats values read from private variables, and from a struct with any per-invocation member, as
+// non-uniform. Pass the inputs that are equal in a whole workgroup on their own, so that they can guard barriers.
+SmallVector<CompilerWGSL::StageIOMember> CompilerWGSL::take_workgroup_inputs(SmallVector<StageIOMember> &inputs) const
+{
+	SmallVector<StageIOMember> workgroup_inputs, others;
+	if (get_entry_point().model != ExecutionModelGLCompute)
+		return workgroup_inputs;
+	for (auto &m : inputs)
+	{
+		bool uniform = m.attributes.find("@builtin(workgroup_id)") != string::npos ||
+		               m.attributes.find("@builtin(num_workgroups)") != string::npos;
+		(uniform ? workgroup_inputs : others).push_back(std::move(m));
+	}
+	inputs = std::move(others);
+	return workgroup_inputs;
+}
+
 void CompilerWGSL::emit_entry_point_wrapper()
 {
 	auto &execution = get_entry_point();
@@ -5150,6 +5176,7 @@ void CompilerWGSL::emit_entry_point_wrapper()
 	SmallVector<StageIOMember> inputs, outputs;
 	collect_stage_io(StorageClassInput, inputs);
 	collect_stage_io(StorageClassOutput, outputs);
+	auto workgroup_inputs = take_workgroup_inputs(inputs);
 
 	if (execution.model == ExecutionModelVertex)
 	{
@@ -5236,10 +5263,17 @@ void CompilerWGSL::emit_entry_point_wrapper()
 		break;
 	}
 
-	string decl = join("fn ", get_entry_point_wrapper_name(), "(");
+	SmallVector<string> params, args;
 	if (!inputs.empty())
-		decl += "stage_input : SPIRV_Cross_Input";
-	decl += ")";
+		params.push_back("stage_input : SPIRV_Cross_Input");
+	for (auto &m : workgroup_inputs)
+	{
+		string name = join(m.name, "_input");
+		params.push_back(join(m.attributes, name, " : ", m.wgsl_type));
+		string type = type_to_glsl(get<SPIRType>(m.type_id));
+		args.push_back(type == m.wgsl_type ? name : join(type, "(", name, ")"));
+	}
+	string decl = join("fn ", get_entry_point_wrapper_name(), "(", merge(params), ")");
 	if (!outputs.empty())
 		decl += " -> SPIRV_Cross_Output";
 	statement(decl);
@@ -5269,7 +5303,11 @@ void CompilerWGSL::emit_entry_point_wrapper()
 		statement(m.lhs, " = ", value, ";");
 	}
 
-	statement(get_inner_entry_point_name(), "();");
+	// Other functions still read the private variables.
+	for (size_t i = 0; i < workgroup_inputs.size(); i++)
+		statement(workgroup_inputs[i].lhs, " = ", args[i], ";");
+
+	statement(get_inner_entry_point_name(), "(", merge(args), ");");
 
 	if (!outputs.empty())
 	{

@@ -3,7 +3,7 @@
 Exercises GLSL compute shader features through `RenderingDevice` (integer and
 bit operations, packing, float math, std430 and std140 buffer layouts, push
 constants, specialization constants, matrix operations, shared memory and
-atomics, compute built-ins, control flow, vector swizzles/indexing, and texture
+atomics, barriers after workgroup-wide branches, compute built-ins, control flow, vector swizzles/indexing, and texture
 sampling/query functions), comparing buffer readback bytes against fixed
 expected values derived from the GLSL specification.
 

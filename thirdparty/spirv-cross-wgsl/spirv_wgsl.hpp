@@ -332,6 +332,7 @@ private:
 	void emit_entry_point_wrapper();
 	void emit_helper_functions();
 	void collect_stage_io(StorageClass storage, SmallVector<StageIOMember> &members);
+	SmallVector<StageIOMember> take_workgroup_inputs(SmallVector<StageIOMember> &inputs) const;
 	void collect_packed_location_slots(uint32_t type_id, uint32_t &location, uint32_t component,
 	                                   std::unordered_map<uint32_t, uint32_t> &location_counts,
 	                                   std::unordered_set<uint32_t> &packed) const;

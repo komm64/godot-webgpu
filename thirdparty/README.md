@@ -1202,6 +1202,8 @@ Patches:
   only once per function and use typed per-function variable references instead of literal word matching.
 - `0030-scalar-uniform-word-crossings.patch` (Godot-specific): reconstruct simple scalar-layout root uniform
   blocks as logical values and assemble vectors spanning more than one raw vec4.
+- `0031-workgroup-inputs-as-parameters.patch` (Godot-specific): pass `gl_WorkGroupID` and `gl_NumWorkGroups`
+  to the entry point function as parameters, so that branches on them may guard barriers.
 
 
 ## spirv-headers

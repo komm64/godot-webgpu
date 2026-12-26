@@ -14,6 +14,8 @@ that switching the effect off restores the baseline image within `2/255`:
   light with SSIL.
 - `ssr`: a smooth metallic floor in front of a bright green emissive box
   reflects the box colour while distant floor areas stay unchanged.
+- `contact_shadows`: a box that casts no shadow map shadow still darkens the floor
+  next to it with screen-space contact shadows, at all three shadow lengths.
 - `glow`: all five blend modes (`ADDITIVE`, `SCREEN`, `SOFTLIGHT`, `REPLACE`,
   `MIX`) across levels 0..2 with `glow_map` unset, checking brightness
   increase near a bright HDR quad and monotonic falloff with distance.

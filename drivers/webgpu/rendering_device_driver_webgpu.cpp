@@ -2094,7 +2094,28 @@ void RenderingDeviceDriverWebGPU::_texture_free(TextureID p_texture) {
 }
 
 RDD::TextureSamples RenderingDeviceDriverWebGPU::texture_get_nearest_supported_samples(const TextureFormat &p_format) {
-	return webgpu_sample_count(p_format.samples) > 1 ? TEXTURE_SAMPLES_4 : TEXTURE_SAMPLES_1;
+	if (webgpu_sample_count(p_format.samples) == 1) {
+		return TEXTURE_SAMPLES_1;
+	}
+	// Multisampled textures must be attachments and can't be storage textures.
+	const uint64_t attachment_bits = TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	if (!(p_format.usage_bits & attachment_bits) || (p_format.usage_bits & TEXTURE_USAGE_STORAGE_BIT) ||
+			!(texture_get_usages_supported_by_format(p_format.format, false) & attachment_bits)) {
+		return TEXTURE_SAMPLES_1;
+	}
+	switch (_format_to_wgpu(p_format.format)) {
+		case WGPUTextureFormat_R32Uint:
+		case WGPUTextureFormat_R32Sint:
+		case WGPUTextureFormat_RG32Float:
+		case WGPUTextureFormat_RG32Uint:
+		case WGPUTextureFormat_RG32Sint:
+		case WGPUTextureFormat_RGBA32Float:
+		case WGPUTextureFormat_RGBA32Uint:
+		case WGPUTextureFormat_RGBA32Sint:
+			return TEXTURE_SAMPLES_1;
+		default:
+			return TEXTURE_SAMPLES_4;
+	}
 }
 
 uint64_t RenderingDeviceDriverWebGPU::texture_get_allocation_size(TextureID p_texture) {

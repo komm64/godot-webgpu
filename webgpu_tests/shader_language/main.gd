@@ -38,6 +38,7 @@ func _ready() -> void:
 		{"name": "specialization_constants", "fn": _check_specialization_constants},
 		{"name": "matrix_ops", "fn": _check_matrix_ops},
 		{"name": "shared_and_atomics", "fn": _check_shared_and_atomics},
+		{"name": "workgroup_barrier", "fn": _check_workgroup_barrier},
 		{"name": "builtins", "fn": _check_builtins},
 		{"name": "control_flow", "fn": _check_control_flow},
 		{"name": "vectors", "fn": _check_vectors},
@@ -1453,6 +1454,27 @@ func _check_shared_and_atomics() -> void:
 	_rd.compute_list_bind_compute_pipeline(cl, pipe)
 	_rd.compute_list_bind_uniform_set(cl, uset, 0)
 	_rd.compute_list_dispatch(cl, 1, 1, 1)
+	_rd.compute_list_end()
+
+	_expect_buffer_specs(out_buf, specs)
+
+
+# A barrier after an early return that depends on the workgroup ID.
+func _check_workgroup_barrier() -> void:
+	var specs: Array[Dictionary] = []
+	for group in 4:
+		for lid in 4:
+			var value := 0 if group == 1 else group * 100 + (3 - lid) + 1
+			_add_u32(specs, "group %d lid %d" % [group, lid], value)
+
+	var shader := _load_shader("res://workgroup_barrier.glsl")
+	var pipe := _keep(_rd.compute_pipeline_create(shader))
+	var out_buf := _keep(_rd.storage_buffer_create(specs.size() * 4, _zero_bytes(specs.size() * 4)))
+	var uset := _keep(_rd.uniform_set_create([_uniform_storage_buffer(0, out_buf)], shader, 0))
+	var cl := _rd.compute_list_begin()
+	_rd.compute_list_bind_compute_pipeline(cl, pipe)
+	_rd.compute_list_bind_uniform_set(cl, uset, 0)
+	_rd.compute_list_dispatch(cl, 4, 1, 1)
 	_rd.compute_list_end()
 
 	_expect_buffer_specs(out_buf, specs)
