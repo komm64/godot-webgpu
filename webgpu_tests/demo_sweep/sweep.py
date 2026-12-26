@@ -157,6 +157,7 @@ FORWARD_PLUS_ONLY = {
 
 # Check projects for Forward+ features. They always run with Forward+.
 FORWARD_PLUS_CHECKS = {
+    "checks_camera_and_combined_effects",
     "checks_compositor_effects",
     "checks_godot_shaders",
     "checks_lights_and_materials",

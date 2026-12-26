@@ -1,14 +1,11 @@
 extends Node
-## Scene-level checks for global illumination, screen-space effects, temporal AA,
-## camera attributes, subsurface scattering, and 2D lighting in Forward+.
+## Scene-level checks for global illumination and screen-space effects in Forward+.
 ## Verifies effect direction and margin against effect-off baselines, unaffected
 ## distant regions, pixel finiteness/non-negativity, and clean restoration when
 ## switched off again.
 
 const ChecksScreenSpace := preload("res://checks_screen_space.gd")
 const ChecksGISky := preload("res://checks_gi_sky.gd")
-const ChecksCameraAA := preload("res://checks_camera_aa.gd")
-const Checks2DCombined := preload("res://checks_2d_combined.gd")
 
 # Draw each scene for at least 4 frames before readback so async web readback
 # settles and a SubViewport is never read in the frame it was created.
@@ -39,12 +36,6 @@ func _ready() -> void:
 		{"name": "sdfgi", "fn": ChecksGISky.check_sdfgi},
 		{"name": "voxel_gi", "fn": ChecksGISky.check_voxel_gi},
 		{"name": "reflection_probe_and_sky", "fn": ChecksGISky.check_reflection_probe_and_sky},
-		{"name": "depth_of_field", "fn": ChecksCameraAA.check_depth_of_field},
-		{"name": "taa_and_fsr2", "fn": ChecksCameraAA.check_taa_and_fsr2},
-		{"name": "fxaa_and_smaa", "fn": ChecksCameraAA.check_fxaa_and_smaa},
-		{"name": "subsurface_and_transmittance", "fn": ChecksCameraAA.check_subsurface_and_transmittance},
-		{"name": "lights_2d", "fn": Checks2DCombined.check_lights_2d},
-		{"name": "all_together", "fn": Checks2DCombined.check_all_together},
 	]
 
 	# Allow the main window to finish its initial frame before starting checks.
@@ -88,13 +79,15 @@ func _ready() -> void:
 		get_tree().quit(0 if _failed_checks.is_empty() else 1)
 
 
-func get_root() -> Node:
-	return _check_root
-
-
 func wait_frames(count: int = SETTLE_FRAMES) -> void:
 	for _i in range(count):
 		await RenderingServer.frame_post_draw
+
+
+# SDFGI has a compute shader with 8x8x8 invocations per workgroup. Vulkan and WebGPU
+# only guarantee 128 and 256, and SwiftShader offers no more than 256.
+func supports_sdfgi() -> bool:
+	return RenderingServer.get_rendering_device().limit_get(RenderingDevice.LIMIT_MAX_COMPUTE_WORKGROUP_INVOCATIONS) >= 512
 
 
 func skip_check(reason: String) -> void:
@@ -234,12 +227,6 @@ func make_quad_mesh(w: float, h: float) -> QuadMesh:
 	return q
 
 
-func make_solid_image(w: int, h: int, fmt: Image.Format, col: Color) -> Image:
-	var img := Image.create(w, h, false, fmt)
-	img.fill(col)
-	return img
-
-
 func fmt_color(c: Color) -> String:
 	return "(%.4f, %.4f, %.4f, %.4f)" % [c.r, c.g, c.b, c.a]
 
@@ -347,45 +334,6 @@ func expect_images_close(
 	return true
 
 
-func expect_images_mean_close(
-	case_name: String, img_a: Image, img_b: Image, max_mean: float
-) -> bool:
-	if not expect_image_valid(case_name, img_a) or not expect_image_valid(case_name, img_b):
-		return false
-	if img_a.get_size() != img_b.get_size():
-		record_error(case_name, str(img_a.get_size()), str(img_b.get_size()))
-		return false
-	var w := img_a.get_width()
-	var h := img_a.get_height()
-	var sum_diff := 0.0
-	for y in range(h):
-		for x in range(w):
-			var a := img_a.get_pixel(x, y)
-			var b := img_b.get_pixel(x, y)
-			sum_diff += (absf(a.r - b.r) + absf(a.g - b.g) + absf(a.b - b.b)) / 3.0
-	var mean_diff := sum_diff / float(w * h)
-	if mean_diff > max_mean:
-		record_error(case_name, "mean diff %.5f" % mean_diff, "<= %.5f" % max_mean)
-		return false
-	return true
-
-
-func expect_size(case_name: String, img: Image, expected: Vector2i) -> bool:
-	if not expect_image_valid(case_name, img):
-		return false
-	var got := img.get_size()
-	if got != expected:
-		record_error(case_name, str(got), str(expected))
-		return false
-	return true
-
-
-func expect_int(case_name: String, got: int, expected: int) -> void:
-	_assertions_run += 1
-	if got != expected:
-		record_error(case_name, str(got), str(expected))
-
-
 func expect_true(case_name: String, cond: bool, got_text: String, expected_text: String) -> void:
 	_assertions_run += 1
 	if not cond:
@@ -406,14 +354,3 @@ func expect_color_rgb(
 			fmt_color(got),
 			"%s (tol %.4f)" % [fmt_color(expected), tol]
 		)
-
-
-func expect_pixel_rgb(
-	case_name: String, img: Image, x: int, y: int, expected: Color, tol: float = TOL_8BIT
-) -> void:
-	if not expect_image_valid(case_name, img):
-		return
-	if x < 0 or y < 0 or x >= img.get_width() or y >= img.get_height():
-		record_error(case_name, "oob (%d,%d) in %s" % [x, y, str(img.get_size())], "in bounds")
-		return
-	expect_color_rgb(case_name, img.get_pixel(x, y), expected, tol)

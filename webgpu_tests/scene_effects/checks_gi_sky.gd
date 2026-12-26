@@ -21,6 +21,10 @@ const PROBE_FAR_TOL := 0.02
 
 
 static func check_sdfgi(ctx) -> void:
+	if not ctx.supports_sdfgi():
+		ctx.skip_check("SDFGI needs 512 compute invocations per workgroup")
+		return
+
 	# Emissive green box hovering over a matte white floor; SDFGI lights the floor green.
 	var vp: SubViewport = ctx.make_viewport(Vector2i(96, 64))
 	var bg := Color(0.05, 0.05, 0.08, 1.0)
@@ -229,7 +233,8 @@ void sky() { COLOR = sky_col; }
 		var sky := Sky.new()
 		sky.sky_material = sky_mat
 		sky.process_mode = pm["mode"]
-		sky.radiance_size = Sky.RADIANCE_SIZE_256
+		# Real-time mode always uses 256. The other modes are slow at that size on SwiftShader.
+		sky.radiance_size = Sky.RADIANCE_SIZE_256 if pm["mode"] == Sky.PROCESS_MODE_REALTIME else Sky.RADIANCE_SIZE_64
 		sky_mat.set_shader_parameter("sky_col", pm["col"])
 
 		env_sky.sky = sky

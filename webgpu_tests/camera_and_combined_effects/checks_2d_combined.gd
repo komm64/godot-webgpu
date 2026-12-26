@@ -379,7 +379,7 @@ static func check_all_together(ctx) -> void:
 	env.volumetric_fog_length = 20.0
 	env.volumetric_fog_temporal_reprojection_enabled = false
 
-	env.sdfgi_enabled = true
+	env.sdfgi_enabled = ctx.supports_sdfgi()
 	env.sdfgi_read_sky_light = false
 	env.sdfgi_cascades = 4
 	env.sdfgi_min_cell_size = 0.25
