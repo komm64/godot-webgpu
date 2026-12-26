@@ -37,7 +37,7 @@ TEST_FORCE_LINK(test_shader_baker)
 #if defined(TOOLS_ENABLED) && defined(VULKAN_ENABLED) && defined(MODULE_GLSLANG_ENABLED)
 #include "core/io/marshalls.h"
 #include "drivers/vulkan/rendering_shader_container_vulkan.h"
-#include "editor/export/shader_baker_export_plugin.h"
+#include "editor/export/shader_baker/shader_baker_export_plugin.h"
 
 namespace TestShaderBaker {
 
