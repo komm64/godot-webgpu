@@ -13,8 +13,9 @@ import subprocess
 import tempfile
 
 
-def run(editor, root, *, bake, headless=False):
-    project = root / ("headless" if headless else "forward") / ("enabled" if bake else "disabled")
+def run(editor, root, *, bake, method=None):
+    """Export with the given editor renderer; None is headless."""
+    project = root / (method or "headless") / ("enabled" if bake else "disabled")
     project.mkdir(parents=True)
     (project / "project.godot").write_text(
         'config_version=5\n[application]\nconfig/name="Baker renderer selection"\nrun/main_scene="res://main.tscn"\n'
@@ -35,14 +36,14 @@ def run(editor, root, *, bake, headless=False):
         encoding="utf-8",
     )
     pack = root / (project.parent.name + "-" + project.name + ".pck")
-    args = ["--headless"] if headless else ["--rendering-method", "forward_plus"]
+    args = ["--rendering-method", method] if method else ["--headless"]
     p = subprocess.run(
         [editor, *args, "--audio-driver", "Dummy", "--path", project, "--export-pack", "Web", pack],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600,
     )
-    assert p.returncode == 0 and pack.is_file(), p.stdout
+    assert p.returncode == 0 and pack.is_file(), f"Exit code {p.returncode}\n{p.stdout}"
     canvas = re.search(rb"shader_cache/CanvasShaderRD/[^\0]+\.webgpu\.cache", pack.read_bytes())
-    assert bool(canvas) == (bake and not headless), f"Baked canvas shaders in the pack: {bool(canvas)}\n{p.stdout}"
+    assert bool(canvas) == (bake and method == "mobile"), f"Baked canvas shaders in the pack: {bool(canvas)}\n{p.stdout}"
     return p.stdout
 
 
@@ -53,13 +54,13 @@ def main():
     editor = args.editor.resolve()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        log = run(editor, root, bake=True, headless=True)
-        assert "Shader baker requires a RenderingDevice renderer" in log, log
-        log = run(editor, root, bake=True)
-        assert 'export uses the "mobile" renderer' in log and "--rendering-method mobile" in log, log
-        log = run(editor, root, bake=False)
-        assert "--rendering-method" not in log and "Shader baker requires" not in log, log
-    print("PASS: headless and mismatched exports warn, a mismatched one still packs canvas shaders, disabled baking stays quiet.")
+        for method in (None, "forward_plus"):
+            log = run(editor, root, bake=True, method=method)
+            assert "No shaders were baked" in log and "--rendering-method mobile" in log, log
+        for method, bake in (("mobile", True), ("forward_plus", False)):
+            log = run(editor, root, bake=bake, method=method)
+            assert "--rendering-method" not in log, log
+    print("PASS: headless and mismatched exports warn, a matching one bakes quietly, disabled baking stays quiet.")
 
 
 if __name__ == "__main__":
