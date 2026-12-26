@@ -33,6 +33,7 @@
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
+#include "core/os/os.h"
 #include "core/string/string_builder.h"
 #include "core/version.h"
 #include "editor/editor_node.h"
@@ -193,8 +194,21 @@ bool ShaderBakerExportPlugin::_initialize_cache_directory() {
 }
 
 bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportPlatform> &p_platform, const Vector<String> &p_features) {
+	const Ref<EditorExportPreset> preset = get_export_preset();
+	const String export_method = preset->get_project_setting("rendering/renderer/rendering_method");
+	const String editor_method = OS::get_singleton()->get_current_rendering_method();
+
 	if (!_is_active(p_features)) {
+		// Check the option, not the feature: the Web platform leaves the feature out when the renderers differ.
+		if (!preset->is_dedicated_server() && bool(preset->get("shader_baker/enabled")) && export_method != "gl_compatibility") {
+			WARN_PRINT(vformat("No shaders were baked. The export uses the \"%s\" renderer. Run the editor with --rendering-method %s and without --headless to bake them.", export_method, export_method));
+		}
 		return false;
+	}
+
+	// The scene shaders come from the running renderer, not from the export preset. Canvas and effect shaders are the same for every RenderingDevice renderer, so bake anyway.
+	if (export_method != "gl_compatibility" && editor_method != export_method) {
+		WARN_PRINT(vformat("The export uses the \"%s\" renderer but the editor runs \"%s\", so the project won't find the baked 3D scene shaders and compiles them at run time. Run the editor with --rendering-method %s to bake them.", export_method, editor_method, export_method));
 	}
 
 	if (!_initialize_container_format(p_platform, get_export_preset())) {

@@ -156,7 +156,8 @@ does not start. Send `Cache-Control: no-cache` for these files: browsers still
 cache them, but ask first whether they changed.
 
 **Baked shaders.** `shader_baker/enabled` is on by default in the Web preset.
-The editor must run with the renderer of the web export, or it bakes nothing.
+The editor must run with the renderer of the web export. Otherwise it warns
+and bakes nothing.
 A bake stores WGSL and its binding layout, so the browser skips that
 translation. Bakes are keyed by the engine commit: with an editor and a
 template from different commits, the browser translates the shaders again.
