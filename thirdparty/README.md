@@ -1125,6 +1125,8 @@ Patches:
   reachable SPIR-V operations, including when a texture is passed to a helper function.
 - `0029-uniform-copy-hooks-and-uses.patch` (Godot-specific): register the raw-uniform local copy hook
   only once per function and use typed per-function variable references instead of literal word matching.
+- `0030-scalar-uniform-word-crossings.patch` (Godot-specific): reconstruct simple scalar-layout root uniform
+  blocks as logical values and assemble vectors spanning more than one raw vec4.
 
 
 ## spirv-headers

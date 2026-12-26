@@ -474,11 +474,14 @@ RDD::BufferID RenderingDeviceDriverWebGPU::buffer_create(uint64_t p_size, BitFie
 	// MapRead only together with CopyDst, and without JSPI the read-back has to copy from the buffer.
 	const bool is_download = is_readback && !is_persistent && (uint64_t(p_usage) & ~uint64_t(BUFFER_USAGE_TRANSFER_TO_BIT)) == 0;
 
-	uint64_t aligned_size = STEPIFY(p_size, 4ULL);
+	// Packed uniform blocks are read as vec4<u32> words, including their final partial vec4.
+	// Only the physical allocation is padded; the logical RD buffer size stays p_size.
+	const uint64_t layout_align = p_usage.has_flag(BUFFER_USAGE_UNIFORM_BIT) ? 16ULL : 4ULL;
+	uint64_t aligned_size = STEPIFY(p_size, layout_align);
 	uint32_t slice_count = 1;
 	if (is_persistent) {
 		slice_count = MAX(1U, frame_count);
-		uint64_t min_align = 4ULL;
+		uint64_t min_align = layout_align;
 		if (limits.minUniformBufferOffsetAlignment > 0 && limits.minUniformBufferOffsetAlignment != WGPU_LIMIT_U32_UNDEFINED) {
 			min_align = MAX(min_align, uint64_t(limits.minUniformBufferOffsetAlignment));
 		}
