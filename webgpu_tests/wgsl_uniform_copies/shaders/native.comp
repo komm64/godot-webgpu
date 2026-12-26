@@ -1,0 +1,6 @@
+#version 450
+layout(local_size_x=1) in;
+layout(set=0,binding=0,std140) uniform NormalLayout { vec4 v; } u;
+layout(set=0,binding=1,std430) buffer Out { float v; } dst;
+float read_u(uint i) { return u.v[i]; }
+void main() { dst.v = read_u(gl_GlobalInvocationID.x & 3u); }

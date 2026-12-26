@@ -1,0 +1,16 @@
+#version 450
+layout(local_size_x=4) in;
+layout(push_constant,std430) uniform PackedFlags { uint flags[4]; } pc;
+layout(set=0,binding=0,std430) buffer Out { uint values[4]; } dst;
+shared uint scratch[8];
+void sync_group() {
+	if (pc.flags[0] != 0u) {
+		barrier();
+	}
+}
+void main() {
+	uint i = gl_LocalInvocationIndex;
+	scratch[i] = i + 10u;
+	sync_group();
+	dst.values[i] = scratch[(i + 1u) & 3u];
+}

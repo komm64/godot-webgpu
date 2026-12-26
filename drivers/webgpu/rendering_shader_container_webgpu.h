@@ -38,7 +38,7 @@ class RenderingShaderContainerWebGPU : public RenderingShaderContainer {
 
 public:
 	// Increase it whenever the layout of the data below or the WGSL conventions change.
-	static constexpr uint32_t FORMAT_VERSION = 18;
+	static constexpr uint32_t FORMAT_VERSION = 19;
 	// The shared loader accepts containers with an older format version, but this driver only reads
 	// its own layout. The version is part of the format so that every other version is refused.
 	static constexpr uint32_t FORMAT_MAGIC = 0x57475000 + FORMAT_VERSION; // 'WGP' + version

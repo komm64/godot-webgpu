@@ -1,0 +1,6 @@
+#version 450
+layout(local_size_x=1) in;
+layout(push_constant,std430) uniform Packed { float values[4]; } pc;
+layout(set=0,binding=0,std430) buffer Out { float v; } dst;
+float read_pc(uint i) { return pc.values[i]; }
+void main(){ dst.v = read_pc(gl_GlobalInvocationID.x & 3u); }

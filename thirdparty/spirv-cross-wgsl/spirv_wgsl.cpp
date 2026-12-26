@@ -164,8 +164,10 @@ string CompilerWGSL::compile()
 	analyze_texture_usage();
 	if (!depth_alias_bindings.empty())
 		analyze_definitions();
-	ir.for_each_typed_id<SPIRFunction>([&](uint32_t, SPIRFunction &func) {
-		func.fixup_hooks_in.push_back([this, &func]() { emit_uniform_copies(func); });
+	ir.for_each_typed_id<SPIRFunction>([&](uint32_t id, SPIRFunction &func) {
+		// The hooks belong to the parsed function and survive subsequent compile() calls.
+		if (uniform_copy_hooks.insert(id).second)
+			func.fixup_hooks_in.push_back([this, id]() { emit_uniform_copies(get<SPIRFunction>(id)); });
 	});
 
 	uint32_t pass_count = 0;
@@ -4289,19 +4291,65 @@ void CompilerWGSL::emit_uniform_block(const SPIRVariable &var, const string &att
 // A private copy of a uniform would not count as uniform, so barriers could not depend on it. A local one does.
 void CompilerWGSL::emit_uniform_copies(const SPIRFunction &func)
 {
+	if (uniform_loads.empty())
+		return;
+
 	std::set<uint32_t> used;
-	for (auto &block : func.blocks)
+	unordered_set<VariableID> accessed;
+	InterfaceVariableAccessHandler handler(*this, accessed);
+	auto mark = [&](uint32_t id) {
+		if (uniform_loads.count(id))
+			used.insert(id);
+	};
+
+	for (auto block_id : func.blocks)
 	{
-		for (auto &i : get<SPIRBlock>(block).ops)
+		auto &block = get<SPIRBlock>(block_id);
+		// Phi operands and return values have already been separated from block.ops by the parser.
+		for (auto &phi : block.phi_variables)
+			mark(phi.local_variable);
+		if (block.terminator == SPIRBlock::Return)
+			mark(block.return_value);
+
+		for (auto &i : block.ops)
 		{
+			auto op = static_cast<Op>(i.op);
 			auto *ops = stream(i);
-			for (uint32_t j = 0; j < i.length; j++)
-				if (uniform_loads.count(ops[j]))
-					used.insert(ops[j]);
+			// Inspect only this function, not its callees: each callee gets its own local copy.
+			// Use typed variable accesses, so literals (such as a GLSL.std.450 opcode) are not IDs.
+			if (!handler.handle(op, ops, i.length))
+				SPIRV_CROSS_THROW("Invalid SPIR-V while analyzing uniform copies.");
+
+			// Also cover pointer/value aliases not handled by InterfaceVariableAccessHandler.
+			switch (op)
+			{
+			case OpCopyLogical:
+			case OpInBoundsPtrAccessChain:
+				if (i.length >= 3)
+					mark(ops[2]);
+				break;
+
+			case OpCopyMemorySized:
+			case OpStore:
+				if (i.length >= 2)
+					mark(ops[1]);
+				break;
+
+			case OpVariable:
+				if (i.length >= 4)
+					mark(ops[3]);
+				break;
+
+			default:
+				break;
+			}
 		}
 	}
+	for (auto id : accessed)
+		mark(id);
+
 	for (uint32_t id : used)
-		statement("var ", to_name(id), " = ", uniform_loads[id], "();");
+		statement("var ", to_name(id), " = ", uniform_loads.at(id), "();");
 }
 
 void CompilerWGSL::emit_buffer_block(const SPIRVariable &var)
