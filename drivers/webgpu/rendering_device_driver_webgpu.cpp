@@ -4170,14 +4170,10 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 					}
 					if (src == dst) {
 						// WebGPU rejects copies within one buffer, also between separate ranges.
-						WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
-						desc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
-						desc.size = copy_size;
-						WGPUBuffer temporary = wgpuDeviceCreateBuffer(device, &desc);
-						ERR_FAIL_NULL_V(temporary, FAILED);
-						wgpuCommandEncoderCopyBufferToBuffer(r_state.encoder, src->gpu, src_off, temporary, 0, copy_size);
-						wgpuCommandEncoderCopyBufferToBuffer(r_state.encoder, temporary, 0, dst->gpu, dst_off, copy_size);
-						_retire_resource(RetiredResource::KIND_BUFFER, temporary, submitted_generation + 1);
+						const bool copied = copy_scratch.copy(device, r_state.encoder, src->gpu, src_off, dst_off, copy_size, submitted_generation + 1, [this](WGPUBuffer p_buffer, uint64_t p_generation) {
+							_retire_resource(RetiredResource::KIND_BUFFER, p_buffer, p_generation);
+						});
+						ERR_FAIL_COND_V_MSG(!copied, FAILED, "WebGPU: could not allocate a scratch buffer for a same-buffer copy.");
 					} else {
 						wgpuCommandEncoderCopyBufferToBuffer(r_state.encoder, src->gpu, src_off, dst->gpu, dst_off, copy_size);
 					}
@@ -6719,6 +6715,9 @@ RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 	while (!buffer_images.is_empty()) {
 		_free_buffer_image(buffer_images[0]->source);
 	}
+	copy_scratch.release([this](WGPUBuffer p_buffer, uint64_t p_generation) {
+		_retire_resource(RetiredResource::KIND_BUFFER, p_buffer, p_generation);
+	});
 	_push_ring_shutdown();
 	if (empty_bind_group) {
 		_retire_resource(RetiredResource::KIND_BIND_GROUP, empty_bind_group, submitted_generation);
