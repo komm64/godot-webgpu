@@ -134,8 +134,8 @@ A manual run of `komm64 WebGPU Release` builds and checks, but never publishes.
    [releases](https://github.com/komm64/godot-webgpu/releases) are for Godot
    4.7.2; a project saved with 4.8 needs a 4.8 template and editor.
 2. Set `rendering/renderer/rendering_method.web` to `forward_plus` or
-   `mobile`. The default is Compatibility, which the release templates do not
-   contain.
+   `mobile`. The default is Compatibility, which a template built with
+   `opengl3=no` does not contain.
 3. Set the template in the Web export preset. `variant/thread_support` and
    `variant/extensions_support` must match it.
 
