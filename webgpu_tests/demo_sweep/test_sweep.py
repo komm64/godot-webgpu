@@ -235,6 +235,21 @@ const GPUTextureUsage = {};
         self.assertIn("| gpu_bad | ok | 3 (0) | - | 1 | 0 | - | [gpu] validation error |", md)
         self.assertIn("| normal | ok | 3 (0) | - | 0 | 0 | - | - |", md)
 
+    def test_skipped_checks_in_summary(self):
+        lines = ["skipped: sdfgi: no device support", "skipped part: debug_draw: wireframe: not on the web"]
+        item = sweep.map_check_json(
+            {"frames": 3, "result": "Scene effects check: passed", "skipped_checks": lines}, self.root
+        )
+        self.assertEqual(item["skipped_checks"], lines)
+        self.assertEqual(sweep.map_check_json({"frames": 3}, self.root)["skipped_checks"], [])
+        row = dict(item, name="scene", export_ok=True)
+        self.assertFalse(sweep.is_failure(row))
+        sweep.write_summary_md(self.root, [row], None)
+        md = (self.root / "summary.md").read_text()
+        self.assertIn("Passed: **1** | Failed: **0**", md)
+        for line in lines:
+            self.assertIn(f"- scene: {line}", md)
+
     def test_check_result_evaluation(self):
         runner = Path(__file__).with_name("check.mjs").read_text()
         code = runner[runner.index("const WARNING_RE ="):runner.index("// A leak:")] + """
@@ -290,6 +305,16 @@ assert.deepEqual(out.first_errors.slice(0, 3), [
     'FAILED: a: got 1 expected 2',
     'FAILED: b: got 3 expected 4',
 ]);
+
+// Skipped checks are listed and are no failures.
+const skippedLines = ['skipped: sdfgi: no support', 'skipped part: debug_draw: wireframe: not on the web'];
+for (const line of skippedLines) assert.match(line, SKIPPED_LINE_RE);
+for (const line of ['ok: skipped', 'FAILED: skipped: a', 'skipped']) assert.doesNotMatch(line, SKIPPED_LINE_RE);
+out = evaluateErrors({ expectResult: true, resultLine: 'Scene effects check: passed', skippedLines });
+assert.equal(out.js_errors, 0);
+assert.deepEqual(out.skipped_checks, skippedLines);
+assert.deepEqual(out.first_errors, []);
+assert.deepEqual(evaluateErrors({ skippedLines }).skipped_checks, []);
 
 // Missing result line is a failure with the expected message first.
 out = evaluateErrors({

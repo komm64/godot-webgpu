@@ -259,6 +259,8 @@ const FALLBACK_RE = /Defaulting to Mobile renderer/;
 const ENGINE_ERROR_RE = /^ERROR:/;
 const RESULT_RE = / check: (passed|FAILED)/;
 const FAILED_LINE_RE = /^FAILED:/;
+// Checks, or parts of one, that a check project left out. They are no failures.
+const SKIPPED_LINE_RE = /^skipped( part)?:/;
 
 function classify(messages, downgradeBefore = 0) {
   const out = { errors: [], warnings: [], env: [], gpu: [] };
@@ -293,6 +295,7 @@ function evaluateErrors({
   resultLine = null,
   resultErrorIdx = 0,
   failedLines = [],
+  skippedLines = [],
 }) {
   const match = expectResult && resultLine ? RESULT_RE.exec(resultLine) : null;
   const passed = Boolean(match && match[1] === 'passed');
@@ -335,6 +338,7 @@ function evaluateErrors({
     warnings: warnings.length,
     first_errors: firstErrors,
     result: expectResult ? resultLine : null,
+    skipped_checks: expectResult ? skippedLines : [],
   };
 }
 
@@ -486,6 +490,7 @@ async function main() {
   const jsErrors = [];
   const uncaughtErrors = [];
   const failedLines = [];
+  const skippedLines = [];
   let resultLine = null;
   let resultAt = null;
   let resultErrorIdx = 0;
@@ -507,6 +512,8 @@ async function main() {
           resultErrorIdx = jsErrors.length;
         } else if (FAILED_LINE_RE.test(text)) {
           failedLines.push(text.slice(0, 300));
+        } else if (SKIPPED_LINE_RE.test(text)) {
+          skippedLines.push(text.slice(0, 300));
         }
       }
       if (params.type === 'error' || params.type === 'assert') {
@@ -696,6 +703,7 @@ async function main() {
     resultLine,
     resultErrorIdx,
     failedLines,
+    skippedLines,
   });
 
   const output = {
@@ -708,6 +716,7 @@ async function main() {
     warnings: verdict.warnings,
     first_errors: verdict.first_errors,
     result: verdict.result,
+    skipped_checks: verdict.skipped_checks,
     shot: shotWritten,
     shot_source: shotWritten ? (canvasSource || 'compositor') : null,
     gpu_live: sweep.live || null,
