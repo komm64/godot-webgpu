@@ -3,10 +3,10 @@
 Godot Engine with a WebGPU rendering driver for web exports, tracking
 upstream **stable** releases.
 
-| Branch | Based on |
-|---|---|
-| `4.7` | Godot 4.7.2-stable |
-| `4.8` | Godot 4.8-stable |
+| Branch | Based on | Releases |
+|---|---|---|
+| [`4.7`](https://github.com/komm64/godot-webgpu/tree/4.7) | Godot 4.7.2-stable | `v4.7.2-webgpu.*` |
+| [`4.8`](https://github.com/komm64/godot-webgpu/tree/4.8) | Godot 4.8-stable | none yet, [open checks](https://github.com/komm64/godot-webgpu/issues/249) |
 
 The goal is a complete WebGPU driver for current stable Godot releases, with
 as small a diff from upstream as possible. The
@@ -78,7 +78,7 @@ from `v4.7.2-webgpu.18` contain the new driver.
   integration. His 165 commits are in the history unchanged, with their
   original hashes and authorship.
 - **[Shane Gadsby](https://github.com/Shane-Gadsby)** adapted that driver to
-  the Godot 4.8 `RenderingDeviceDriver` interface
+  the Godot 4.7 `RenderingDeviceDriver` interface
   ([Shane-Gadsby/godotwebgpu](https://github.com/Shane-Gadsby/godotwebgpu)).
   The history keeps the authorship of this work.
 - Godot Engine is developed by the
@@ -129,12 +129,13 @@ A manual run of `komm64 WebGPU Release` builds and checks, but never publishes.
 
 ## Using it
 
-1. Download a template and the Windows editor of the same
-   [Release](https://github.com/komm64/godot-webgpu/releases),
-   `v4.7.2-webgpu.18` or later, or build both from one commit.
+1. Build a template and the editor from one commit of this branch. It has no
+   release yet. The published
+   [releases](https://github.com/komm64/godot-webgpu/releases) are for Godot
+   4.7.2; a project saved with 4.8 needs a 4.8 template and editor.
 2. Set `rendering/renderer/rendering_method.web` to `forward_plus` or
-   `mobile`. The default is Compatibility, which the release templates do not
-   contain.
+   `mobile`. The default is Compatibility, which a template built with
+   `opengl3=no` does not contain.
 3. Set the template in the Web export preset. `variant/thread_support` and
    `variant/extensions_support` must match it.
 
