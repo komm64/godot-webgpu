@@ -1,0 +1,20 @@
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, scalar) uniform ScalarHost {
+	float a;
+	uint b;
+	int c;
+	vec3 cross_vector;
+	uint tail;
+} u;
+layout(set = 0, binding = 1, std430) buffer Results { uint words[7]; } dst;
+void main() {
+	dst.words[0] = floatBitsToUint(u.a);
+	dst.words[1] = u.b;
+	dst.words[2] = uint(u.c);
+	dst.words[3] = floatBitsToUint(u.cross_vector.x);
+	dst.words[4] = floatBitsToUint(u.cross_vector.y);
+	dst.words[5] = floatBitsToUint(u.cross_vector.z);
+	dst.words[6] = u.tail;
+}

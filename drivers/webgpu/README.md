@@ -272,6 +272,7 @@ The patch numbers below correspond to `thirdparty/spirv-cross-wgsl/patches/`.
 | 0027 | Return 0 for an empty signed bit field, which Metal can return as -1. |
 | 0028 | Tell fetched textures from sampled ones, also through function calls. |
 | 0029 | Copy a rebuilt uniform once per function, and only where it is used. |
+| 0030 | Reconstruct simple scalar-layout uniform roots and vectors crossing raw vec4 boundaries. |
 
 **Binding allocation.** The driver uses at most four groups. The container
 assigns dense binding numbers within each set across stages. Push constants

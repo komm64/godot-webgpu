@@ -249,6 +249,7 @@ protected:
 	std::string uniform_value(const std::string &raw, uint32_t type_id, uint32_t offset, bool transpose);
 	void emit_uniform_block(const SPIRVariable &var, const std::string &attributes);
 	void emit_uniform_copies(const SPIRFunction &func);
+	std::unordered_set<uint32_t> scalar_uniform_layouts; // Root structs reconstructed from scalar-layout host words.
 	std::unordered_map<uint32_t, std::string> uniform_loads; // Functions that read a uniform with a raw host layout.
 	std::unordered_set<uint32_t> uniform_copy_hooks; // Function IDs whose fixup hook is already installed.
 	void emit_push_constant_block(const SPIRVariable &var) override;
@@ -322,6 +323,7 @@ private:
 	                                       const std::function<void(const std::string &)> &emit_case);
 	void emit_struct_wgsl(SPIRType &type);
 	void prepare_buffer_layouts();
+	void find_scalar_uniform_layouts();
 	uint32_t build_padded_physical_type(uint32_t type_id, bool transpose);
 	uint32_t struct_padded_size(uint32_t struct_type_id);
 	void wgsl_layout(uint32_t type_id, bool transpose, uint32_t &align, uint32_t &size);

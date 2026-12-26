@@ -1,0 +1,15 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(push_constant, std430) uniform Packed {
+	vec2 values[2];
+	vec2 tail;
+} pc;
+layout(set = 0, binding = 0, std430) buffer Results { uint words[6]; } dst;
+void main() {
+	dst.words[0] = floatBitsToUint(pc.values[0][0]);
+	dst.words[1] = floatBitsToUint(pc.values[0][1]);
+	dst.words[2] = floatBitsToUint(pc.values[1][0]);
+	dst.words[3] = floatBitsToUint(pc.values[1][1]);
+	dst.words[4] = floatBitsToUint(pc.tail.x);
+	dst.words[5] = floatBitsToUint(pc.tail.y);
+}

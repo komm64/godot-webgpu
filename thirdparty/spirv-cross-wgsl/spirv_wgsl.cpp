@@ -160,6 +160,7 @@ string CompilerWGSL::compile()
 	analyze_16bit_integers();
 	analyze_workgroup_uniform_loads();
 	prepare_buffer_layouts();
+	find_scalar_uniform_layouts();
 	analyze_active_resources();
 	analyze_texture_usage();
 	if (!depth_alias_bindings.empty())
@@ -2983,6 +2984,72 @@ void CompilerWGSL::prepare_buffer_layouts()
 	}
 }
 
+// A root, read-only block of 32-bit scalars and vectors may have scalar-layout offsets
+// that cannot appear in a WGSL struct declaration. Reconstruct a logical value instead.
+// Do not change physical layouts of nested, array, storage or interface structs.
+void CompilerWGSL::find_scalar_uniform_layouts()
+{
+	scalar_uniform_layouts.clear();
+	auto is_uniform = [&](const SPIRVariable &var, const SPIRType &type) {
+		return type.basetype == SPIRType::Struct && type.array.empty() &&
+		       (var.storage == StorageClassPushConstant ||
+		        (var.storage == StorageClassUniform && has_decoration(type.self, DecorationBlock) &&
+		         !has_decoration(type.self, DecorationBufferBlock)));
+	};
+
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, const SPIRVariable &var) {
+		auto &type = get<SPIRType>(var.basetype);
+		if (!is_uniform(var, type))
+			return;
+
+		bool needs_raw = false;
+		uint32_t end = 0;
+		for (uint32_t i = 0; i < type.member_types.size(); i++)
+		{
+			auto &member = get<SPIRType>(type.member_types[i]);
+			if (member.pointer || !member.array.empty() || member.columns != 1 || member.width != 32 ||
+			    (member.basetype != SPIRType::UInt && member.basetype != SPIRType::Int &&
+			     member.basetype != SPIRType::Float) ||
+			    !has_member_decoration(type.self, i, DecorationOffset))
+				return;
+			uint32_t align, size;
+			wgsl_layout(type.member_types[i], false, align, size);
+			uint32_t offset = get_member_decoration(type.self, i, DecorationOffset);
+			uint32_t natural = round_up(end, align);
+			// Keep the native layout if emit_struct_wgsl can represent it, including @size padding.
+			if (offset != natural && (offset < natural || i == 0 || offset % align != 0))
+				needs_raw = true;
+			end = offset + size;
+		}
+		if (needs_raw)
+			scalar_uniform_layouts.insert(type.self);
+	});
+
+	if (scalar_uniform_layouts.empty())
+		return;
+
+	// The same SPIR-V type may also be used as a physical layout elsewhere. Leave those
+	// cases to the existing layout validation rather than silently changing another binding.
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, const SPIRVariable &var) {
+		auto &type = get<SPIRType>(var.basetype);
+		if (type.basetype == SPIRType::Struct && var.storage != StorageClassFunction && !is_uniform(var, type))
+			scalar_uniform_layouts.erase(type.self);
+	});
+	ir.for_each_typed_id<SPIRType>([&](uint32_t, const SPIRType &type) {
+		if (type.basetype != SPIRType::Struct)
+			return;
+		if (!type.array.empty() || (type.pointer && type.storage == StorageClassPhysicalStorageBuffer))
+			scalar_uniform_layouts.erase(type.self);
+		if (!type.pointer)
+			for (auto member : type.member_types)
+			{
+				auto &member_type = get<SPIRType>(member);
+				if (member_type.basetype == SPIRType::Struct)
+					scalar_uniform_layouts.erase(member_type.self);
+			}
+	});
+}
+
 string CompilerWGSL::convert_row_major_matrix(string exp_str, const SPIRType &exp_type, uint32_t physical_type_id,
                                               bool is_packed, bool relaxed)
 {
@@ -3166,7 +3233,8 @@ void CompilerWGSL::emit_struct_wgsl(SPIRType &type)
 	type.member_name_cache.clear();
 
 	uint32_t member_count = uint32_t(type.member_types.size());
-	bool has_offsets = member_count > 0 && has_member_decoration(type.self, 0, DecorationOffset);
+	bool has_offsets = member_count > 0 && has_member_decoration(type.self, 0, DecorationOffset) &&
+	                   !scalar_uniform_layouts.count(type.self);
 
 	// Compute @size attributes required to match the SPIR-V member offsets.
 	SmallVector<uint32_t> size_attrs(member_count);
@@ -4247,9 +4315,24 @@ string CompilerWGSL::uniform_value(const string &raw, uint32_t type_id, uint32_t
 		uint32_t stride = column.vecsize == 3 ? 16 : column.vecsize * 4;
 		for (uint32_t i = 0; i < count; i++, offset += stride)
 		{
-			string value = join(raw, "[", offset / 16, "]");
-			if (column.vecsize < 4)
-				value += "." + string("xyzw").substr(offset % 16 / 4, column.vecsize);
+			uint32_t word = offset / 4;
+			uint32_t component = word % 4;
+			string value;
+			if (component + column.vecsize <= 4)
+			{
+				value = join(raw, "[", word / 4, "]");
+				if (column.vecsize < 4)
+					value += "." + string("xyzw").substr(component, column.vecsize);
+			}
+			else
+			{
+				// Scalar layout can place a vector across two vec4s. Assemble the individual
+				// words before bitcasting, without truncating or reading the wrong components.
+				value = join("vec", column.vecsize, "u(");
+				for (uint32_t r = 0; r < column.vecsize; r++)
+					value += join(r ? ", " : "", raw, "[", (word + r) / 4, "].", string("xyzw").substr((word + r) % 4, 1));
+				value += ")";
+			}
 			if (column.basetype != SPIRType::UInt)
 				value = join("bitcast<", type_to_glsl(column), ">(", value, ")");
 			if (count == 1)
@@ -4265,22 +4348,30 @@ void CompilerWGSL::emit_uniform_block(const SPIRVariable &var, const string &att
 	auto &type = get<SPIRType>(var.basetype);
 	string name = to_name(var.self);
 	string decl = type_to_glsl(type, var.self);
-	if (valid_uniform_layout(type.self))
+	bool scalar_layout = scalar_uniform_layouts.count(type.self) != 0;
+	if (!scalar_layout && valid_uniform_layout(type.self))
 	{
 		statement(attributes, "var<uniform> ", name, " : ", decl, ";");
 		return;
 	}
 
 	// Preserve the host layout without requiring uniform_buffer_standard_layout.
-	uint32_t align, size;
-	wgsl_layout(type.self, false, align, size);
+	size_t host_size;
+	if (scalar_layout)
+		host_size = get_declared_struct_size(get<SPIRType>(type.self));
+	else
+	{
+		uint32_t align, size;
+		wgsl_layout(type.self, false, align, size);
+		host_size = size;
+	}
 	string raw = name + "_raw", load = name + "_load";
 	for (auto *unique : { &raw, &load })
 	{
 		ParsedIR::sanitize_underscores(*unique);
 		update_name_cache(resource_names, block_names, *unique);
 	}
-	statement(attributes, "var<uniform> ", raw, " : array<vec4<u32>, ", round_up(size, 16) / 16, ">;");
+	statement(attributes, "var<uniform> ", raw, " : array<vec4<u32>, ", (host_size + 15) / 16, ">;");
 	statement("fn ", load, "() -> ", decl);
 	begin_scope();
 	statement("return ", uniform_value(raw, type.self, 0, false), ";");
