@@ -26,7 +26,7 @@ static func _make_quadrant_image(
 	return img
 
 
-static func check_rich_text(ctx) -> void:
+static func check_rich_text(ctx) -> bool:
 	var vp: SubViewport = ctx.make_viewport(Vector2i(256, 96))
 	ctx.add_rect(vp, Vector2.ZERO, Vector2(256, 96), Color.BLACK)
 
@@ -87,7 +87,7 @@ static func check_rich_text(ctx) -> void:
 
 	var img_all: Image = await ctx.read_viewport(vp)
 	if not ctx.expect_image_valid("rtl_all_image", img_all):
-		return
+		return true
 
 	var count_top := func(img: Image) -> Dictionary:
 		var red_n := 0
@@ -159,9 +159,10 @@ static func check_rich_text(ctx) -> void:
 	ctx.expect_int("rtl_visible_chars_hides_green", c_vis["green"], 0)
 	ctx.expect_int("rtl_visible_chars_hides_bg", c_vis["bg"], 0)
 	ctx.expect_int("rtl_visible_chars_hides_image", c_vis["img"], 0)
+	return true
 
 
-static func check_style_boxes(ctx) -> void:
+static func check_style_boxes(ctx) -> bool:
 	var vp: SubViewport = ctx.make_viewport(Vector2i(256, 112))
 	ctx.add_rect(vp, Vector2.ZERO, Vector2(256, 112), Color.BLACK)
 
@@ -279,7 +280,7 @@ static func check_style_boxes(ctx) -> void:
 
 	var img: Image = await ctx.read_viewport(vp)
 	if not ctx.expect_image_valid("style_boxes_image", img):
-		return
+		return true
 
 	# (a) Rounded corner clipped, interior, border, and AA intermediate pixels on corner arc.
 	ctx.expect_pixel_rgb("sb_round_corner_clipped", img, 9, 9, Color.BLACK)
@@ -361,6 +362,7 @@ static func check_style_boxes(ctx) -> void:
 	ctx.expect_pixel_rgb("sb_hline_off", img, 56, 72, Color.BLACK)
 	ctx.expect_pixel_rgb("sb_vline_on", img, 121, 84, col_vline)
 	ctx.expect_pixel_rgb("sb_vline_off", img, 112, 84, Color.BLACK)
+	return true
 
 
 static func _has_color_in_rect(
@@ -378,7 +380,7 @@ static func _has_color_in_rect(
 	return false
 
 
-static func check_draw_calls(ctx) -> void:
+static func check_draw_calls(ctx) -> bool:
 	var vp: SubViewport = ctx.make_viewport(
 		Vector2i(256, 196),
 		{
@@ -567,7 +569,7 @@ static func check_draw_calls(ctx) -> void:
 
 	var img: Image = await ctx.read_viewport(vp)
 	if not ctx.expect_image_valid("draw_calls_image", img):
-		return
+		return true
 
 	# Circles, arc, polyline, multiline, dashed line.
 	ctx.expect_pixel_rgb("circle_filled_in", img, 20, 20, col_circ_fill)
@@ -670,9 +672,10 @@ static func check_draw_calls(ctx) -> void:
 	ctx.expect_pixel_rgb("draw_multiline_colors_seg1", img, 184, 184, col_mlc_b)
 	ctx.expect_pixel_rgb("draw_texture_tl", img, 209, 173, q_tl)
 	ctx.expect_pixel_rgb("draw_texture_br", img, 211, 175, q_br)
+	return true
 
 
-static func check_gradients_and_generated_textures(ctx) -> void:
+static func check_gradients_and_generated_textures(ctx) -> bool:
 	# 1. GradientTexture1D (LDR + HDR), GradientTexture2D (linear repeat modes & radial),
 	# CurveTexture, AtlasTexture with margin, and mipmapped texture at quarter size.
 	var vp: SubViewport = ctx.make_viewport(Vector2i(256, 160))
@@ -785,7 +788,7 @@ static func check_gradients_and_generated_textures(ctx) -> void:
 
 	var img: Image = await ctx.read_viewport(vp)
 	if not ctx.expect_image_valid("gen_tex_image", img):
-		return
+		return true
 
 	# GradientTexture1D assertions.
 	ctx.expect_pixel_rgb("grad1d_left", img, 5, 12, Color(0.0, 0.0, 0.0), GRAD_TOL)
@@ -866,3 +869,4 @@ static func check_gradients_and_generated_textures(ctx) -> void:
 	ctx.expect_pixel_rgb("vptex_shown_left", img_dst, 24, 16, col_left)
 	ctx.expect_pixel_rgb("vptex_shown_right", img_dst, 40, 16, col_right)
 	ctx.expect_pixel_rgb("vptex_bg_right", img_dst, 56, 16, Color.BLACK)
+	return true

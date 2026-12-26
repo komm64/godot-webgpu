@@ -2,7 +2,7 @@ extends RefCounted
 ## Checks for Mobile colour buffers/range, lights/shadows, and transparency/order.
 
 
-static func check_colours(ctx) -> void:
+static func check_colours(ctx) -> bool:
 	# 1. Unshaded colours and background colour in an 8-bit viewport.
 	# In Mobile without use_hdr_2d, the 3D colour buffer is RGB10A2 UNORM scaled
 	# by luminance_multiplier = 2.0, so linear values up to 2.0 are preserved.
@@ -111,6 +111,7 @@ void sky() {
 		var img_sky: Image = await ctx.read_viewport(vp_sky)
 		var exp := Color(d.x * 0.5 + 0.5, d.y * 0.5 + 0.5, d.z * 0.5 + 0.5)
 		ctx.expect_pixel_rgb("sky_%s" % entry["name"], img_sky, 16, 16, exp, 0.02)
+	return true
 
 
 static func _make_lit_receiver_mat(emission_col: Color) -> StandardMaterial3D:
@@ -168,7 +169,7 @@ static func _make_shadow_scene(ctx, unlit_col: Color) -> Dictionary:
 	return {"vp": vp, "cam": cam, "receiver": receiver, "blocker": blocker}
 
 
-static func check_lights(ctx) -> void:
+static func check_lights(ctx) -> bool:
 	RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_HARD)
 	RenderingServer.positional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_HARD)
 
@@ -408,9 +409,10 @@ static func check_lights(ctx) -> void:
 		ctx.fmt_color(spot_lit),
 		"each channel > unlit + 0.25"
 	)
+	return true
 
 
-static func check_transparency_and_order(ctx) -> void:
+static func check_transparency_and_order(ctx) -> bool:
 	# 1. blend_mix, blend_add, blend_sub, blend_mul in a linear HDR 2D viewport.
 	# Using use_hdr_2d = true sets Mobile luminance_multiplier = 1.0 so multiplicative
 	# blending computes src * dst directly without UNORM luminance scaling.
@@ -523,3 +525,4 @@ void fragment() {
 	# left half around px=42 (discarded), right half around px=54 (kept).
 	ctx.expect_pixel_rgb("alpha_scissor_discarded", img_o, 42, 16, bg_ord)
 	ctx.expect_pixel_rgb("alpha_scissor_kept", img_o, 54, 16, col_sc)
+	return true

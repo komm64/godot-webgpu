@@ -16,12 +16,12 @@ const TOL_HDR := 0.015
 var _failed_checks: Array[String] = []
 var _current_name := ""
 var _current_errors: Array[String] = []
-var _current_skip := ""
 var _assertions_run := 0
 var _check_root: Node = null
 
 
 func _ready() -> void:
+	print("rendering method: ", RenderingServer.get_current_rendering_method())
 	var method := RenderingServer.get_current_rendering_method()
 	if method != "mobile":
 		print("Mobile renderer check: FAILED (rendering method is '%s', expected 'mobile')" % method)
@@ -47,26 +47,26 @@ func _ready() -> void:
 	for check in checks:
 		_current_name = check["name"]
 		_current_errors = []
-		_current_skip = ""
 		_assertions_run = 0
 
 		_check_root = Node.new()
 		_check_root.name = "Check_" + _current_name
 		add_child(_check_root)
 
-		await check["fn"].call(self)
+		# A run-time error ends a check early, and only a check that reached its end returns true.
+		var finished: Variant = await check["fn"].call(self)
+		if finished != true:
+			record_error("completion", "a check that stopped early", "a check that runs to its end")
 
-		if _current_skip.is_empty() and _assertions_run == 0 and _current_errors.is_empty():
+		if _assertions_run == 0 and _current_errors.is_empty():
 			record_error("setup", "no assertions executed", "at least one assertion")
 
-		if not _current_skip.is_empty():
-			print("skipped: %s: %s" % [_current_name, _current_skip])
-		elif _current_errors.is_empty():
-			print("ok: ", _current_name)
-		else:
+		if not _current_errors.is_empty():
 			for err_line in _current_errors:
 				print("FAILED: %s: %s" % [_current_name, err_line])
 			_failed_checks.append(_current_name)
+		else:
+			print("ok: ", _current_name)
 
 		if is_instance_valid(_check_root):
 			_check_root.queue_free()
@@ -89,10 +89,6 @@ func get_root() -> Node:
 func wait_frames(count: int = SETTLE_FRAMES) -> void:
 	for _i in range(count):
 		await RenderingServer.frame_post_draw
-
-
-func skip_check(reason: String) -> void:
-	_current_skip = reason
 
 
 func record_error(case_name: String, got_text: String, expected_text: String) -> void:
@@ -260,9 +256,9 @@ func expect_color_rgb(
 ) -> void:
 	_assertions_run += 1
 	if (
-		absf(got.r - expected.r) > tol
-		or absf(got.g - expected.g) > tol
-		or absf(got.b - expected.b) > tol
+		not (absf(got.r - expected.r) <= tol)
+		or not (absf(got.g - expected.g) <= tol)
+		or not (absf(got.b - expected.b) <= tol)
 	):
 		record_error(
 			case_name,
@@ -276,10 +272,10 @@ func expect_color_rgba(
 ) -> void:
 	_assertions_run += 1
 	if (
-		absf(got.r - expected.r) > tol
-		or absf(got.g - expected.g) > tol
-		or absf(got.b - expected.b) > tol
-		or absf(got.a - expected.a) > tol
+		not (absf(got.r - expected.r) <= tol)
+		or not (absf(got.g - expected.g) <= tol)
+		or not (absf(got.b - expected.b) <= tol)
+		or not (absf(got.a - expected.a) <= tol)
 	):
 		record_error(
 			case_name,

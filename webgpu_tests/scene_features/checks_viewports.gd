@@ -11,7 +11,7 @@ static func _add_rect(parent: Node, pos: Vector2, sz: Vector2, col: Color) -> Co
 	return r
 
 
-static func check_sub_viewports(ctx) -> void:
+static func check_sub_viewports(ctx) -> bool:
 	# 1. Several SubViewports of odd sizes alive at the same time.
 	var odd_specs: Array[Dictionary] = [
 		{"size": Vector2i(17, 13), "c0": Color(0.8, 0.2, 0.1, 1.0), "c1": Color(0.1, 0.7, 0.9, 1.0)},
@@ -127,9 +127,10 @@ void fragment() {
 		ctx.expect_pixel_rgb(
 			"hdr_2d_value", img_hdr, 11, 8, Color(2.5, 0.5, 0.25, 1.0), ctx.TOL_HDR
 		)
+	return true
 
 
-static func check_viewport_readback(ctx) -> void:
+static func check_viewport_readback(ctx) -> bool:
 	var sz := Vector2i(24, 16)
 	var c0 := Color(0.85, 0.2, 0.15, 1.0)
 	var c1 := Color(0.15, 0.8, 0.25, 1.0)
@@ -182,9 +183,10 @@ void fragment() {
 			ctx.expect_int("readhdr_%d_fmt" % i, imgh.get_format(), Image.FORMAT_RGBH)
 			ctx.expect_pixel_rgb("readhdr_%d_left" % i, imgh, 6, 8, hdr_c0, ctx.TOL_HDR)
 			ctx.expect_pixel_rgb("readhdr_%d_right" % i, imgh, 18, 8, hdr_c1, ctx.TOL_HDR)
+	return true
 
 
-static func check_texture_updates(ctx) -> void:
+static func check_texture_updates(ctx) -> bool:
 	# 1. ImageTexture.update and set_image with another size.
 	var col_init := Color(0.8, 0.2, 0.3, 1.0)
 	var col_upd := Color(0.2, 0.75, 0.4, 1.0)
@@ -494,3 +496,4 @@ void fragment() {
 		ctx.expect_pixel_rgba(
 			"fmt_%s_upd" % fc["name"], r_fmt1, i * tile + 4, 4, fc.get("exp1", fc["c1"]), fc["tol"]
 		)
+	return true

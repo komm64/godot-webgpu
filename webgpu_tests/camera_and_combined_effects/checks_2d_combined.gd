@@ -15,7 +15,7 @@ const LABEL_MIN_BG_PIXELS := 1000
 const COMBINED_FLAT_TOL := 0.12
 
 
-static func check_lights_2d(ctx) -> void:
+static func check_lights_2d(ctx) -> bool:
 	# 1. PointLight2D and DirectionalLight2D with LightOccluder2D shadows (NONE, PCF5, PCF13)
 	# and light masks.
 	var vp: SubViewport = ctx.make_viewport(Vector2i(128, 64))
@@ -323,13 +323,16 @@ void process() {
 		var img_lbl_msdf: Image = await ctx.read_viewport(vp_lbl)
 		ctx.expect_all_pixels_valid("label_msdf_valid", img_lbl_msdf)
 		check_label_pixels.call("label_msdf", img_lbl_msdf)
+	else:
+		ctx.skip_part("MSDF label", "the fallback font has no font data")
 
 	lbl.visible = false
 	var img_lbl_rest: Image = await ctx.read_viewport(vp_lbl)
 	ctx.expect_images_close("label_off_restored", img_lbl_rest, img_lbl_off, ctx.TOL_8BIT)
+	return true
 
 
-static func check_all_together(ctx) -> void:
+static func check_all_together(ctx) -> bool:
 	# SSAO, SSR, glow, fog, SDFGI, TAA, and shadows all enabled in one viewport resized
 	# through five sizes, read as linear half floats, which can hold NaN, infinity and
 	# negative values (an 8-bit picture cannot); at the end every pixel is valid and known flat areas are within
@@ -380,6 +383,8 @@ static func check_all_together(ctx) -> void:
 	env.volumetric_fog_temporal_reprojection_enabled = false
 
 	env.sdfgi_enabled = ctx.supports_sdfgi()
+	if not env.sdfgi_enabled:
+		ctx.skip_part("SDFGI", "it needs 512 compute invocations per workgroup")
 	env.sdfgi_read_sky_light = false
 	env.sdfgi_cascades = 4
 	env.sdfgi_min_cell_size = 0.25
@@ -484,3 +489,4 @@ static func check_all_together(ctx) -> void:
 	ctx.expect_all_pixels_valid("all_together_off_valid", img_off)
 	ctx.expect_color_rgb("all_together_off_flat_a", ctx.sample_avg(img_off, 14, 14, 2), flat_a_col.srgb_to_linear(), ctx.TOL_8BIT)
 	ctx.expect_color_rgb("all_together_off_flat_b", ctx.sample_avg(img_off, 114, 14, 2), flat_b_col.srgb_to_linear(), ctx.TOL_8BIT)
+	return true

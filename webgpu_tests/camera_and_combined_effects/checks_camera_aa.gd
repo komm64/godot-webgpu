@@ -33,7 +33,7 @@ static func _max_horiz_step(img: Image, x0: int, x1: int, y: int) -> float:
 	return best
 
 
-static func check_depth_of_field(ctx) -> void:
+static func check_depth_of_field(ctx) -> bool:
 	# 1. CameraAttributesPractical far blur: far edge softens, near edge stays sharp.
 	var vp: SubViewport = ctx.make_viewport(Vector2i(128, 64))
 	var env: Environment = ctx.make_flat_env(Color(0.05, 0.05, 0.05, 1.0))
@@ -153,11 +153,12 @@ void fragment() { ALBEDO = vec3(0.015, 0.015, 0.015); }
 	phys.auto_exposure_enabled = false
 	var img_ae_rest: Image = await ctx.read_viewport(vp_ae)
 	ctx.expect_images_close("auto_exp_off_restored", img_ae_rest, img_ae_off, ctx.TOL_8BIT)
+	return true
 
 
 static func _run_temporal_case(
 	ctx, label: String, vp_size: Vector2i, use_taa: bool, scaling_mode: int, scale: float, stable_tol: float
-) -> void:
+) -> bool:
 	var vp: SubViewport = ctx.make_viewport(vp_size)
 	var bg_col := Color(0.12, 0.22, 0.38, 1.0)
 	var fg_col := Color(0.85, 0.32, 0.18, 1.0)
@@ -214,16 +215,20 @@ static func _run_temporal_case(
 	vp.scaling_3d_scale = 1.0
 	var img_restored: Image = await ctx.read_viewport(vp, 8)
 	ctx.expect_images_close("%s_off_restored" % label, img_restored, img_off, ctx.TOL_8BIT)
+	return true
 
 
-static func check_taa_and_fsr2(ctx) -> void:
-	await _run_temporal_case(ctx, "taa", Vector2i(96, 64), true, Viewport.SCALING_3D_MODE_BILINEAR, 1.0, TAA_STABLE_TOL)
+static func check_taa_and_fsr2(ctx) -> bool:
+	if not await _run_temporal_case(ctx, "taa", Vector2i(96, 64), true, Viewport.SCALING_3D_MODE_BILINEAR, 1.0, TAA_STABLE_TOL):
+		return false
 	# FSR 2 builds an SPD luminance mip pyramid that needs internal size >= 128px on the long axis
 	# (256x128 at scale 0.5 -> 128x64 internal).
-	await _run_temporal_case(ctx, "fsr2", Vector2i(256, 128), false, Viewport.SCALING_3D_MODE_FSR2, 0.5, FSR2_STABLE_TOL)
+	if not await _run_temporal_case(ctx, "fsr2", Vector2i(256, 128), false, Viewport.SCALING_3D_MODE_FSR2, 0.5, FSR2_STABLE_TOL):
+		return false
+	return true
 
 
-static func check_fxaa_and_smaa(ctx) -> void:
+static func check_fxaa_and_smaa(ctx) -> bool:
 	var vp: SubViewport = ctx.make_viewport(Vector2i(64, 64))
 	var bg_col := Color(0.1, 0.15, 0.2, 1.0)
 	var fg_col := Color(0.9, 0.85, 0.8, 1.0)
@@ -285,9 +290,10 @@ static func check_fxaa_and_smaa(ctx) -> void:
 		vp.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
 		var img_rest: Image = await ctx.read_viewport(vp)
 		ctx.expect_images_close("%s_off_restored" % m["name"], img_rest, img_off, ctx.TOL_8BIT)
+	return true
 
 
-static func check_subsurface_and_transmittance(ctx) -> void:
+static func check_subsurface_and_transmittance(ctx) -> bool:
 	RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_HARD)
 	RenderingServer.sub_surface_scattering_set_quality(RenderingServer.SUB_SURFACE_SCATTERING_QUALITY_HIGH)
 	RenderingServer.sub_surface_scattering_set_scale(0.5, 0.05)
@@ -422,3 +428,4 @@ static func check_subsurface_and_transmittance(ctx) -> void:
 	smat.subsurf_scatter_transmittance_enabled = false
 	var img_tr_rest: Image = await ctx.read_viewport(vp_tr)
 	ctx.expect_images_close("transmit_off_restored", img_tr_rest, img_tr_off, ctx.TOL_8BIT)
+	return true

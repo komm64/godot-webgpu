@@ -38,7 +38,7 @@ static func _count_green_row_width(img: Image, row_y: int) -> int:
 	return count
 
 
-static func check_material_features(ctx) -> void:
+static func check_material_features(ctx) -> bool:
 	# 1. Rim on a sphere under directional lighting.
 	var vp_rim: SubViewport = ctx.make_viewport(Vector2i(64, 64))
 	ctx.add_world_env(vp_rim, ctx.make_flat_env(Color.BLACK))
@@ -624,9 +624,10 @@ static func check_material_features(ctx) -> void:
 		"near=%dpx far=%dpx" % [w_on_near, w_on_far],
 		"near >= 8 and |far - near| <= 1"
 	)
+	return true
 
 
-static func check_transparency_modes(ctx) -> void:
+static func check_transparency_modes(ctx) -> bool:
 	var bg := Color(0.05, 0.05, 0.1, 1.0)
 
 	# 1. Standard alpha blending.
@@ -819,9 +820,10 @@ static func check_transparency_modes(ctx) -> void:
 		exp_back = ctx.alpha_blend_srgb(exp_back, quad_cols[i], 0.5)
 	var img5_b: Image = await ctx.read_viewport(vp5)
 	ctx.expect_pixel_rgb("five_quads_from_neg_z", img5_b, 16, 16, exp_back)
+	return true
 
 
-static func check_next_pass_and_overlay(ctx) -> void:
+static func check_next_pass_and_overlay(ctx) -> bool:
 	var bg := Color(0.05, 0.05, 0.08, 1.0)
 
 	# 1. next_pass, material_overlay, and material_override against surface materials.
@@ -958,3 +960,4 @@ static func check_next_pass_and_overlay(ctx) -> void:
 	ctx.expect_pixel_rgb("stencil_xray_visible_half", img_xr, 26, 32, box_col)
 	ctx.expect_pixel_rgb("stencil_xray_occluded_half", img_xr, 38, 32, xray_col)
 	ctx.expect_pixel_rgb("stencil_xray_wall_outside", img_xr, 56, 32, wall_col)
+	return true

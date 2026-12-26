@@ -57,7 +57,7 @@ static func _setup_gpu_particles(
 		gp.draw_pass_1 = draw_mesh
 
 
-static func check_particles_3d_process(ctx) -> void:
+static func check_particles_3d_process(ctx) -> bool:
 	# 1. start()/process() writing TRANSFORM, COLOR, CUSTOM, VELOCITY; ACTIVE = false;
 	#    RESTART flags; INDEX, NUMBER, DELTA with fixed_fps; uniform + texture uniform.
 	var vp_sz := Vector2i(64, 48)
@@ -201,9 +201,10 @@ void process() {
 	ctx.expect_pixel_rgb("restart_flags_kept_color", img_f, pf_top.x, pf_top.y, emitted_col, ctx.TOL_HDR)
 	ctx.expect_pixel_rgb("restart_flags_mask_ok", img_f, pf_bot.x, pf_bot.y, Color(0.85, 0.4, 0.2), ctx.TOL_HDR)
 	ctx.expect_pixel_rgb("restart_flags_not_reset_pos", img_f, pf_wrong.x, pf_wrong.y, Color.BLACK, ctx.TOL_HDR)
+	return true
 
 
-static func check_particle_amounts(ctx) -> void:
+static func check_particle_amounts(ctx) -> bool:
 	# 1. 1 particle, runtime amount change to 4, amount_ratio, emitting off, one_shot + restart().
 	var vp_sz := Vector2i(64, 16)
 	var ortho := 2.0  # X in [-4, 4], Y in [-1, 1]; 4 slots at x = -3, -1, 1, 3 -> px x = 8, 24, 40, 56.
@@ -332,9 +333,10 @@ void process() {
 	for p in probes:
 		var exp_c := Color(float(p.x) / 99.0, float(p.y) / 49.0, 0.5)
 		ctx.expect_pixel_rgb("amount_5000_px_%d_%d" % [p.x, p.y], img5k, p.x, p.y, exp_c, ctx.TOL_HDR)
+	return true
 
 
-static func check_draw_order_and_passes(ctx) -> void:
+static func check_draw_order_and_passes(ctx) -> bool:
 	# 1. Draw order by INDEX vs VIEW_DEPTH with alpha blending.
 	# Particle 0: red (1, 0, 0, 0.5) closer at z=+0.5.
 	# Particle 1: blue (0, 0, 1, 0.5) farther at z=-0.5.
@@ -453,9 +455,10 @@ void process() {
 	gp_bb.transform_align = GPUParticles3D.TRANSFORM_ALIGN_Z_BILLBOARD
 	var img_bb_on: Image = await ctx.read_viewport(vp_bb)
 	ctx.expect_pixel_rgb("billboard_on_facing", img_bb_on, 16, 16, bb_col)
+	return true
 
 
-static func check_trails(ctx) -> void:
+static func check_trails(ctx) -> bool:
 	# RibbonTrailMesh (top row) and TubeTrailMesh (bottom row) behind a particle moving along +X.
 	var vp_sz := Vector2i(80, 40)
 	var ortho := 2.0  # X in [-2, 2], Y in [-1, 1], 20 px/unit.
@@ -536,3 +539,4 @@ void process() {
 	ctx.expect_pixel_rgb("ribbon_ahead_empty", img, ahead_x, rib_y, Color.BLACK)
 	ctx.expect_pixel_rgb("tube_ahead_empty", img, ahead_x, tub_y, Color.BLACK)
 	ctx.expect_pixel_rgb("trails_gap_empty", img, 40, gap_y, Color.BLACK)
+	return true

@@ -3,7 +3,7 @@ extends RefCounted
 ## and direct RenderingServer scene checks.
 
 
-static func check_canvas_transforms(ctx) -> void:
+static func check_canvas_transforms(ctx) -> bool:
 	var clear_zero := Color(0.0, 0.0, 0.0, 0.0)
 	var c_red := Color(0.9, 0.2, 0.2, 1.0)
 	var c_green := Color(0.15, 0.85, 0.3, 1.0)
@@ -98,9 +98,10 @@ static func check_canvas_transforms(ctx) -> void:
 	var img_ov_off: Image = await ctx.read_viewport(vp3)
 	ctx.expect_pixel_rgba("override_stretch_off_hit", img_ov_off, 12, 8, c_yellow)
 	ctx.expect_pixel_rgba("override_stretch_off_scaled_clear", img_ov_off, 24, 16, clear_zero)
+	return true
 
 
-static func check_container_and_window_scale(ctx) -> void:
+static func check_container_and_window_scale(ctx) -> bool:
 	var c_win_bg := Color(0.1, 0.1, 0.15, 1.0)
 	var c_left := Color(0.9, 0.2, 0.15, 1.0)
 	var c_right := Color(0.15, 0.8, 0.3, 1.0)
@@ -212,9 +213,10 @@ static func check_container_and_window_scale(ctx) -> void:
 	# Keep references live until the end of the check.
 	bg_rect.visible = true
 	scale_rect.visible = true
+	return true
 
 
-static func check_render_server_direct(ctx) -> void:
+static func check_render_server_direct(ctx) -> bool:
 	# Scene created, mutated, read back, and freed purely through RenderingServer calls.
 	var rs := RenderingServer
 	var bg_col := Color(0.1, 0.15, 0.25, 1.0)
@@ -366,3 +368,4 @@ void fragment() {
 	rs.free_rid(vp_rid)
 
 	await ctx.wait_frames(3)
+	return true

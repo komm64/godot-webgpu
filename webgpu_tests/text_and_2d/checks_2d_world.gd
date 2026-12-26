@@ -7,7 +7,7 @@ extends RefCounted
 const BACK_BUFFER_MIP_MEAN_TOL := 0.14
 
 
-static func check_tile_map(ctx) -> void:
+static func check_tile_map(ctx) -> bool:
 	# 1. TileSet made in code: flips, transpose, modulated alternative tile, runtime cell change.
 	var c_tl := Color(0.95, 0.15, 0.15, 1.0)
 	var c_tr := Color(0.15, 0.9, 0.2, 1.0)
@@ -164,9 +164,10 @@ static func check_tile_map(ctx) -> void:
 	var img3: Image = await ctx.read_viewport(vp3)
 	ctx.expect_pixel_rgb("tile_ysort_tile_over_behind_child", img3, 24, 24, col_tile)
 	ctx.expect_pixel_rgb("tile_ysort_front_child_over_tile", img3, 56, 24, col_front)
+	return true
 
 
-static func check_canvas_layers_and_cameras(ctx) -> void:
+static func check_canvas_layers_and_cameras(ctx) -> bool:
 	# 1. Camera2D zoom + rotation, and CanvasLayer offset/scale vs follow_viewport_enabled.
 	var vp1: SubViewport = ctx.make_viewport(Vector2i(128, 64))
 	# Background on layer -10 so it covers the whole viewport independent of Camera2D.
@@ -265,9 +266,10 @@ static func check_canvas_layers_and_cameras(ctx) -> void:
 	var img3: Image = await ctx.read_viewport(vp3)
 	ctx.expect_pixel_rgb("canvas_modulate_and_vis_layer_on", img3, 14, 16, Color(0.5, 0.25, 1.0))
 	ctx.expect_pixel_rgb("vis_layer_culled_by_mask", img3, 46, 16, Color.BLACK)
+	return true
 
 
-static func check_back_buffer(ctx) -> void:
+static func check_back_buffer(ctx) -> bool:
 	# Shared parameterized screen-reading shader to keep shader count minimal.
 	var screen_shader_code := """
 shader_type canvas_item;
@@ -365,9 +367,10 @@ void fragment() {
 	ctx.expect_pixel_rgb(
 		"bbc_mip_blurred_offcenter", img_mip, 20, 44, Color(0.5, 0.0, 0.5), BACK_BUFFER_MIP_MEAN_TOL
 	)
+	return true
 
 
-static func check_viewport_containers(ctx) -> void:
+static func check_viewport_containers(ctx) -> bool:
 	# 1. SubViewportContainer with stretch = true and stretch_shrink = 2.
 	var outer_vp: SubViewport = ctx.make_viewport(Vector2i(64, 64))
 	ctx.add_rect(outer_vp, Vector2.ZERO, Vector2(64, 64), Color.BLACK)
@@ -472,9 +475,10 @@ static func check_viewport_containers(ctx) -> void:
 	ctx.expect_true("snap_off_has_subpixel_blend", ns_mid >= 1, str(ns_mid), ">= 1")
 	ctx.expect_int("snap_on_no_subpixel_blend", sn_mid, 0)
 	ctx.expect_true("snap_on_sprite_visible", sn_white >= 2, str(sn_white), ">= 2")
+	return true
 
 
-static func check_many_batches(ctx) -> void:
+static func check_many_batches(ctx) -> bool:
 	# 3000 items with 8 textures, 3 materials, and 2 blend modes (MIX and ADD) in a known order
 	# over a 16x16 grid of 8x8 cells (256 cells). Every cell is checked against the exact colour
 	# simulated from all items drawn there in order.
@@ -557,7 +561,7 @@ void fragment() {
 
 	var img: Image = await ctx.read_viewport(vp)
 	if not ctx.expect_image_valid("many_batches_image", img):
-		return
+		return true
 
 	var wrong := 0
 	var first_bad := ""
@@ -568,9 +572,9 @@ void fragment() {
 		var exp := expected[cell]
 		var got := img.get_pixel(cx * cell_sz + 4, cy * cell_sz + 4)
 		if (
-			absf(got.r - exp.r) > tol
-			or absf(got.g - exp.g) > tol
-			or absf(got.b - exp.b) > tol
+			not (absf(got.r - exp.r) <= tol)
+			or not (absf(got.g - exp.g) <= tol)
+			or not (absf(got.b - exp.b) <= tol)
 		):
 			wrong += 1
 			if first_bad.is_empty():
@@ -583,3 +587,4 @@ void fragment() {
 		"%d wrong (%s)" % [wrong, first_bad],
 		"0 wrong out of %d cells (3000 items)" % num_cells
 	)
+	return true

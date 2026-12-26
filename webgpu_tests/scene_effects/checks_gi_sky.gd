@@ -20,10 +20,10 @@ const PROBE_CHROMA_MARGIN := 0.40
 const PROBE_FAR_TOL := 0.02
 
 
-static func check_sdfgi(ctx) -> void:
+static func check_sdfgi(ctx) -> bool:
 	if not ctx.supports_sdfgi():
 		ctx.skip_check("SDFGI needs 512 compute invocations per workgroup")
-		return
+		return true
 
 	# Emissive green box hovering over a matte white floor; SDFGI lights the floor green.
 	var vp: SubViewport = ctx.make_viewport(Vector2i(96, 64))
@@ -93,9 +93,10 @@ static func check_sdfgi(ctx) -> void:
 	env.sdfgi_enabled = false
 	var img_restored: Image = await ctx.read_viewport(vp)
 	ctx.expect_images_close("sdfgi_off_restored", img_restored, img_off, ctx.TOL_8BIT)
+	return true
 
 
-static func check_voxel_gi(ctx) -> void:
+static func check_voxel_gi(ctx) -> bool:
 	# Bake a small VoxelGI at runtime over a matte white floor and an emissive red box.
 	var vp: SubViewport = ctx.make_viewport(Vector2i(96, 64))
 	var bg := Color(0.05, 0.05, 0.08, 1.0)
@@ -140,12 +141,12 @@ static func check_voxel_gi(ctx) -> void:
 
 	if not vgi.has_method("bake"):
 		ctx.skip_check("VoxelGI.bake is not available")
-		return
+		return true
 
 	vgi.bake(gi_root, false)
 	if vgi.data == null:
-		ctx.skip_check("VoxelGI.bake produced no data in this build")
-		return
+		ctx.record_error("voxel_gi_bake", "no data", "VoxelGIData")
+		return true
 
 	vgi.data.energy = 1.5
 	vgi.data.propagation = 0.7
@@ -177,9 +178,10 @@ static func check_voxel_gi(ctx) -> void:
 	vgi.visible = false
 	var img_restored: Image = await ctx.read_viewport(vp)
 	ctx.expect_images_close("voxel_gi_off_restored", img_restored, img_off, ctx.TOL_8BIT)
+	return true
 
 
-static func check_reflection_probe_and_sky(ctx) -> void:
+static func check_reflection_probe_and_sky(ctx) -> bool:
 	# 1. Constant sky reflections and radiance across REALTIME, QUALITY, and INCREMENTAL.
 	var vp_sky: SubViewport = ctx.make_viewport(Vector2i(96, 32))
 	var env_sky: Environment = ctx.make_flat_env(Color(0.05, 0.05, 0.08, 1.0))
@@ -386,3 +388,4 @@ void sky() { COLOR = sky_col; }
 	probe.visible = false
 	var img_alw_rest: Image = await ctx.read_viewport(vp_p)
 	ctx.expect_images_close("probe_always_restored", img_alw_rest, img_p_off, ctx.TOL_8BIT)
+	return true

@@ -2,7 +2,7 @@ extends RefCounted
 ## Viewport chaining, update/clear modes, live resizing, and many-viewport checks.
 
 
-static func check_viewport_chain(ctx) -> void:
+static func check_viewport_chain(ctx) -> bool:
 	# Three-stage chain: VP1 (2D source) -> VP2 (Sprite2D) -> VP3 (3D albedo + emission).
 	var c0_a := Color(0.85, 0.2, 0.15, 1.0)
 	var c1_a := Color(0.15, 0.75, 0.3, 1.0)
@@ -90,9 +90,10 @@ static func check_viewport_chain(ctx) -> void:
 	ctx.expect_pixel_rgb("chain_upd_vp3_albedo_right", img3_b, 22, 16, c1_b)
 	ctx.expect_pixel_rgb("chain_upd_vp3_emit_left", img3_b, 42, 16, c0_b)
 	ctx.expect_pixel_rgb("chain_upd_vp3_emit_right", img3_b, 54, 16, c1_b)
+	return true
 
 
-static func check_update_modes(ctx) -> void:
+static func check_update_modes(ctx) -> bool:
 	# 1. UPDATE_ONCE, UPDATE_DISABLED, and UPDATE_ALWAYS.
 	var col_a := Color(0.8, 0.2, 0.25, 1.0)
 	var col_b := Color(0.2, 0.8, 0.3, 1.0)
@@ -219,6 +220,7 @@ static func check_update_modes(ctx) -> void:
 	ctx.expect_pixel_rgba("clear_once_after_left_kept", img_co2, 8, 8, c_m4)
 	ctx.expect_pixel_rgba("clear_once_after_center_empty", img_co2, 24, 8, clear_zero)
 	ctx.expect_pixel_rgba("clear_once_after_right_drawn", img_co2, 40, 8, c_m5)
+	return true
 
 
 static func _has_any_color(img: Image, target: Color, tol: float) -> bool:
@@ -238,7 +240,7 @@ static func _has_any_color(img: Image, target: Color, tol: float) -> bool:
 	return false
 
 
-static func check_resize_live(ctx) -> void:
+static func check_resize_live(ctx) -> bool:
 	# 3D SubViewport resized for 20 consecutive frames including odd sizes,
 	# followed by checkpoint reads verifying new size, new colours, and no stale content.
 	var vp: SubViewport = ctx.make_viewport(Vector2i(32, 32))
@@ -384,9 +386,10 @@ static func check_resize_live(ctx) -> void:
 				)
 		prev_bg = bg
 		prev_fg = fg
+	return true
 
 
-static func check_pause_and_many_viewports(ctx) -> void:
+static func check_pause_and_many_viewports(ctx) -> bool:
 	# 24 small SubViewports with distinct clear colours and 3D content updated in the
 	# same frame (including while SceneTree is paused), then half freed.
 	var count := 24
@@ -456,3 +459,4 @@ static func check_pause_and_many_viewports(ctx) -> void:
 		if ctx.expect_size("many12_rem_%d_size" % i, img, Vector2i(16, 16)):
 			ctx.expect_pixel_rgb("many12_rem_%d_bg" % i, img, 1, 1, bg_cols[i])
 			ctx.expect_pixel_rgb("many12_rem_%d_fg" % i, img, 8, 8, fg_cols[i])
+	return true

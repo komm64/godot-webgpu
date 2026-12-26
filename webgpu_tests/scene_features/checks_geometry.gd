@@ -58,7 +58,7 @@ static func _encode_vec3_bytes(verts: PackedVector3Array) -> PackedByteArray:
 	return buf
 
 
-static func check_mesh_surfaces(ctx) -> void:
+static func check_mesh_surfaces(ctx) -> bool:
 	# 1. ArrayMesh with positions only, normals only, SurfaceTool (UV2 + color), compressed vs uncompressed.
 	var bg := Color(0.05, 0.05, 0.05, 1.0)
 	var sc := _make_3d_scene(ctx, Vector2i(64, 16), 2.0, true, bg)
@@ -446,9 +446,10 @@ void fragment() { ALBEDO = vec3(v_c.a * 0.5 + 0.5, 0.0, 0.0); }
 	ctx.expect_pixel_rgb("primitive_line_hit_mid", img_pl, 7, 10, Color(0.1, 0.85, 0.95))
 	ctx.expect_pixel_rgb("primitive_line_hit_left", img_pl, 4, 10, Color(0.1, 0.85, 0.95))
 	ctx.expect_pixel_rgb("primitive_line_miss", img_pl, 7, 12, Color.BLACK)
+	return true
 
 
-static func check_multimesh(ctx) -> void:
+static func check_multimesh(ctx) -> bool:
 	# 1. 2D MultiMesh: transforms, colors, custom data, visible_instance_count, color update, zero instances.
 	var vp2: SubViewport = ctx.make_viewport(Vector2i(64, 32))
 	var bg2 := ColorRect.new()
@@ -639,6 +640,7 @@ void fragment() { ALBEDO = v_c.rgb; }
 	mm3.visible_instance_count = 0
 	var img3_zero: Image = await ctx.read_viewport(vp3)
 	ctx.expect_pixel_rgb("mm3d_zero_instances", img3_zero, 8, 8, Color.BLACK, ctx.TOL_HDR)
+	return true
 
 
 static func _make_skinned_quad(
@@ -709,7 +711,7 @@ static func _world_to_pixel(pos: Vector2, vp_size: Vector2i, ortho_size: float) 
 	return Vector2i(int(round(u * float(vp_size.x) - 0.5)), int(round(v * float(vp_size.y) - 0.5)))
 
 
-static func check_skeleton_and_blend_shapes(ctx) -> void:
+static func check_skeleton_and_blend_shapes(ctx) -> bool:
 	var vp_sz := Vector2i(64, 64)
 	var ortho := 4.0  # World X, Y in [-2, 2].
 
@@ -881,3 +883,4 @@ static func check_skeleton_and_blend_shapes(ctx) -> void:
 	var img_sk2: Image = await ctx.read_viewport(vp2)
 	ctx.expect_pixel_rgb("poly2d_skel2d_src_empty", img_sk2, 10, 10, Color.BLACK)
 	ctx.expect_pixel_rgb("poly2d_skel2d_moved", img_sk2, 30, 22, Color(0.2, 0.9, 0.65))
+	return true

@@ -59,7 +59,7 @@ static func _verify_light_cell(
 	)
 
 
-static func check_many_lights(ctx) -> void:
+static func check_many_lights(ctx) -> bool:
 	# 20 x 16 = 320 grid cells: 200 OmniLight3D, 100 SpotLight3D, and 20 dark cells.
 	const COLS := 20
 	const ROWS := 16
@@ -188,9 +188,10 @@ static func check_many_lights(ctx) -> void:
 			col,
 			is_dark
 		)
+	return true
 
 
-static func check_projectors(ctx) -> void:
+static func check_projectors(ctx) -> bool:
 	# Projector texture: left half bright red, right half bright blue, with mipmaps.
 	var proj_img: Image = ctx.make_split_image(
 		64, 64, Color(1.0, 0.0, 0.0, 1.0), Color(0.0, 0.0, 1.0, 1.0), true
@@ -282,9 +283,10 @@ static func check_projectors(ctx) -> void:
 		ctx.fmt_color(o_right),
 		"blue > 0.30, red/green < 0.05"
 	)
+	return true
 
 
-static func check_light_parameters(ctx) -> void:
+static func check_light_parameters(ctx) -> bool:
 	# 1. light_energy (linear proportionality in an HDR 2D viewport).
 	var vp_e: SubViewport = ctx.make_viewport(Vector2i(24, 24), {"use_hdr_2d": true})
 	ctx.add_world_env(vp_e, ctx.make_flat_env(Color.BLACK))
@@ -481,9 +483,10 @@ static func check_light_parameters(ctx) -> void:
 		"near > 0.50, 0.10 < mid < near - 0.12"
 	)
 	ctx.expect_color_rgb("distance_fade_far_dark", df_far, Color.BLACK)
+	return true
 
 
-static func check_area_and_specular(ctx) -> void:
+static func check_area_and_specular(ctx) -> bool:
 	# Smooth floor plane lit at exact mirror reflection angle at screen center (48, 24).
 	# Use an HDR 2D viewport so the narrow specular peak does not clip at 1.0.
 	var vp: SubViewport = ctx.make_viewport(Vector2i(96, 48), {"use_hdr_2d": true})
@@ -553,3 +556,4 @@ static func check_area_and_specular(ctx) -> void:
 		"rough_wing=%.4f smooth_wing=%.4f" % [rough_wing, smooth_wing],
 		"> smooth_wing + 0.02"
 	)
+	return true

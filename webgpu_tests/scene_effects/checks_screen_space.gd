@@ -26,7 +26,7 @@ const VFOG_SHADER_MARGIN := 0.35
 const VFOG_FAR_TOL := 0.03
 
 
-static func check_ssao_and_ssil(ctx) -> void:
+static func check_ssao_and_ssil(ctx) -> bool:
 	# 1. SSAO: 90-degree corner of a matte floor (y=0) and vertical wall (z=0) under ambient light.
 	var vp: SubViewport = ctx.make_viewport(Vector2i(96, 64))
 	var env: Environment = ctx.make_flat_env(Color(0.05, 0.05, 0.08, 1.0))
@@ -156,9 +156,10 @@ static func check_ssao_and_ssil(ctx) -> void:
 	env2.ssil_enabled = false
 	var img2_restored: Image = await ctx.read_viewport(vp2)
 	ctx.expect_images_close("ssil_off_restored", img2_restored, img2_off, ctx.TOL_8BIT)
+	return true
 
 
-static func check_ssr(ctx) -> void:
+static func check_ssr(ctx) -> bool:
 	# Smooth metallic floor in front of a bright emissive green box.
 	var vp: SubViewport = ctx.make_viewport(Vector2i(96, 64))
 	var env: Environment = ctx.make_flat_env(Color(0.02, 0.02, 0.04, 1.0))
@@ -214,9 +215,10 @@ static func check_ssr(ctx) -> void:
 	env.ssr_enabled = false
 	var img_restored: Image = await ctx.read_viewport(vp)
 	ctx.expect_images_close("ssr_off_restored", img_restored, img_off, ctx.TOL_8BIT)
+	return true
 
 
-static func check_glow(ctx) -> void:
+static func check_glow(ctx) -> bool:
 	# Bright HDR quad near the left side of a 160x64 viewport over a dim background.
 	# Ortho height=2.0 -> Y in [-1, 1], X in [-2.5, 2.5].
 	# Quad at world X=-1.75 (pixel x=24), size 0.35x0.35 (~11x11 px); far right x=150 is 126 px away.
@@ -321,9 +323,10 @@ void fragment() { ALBEDO = vec3(6.0, 5.0, 4.0); }
 		env.glow_enabled = false
 		var img_restored: Image = await ctx.read_viewport(vp)
 		ctx.expect_images_close("glow_%s_restored" % m["name"], img_restored, img_off, ctx.TOL_8BIT)
+	return true
 
 
-static func check_volumetric_fog(ctx) -> void:
+static func check_volumetric_fog(ctx) -> bool:
 	# Back wall at z = -10, FogVolume occupying only the left half between camera and wall.
 	var vp: SubViewport = ctx.make_viewport(Vector2i(96, 48))
 	var env: Environment = ctx.make_flat_env(Color(0.05, 0.05, 0.1, 1.0))
@@ -417,3 +420,4 @@ void fog() {
 	env.volumetric_fog_enabled = false
 	var img_sh_restored: Image = await ctx.read_viewport(vp)
 	ctx.expect_images_close("vfog_shader_restored", img_sh_restored, img_off, ctx.TOL_8BIT)
+	return true

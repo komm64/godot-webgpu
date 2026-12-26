@@ -37,7 +37,7 @@ static func _setup_gpu_particles(
 		gp.draw_pass_1 = draw_mesh
 
 
-static func check_sub_emitters(ctx) -> void:
+static func check_sub_emitters(ctx) -> bool:
 	# Top row (y = +0.5): parent calls emit_subparticle() from process(), then deactivates itself;
 	# child sub-emitter renders at parent's positions (-1.0, 0.5) and (+1.0, 0.5).
 	# Bottom row (y = -0.5): GDScript emit_particle() places two particles at (-1.0, -0.5) and (+1.0, -0.5).
@@ -151,9 +151,10 @@ void process() {
 	ctx.expect_pixel_rgb("emit_particle_left", img, scr_l.x, scr_l.y, script_col_l, ctx.TOL_HDR)
 	ctx.expect_pixel_rgb("emit_particle_right", img, scr_r.x, scr_r.y, script_col_r, ctx.TOL_HDR)
 	ctx.expect_pixel_rgb("emit_particle_mid_empty", img, scr_mid.x, scr_mid.y, Color.BLACK, ctx.TOL_HDR)
+	return true
 
 
-static func check_collision_and_attractors(ctx) -> void:
+static func check_collision_and_attractors(ctx) -> bool:
 	# 1. Colliders: 4 columns across X = [-3, -1, +1, +3] in one viewport (128x64, ortho=4.0, X in [-4, 4], Y in [-2, 2]).
 	#    Col 0 (x=-3): unblocked control (falls past y=0 down to y≈-0.94).
 	#    Col 1 (x=-1): GPUParticlesCollisionBox3D with top at y=0.0.
@@ -288,9 +289,10 @@ void process() {
 	ctx.expect_pixel_rgb("attractor_left_start_empty", img_a, p_a_start.x, p_a_start.y, Color.BLACK)
 	var b_right: Dictionary = ctx.find_non_black_bounds(img_a, Rect2i(32, 0, 32, 32))
 	ctx.expect_true("attractor_pulled_right", b_right["count"] >= 16, str(b_right["count"]), ">= 16 px")
+	return true
 
 
-static func check_process_material(ctx) -> void:
+static func check_process_material(ctx) -> bool:
 	# ParticleProcessMaterial: gravity=0, direction=(1,0,0), spread=0, fixed velocity=4.0,
 	# linear color_ramp Red->Blue, linear scale_curve 0.5->2.5 over lifetime=1.0.
 	var vp_sz := Vector2i(128, 64)
@@ -379,9 +381,10 @@ static func check_process_material(ctx) -> void:
 	ctx.expect_color_rgb("pm_t075_color_ramp", c2, Color(0.3125, 0.2, 0.7375), 0.08)
 	# Origin at x=-2.0 (px 32) must be empty.
 	ctx.expect_pixel_rgb("pm_origin_empty", img2, 32, 32, Color.BLACK, ctx.TOL_HDR)
+	return true
 
 
-static func check_particles_2d(ctx) -> void:
+static func check_particles_2d(ctx) -> bool:
 	# 1. Texture sheet (2x2 CanvasItemMaterial particles_animation) + VELOCITY in 2D.
 	# 2. local_coords ON vs OFF when the GPUParticles2D node moves after emission.
 	var vp_sz := Vector2i(96, 72)
@@ -513,9 +516,10 @@ void process() {
 	# local_coords = false: particle stayed at original world x=20 while node moved to x=72.
 	ctx.expect_pixel_rgb("local_coords_off_stayed", img, 20, 58, col_global)
 	ctx.expect_pixel_rgb("local_coords_off_new_empty", img, 72, 58, Color.BLACK)
+	return true
 
 
-static func check_cpu_particles(ctx) -> void:
+static func check_cpu_particles(ctx) -> bool:
 	# 1. CPUParticles2D with spread = 0, gravity = 0, fixed velocity.
 	var vp2_sz := Vector2i(96, 48)
 	var vp2: SubViewport = ctx.make_viewport(vp2_sz)
@@ -615,3 +619,4 @@ static func check_cpu_particles(ctx) -> void:
 	)
 	ctx.expect_pixel_rgb("cpu3d_color", img3, int(round(b3["cx"])), int(round(b3["cy"])), col3)
 	ctx.expect_pixel_rgb("cpu3d_start_empty", img3, start3.x, start3.y, Color.BLACK)
+	return true

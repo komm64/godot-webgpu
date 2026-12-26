@@ -14,11 +14,11 @@ const SETTLE_FRAMES := 5
 var _failed_checks: Array[String] = []
 var _current_name := ""
 var _current_errors: Array[String] = []
-var _current_skip := ""
 var _current_assertions := 0
 
 
 func _ready() -> void:
+	print("rendering method: ", RenderingServer.get_current_rendering_method())
 	if RenderingServer.get_rendering_device() == null:
 		print("%s check: FAILED (no RenderingDevice)" % TITLE)
 		if not OS.has_feature("web"):
@@ -42,22 +42,22 @@ func _ready() -> void:
 	for check in checks:
 		_current_name = check["name"]
 		_current_errors = []
-		_current_skip = ""
 		_current_assertions = 0
 
-		await check["fn"].call()
+		# A run-time error ends a check early, and only a check that reached its end returns true.
+		var finished: Variant = await check["fn"].call()
+		if finished != true:
+			_record_error("completion", "a check that stopped early", "a check that runs to its end")
 
-		if _current_skip.is_empty() and _current_assertions == 0 and _current_errors.is_empty():
+		if _current_assertions == 0 and _current_errors.is_empty():
 			_record_error("setup", "no assertion run", "at least one assertion")
 
-		if not _current_skip.is_empty():
-			print("skipped: %s: %s" % [_current_name, _current_skip])
-		elif _current_errors.is_empty():
-			print("ok: ", _current_name)
-		else:
+		if not _current_errors.is_empty():
 			for err_line in _current_errors:
 				print("FAILED: %s: %s" % [_current_name, err_line])
 			_failed_checks.append(_current_name)
+		else:
+			print("ok: ", _current_name)
 
 		await RenderingServer.frame_post_draw
 
@@ -91,9 +91,9 @@ func _expect_rgb(case_name: String, img: Image, x: int, y: int, exp: Color, tol:
 		return
 	var got := img.get_pixel(x, y)
 	if (
-		absf(got.r - exp.r) > tol
-		or absf(got.g - exp.g) > tol
-		or absf(got.b - exp.b) > tol
+		not (absf(got.r - exp.r) <= tol)
+		or not (absf(got.g - exp.g) <= tol)
+		or not (absf(got.b - exp.b) <= tol)
 	):
 		_record_error(
 			case_name,
@@ -105,15 +105,23 @@ func _expect_rgb(case_name: String, img: Image, x: int, y: int, exp: Color, tol:
 func _expect_color_eq(case_name: String, got: Color, exp: Color, tol: float = TOL_HDR) -> void:
 	_current_assertions += 1
 	if (
-		absf(got.r - exp.r) > tol
-		or absf(got.g - exp.g) > tol
-		or absf(got.b - exp.b) > tol
+		not (absf(got.r - exp.r) <= tol)
+		or not (absf(got.g - exp.g) <= tol)
+		or not (absf(got.b - exp.b) <= tol)
 	):
 		_record_error(
 			case_name,
 			"(%.4f, %.4f, %.4f)" % [got.r, got.g, got.b],
 			"(%.4f, %.4f, %.4f)" % [exp.r, exp.g, exp.b]
 		)
+
+
+func _max_channel_diff(a: Color, b: Color) -> float:
+	var dr := absf(a.r - b.r)
+	var dg := absf(a.g - b.g)
+	var db := absf(a.b - b.b)
+	# maxf() can drop a NaN; the sum keeps it.
+	return INF if is_nan(dr + dg + db) else maxf(maxf(dr, dg), db)
 
 
 func _create_vp_2d(sz: Vector2i, use_hdr: bool = false) -> SubViewport:
@@ -268,7 +276,7 @@ func _check_effect_errors(tag: String, errs: Array[String]) -> void:
 # 1. compute_on_color
 # ---------------------------------------------------------------------------
 
-func _check_compute_on_color() -> void:
+func _check_compute_on_color() -> bool:
 	var bg_srgb := Color(0.5, 0.25, 0.75, 1.0)
 	var bg_lin := _srgb_to_linear(bg_srgb)
 	var scene := _create_vp_3d(Vector2i(64, 64), true, bg_srgb)
@@ -305,13 +313,14 @@ func _check_compute_on_color() -> void:
 	_expect_rgb("bottom_bg", img, 32, 48, apply.call(bg_lin))
 
 	await _dispose_scene(scene, [eff])
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 2. callback_stages
 # ---------------------------------------------------------------------------
 
-func _check_callback_stages() -> void:
+func _check_callback_stages() -> bool:
 	var scene := _create_vp_3d(Vector2i(128, 64), true)
 	var vp: SubViewport = scene["vp"]
 	var env: Environment = scene["env"]
@@ -433,13 +442,14 @@ void fragment() {
 	_expect_rgb("bottom_right_screen_copy", img, 96, 48, Color(0.15, 0.35, 0.25))
 
 	await _dispose_scene(scene, effects_arr)
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 3. raster_in_effect
 # ---------------------------------------------------------------------------
 
-func _check_raster_in_effect() -> void:
+func _check_raster_in_effect() -> bool:
 	var scene := _create_vp_3d(Vector2i(64, 64), true, Color(0, 0, 0, 1))
 	var vp: SubViewport = scene["vp"]
 	# Camera at z=5, near=1, far=11 -> reversed-Z ndc_z = 1 - ((5 - z) - 1) / 10.
@@ -472,13 +482,14 @@ func _check_raster_in_effect() -> void:
 	_expect_rgb("effect_over_empty_bg", img, 56, 32, col_effect)
 
 	await _dispose_scene(scene, [eff])
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 4. read_depth
 # ---------------------------------------------------------------------------
 
-func _check_read_depth() -> void:
+func _check_read_depth() -> bool:
 	var scene := _create_vp_3d(Vector2i(64, 64), true, Color(0, 0, 0, 1))
 	var vp: SubViewport = scene["vp"]
 	# Camera at z=5, near=1, far=11 -> reversed-Z ndc_z = 1 - ((5 - z) - 1) / 10.
@@ -507,13 +518,14 @@ func _check_read_depth() -> void:
 	_expect_rgb("bg_depth_0.0", img, 56, 32, from_d.call(0.0))
 
 	await _dispose_scene(scene, [eff])
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 5. buffers_and_context
 # ---------------------------------------------------------------------------
 
-func _check_buffers_and_context() -> void:
+func _check_buffers_and_context() -> bool:
 	var scene := _create_vp_3d(Vector2i(64, 32), true)
 	var vp: SubViewport = scene["vp"]
 
@@ -578,6 +590,7 @@ func _check_buffers_and_context() -> void:
 	_expect_true("rid2_valid", rid_2.is_valid(), str(rid_2), "valid RID")
 
 	await _dispose_scene(scene, [eff])
+	return true
 
 
 # ---------------------------------------------------------------------------
@@ -643,7 +656,7 @@ void main() {
 """
 
 
-func _check_texture_2d_rd() -> void:
+func _check_texture_2d_rd() -> bool:
 	var state := {
 		"mutex": Mutex.new(),
 		"ready": false,
@@ -759,7 +772,7 @@ func _check_texture_2d_rd() -> void:
 
 	if not (state["errors"] as Array).is_empty():
 		_check_effect_errors("rd_init", state["errors"])
-		return
+		return true
 
 	var tex2d_rd := Texture2DRD.new()
 	tex2d_rd.texture_rd_rid = state["tex2d"]
@@ -854,6 +867,7 @@ void fragment() {
 		Effects.free_rids(RenderingServer.get_rendering_device(), state["owned"])
 	)
 	await RenderingServer.frame_post_draw
+	return true
 
 
 # ---------------------------------------------------------------------------
@@ -906,7 +920,7 @@ void main() {
 """
 
 
-func _check_async_readback() -> void:
+func _check_async_readback() -> bool:
 	const NUM_BUFS := 4
 	const NUM_TEXS := 4
 	const TOTAL_REQS := NUM_BUFS + 2 + NUM_TEXS # 4 buffers + 2 snapshots of a mutated buffer + 4 textures
@@ -1090,13 +1104,14 @@ func _check_async_readback() -> void:
 		Effects.free_rids(RenderingServer.get_rendering_device(), st["owned"])
 	)
 	await RenderingServer.frame_post_draw
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 8. ping_pong
 # ---------------------------------------------------------------------------
 
-func _check_ping_pong() -> void:
+func _check_ping_pong() -> bool:
 	const G := Effects.PingPongEffect.GRID
 	const STEPS := Effects.PingPongEffect.TOTAL_STEPS
 
@@ -1176,7 +1191,7 @@ func _check_ping_pong() -> void:
 		for x in range(G):
 			var got := img.get_pixel(x * 4 + 2, y * 4 + 2)
 			var exp: Color = cur[y * G + x]
-			var diff := maxf(absf(got.r - exp.r), maxf(absf(got.g - exp.g), absf(got.b - exp.b)))
+			var diff := _max_channel_diff(got, exp)
 			if diff > max_diff:
 				max_diff = diff
 				worst_desc = "cell (%d,%d) got (%.4f,%.4f,%.4f) exp (%.4f,%.4f,%.4f)" % [
@@ -1185,13 +1200,14 @@ func _check_ping_pong() -> void:
 	_expect_true("grid_64_cells", max_diff <= TOL_HDR, "max_diff=%.5f (%s)" % [max_diff, worst_desc], "<= %.4f" % TOL_HDR)
 
 	await _dispose_scene(scene, [eff])
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 9. indirect
 # ---------------------------------------------------------------------------
 
-func _check_indirect() -> void:
+func _check_indirect() -> bool:
 	var scene := _create_vp_3d(Vector2i(64, 64), true, Color(0, 0, 0, 1))
 	var vp: SubViewport = scene["vp"]
 
@@ -1219,13 +1235,14 @@ func _check_indirect() -> void:
 	_expect_rgb("draw_indirect_bottom_right", img, 48, 48, Color(0.9, 0.5, 0.1))
 
 	await _dispose_scene(scene, [eff])
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 10. push_constants_and_sets
 # ---------------------------------------------------------------------------
 
-func _check_push_constants_and_sets() -> void:
+func _check_push_constants_and_sets() -> bool:
 	var scene := _create_vp_3d(Vector2i(64, 16), true)
 	var vp: SubViewport = scene["vp"]
 
@@ -1287,13 +1304,14 @@ func _check_push_constants_and_sets() -> void:
 		_expect_rgb("barrier_lane_%d" % lane, img, lane * 8 + 4, 12, Color(v.x, v.y, v.z))
 
 	await _dispose_scene(scene, [eff])
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 11. msaa_effect
 # ---------------------------------------------------------------------------
 
-func _check_msaa_effect() -> void:
+func _check_msaa_effect() -> bool:
 	var scene := _create_vp_3d(Vector2i(32, 32), true, Color(0, 0, 0, 1), Viewport.MSAA_4X)
 	var vp: SubViewport = scene["vp"]
 	var cam: Camera3D = scene["cam"]
@@ -1405,3 +1423,4 @@ func _check_msaa_effect() -> void:
 	)
 
 	await _dispose_scene(scene, [probe, eff])
+	return true

@@ -271,7 +271,7 @@ static func _find_mesh_by_name(node: Node, target_name: String) -> MeshInstance3
 	return null
 
 
-static func check_gltf_runtime(ctx) -> void:
+static func check_gltf_runtime(ctx) -> bool:
 	# Build source scene, export to GLB buffer, re-import to scene, render both identically.
 	var src_root := _build_gltf_source_scene(ctx)
 	# Viewport 160x64 with ortho size=2.4 -> X in [-3.0, 3.0], Y in [-1.2, 1.2].
@@ -298,7 +298,7 @@ static func check_gltf_runtime(ctx) -> void:
 	var dst_root := doc.generate_scene(imp_state)
 	ctx.expect_true("gltf_generate_scene", dst_root != null, str(dst_root), "non-null Node")
 	if dst_root == null:
-		return
+		return true
 
 	# Apply animation at t=0.5 on source scene.
 	var src_ap := _find_animation_player(src_root)
@@ -395,9 +395,10 @@ static func check_gltf_runtime(ctx) -> void:
 
 	# Full-image match between source scene and round-tripped glTF scene.
 	ctx.expect_images_match("gltf_roundtrip_matches_source", img_dst, img_src, 0.02, 16)
+	return true
 
 
-static func check_image_loading(ctx) -> void:
+static func check_image_loading(ctx) -> bool:
 	var c00 := Color(220.0 / 255.0, 40.0 / 255.0, 50.0 / 255.0, 1.0)
 	var c10 := Color(40.0 / 255.0, 210.0 / 255.0, 60.0 / 255.0, 1.0)
 	var c01 := Color(50.0 / 255.0, 80.0 / 255.0, 230.0 / 255.0, 1.0)
@@ -510,6 +511,7 @@ static func check_image_loading(ctx) -> void:
 
 	var img_upd_final: Image = await ctx.read_viewport(vp_upd)
 	ctx.expect_pixel_rgb("image_texture_update_10_frames", img_upd_final, 16, 16, last_col)
+	return true
 
 
 static func _build_visual_shader(
@@ -566,7 +568,7 @@ static func _build_visual_shader(
 	return vs
 
 
-static func check_visual_shader(ctx) -> void:
+static func check_visual_shader(ctx) -> bool:
 	# Left half red-ish, right half green-ish.
 	var c_left := Color(0.80, 0.20, 0.40, 1.0)
 	var c_right := Color(0.20, 0.80, 0.60, 1.0)
@@ -638,6 +640,7 @@ static func check_visual_shader(ctx) -> void:
 	var img_2d_2: Image = await ctx.read_viewport(vp_2d)
 	ctx.expect_pixel_rgb("vs_canvas_left_u2", img_2d_2, 16, 16, eval_canvas.call(c_left, u_col_2))
 	ctx.expect_pixel_rgb("vs_canvas_right_u2", img_2d_2, 48, 16, eval_canvas.call(c_right, u_col_2))
+	return true
 
 
 static func _make_asymmetric_block_mesh(col_left: Color, col_right: Color) -> ArrayMesh:
@@ -667,7 +670,7 @@ static func _make_asymmetric_block_mesh(col_left: Color, col_right: Color) -> Ar
 	return mesh
 
 
-static func check_csg_and_gridmap(ctx) -> void:
+static func check_csg_and_gridmap(ctx) -> bool:
 	# 1. CSG: CSGBox3D minus CSGSphere3D + CSGPolygon3D, and runtime CSG operation change.
 	# Viewport 128x64, ortho size=3.0 -> X in [-3.0, 3.0], Y in [-1.5, 1.5].
 	var bg := Color(0.04, 0.04, 0.06, 1.0)
@@ -808,3 +811,4 @@ static func check_csg_and_gridmap(ctx) -> void:
 	ctx.expect_pixel_rgb("gridmap_runtime_erased_bg", img_gm2, gx.call(-1.5), gy.call(0.5), bg)
 	# Third octant cell stays intact.
 	ctx.expect_pixel_rgb("gridmap_octant2_intact", img_gm2, gx.call(2.5), gy.call(0.75), col_r)
+	return true

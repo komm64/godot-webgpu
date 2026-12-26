@@ -4,7 +4,7 @@ extends RefCounted
 ## threaded PackedScene loading.
 
 
-static func check_nodes_2d_shapes(ctx) -> void:
+static func check_nodes_2d_shapes(ctx) -> bool:
 	# 1. Line2D: width_curve, gradient, textured, joints (SHARP, BEVEL, ROUND), caps (NONE, BOX, ROUND).
 	var vp_line: SubViewport = ctx.make_viewport(Vector2i(160, 96))
 	var bg_rect := ColorRect.new()
@@ -292,6 +292,7 @@ static func check_nodes_2d_shapes(ctx) -> void:
 	as2d.frame = 1
 	var img2_f1: Image = await ctx.read_viewport(vp2)
 	ctx.expect_pixel_rgb("anim_sprite_2d_frame1", img2_f1, 20, 68, Color(0.10, 0.95, 0.50, 1.0))
+	return true
 
 
 static func _count_non_bg_width(img: Image, y: int, x0: int, x1: int, bg: Color) -> int:
@@ -303,7 +304,7 @@ static func _count_non_bg_width(img: Image, y: int, x0: int, x1: int, bg: Color)
 	return count
 
 
-static func check_sprites_and_text_3d(ctx) -> void:
+static func check_sprites_and_text_3d(ctx) -> bool:
 	var bg := Color(0.04, 0.04, 0.06, 1.0)
 
 	# 1. Sprite3D billboard modes (DISABLED, ENABLED, FIXED_Y) from a pitched camera.
@@ -601,9 +602,10 @@ static func check_sprites_and_text_3d(ctx) -> void:
 	ctx.expect_pixel_rgb("anim_sprite_3d_frame1", img_lo2, lx.call(-0.2), 32, Color(0.20, 0.90, 0.30, 1.0))
 	ctx.expect_pixel_rgb("render_priority_a_on_top", img_lo2, lx.call(0.8), 32, exp_rp_a_top, 0.015)
 	ctx.expect_pixel_rgb("sorting_offset_a_on_top", img_lo2, lx.call(1.8), 32, exp_so_a_top, 0.015)
+	return true
 
 
-static func check_noise_and_drawable(ctx) -> void:
+static func check_noise_and_drawable(ctx) -> bool:
 	# 1. NoiseTexture2D (seamless) vs FastNoiseLite.get_seamless_image.
 	var fnl := FastNoiseLite.new()
 	fnl.seed = 42
@@ -719,6 +721,9 @@ void fragment() {
 		ctx.expect_pixel_rgb("drawable_blit_tr_mod", img_dt, 24, 8, col_tr_mod)
 		ctx.expect_pixel_rgb("drawable_blit_bl", img_dt, 8, 24, col_bl)
 		ctx.expect_pixel_rgb("drawable_base_br", img_dt, 24, 24, col_base)
+	else:
+		ctx.skip_part("DrawableTexture2D blits", "this build has no DrawableTexture2D")
+	return true
 
 
 static func _build_swap_scene_a(ctx) -> Node3D:
@@ -814,12 +819,12 @@ static func _load_threaded_scene(path: String) -> PackedScene:
 	return null
 
 
-static func check_scene_swap(ctx) -> void:
+static func check_scene_swap(ctx) -> bool:
 	var scene_c_path := "user://skies_and_content_swap_c.tscn"
 	var save_err := _save_swap_scene_c(ctx, scene_c_path)
 	ctx.expect_true("scene_swap_save_c", save_err == OK, str(save_err), "OK (0)")
 	if save_err != OK:
-		return
+		return true
 
 	var vp: SubViewport = ctx.make_viewport(Vector2i(96, 48))
 	ctx.add_world_env(vp, ctx.make_flat_env(Color(0.05, 0.05, 0.08, 1.0)))
@@ -846,7 +851,8 @@ static func check_scene_swap(ctx) -> void:
 					scene_node = packed.instantiate() as Node3D
 
 			if scene_node == null:
-				return
+				ctx.record_error("scene_swap_r%d_scene%d" % [round_idx, kind], "no scene", "a Node3D")
+				return true
 
 			vp.add_child(scene_node)
 			var img: Image = await ctx.read_viewport(vp, 4)
@@ -879,3 +885,4 @@ static func check_scene_swap(ctx) -> void:
 	var da := DirAccess.open("user://")
 	if da != null and da.file_exists("skies_and_content_swap_c.tscn"):
 		da.remove("skies_and_content_swap_c.tscn")
+	return true

@@ -11,7 +11,7 @@ static func _add_rect(parent: Node, pos: Vector2, sz: Vector2, col: Color) -> Co
 	return r
 
 
-static func check_canvas_items(ctx) -> void:
+static func check_canvas_items(ctx) -> bool:
 	# 1. Rectangles, StyleBoxFlat (no AA), NinePatchRect, Polygon2D, Line2D.
 	var vp1: SubViewport = ctx.make_viewport(Vector2i(160, 48))
 	var bg := Color(0.05, 0.05, 0.05, 1.0)
@@ -266,9 +266,9 @@ static func check_canvas_items(ctx) -> void:
 		var exp := col_a if (i % 2 == 0) else col_b
 		var got := img4.get_pixel(cx * cell, cy * cell)
 		if (
-			absf(got.r - exp.r) > ctx.TOL_8BIT
-			or absf(got.g - exp.g) > ctx.TOL_8BIT
-			or absf(got.b - exp.b) > ctx.TOL_8BIT
+			not (absf(got.r - exp.r) <= ctx.TOL_8BIT)
+			or not (absf(got.g - exp.g) <= ctx.TOL_8BIT)
+			or not (absf(got.b - exp.b) <= ctx.TOL_8BIT)
 		):
 			batch_wrong += 1
 			if first_bad_desc.is_empty():
@@ -281,9 +281,10 @@ static func check_canvas_items(ctx) -> void:
 		"%d wrong (%s)" % [batch_wrong, first_bad_desc],
 		"0 wrong out of 500"
 	)
+	return true
 
 
-static func check_msaa_and_scaling(ctx) -> void:
+static func check_msaa_and_scaling(ctx) -> bool:
 	# 1. MSAA 4x in 2D: diagonal edge y = x passes through center of pixel (16, 16).
 	var vp2: SubViewport = ctx.make_viewport(Vector2i(32, 32), {"msaa_2d": Viewport.MSAA_4X})
 	_add_rect(vp2, Vector2.ZERO, Vector2(32, 32), Color.BLACK)
@@ -356,3 +357,4 @@ static func check_msaa_and_scaling(ctx) -> void:
 		if ctx.expect_size("scale_%s_size" % sm["name"], imgs, Vector2i(64, 64)):
 			ctx.expect_pixel_rgb("scale_%s_fg" % sm["name"], imgs, 32, 32, fg_col)
 			ctx.expect_pixel_rgb("scale_%s_bg" % sm["name"], imgs, 4, 4, bg_col)
+	return true

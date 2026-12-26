@@ -2,7 +2,7 @@ extends RefCounted
 ## Checks for screen/depth texture subpass breaks, MSAA & 3D scaling, and environment.
 
 
-static func _run_screen_and_depth_case(ctx, label: String, msaa: Viewport.MSAA) -> void:
+static func _run_screen_and_depth_case(ctx, label: String, msaa: Viewport.MSAA) -> bool:
 	# Perspective camera looking down -Z (near=0.5, far=20.0).
 	# Two opaque quads at Z=-4 (left) and Z=-8 (right), plus a fullscreen transparent
 	# quad sampling hint_screen_texture and hint_depth_texture, which forces a copy and
@@ -83,11 +83,15 @@ void fragment() {
 	var exp_lin_r := Color(ctx.linear_channel_to_srgb(0.8), 0.0, 0.0)
 	ctx.expect_pixel_rgb("%s_recon_left" % label, img, 16, 40, exp_lin_l)
 	ctx.expect_pixel_rgb("%s_recon_right" % label, img, 48, 40, exp_lin_r)
+	return true
 
 
-static func check_screen_and_depth(ctx) -> void:
-	await _run_screen_and_depth_case(ctx, "no_msaa", Viewport.MSAA_DISABLED)
-	await _run_screen_and_depth_case(ctx, "msaa_4x", Viewport.MSAA_4X)
+static func check_screen_and_depth(ctx) -> bool:
+	if not await _run_screen_and_depth_case(ctx, "no_msaa", Viewport.MSAA_DISABLED):
+		return false
+	if not await _run_screen_and_depth_case(ctx, "msaa_4x", Viewport.MSAA_4X):
+		return false
+	return true
 
 
 static func _make_diag_triangle_mesh() -> ArrayMesh:
@@ -107,7 +111,7 @@ static func _make_diag_triangle_mesh() -> ArrayMesh:
 	return tri
 
 
-static func check_msaa_and_scaling(ctx) -> void:
+static func check_msaa_and_scaling(ctx) -> bool:
 	# 1. 2x MSAA 3D.
 	var vp2x: SubViewport = ctx.make_viewport(Vector2i(32, 32), {"msaa_3d": Viewport.MSAA_2X})
 	ctx.add_world_env(vp2x, ctx.make_flat_env(Color.BLACK))
@@ -227,9 +231,10 @@ static func check_msaa_and_scaling(ctx) -> void:
 		"%.4f" % edge_rb.r,
 		"< 0.05 or > 0.95"
 	)
+	return true
 
 
-static func check_environment(ctx) -> void:
+static func check_environment(ctx) -> bool:
 	# 1. Linear tonemapper with exposure across 3 linear intensities within Mobile's [0, 2] range.
 	var linear_vals: Array[float] = [0.1, 0.4, 1.5]
 	var vp_tm: SubViewport = ctx.make_viewport(Vector2i(48, 16))
@@ -405,3 +410,4 @@ void fragment() { ALBEDO = vec3(1.8, 1.8, 1.8); }
 		"on=%s off=%s" % [ctx.fmt_color(px_on), ctx.fmt_color(px_off)],
 		"each channel > off + 0.05"
 	)
+	return true

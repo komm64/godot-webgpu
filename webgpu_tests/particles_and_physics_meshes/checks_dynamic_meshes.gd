@@ -75,7 +75,7 @@ static func _make_skinned_mesh(
 	return mesh
 
 
-static func check_meshes_every_frame(ctx) -> void:
+static func check_meshes_every_frame(ctx) -> bool:
 	# MultiMesh buffer rewritten, ArrayMesh rebuilt, Skeleton3D posed, and blend shape animated
 	# every frame for 30 frames (f = 0..29). At chosen checkpoints (frames 5, 15, 29), hold the
 	# checkpoint state while still applying the per-frame updates for SETTLE_FRAMES so async web
@@ -232,9 +232,10 @@ void fragment() { ALBEDO = u_color; }
 						Color.BLACK,
 						ctx.TOL_HDR
 					)
+	return true
 
 
-static func check_many_skinned(ctx) -> void:
+static func check_many_skinned(ctx) -> bool:
 	# 40 skinned meshes in an 8x5 grid, each with its own Skeleton3D, distinct 2-bone pose,
 	# and unique instance uniform color, sharing one skinned ArrayMesh and one shader.
 	var vp_sz := Vector2i(160, 100)
@@ -320,9 +321,10 @@ void fragment() {
 		var p_miss: Vector2i = ctx.world_to_pixel(entry["miss"], vp_sz, ortho)
 		ctx.expect_pixel_rgb("skinned_%02d_hit" % idx, img, p_hit.x, p_hit.y, entry["col"], ctx.TOL_HDR)
 		ctx.expect_pixel_rgb("skinned_%02d_miss" % idx, img, p_miss.x, p_miss.y, Color.BLACK, ctx.TOL_HDR)
+	return true
 
 
-static func check_two_viewports(ctx) -> void:
+static func check_two_viewports(ctx) -> bool:
 	# The same GPUParticles3D and skinned MeshInstance3D in one shared World3D,
 	# rendered by two cameras (from +Z and from +X) in two SubViewports in the same frame.
 	var vp_sz := Vector2i(64, 64)
@@ -444,3 +446,4 @@ void fragment() { ALBEDO = COLOR.rgb; }
 	ctx.expect_pixel_rgb("side_particle0", img_side, s_p0.x, s_p0.y, p0_col, ctx.TOL_HDR)
 	ctx.expect_pixel_rgb("side_particle1", img_side, s_p1.x, s_p1.y, p1_col, ctx.TOL_HDR)
 	ctx.expect_pixel_rgb("side_origin_empty", img_side, s_orig.x, s_orig.y, Color.BLACK, ctx.TOL_HDR)
+	return true

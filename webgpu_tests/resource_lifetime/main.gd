@@ -12,7 +12,6 @@ const SETTLE_FRAMES := 5
 var _failed_checks: Array[String] = []
 var _current_name := ""
 var _current_errors: Array[String] = []
-var _current_skip := ""
 var _current_assertions := 0
 
 # Async state used by rd_resources on the render thread.
@@ -24,6 +23,7 @@ var _rd_deferred_free: Array[RID] = []
 
 
 func _ready() -> void:
+	print("rendering method: ", RenderingServer.get_current_rendering_method())
 	if RenderingServer.get_rendering_device() == null:
 		print("%s check: FAILED (no RenderingDevice)" % TITLE)
 		if not OS.has_feature("web"):
@@ -47,22 +47,22 @@ func _ready() -> void:
 	for check in checks:
 		_current_name = check["name"]
 		_current_errors = []
-		_current_skip = ""
 		_current_assertions = 0
 
-		await check["fn"].call()
+		# A run-time error ends a check early, and only a check that reached its end returns true.
+		var finished: Variant = await check["fn"].call()
+		if finished != true:
+			_record_error("completion", "a check that stopped early", "a check that runs to its end")
 
-		if _current_skip.is_empty() and _current_assertions == 0 and _current_errors.is_empty():
+		if _current_assertions == 0 and _current_errors.is_empty():
 			_record_error("setup", "no pixel checked", "at least one assertion")
 
-		if not _current_skip.is_empty():
-			print("skipped: %s: %s" % [_current_name, _current_skip])
-		elif _current_errors.is_empty():
-			print("ok: ", _current_name)
-		else:
+		if not _current_errors.is_empty():
 			for err_line in _current_errors:
 				print("FAILED: %s: %s" % [_current_name, err_line])
 			_failed_checks.append(_current_name)
+		else:
+			print("ok: ", _current_name)
 
 		await _wait_frames(2)
 
@@ -105,9 +105,9 @@ func _expect_rgb(case_name: String, img: Image, x: int, y: int, exp: Color, tol:
 		return
 	var got := img.get_pixel(x, y)
 	if (
-		absf(got.r - exp.r) > tol
-		or absf(got.g - exp.g) > tol
-		or absf(got.b - exp.b) > tol
+		not (absf(got.r - exp.r) <= tol)
+		or not (absf(got.g - exp.g) <= tol)
+		or not (absf(got.b - exp.b) <= tol)
 	):
 		_record_error(
 			case_name,
@@ -126,16 +126,24 @@ func _expect_rgba(case_name: String, img: Image, x: int, y: int, exp: Color, tol
 		return
 	var got := img.get_pixel(x, y)
 	if (
-		absf(got.r - exp.r) > tol
-		or absf(got.g - exp.g) > tol
-		or absf(got.b - exp.b) > tol
-		or absf(got.a - exp.a) > tol
+		not (absf(got.r - exp.r) <= tol)
+		or not (absf(got.g - exp.g) <= tol)
+		or not (absf(got.b - exp.b) <= tol)
+		or not (absf(got.a - exp.a) <= tol)
 	):
 		_record_error(
 			case_name,
 			"(%.4f, %.4f, %.4f, %.4f)" % [got.r, got.g, got.b, got.a],
 			"(%.4f, %.4f, %.4f, %.4f)" % [exp.r, exp.g, exp.b, exp.a]
 		)
+
+
+func _max_channel_diff(a: Color, b: Color) -> float:
+	var dr := absf(a.r - b.r)
+	var dg := absf(a.g - b.g)
+	var db := absf(a.b - b.b)
+	# maxf() can drop a NaN; the sum keeps it.
+	return INF if is_nan(dr + dg + db) else maxf(maxf(dr, dg), db)
 
 
 func _wait_frames(count: int = 1) -> void:
@@ -255,7 +263,7 @@ func _make_lit_receiver_mat(emission_col: Color) -> StandardMaterial3D:
 # 1. textures
 # ---------------------------------------------------------------------------
 
-func _check_textures() -> void:
+func _check_textures() -> bool:
 	var vp := _create_vp_2d(Vector2i(64, 64), false)
 
 	# 10 tiles shown simultaneously per frame x 20 frames = 200 textures created,
@@ -365,13 +373,14 @@ func _check_textures() -> void:
 	_expect_rgba("final_q3", final_img, 48, 48, quad_colors[3])
 
 	await _dispose_vp(vp)
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 2. materials_and_shaders
 # ---------------------------------------------------------------------------
 
-func _check_materials_and_shaders() -> void:
+func _check_materials_and_shaders() -> bool:
 	var s := _create_vp_3d(Vector2i(100, 50), true, Color(0, 0, 0, 1))
 	var vp: SubViewport = s["vp"]
 	var cam: Camera3D = s["cam"]
@@ -499,6 +508,7 @@ void fragment() {
 		_expect_rgb("shared_50_updated_%d" % idx, img_swizzled, col_idx * 10 + 5, row * 10 + 5, exp, TOL_HDR)
 
 	await _dispose_vp(vp)
+	return true
 
 
 # ---------------------------------------------------------------------------
@@ -521,7 +531,7 @@ func _add_quad_surface(mesh: ArrayMesh, x0: float, x1: float, y0: float, y1: flo
 	mesh.surface_set_material(mesh.get_surface_count() - 1, mat)
 
 
-func _check_meshes() -> void:
+func _check_meshes() -> bool:
 	var s := _create_vp_3d(Vector2i(128, 64), true, Color(0, 0, 0, 1))
 	var vp: SubViewport = s["vp"]
 	var cam: Camera3D = s["cam"]
@@ -629,13 +639,14 @@ void fragment() {
 	_expect_rgb("multimesh_gap_2", img_mm, 96, 32, Color.BLACK, TOL_HDR)
 
 	await _dispose_vp(vp)
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 4. viewports
 # ---------------------------------------------------------------------------
 
-func _check_viewports() -> void:
+func _check_viewports() -> bool:
 	# Part A: Resize a SubViewport every frame for 30 frames through odd sizes
 	# while toggling msaa_3d, use_hdr_2d, scaling_3d_scale, and transparent_bg.
 	var s := _create_vp_3d(Vector2i(16, 16), false, Color(0, 0, 0, 1))
@@ -724,6 +735,7 @@ func _check_viewports() -> void:
 	_expect_rgba("after_30_vps_right", img_final, 36, 16, col_b)
 
 	await _dispose_vp(vp_final)
+	return true
 
 
 # ---------------------------------------------------------------------------
@@ -854,7 +866,7 @@ void fragment() {
 	return vp
 
 
-func _check_scenes() -> void:
+func _check_scenes() -> bool:
 	RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_HARD)
 	RenderingServer.positional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_HARD)
 
@@ -873,7 +885,7 @@ func _check_scenes() -> void:
 
 	if img_first == null or img_last == null:
 		_record_error("capture", "null image", "valid first and last images")
-		return
+		return true
 
 	# Sanity-check non-trivial features of the first image so an all-black image fails.
 	var shadow_px := img_first.get_pixel(14, 32)
@@ -916,7 +928,7 @@ func _check_scenes() -> void:
 		for x in range(img_first.get_width()):
 			var a := img_first.get_pixel(x, y)
 			var b := img_last.get_pixel(x, y)
-			var d := maxf(maxf(absf(a.r - b.r), absf(a.g - b.g)), absf(a.b - b.b))
+			var d := _max_channel_diff(a, b)
 			if d > max_diff:
 				max_diff = d
 				worst_pos = Vector2i(x, y)
@@ -928,13 +940,14 @@ func _check_scenes() -> void:
 		"max_diff=%.5f at %s last=(%.4f,%.4f,%.4f)" % [max_diff, str(worst_pos), worst_last.r, worst_last.g, worst_last.b],
 		"<= %.4f first=(%.4f,%.4f,%.4f)" % [TOL_HDR, worst_first.r, worst_first.g, worst_first.b]
 	)
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 6. lights_and_shadows
 # ---------------------------------------------------------------------------
 
-func _check_lights_and_shadows() -> void:
+func _check_lights_and_shadows() -> bool:
 	RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_HARD)
 	RenderingServer.positional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_HARD)
 
@@ -1084,6 +1097,7 @@ func _check_lights_and_shadows() -> void:
 
 	RenderingServer.directional_shadow_atlas_set_size(4096, true)
 	await _dispose_vp(vp)
+	return true
 
 
 # ---------------------------------------------------------------------------
@@ -1124,7 +1138,7 @@ void process() {
 """)
 
 
-func _check_particles() -> void:
+func _check_particles() -> bool:
 	var s := _create_vp_3d(Vector2i(128, 64), true, Color.BLACK)
 	var vp: SubViewport = s["vp"]
 	var cam: Camera3D = s["cam"]
@@ -1258,6 +1272,7 @@ void fragment() {
 	_expect_rgb("final_gap_2", img, 96, 32, Color.BLACK, TOL_HDR)
 
 	await _dispose_vp(vp)
+	return true
 
 
 # ---------------------------------------------------------------------------
@@ -1625,13 +1640,13 @@ func _rd_free_deferred() -> void:
 	_rd_deferred_free.clear()
 
 
-func _check_rd_resources() -> void:
+func _check_rd_resources() -> bool:
 	var add_file := load("res://rd_add_const.glsl") as RDShaderFile
 	var accum_file := load("res://rd_accum_one.glsl") as RDShaderFile
 	var draw_file := load("res://rd_draw_tex_ubo.glsl") as RDShaderFile
 	if add_file == null or accum_file == null or draw_file == null:
 		_record_error("load_shaders", "null RDShaderFile", "imported GLSL shaders")
-		return
+		return true
 
 	_rd_expected = 0
 	_rd_completed = 0
@@ -1660,6 +1675,7 @@ func _check_rd_resources() -> void:
 	var img := await _render_and_read(vp)
 	_expect_rgba("scene_after_rd", img, 16, 16, Color(0.3, 0.7, 0.5, 1.0))
 	await _dispose_vp(vp)
+	return true
 
 
 # ---------------------------------------------------------------------------
@@ -1699,7 +1715,7 @@ func _run_leak_cycle(tr: TextureRect, mi: MeshInstance3D, mat: Material, step: i
 	mi.material_override = null
 
 
-func _check_no_leaks() -> void:
+func _check_no_leaks() -> bool:
 	var vp2d := _create_vp_2d(Vector2i(64, 64), false)
 	var tr := TextureRect.new()
 	tr.size = Vector2(64, 64)
@@ -1760,3 +1776,4 @@ func _check_no_leaks() -> void:
 
 	await _dispose_vp(vp2d)
 	await _dispose_vp(vp3d)
+	return true

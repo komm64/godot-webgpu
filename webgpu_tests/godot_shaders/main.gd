@@ -16,6 +16,7 @@ var _current_assertions := 0
 
 
 func _ready() -> void:
+	print("rendering method: ", RenderingServer.get_current_rendering_method())
 	if RenderingServer.get_rendering_device() == null:
 		print("%s check: FAILED (no RenderingDevice)" % TITLE)
 		if not OS.has_feature("web"):
@@ -46,19 +47,22 @@ func _ready() -> void:
 		_current_skip = ""
 		_current_assertions = 0
 
-		await check["fn"].call()
+		# A run-time error ends a check early, and only a check that reached its end returns true.
+		var finished: Variant = await check["fn"].call()
+		if finished != true:
+			_record_error("completion", "a check that stopped early", "a check that runs to its end")
 
 		if _current_skip.is_empty() and _current_assertions == 0 and _current_errors.is_empty():
 			_record_error("setup", "no pixel checked", "at least one assertion")
 
-		if not _current_skip.is_empty():
-			print("skipped: %s: %s" % [_current_name, _current_skip])
-		elif _current_errors.is_empty():
-			print("ok: ", _current_name)
-		else:
+		if not _current_errors.is_empty():
 			for err_line in _current_errors:
 				print("FAILED: %s: %s" % [_current_name, err_line])
 			_failed_checks.append(_current_name)
+		elif not _current_skip.is_empty():
+			print("skipped: %s: %s" % [_current_name, _current_skip])
+		else:
+			print("ok: ", _current_name)
 
 		await RenderingServer.frame_post_draw
 
@@ -86,9 +90,9 @@ func _expect_rgb(case_name: String, img: Image, x: int, y: int, exp: Color, tol:
 		return
 	var got := img.get_pixel(x, y)
 	if (
-		absf(got.r - exp.r) > tol
-		or absf(got.g - exp.g) > tol
-		or absf(got.b - exp.b) > tol
+		not (absf(got.r - exp.r) <= tol)
+		or not (absf(got.g - exp.g) <= tol)
+		or not (absf(got.b - exp.b) <= tol)
 	):
 		_record_error(
 			case_name,
@@ -104,10 +108,10 @@ func _expect_rgba(case_name: String, img: Image, x: int, y: int, exp: Color, tol
 		return
 	var got := img.get_pixel(x, y)
 	if (
-		absf(got.r - exp.r) > tol
-		or absf(got.g - exp.g) > tol
-		or absf(got.b - exp.b) > tol
-		or absf(got.a - exp.a) > tol
+		not (absf(got.r - exp.r) <= tol)
+		or not (absf(got.g - exp.g) <= tol)
+		or not (absf(got.b - exp.b) <= tol)
+		or not (absf(got.a - exp.a) <= tol)
 	):
 		_record_error(
 			case_name,
@@ -237,7 +241,7 @@ func _srgb_to_linear(col: Color) -> Color:
 # 1. canvas_builtins
 # ---------------------------------------------------------------------------
 
-func _check_canvas_builtins() -> void:
+func _check_canvas_builtins() -> bool:
 	var vp := _create_vp_2d(Vector2i(128, 64), false)
 
 	var bg := ColorRect.new()
@@ -374,13 +378,14 @@ void fragment() {
 		_expect_rgb("INSTANCE_CUSTOM_a_and_COLOR_%d" % i, img, cx + 4, 48, Color(cu.a, co.r, co.g))
 
 	await _dispose_vp(vp)
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 2. canvas_screen_texture
 # ---------------------------------------------------------------------------
 
-func _check_canvas_screen_texture() -> void:
+func _check_canvas_screen_texture() -> bool:
 	# Part A: sharp hint_screen_texture with BackBufferCopy.
 	var vp := _create_vp_2d(Vector2i(64, 64), false)
 
@@ -451,13 +456,14 @@ void fragment() {
 	_expect_rgb("screen_texture_mip2", img2, 16, 32, Color(0.5, 0.75, 0.25))
 	_expect_rgb("screen_texture_mip3", img2, 48, 32, Color(0.5, 0.75, 0.25))
 	await _dispose_vp(vp2)
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 3. canvas_light
 # ---------------------------------------------------------------------------
 
-func _check_canvas_light() -> void:
+func _check_canvas_light() -> bool:
 	var vp := _create_vp_2d(Vector2i(64, 32), false)
 
 	var bg := ColorRect.new()
@@ -508,13 +514,14 @@ void light() {
 	_expect_rgb("unshaded", img, 48, 16, Color(0.2, 0.1, 0.05))
 
 	await _dispose_vp(vp)
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 4. spatial_builtins
 # ---------------------------------------------------------------------------
 
-func _check_spatial_builtins() -> void:
+func _check_spatial_builtins() -> bool:
 	# Part A: matrices, world positions, and VIEWPORT_SIZE.
 	var s := _create_vp_3d(Vector2i(128, 64), true)
 	var vp: SubViewport = s["vp"]
@@ -689,13 +696,14 @@ void fragment() {
 	_expect_rgb("FRONT_FACING_true", img2, 80, 48, Color(0.2, 0.8, 0.3), TOL_HDR)
 	_expect_rgb("FRONT_FACING_false", img2, 112, 48, Color(0.8, 0.2, 0.3), TOL_HDR)
 	await _dispose_vp(vp2)
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 5. spatial_screen_and_depth
 # ---------------------------------------------------------------------------
 
-func _check_spatial_screen_and_depth() -> void:
+func _check_spatial_screen_and_depth() -> bool:
 	var s := _create_vp_3d(Vector2i(128, 64), true)
 	var vp: SubViewport = s["vp"]
 	var cam: Camera3D = s["cam"]
@@ -793,13 +801,14 @@ void fragment() {
 	_expect_rgb("roughness_right", img, 96, 60, Color(0.75, 0.75, 0.75), 0.02)
 
 	await _dispose_vp(vp)
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 6. uniform_types
 # ---------------------------------------------------------------------------
 
-func _check_uniform_types() -> void:
+func _check_uniform_types() -> bool:
 	# 16x4 grid of 8x8 pixel cells = 64 cells in a 128x32 HDR 2D viewport.
 	var vp := _create_vp_2d(Vector2i(128, 32), true, true)
 	var rect := ColorRect.new()
@@ -1103,13 +1112,14 @@ void fragment() {
 		check_cell.call(35, "mat4_arr_c3", Color(m4a.w.x, m4a.w.y, m4a.w.z, m4a.w.w))
 
 	await _dispose_vp(vp)
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 7. sampler_uniforms
 # ---------------------------------------------------------------------------
 
-func _check_sampler_uniforms() -> void:
+func _check_sampler_uniforms() -> bool:
 	# 3D HDR viewport so source_color converts sRGB -> linear unambiguously.
 	# 8x4 grid of 16x16 cells in a 128x64 viewport.
 	var s := _create_vp_3d(Vector2i(128, 64), true)
@@ -1306,6 +1316,7 @@ void fragment() {
 	check_cell.call(22, "hint_normal", Color(0.5, 0.5, 1.0), 0.015)
 
 	await _dispose_vp(vp)
+	return true
 
 
 # ---------------------------------------------------------------------------
@@ -1331,7 +1342,7 @@ func _create_uint_texture() -> Dictionary:
 	return {"u_tex": tex, "u_vals": u_vals}
 
 
-func _run_integer_sampler_check(use_texture_fn: bool) -> void:
+func _run_integer_sampler_check(use_texture_fn: bool) -> bool:
 	var bundle := _create_uint_texture()
 	var vp := _create_vp_2d(Vector2i(64, 32), true, true)
 	var rect := ColorRect.new()
@@ -1394,24 +1405,29 @@ void fragment() {
 			)
 
 	await _dispose_vp(vp)
+	return true
 
 
-func _check_integer_samplers() -> void:
-	await _run_integer_sampler_check(false)
+func _check_integer_samplers() -> bool:
+	if not await _run_integer_sampler_check(false):
+		return false
+	return true
 
 
-func _check_integer_texture_function() -> void:
+func _check_integer_texture_function() -> bool:
 	if OS.has_feature("web"):
 		_current_skip = "WGSL cannot sample integer textures with texture()"
-		return
-	await _run_integer_sampler_check(true)
+		return true
+	if not await _run_integer_sampler_check(true):
+		return false
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 10. global_and_instance_uniforms
 # ---------------------------------------------------------------------------
 
-func _check_global_and_instance_uniforms() -> void:
+func _check_global_and_instance_uniforms() -> bool:
 	var g_tex_a := _make_solid_tex(2, 2, Color(0.2, 0.7, 0.4, 1.0))
 	var g_tex_b := _make_solid_tex(2, 2, Color(0.8, 0.2, 0.6, 1.0))
 
@@ -1502,13 +1518,14 @@ void fragment() {
 	RenderingServer.global_shader_parameter_remove("test_g_vec4")
 	RenderingServer.global_shader_parameter_remove("test_g_int")
 	RenderingServer.global_shader_parameter_remove("test_g_tex")
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 11. varyings
 # ---------------------------------------------------------------------------
 
-func _check_varyings() -> void:
+func _check_varyings() -> bool:
 	var s := _create_vp_3d(Vector2i(128, 64), true)
 	var vp: SubViewport = s["vp"]
 	var cam: Camera3D = s["cam"]
@@ -1616,13 +1633,14 @@ void light() {
 	_expect_rgb("vertex_fragment_light_right", img, 96, 56, Color(0.2, 0.3 + 0.2, 0.4 + 0.35), TOL_HDR)
 
 	await _dispose_vp(vp)
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 12. functions_and_structs
 # ---------------------------------------------------------------------------
 
-func _check_functions_and_structs() -> void:
+func _check_functions_and_structs() -> bool:
 	# 16x1 grid of 8x16 cells in a 128x16 HDR 2D viewport.
 	var vp := _create_vp_2d(Vector2i(128, 16), true, true)
 	var rect := ColorRect.new()
@@ -1769,13 +1787,14 @@ void fragment() {
 	_expect_rgb("packHalf2x16", img, 9 * 8 + 4, 8, Color(1.0, 0.5, 0.625), TOL_HDR)
 
 	await _dispose_vp(vp)
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 13. render_modes
 # ---------------------------------------------------------------------------
 
-func _check_render_modes() -> void:
+func _check_render_modes() -> bool:
 	# Part A: blend_mix, blend_add, blend_sub, blend_mul, blend_premul_alpha.
 	var s := _create_vp_3d(Vector2i(160, 32), true)
 	var vp: SubViewport = s["vp"]
@@ -1923,13 +1942,14 @@ void fragment() {
 	_expect_rgb("stencil_inside_equal", img3, 32, 32, Color(0.2, 0.8, 0.3), TOL_HDR)
 	_expect_rgb("stencil_outside_not_equal", img3, 10, 10, Color(0.8, 0.2, 0.3), TOL_HDR)
 	await _dispose_vp(vp3)
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 14. sky_shader
 # ---------------------------------------------------------------------------
 
-func _check_sky_shader() -> void:
+func _check_sky_shader() -> bool:
 	var s := _create_vp_3d(Vector2i(64, 64), true)
 	var vp: SubViewport = s["vp"]
 	var env: Environment = s["env"]
@@ -1969,13 +1989,14 @@ void sky() {
 		_expect_rgb("sky_%s" % entry["name"], img, 32, 32, exp, 0.015)
 
 	await _dispose_vp(vp)
+	return true
 
 
 # ---------------------------------------------------------------------------
 # 15. particle_shader
 # ---------------------------------------------------------------------------
 
-func _check_particle_shader() -> void:
+func _check_particle_shader() -> bool:
 	var s := _create_vp_3d(Vector2i(128, 64), true, Color(0, 0, 0, 1))
 	var vp: SubViewport = s["vp"]
 	var cam: Camera3D = s["cam"]
@@ -2081,3 +2102,4 @@ void fragment() {
 	_expect_rgb("particle_gap_2", img, 96, 32, Color(0, 0, 0), TOL_HDR)
 
 	await _dispose_vp(vp)
+	return true

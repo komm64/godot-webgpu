@@ -23,7 +23,7 @@ static func _world_to_pixel(pos: Vector2, vp_size: Vector2i, ortho_size: float) 
 	return Vector2i(int(round(u * float(vp_size.x) - 0.5)), int(round(v * float(vp_size.y) - 0.5)))
 
 
-static func check_materials(ctx) -> void:
+static func check_materials(ctx) -> bool:
 	# 1. StandardMaterial3D features: albedo, emission, vertex colours, UV2, billboard.
 	var bg := Color(0.05, 0.05, 0.1, 1.0)
 	var vp1: SubViewport = ctx.make_viewport(Vector2i(96, 16))
@@ -253,9 +253,9 @@ void fragment() {
 			var got := img_200.get_pixel(cx * cell_px + 2, cy * cell_px + 2)
 			var exp: Color = expected_200[idx]
 			if (
-				absf(got.r - exp.r) > ctx.TOL_8BIT
-				or absf(got.g - exp.g) > ctx.TOL_8BIT
-				or absf(got.b - exp.b) > ctx.TOL_8BIT
+				not (absf(got.r - exp.r) <= ctx.TOL_8BIT)
+				or not (absf(got.g - exp.g) <= ctx.TOL_8BIT)
+				or not (absf(got.b - exp.b) <= ctx.TOL_8BIT)
 			):
 				wrong_200 += 1
 				if first_bad.is_empty():
@@ -268,6 +268,7 @@ void fragment() {
 		"%d wrong (%s)" % [wrong_200, first_bad],
 		"0 wrong out of 200"
 	)
+	return true
 
 
 static func _make_skinned_quad(
@@ -315,7 +316,7 @@ static func _make_skinned_quad(
 	return mesh
 
 
-static func check_meshes(ctx) -> void:
+static func check_meshes(ctx) -> bool:
 	# 1. MultiMesh with per-instance colours.
 	var vp_mm: SubViewport = ctx.make_viewport(Vector2i(64, 16), {"use_hdr_2d": true})
 	ctx.add_world_env(vp_mm, ctx.make_flat_env(Color.BLACK))
@@ -584,6 +585,7 @@ void fragment() { ALBEDO = COLOR.rgb; }
 		"on=%s off=%s" % [ctx.fmt_color(rp_on), ctx.fmt_color(rp_off)],
 		"g increases > 0.25 and dominates r, b"
 	)
+	return true
 
 
 static func _make_diag_triangle_mesh() -> ArrayMesh:
@@ -599,7 +601,7 @@ static func _make_diag_triangle_mesh() -> ArrayMesh:
 	return tri
 
 
-static func check_multiple_viewports(ctx) -> void:
+static func check_multiple_viewports(ctx) -> bool:
 	# 1. Three SubViewports of different sizes, HDR, MSAA, and transparent_bg in the same frame.
 	var col_a_bg := Color(0.15, 0.3, 0.6, 1.0)
 	var col_a_fg := Color(0.85, 0.25, 0.2, 1.0)
@@ -685,3 +687,4 @@ void fragment() { ALBEDO = vec3(2.25, 0.5, 0.25); }
 	if ctx.expect_size("vp_c_resized_size", img_c2, Vector2i(56, 36)):
 		ctx.expect_pixel_rgba("vp_c_resized_opaque", img_c2, 28, 18, col_c_fg)
 		ctx.expect_pixel_rgba("vp_c_resized_transparent", img_c2, 2, 2, Color(0.0, 0.0, 0.0, 0.0))
+	return true

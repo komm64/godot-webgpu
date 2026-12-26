@@ -41,7 +41,7 @@ static func _make_directional_panorama(
 	return ImageTexture.create_from_image(img)
 
 
-static func check_sky_materials(ctx) -> void:
+static func check_sky_materials(ctx) -> bool:
 	# 1. ProceduralSkyMaterial: top, horizon, ground colours by direction + sun disk.
 	var vp: SubViewport = ctx.make_viewport(Vector2i(64, 64))
 	var cam: Camera3D = ctx.make_persp_camera(45.0, Vector3.ZERO, Vector3(0.0, 0.0, -1.0))
@@ -245,9 +245,10 @@ static func check_sky_materials(ctx) -> void:
 		"day_luma=%.4f night_luma=%.4f" % [day_luma, night_luma],
 		"night_luma < 0.2 * day_luma"
 	)
+	return true
 
 
-static func check_sky_shader(ctx) -> void:
+static func check_sky_shader(ctx) -> bool:
 	# 1. Sky shader with EYEDIR, LIGHT0_*, use_half_res_pass, use_quarter_res_pass, AT_CUBEMAP_PASS.
 	var shader := Shader.new()
 	shader.code = """
@@ -380,9 +381,10 @@ void sky() {
 		"t0=%s t1=%s rg_diff=%.4f" % [ctx.fmt_color(c_t0), ctx.fmt_color(c_t1), diff],
 		"rg_diff > 0.12 over frames"
 	)
+	return true
 
 
-static func check_sky_lighting(ctx) -> void:
+static func check_sky_lighting(ctx) -> bool:
 	# Directional panorama: +X red, -X blue, +Y green, other faces dark so no bleed.
 	var c_px := Color(1.0, 0.0, 0.0, 1.0)
 	var c_nx := Color(0.0, 0.0, 1.0, 1.0)
@@ -524,3 +526,4 @@ static func check_sky_lighting(ctx) -> void:
 		ctx.fmt_color(c_chg),
 		"green reflection after runtime sky panorama swap"
 	)
+	return true

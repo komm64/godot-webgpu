@@ -98,7 +98,7 @@ static func _make_bitmap_color_font(
 	return font
 
 
-static func check_font_glyphs(ctx) -> void:
+static func check_font_glyphs(ctx) -> bool:
 	var glyph_a: Array[String] = [
 		"..####..",
 		".##..##.",
@@ -139,7 +139,7 @@ static func check_font_glyphs(ctx) -> void:
 
 	var img: Image = await ctx.read_viewport(vp)
 	if not ctx.expect_image_valid("glyphs_image", img):
-		return
+		return true
 
 	# Check every pixel of 'A' and 'B' unmodulated and modulated, plus the 2px gap.
 	var mono_mismatches := 0
@@ -155,9 +155,9 @@ static func check_font_glyphs(ctx) -> void:
 					var exp := fg if pat[dy][dx] == "#" else bg
 					var got := img.get_pixel(x0 + dx, y0 + dy)
 					if (
-						absf(got.r - exp.r) > ctx.TOL_8BIT
-						or absf(got.g - exp.g) > ctx.TOL_8BIT
-						or absf(got.b - exp.b) > ctx.TOL_8BIT
+						not (absf(got.r - exp.r) <= ctx.TOL_8BIT)
+						or not (absf(got.g - exp.g) <= ctx.TOL_8BIT)
+						or not (absf(got.b - exp.b) <= ctx.TOL_8BIT)
 					):
 						mono_mismatches += 1
 						if mono_first.is_empty():
@@ -169,9 +169,9 @@ static func check_font_glyphs(ctx) -> void:
 			for dx in range(2):
 				var got := img.get_pixel(12 + dx, y0 + dy)
 				if (
-					absf(got.r - bg.r) > ctx.TOL_8BIT
-					or absf(got.g - bg.g) > ctx.TOL_8BIT
-					or absf(got.b - bg.b) > ctx.TOL_8BIT
+					not (absf(got.r - bg.r) <= ctx.TOL_8BIT)
+					or not (absf(got.g - bg.g) <= ctx.TOL_8BIT)
+					or not (absf(got.b - bg.b) <= ctx.TOL_8BIT)
 				):
 					mono_mismatches += 1
 					if mono_first.is_empty():
@@ -203,9 +203,9 @@ static func check_font_glyphs(ctx) -> void:
 				exp = c_br
 			var got := img.get_pixel(32 + dx, 4 + dy)
 			if (
-				absf(got.r - exp.r) > ctx.TOL_8BIT
-				or absf(got.g - exp.g) > ctx.TOL_8BIT
-				or absf(got.b - exp.b) > ctx.TOL_8BIT
+				not (absf(got.r - exp.r) <= ctx.TOL_8BIT)
+				or not (absf(got.g - exp.g) <= ctx.TOL_8BIT)
+				or not (absf(got.b - exp.b) <= ctx.TOL_8BIT)
 			):
 				col_mismatches += 1
 				if col_first.is_empty():
@@ -218,6 +218,7 @@ static func check_font_glyphs(ctx) -> void:
 		"%d mismatches (%s)" % [col_mismatches, col_first],
 		"0 mismatches across 64 pixels"
 	)
+	return true
 
 
 static func _scan_lit_bounds(img: Image, rect: Rect2i, threshold: float = 0.08) -> Dictionary:
@@ -248,7 +249,7 @@ static func _scan_lit_bounds(img: Image, rect: Rect2i, threshold: float = 0.08) 
 	}
 
 
-static func check_font_rasterised(ctx) -> void:
+static func check_font_rasterised(ctx) -> bool:
 	var fb_font: Font = ThemeDB.fallback_font
 	var text := "HM8W"
 
@@ -272,7 +273,7 @@ static func check_font_rasterised(ctx) -> void:
 	var img1: Image = await ctx.read_viewport(vp)
 	var img2: Image = await ctx.read_viewport(vp, 2)
 	if not ctx.expect_image_valid("raster_frame1", img1):
-		return
+		return true
 
 	for e in entries:
 		var fsize: int = e["size"]
@@ -317,7 +318,7 @@ static func check_font_rasterised(ctx) -> void:
 	var font_data := _get_fallback_font_data()
 	if font_data.is_empty():
 		ctx.record_error("atlas_growth_setup", "empty fallback font data", "non-empty font data")
-		return
+		return true
 
 	var grow_font := FontFile.new()
 	grow_font.data = font_data
@@ -387,13 +388,14 @@ static func check_font_rasterised(ctx) -> void:
 		str(new_bounds["count"]),
 		">= %d" % ATLAS_GROWTH_MIN_PIXELS
 	)
+	return true
 
 
-static func check_font_msdf(ctx) -> void:
+static func check_font_msdf(ctx) -> bool:
 	var font_data := _get_fallback_font_data()
 	if font_data.is_empty():
 		ctx.record_error("msdf_setup", "empty fallback font data", "non-empty font data")
-		return
+		return true
 
 	var msdf_font := FontFile.new()
 	msdf_font.data = font_data
@@ -427,7 +429,7 @@ static func check_font_msdf(ctx) -> void:
 
 	var img: Image = await ctx.read_viewport(vp)
 	if not ctx.expect_image_valid("msdf_image", img):
-		return
+		return true
 
 	# (a) 1x scale glyph is visible.
 	var b1x := _scan_lit_bounds(img, Rect2i(0, 0, 32, 40))
@@ -496,13 +498,14 @@ static func check_font_msdf(ctx) -> void:
 		"out_x=%d..%d fill_x=%d..%d" % [out_min_x, out_max_x, fill_min_x, fill_max_x],
 		"outline extends past fill on both sides"
 	)
+	return true
 
 
-static func check_font_modes(ctx) -> void:
+static func check_font_modes(ctx) -> bool:
 	var font_data := _get_fallback_font_data()
 	if font_data.is_empty():
 		ctx.record_error("modes_setup", "empty fallback font data", "non-empty font data")
-		return
+		return true
 
 	# 1. Antialiasing NONE, GRAY, LCD on an opaque black background.
 	var font_none := FontFile.new()
@@ -532,7 +535,7 @@ static func check_font_modes(ctx) -> void:
 
 	var img_aa: Image = await ctx.read_viewport(vp_aa)
 	if not ctx.expect_image_valid("modes_aa_image", img_aa):
-		return
+		return true
 
 	# (a) NONE: only pure black (0) or pure white (1) pixels.
 	var none_fg := 0
@@ -623,7 +626,7 @@ static func check_font_modes(ctx) -> void:
 
 	var img_lbl: Image = await ctx.read_viewport(vp_lbl)
 	if not ctx.expect_image_valid("label_image", img_lbl):
-		return
+		return true
 
 	var fg_n := 0
 	var fg_sx := 0.0
@@ -669,3 +672,4 @@ static func check_font_modes(ctx) -> void:
 			"shift=(%.2f, %.2f)" % [dx, dy],
 			"dx >= %.1f and dy >= %.1f" % [LABEL_MIN_SHADOW_SHIFT, LABEL_MIN_SHADOW_SHIFT]
 		)
+	return true

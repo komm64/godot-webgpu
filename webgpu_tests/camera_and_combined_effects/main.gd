@@ -17,12 +17,12 @@ const TOL_HDR := 0.015
 var _failed_checks: Array[String] = []
 var _current_name := ""
 var _current_errors: Array[String] = []
-var _current_skip := ""
 var _assertions_run := 0
 var _check_root: Node = null
 
 
 func _ready() -> void:
+	print("rendering method: ", RenderingServer.get_current_rendering_method())
 	if RenderingServer.get_rendering_device() == null:
 		print("Camera and combined effects check: FAILED (no RenderingDevice)")
 		if not OS.has_feature("web"):
@@ -44,26 +44,26 @@ func _ready() -> void:
 	for check in checks:
 		_current_name = check["name"]
 		_current_errors = []
-		_current_skip = ""
 		_assertions_run = 0
 
 		_check_root = Node.new()
 		_check_root.name = "Check_" + _current_name
 		add_child(_check_root)
 
-		await check["fn"].call(self)
+		# A run-time error ends a check early, and only a check that reached its end returns true.
+		var finished: Variant = await check["fn"].call(self)
+		if finished != true:
+			record_error("completion", "a check that stopped early", "a check that runs to its end")
 
-		if _current_skip.is_empty() and _assertions_run == 0 and _current_errors.is_empty():
+		if _assertions_run == 0 and _current_errors.is_empty():
 			record_error("setup", "no assertions executed", "at least one assertion")
 
-		if not _current_skip.is_empty():
-			print("skipped: %s: %s" % [_current_name, _current_skip])
-		elif _current_errors.is_empty():
-			print("ok: ", _current_name)
-		else:
+		if not _current_errors.is_empty():
 			for err_line in _current_errors:
 				print("FAILED: %s: %s" % [_current_name, err_line])
 			_failed_checks.append(_current_name)
+		else:
+			print("ok: ", _current_name)
 
 		if is_instance_valid(_check_root):
 			_check_root.queue_free()
@@ -88,6 +88,10 @@ func wait_frames(count: int = SETTLE_FRAMES) -> void:
 # only guarantee 128 and 256, and SwiftShader offers no more than 256.
 func supports_sdfgi() -> bool:
 	return RenderingServer.get_rendering_device().limit_get(RenderingDevice.LIMIT_MAX_COMPUTE_WORKGROUP_INVOCATIONS) >= 512
+
+
+func skip_part(what: String, reason: String) -> void:
+	print("skipped part: %s: %s: %s" % [_current_name, what, reason])
 
 
 func record_error(case_name: String, got_text: String, expected_text: String) -> void:
@@ -300,6 +304,14 @@ func expect_all_pixels_valid(case_name: String, img: Image) -> bool:
 	return true
 
 
+func max_channel_diff(a: Color, b: Color) -> float:
+	var dr := absf(a.r - b.r)
+	var dg := absf(a.g - b.g)
+	var db := absf(a.b - b.b)
+	# maxf() can drop a NaN; the sum keeps it.
+	return INF if is_nan(dr + dg + db) else maxf(maxf(dr, dg), db)
+
+
 func expect_images_close(
 	case_name: String, img_a: Image, img_b: Image, tol: float = TOL_8BIT
 ) -> bool:
@@ -318,7 +330,7 @@ func expect_images_close(
 		for x in range(w):
 			var a := img_a.get_pixel(x, y)
 			var b := img_b.get_pixel(x, y)
-			var d := maxf(maxf(absf(a.r - b.r), absf(a.g - b.g)), absf(a.b - b.b))
+			var d := max_channel_diff(a, b)
 			if d > max_diff:
 				max_diff = d
 				worst_pos = Vector2i(x, y)
@@ -353,7 +365,7 @@ func expect_images_mean_close(
 			var b := img_b.get_pixel(x, y)
 			sum_diff += (absf(a.r - b.r) + absf(a.g - b.g) + absf(a.b - b.b)) / 3.0
 	var mean_diff := sum_diff / float(w * h)
-	if mean_diff > max_mean:
+	if not (mean_diff <= max_mean):
 		record_error(case_name, "mean diff %.5f" % mean_diff, "<= %.5f" % max_mean)
 		return false
 	return true
@@ -386,9 +398,9 @@ func expect_color_rgb(
 ) -> void:
 	_assertions_run += 1
 	if (
-		absf(got.r - expected.r) > tol
-		or absf(got.g - expected.g) > tol
-		or absf(got.b - expected.b) > tol
+		not (absf(got.r - expected.r) <= tol)
+		or not (absf(got.g - expected.g) <= tol)
+		or not (absf(got.b - expected.b) <= tol)
 	):
 		record_error(
 			case_name,

@@ -15,7 +15,7 @@ static func _count_intermediate(img: Image, bg_luma: float, fg_luma: float) -> i
 	return n
 
 
-static func check_settings_live(ctx) -> void:
+static func check_settings_live(ctx) -> bool:
 	# All render settings switched at run time in both directions inside ONE SubViewport.
 	var bg_col := Color(0.1, 0.15, 0.25, 1.0)
 	var fg_col := Color(0.9, 0.85, 0.8, 1.0)
@@ -209,9 +209,10 @@ void fragment() { ALBEDO = vec3(2.5, 0.5, 0.25); }
 	ctx.expect_pixel_rgba("trans_off_fg", img_tr_off, fg_x, fg_y, fg_col)
 	ctx.expect_pixel_rgba("trans_off_bg", img_tr_off, bg_x, bg_y, bg_col)
 	ctx.expect_int("trans_off_no_mid", _count_intermediate(img_tr_off, bg_luma, fg_luma), 0)
+	return true
 
 
-static func check_shared_world(ctx) -> void:
+static func check_shared_world(ctx) -> bool:
 	# Two SubViewports sharing one World3D with different cameras and camera environments;
 	# then toggle own_world_3d on the second viewport at run time in both directions.
 	var c_bg_a := Color(0.1, 0.6, 0.25, 1.0)
@@ -296,9 +297,10 @@ static func check_shared_world(ctx) -> void:
 	var img_b3: Image = vp_b.get_texture().get_image()
 	ctx.expect_pixel_rgb("rejoined_b_bg", img_b3, 2, 2, c_bg_b)
 	ctx.expect_pixel_rgb("rejoined_b_sees_shared", img_b3, 16, 16, c_blue)
+	return true
 
 
-static func check_camera_attributes(ctx) -> void:
+static func check_camera_attributes(ctx) -> bool:
 	# CameraAttributesPractical exposure_multiplier, Camera3D.environment overriding
 	# WorldEnvironment, and runtime tonemap mode & exposure changes.
 	var bg_world := Color(0.15, 0.3, 0.6, 1.0)
@@ -419,9 +421,10 @@ void fragment() {
 	cam.environment = null
 	var img_world_back: Image = await ctx.read_viewport(vp)
 	ctx.expect_pixel_rgb("cam_env_cleared_bg", img_world_back, 32, 4, bg_world)
+	return true
 
 
-static func check_debug_draw(ctx) -> void:
+static func check_debug_draw(ctx) -> bool:
 	# Generate wireframe indices at run time so DEBUG_DRAW_WIREFRAME needs no CLI flag.
 	RenderingServer.set_debug_generate_wireframes(true)
 
@@ -489,6 +492,8 @@ static func check_debug_draw(ctx) -> void:
 			"bg=%.4f one=%.4f three=%.4f" % [od_bg, od_one, od_three],
 			"bg < 0.02 < one < three"
 		)
+	else:
+		ctx.skip_part("overdraw", "release builds have no overdraw material")
 
 	# 4. DEBUG_DRAW_NORMAL_BUFFER: surfaces with different normals have distinct colours.
 	vp.debug_draw = Viewport.DEBUG_DRAW_NORMAL_BUFFER
@@ -526,9 +531,12 @@ static func check_debug_draw(ctx) -> void:
 			"%d non-bg pixels in left quad region" % wire_edge_hits,
 			"between 40 and 600 edge pixels"
 		)
+	else:
+		ctx.skip_part("wireframe", "WebGPU has no wireframe polygon mode")
 
 	# 6. Return to DEBUG_DRAW_DISABLED: exact match to original baseline.
 	vp.debug_draw = Viewport.DEBUG_DRAW_DISABLED
 	var img_restored: Image = await ctx.read_viewport(vp)
 	ctx.expect_images_close("debug_draw_disabled_restored", img_restored, img_base, ctx.TOL_8BIT)
 	RenderingServer.set_debug_generate_wireframes(false)
+	return true

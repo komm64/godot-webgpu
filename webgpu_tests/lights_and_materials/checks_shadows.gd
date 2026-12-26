@@ -34,7 +34,7 @@ static func _make_shadow_blocker(size: Vector3, pos: Vector3, shadows_only: bool
 	return mi
 
 
-static func check_shadow_variants(ctx) -> void:
+static func check_shadow_variants(ctx) -> bool:
 	RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_HARD)
 	RenderingServer.positional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_HARD)
 
@@ -291,6 +291,7 @@ static func check_shadow_variants(ctx) -> void:
 			ctx.fmt_color(lcol),
 			"r > %.3f" % (unlit.r + 0.20)
 		)
+	return true
 
 
 static func _count_border_intermediate(
@@ -315,7 +316,7 @@ static func _count_border_intermediate(
 	return count
 
 
-static func check_shadow_quality(ctx) -> void:
+static func check_shadow_quality(ctx) -> bool:
 	var unlit := Color(0.15, 0.15, 0.18, 1.0)
 
 	# 128x32 ortho viewport over X in [-2, 2] so the vertical shadow edge at X=0 spans many pixels.
@@ -470,3 +471,4 @@ static func check_shadow_quality(ctx) -> void:
 	# Restore hard shadow quality for subsequent checks.
 	RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_HARD)
 	RenderingServer.positional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_HARD)
+	return true

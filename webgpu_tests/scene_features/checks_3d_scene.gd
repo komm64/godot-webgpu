@@ -62,7 +62,7 @@ static func _make_shadow_scene(ctx, unlit_col: Color, blocker_transparent: bool 
 	return {"vp": vp, "cam": cam, "receiver": receiver, "blocker": blocker}
 
 
-static func check_lights_and_shadows(ctx) -> void:
+static func check_lights_and_shadows(ctx) -> bool:
 	RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_HARD)
 	RenderingServer.positional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_HARD)
 
@@ -194,9 +194,10 @@ static func check_lights_and_shadows(ctx) -> void:
 		ctx.fmt_color(under_trans),
 		"red > unlit.r + 0.35"
 	)
+	return true
 
 
-static func check_environment(ctx) -> void:
+static func check_environment(ctx) -> bool:
 	# 1. Background colour.
 	var bg_col := Color(0.25, 0.55, 0.8, 1.0)
 	var vp_bg: SubViewport = ctx.make_viewport(Vector2i(16, 16))
@@ -361,9 +362,10 @@ void fragment() { ALBEDO = lin_col; }
 	var img_cc: Image = await ctx.read_viewport(vp_adj)
 	var exp_cc := Color(1.0 - base_srgb.r, 1.0 - base_srgb.g, 1.0 - base_srgb.b, 1.0)
 	ctx.expect_pixel_rgb("adjustment_color_correction_1d", img_cc, 8, 8, exp_cc)
+	return true
 
 
-static func check_decals_and_fog(ctx) -> void:
+static func check_decals_and_fog(ctx) -> bool:
 	# 1. Unshadowed Decal with a constant albedo on a plane (pure white ambient lighting).
 	var plane_col := Color(0.2, 0.25, 0.8, 1.0)
 	var decal_col := Color(0.9, 0.25, 0.15, 1.0)
@@ -482,9 +484,10 @@ static func check_decals_and_fog(ctx) -> void:
 	var exp_f2: Color = compute_fog.call(Vector3(1.0417, -0.0417, -d2))
 	ctx.expect_pixel_rgb("depth_fog_near", img_fog, 12, 12, exp_f1)
 	ctx.expect_pixel_rgb("depth_fog_far", img_fog, 36, 12, exp_f2)
+	return true
 
 
-static func check_occlusion_and_visibility(ctx) -> void:
+static func check_occlusion_and_visibility(ctx) -> bool:
 	var bg := Color(0.05, 0.05, 0.1, 1.0)
 
 	# 1. visibility_range begin and end.
@@ -556,6 +559,8 @@ static func check_occlusion_and_visibility(ctx) -> void:
 	# Web templates are built without the raycast module, so nothing is culled there.
 	if not OS.has_feature("web"):
 		ctx.expect_pixel_rgb("occluder_enabled_hides_target", img_occ_on, 64, 64, bg)
+	else:
+		ctx.skip_part("occluder hides its target", "web templates have no raycast module")
 
 	# Occluder hidden -> target is visible.
 	occ.visible = false
@@ -600,3 +605,4 @@ static func check_occlusion_and_visibility(ctx) -> void:
 	ctx.expect_pixel_rgb("cull_mask_2_layer1_hidden", img_cm2, 8, 8, bg)
 	ctx.expect_pixel_rgb("cull_mask_2_layer2", img_cm2, 24, 8, layer_cols[1])
 	ctx.expect_pixel_rgb("cull_mask_2_layer4_hidden", img_cm2, 40, 8, bg)
+	return true

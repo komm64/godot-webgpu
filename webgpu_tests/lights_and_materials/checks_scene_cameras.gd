@@ -32,7 +32,7 @@ static func _make_uv2_quad(w: float, h: float) -> ArrayMesh:
 	return m
 
 
-static func check_lightmap_and_baked(ctx) -> void:
+static func check_lightmap_and_baked(ctx) -> bool:
 	# Build LightmapGIData purely in code with a 2-slice Texture2DArray:
 	# slice 0 has red left half and green right half; slice 1 is solid blue.
 	var vp: SubViewport = ctx.make_viewport(Vector2i(96, 32))
@@ -110,6 +110,7 @@ static func check_lightmap_and_baked(ctx) -> void:
 	var img_off: Image = await ctx.read_viewport(vp)
 	ctx.expect_pixel_rgb("lightmap_removed_q0_dark", img_off, 10, 16, Color.BLACK)
 	ctx.expect_pixel_rgb("lightmap_removed_q1_dark", img_off, 48, 16, Color.BLACK)
+	return true
 
 
 static func _silhouette_bounds(img: Image) -> Rect2i:
@@ -133,7 +134,7 @@ static func _silhouette_bounds(img: Image) -> Rect2i:
 	return Rect2i(min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
 
 
-static func check_lod_and_culling(ctx) -> void:
+static func check_lod_and_culling(ctx) -> bool:
 	var bg := Color(0.05, 0.05, 0.08, 1.0)
 
 	# 1. Mesh LODs generated with ImporterMesh.generate_lods.
@@ -305,9 +306,10 @@ static func check_lod_and_culling(ctx) -> void:
 		"red_pixels=%d" % red_leak,
 		"0"
 	)
+	return true
 
 
-static func check_orthogonal_and_oblique_cameras(ctx) -> void:
+static func check_orthogonal_and_oblique_cameras(ctx) -> bool:
 	var bg := Color(0.05, 0.05, 0.08, 1.0)
 	var col_r := Color(0.95, 0.15, 0.15, 1.0)
 	var col_g := Color(0.15, 0.90, 0.25, 1.0)
@@ -490,3 +492,4 @@ static func check_orthogonal_and_oblique_cameras(ctx) -> void:
 	cam_a.make_current()
 	var img_sw3: Image = await ctx.read_viewport(vp_sw)
 	ctx.expect_pixel_rgb("camera_switch_back_to_a", img_sw3, 12, 12, col_r)
+	return true
