@@ -5,6 +5,7 @@ extends Node
 
 const GROUPS := 64
 const FRAMES := 30
+const LAYERS := 40
 const NAMES: Array[String] = ["check start", "check long", "check short"]
 
 var _rd: RenderingDevice
@@ -24,6 +25,7 @@ func _ready() -> void:
 	if _rd == null:
 		_finish(["no RenderingDevice"])
 		return
+	_add_layers()
 	var supported := await _has_timestamps()
 	RenderingServer.call_on_render_thread(_create)
 	var viewport := get_viewport().get_viewport_rid()
@@ -44,7 +46,7 @@ func _ready() -> void:
 	if supported:
 		if _long_ns <= _short_ns:
 			_failures.append("the long dispatch did not take longer than the short one")
-		# One second is far above what drawing an empty viewport can take.
+		# One second is far above what drawing the layers can take.
 		if viewport_ms <= 0.0 or viewport_ms > 1000.0:
 			_failures.append("the viewport's GPU time is %f ms" % viewport_ms)
 	else:
@@ -52,6 +54,15 @@ func _ready() -> void:
 		if _any_time or viewport_ms != 0.0:
 			_failures.append("a device without timestamp queries reported a time")
 	_finish(_failures)
+
+
+# Browsers round the times to about 100 microseconds, and an empty viewport can take less.
+func _add_layers() -> void:
+	for i in LAYERS:
+		var layer := ColorRect.new()
+		layer.color = Color(randf(), randf(), randf(), 0.1)
+		layer.set_anchors_preset(Control.PRESET_FULL_RECT)
+		add_child(layer)
 
 
 func _has_timestamps() -> bool:
