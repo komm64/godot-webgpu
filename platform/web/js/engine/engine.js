@@ -66,7 +66,7 @@ const Engine = (function () {
 	/**
 	 * Request a WebGPU device with the adapter's full limits and features.
 	 *
-	 * @returns {Promise<{device: Object, adapterInfo: Object}>} A Promise resolving to the device and adapter info.
+	 * @returns {!Promise<{device: !GPUDevice, adapterInfo: !Object}>} A Promise resolving to the device and adapter info.
 	 *
 	 * @function Engine.requestWebGPUDevice
 	 */

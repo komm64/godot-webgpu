@@ -128,6 +128,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		/**
 		 * The rendering driver to use (e.g. ``'webgpu'`` or ``'opengl3'``).
 		 *
+		 * @export
 		 * @memberof EngineConfig
 		 * @default
 		 * @type {string}
@@ -136,13 +137,15 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		/**
 		 * A ``GPUDevice`` to use instead of requesting one, see :js:meth:`Engine.requestWebGPUDevice`.
 		 *
+		 * @export
 		 * @memberof EngineConfig
 		 * @default
-		 * @type {?Object}
+		 * @type {?GPUDevice}
 		 */
 		preinitializedWebGPUDevice: null,
 		/**
 		 * @ignore
+		 * @export
 		 * @type {?Object}
 		 */
 		webgpuAdapterInfo: null,
@@ -239,8 +242,9 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		 * Called when the active WebGPU device is lost. Custom shells can use this
 		 * callback to tell the player to reload the page. Not called after exit.
 		 *
+		 * @export
 		 * @memberof EngineConfig
-		 * @type {?function(Object)}
+		 * @type {?function(?Object)}
 		 */
 		onWebGPUDeviceLost: null,
 		/**

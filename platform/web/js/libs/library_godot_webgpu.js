@@ -417,7 +417,8 @@ const GodotWebGPU = {
 		GodotWebGPU.running = true;
 		runtimeKeepalivePush();
 		function frame() {
-			if (!GodotWebGPU.running) {
+			// The page can force the runtime to exit between two frames.
+			if (!GodotWebGPU.running || GodotWebGPU.exited) {
 				return;
 			}
 			if (GodotWebGPU.active) {

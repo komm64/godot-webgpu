@@ -32,7 +32,7 @@
 
 TEST_FORCE_LINK(test_shader_baker_dependencies)
 
-#ifdef TOOLS_ENABLED
+#if defined(TOOLS_ENABLED) && defined(RD_ENABLED)
 
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
@@ -158,4 +158,4 @@ TEST_CASE("[ShaderBaker] A nested shader include edit invalidates the owner even
 
 } // namespace TestShaderBakerDependencies
 
-#endif // TOOLS_ENABLED
+#endif // TOOLS_ENABLED && RD_ENABLED
