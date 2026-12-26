@@ -45,12 +45,15 @@ renderer, verifying deterministic pixel positions and colours read back from
 Run the project with Vulkan (`--rendering-driver vulkan`), which is the
 reference, or export it with the WebGPU template and run it in the browser.
 Each check draws for several frames before reading back so async web readback
-can settle, and prints `ok: <name>`, `skipped: <name>: ...`, or
+can settle, and prints `ok: <name>` or
 `FAILED: <name>: <case>: got ... expected ...`, followed by
 `Particles and meshes check: passed` or
 `Particles and meshes check: FAILED (<names>)`.
 
 Notes on coverage:
+- `demo_sweep` runs this project with the Mobile renderer, on the web and in CI
+  (it is not in `FORWARD_PLUS_CHECKS`). The first line of the output names the
+  renderer that ran.
 - `GPUParticlesCollisionSDF3D` is left out.
 - Particle simulation uses `fixed_fps = 32`, `fract_delta = false`,
   `interpolate = false`, `speed_scale = 0.0` (0.001 for trails), and `request_particles_process()`

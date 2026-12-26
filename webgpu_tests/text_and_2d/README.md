@@ -52,8 +52,9 @@ direction and margin constants otherwise):
   `follow_viewport_enabled`, `Camera2D` with `zoom` and `rotation`,
   `Parallax2D` with `repeat_size` and `repeat_times`, `CanvasModulate`, and
   `CanvasItem.visibility_layer` against `Viewport.canvas_cull_mask`.
-- `back_buffer`: `BackBufferCopy` in `COPY_MODE_RECT` and `COPY_MODE_VIEWPORT`
-  with a screen-reading shader, two sequential copies one after the other, and
+- `back_buffer`: `BackBufferCopy` in `COPY_MODE_RECT` (which leaves the rest of
+  the back buffer as it was) and `COPY_MODE_VIEWPORT` with a screen-reading shader,
+  two sequential copies one after the other, and
   a `textureLod` mipmap read after a full copy blurring a high-contrast
   checkerboard towards its mean colour.
 - `viewport_containers`: `SubViewportContainer` with `stretch = true` and
@@ -68,11 +69,14 @@ direction and margin constants otherwise):
 Run the project with Vulkan (`--rendering-driver vulkan`), which is the
 reference, or export it with the WebGPU template and run it in the browser.
 Each check draws for several frames before reading back so async web readback
-can settle, and prints `ok: <name>`, `skipped: <name>: ...`, or
+can settle, and prints `ok: <name>` or
 `FAILED: <name>: <case>: got ... expected ...`, followed by
 `Text and 2D check: passed` or `Text and 2D check: FAILED (<names>)`.
 
 Notes on coverage:
+- `demo_sweep` runs this project with the Mobile renderer, on the web and in CI
+  (it is not in `FORWARD_PLUS_CHECKS`). The first line of the output names the
+  renderer that ran.
 - `draw_animation_slice` is left out (depends on wall-clock animation time).
 - Features already covered by `scene_features` (`canvas_items`), `godot_shaders`
   (`canvas_builtins`), and `scene_effects` (`lights_2d`) are not repeated.

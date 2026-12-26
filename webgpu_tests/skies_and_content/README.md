@@ -47,7 +47,8 @@ GDScript where defined, or against directional/comparative invariants otherwise:
   `AnimatedSprite2D` frames set by hand, and `clip_children` (`CLIP_CHILDREN_ONLY`
   and `CLIP_CHILDREN_AND_DRAW`).
 - `sprites_and_text_3d`: `Sprite3D` (billboard `DISABLED`/`ENABLED`/`FIXED_Y`,
-  alpha cut `DISABLED`/`DISCARD`/`OPAQUE_PREPASS`/`HASH`, `no_depth_test`,
+  alpha cut `DISABLED`/`DISCARD`/`OPAQUE_PREPASS`/`HASH`, with
+  `HASH` mixing kept and dropped pixels at partial alpha, `no_depth_test`,
   `fixed_size`), `Label3D` with outline (enabled and disabled),
   `AnimatedSprite3D` frame set by hand, and transparent draw order by
   `render_priority` and `sorting_offset`.
@@ -62,7 +63,8 @@ GDScript where defined, or against directional/comparative invariants otherwise:
 Run the project with Vulkan (`--rendering-driver vulkan`), which is the
 reference, or export it with the WebGPU template and run it in the browser.
 Each check draws for several frames before reading back so async web readback
-can settle, and prints `ok: <name>`, `skipped: <name>: ...`, or
+can settle, and prints `ok: <name>`,
+`skipped part: <name>: <what>: <reason>`, or
 `FAILED: <name>: <case>: got ... expected ...`, followed by
 `Skies and content check: passed` or `Skies and content check: FAILED (<names>)`.
 

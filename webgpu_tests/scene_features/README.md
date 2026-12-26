@@ -51,11 +51,15 @@ against expected values computed in GDScript:
 Run the project with Vulkan (`--rendering-driver vulkan`), which is the
 reference, or export it with the WebGPU template and run it in the browser.
 Each check draws for several frames before reading back so async web readback
-can settle, and prints `ok: <name>`, `skipped: <name>: ...`, or
+can settle, and prints `ok: <name>`,
+`skipped part: <name>: <what>: <reason>`, or
 `FAILED: <name>: <case>: got ... expected ...`, followed by
 `Scene feature check: passed` or `Scene feature check: FAILED (<names>)`.
 
 Notes on coverage:
+- `demo_sweep` runs this project with the Mobile renderer, on the web and in CI
+  (it is not in `FORWARD_PLUS_CHECKS`). The first line of the output names the
+  renderer that ran.
 - Effects without exact per-pixel specification (procedural noise, temporal
   effects such as TAA/FSR2/occlusion jitter, soft shadow penumbra blur, bloom
   blur kernels, volumetric fog scattering, GI/SSAO/SSIL/SSR, and non-linear

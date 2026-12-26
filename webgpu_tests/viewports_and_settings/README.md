@@ -25,16 +25,18 @@ expected direction otherwise:
   FSR 1 (`0.5`), `use_hdr_2d` (float format, values > `1.0`, and finite
   non-negative pixels), and `transparent_bg` switched at run time in both
   directions inside one `SubViewport`, verifying exact flat areas and edge
-  intermediate pixels only when enabled.
+  intermediate pixels only when enabled. 4x MSAA must give more edge levels than
+  2x can, and SMAA and FSR 1 must differ from FXAA and bilinear scaling.
 - `shared_world`: two `SubViewport`s sharing one `World3D` with different
   cameras and `Camera3D.environment` overrides, then switching `own_world_3d`
   on one viewport from `false` to `true` and back at run time.
 - `camera_attributes`: `CameraAttributesPractical.exposure_multiplier` (exact
   linear response), `Camera3D.environment` overriding `WorldEnvironment`, and
   runtime tonemap mode (`LINEAR`, `REINHARDT`, `FILMIC`, `ACES`, `AGX`) and
-  exposure changes.
+  exposure changes, with each tonemapper differing from the others.
 - `debug_draw`: `DEBUG_DRAW_UNSHADED`, `DEBUG_DRAW_OVERDRAW`,
-  `DEBUG_DRAW_NORMAL_BUFFER`, `DEBUG_DRAW_WIREFRAME` (enabled at run time via
+  `DEBUG_DRAW_NORMAL_BUFFER` (also differing from the lit image),
+  `DEBUG_DRAW_WIREFRAME` (enabled at run time via
   `RenderingServer.set_debug_generate_wireframes(true)`), and returning to
   `DEBUG_DRAW_DISABLED` matching the baseline exactly.
 - `canvas_transforms`: `Viewport.canvas_transform`,
@@ -57,7 +59,8 @@ expected direction otherwise:
 Run the project with Vulkan (`--rendering-driver vulkan`), which is the
 reference, or export it with the WebGPU template and run it in the browser.
 Each check draws for at least 4 frames before reading back so async web
-readback can settle, and prints `ok: <name>`, `skipped: <name>: ...`, or
+readback can settle, and prints `ok: <name>`,
+`skipped part: <name>: <what>: <reason>`, or
 `FAILED: <name>: <case>: got ... expected ...`, followed by
 `Viewports and settings check: passed` or
 `Viewports and settings check: FAILED (<names>)`.

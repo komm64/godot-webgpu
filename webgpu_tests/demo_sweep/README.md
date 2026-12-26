@@ -58,7 +58,7 @@ Written under `--out`:
 - `work/<name>/`: Temporary patched copy of each demo (`project.godot` + `export_presets.cfg`).
 - `web/<name>/index.html`: Exported WebGPU build with `"renderingDriver":"webgpu"` patched into `GODOT_CONFIG` (except in the fork smoke lane).
 - `shots/<name>.png`: Screenshot captured after `--seconds` (`shots/<name>_<visit>.png` when `--repeat > 1`).
-- `results.json`: Per-demo JSON records (`name`, `export_ok`, `export_rc`, `first_frame_ms`, `frames`, `stable_frames`, `gpu_errors`, `js_errors`, `env_errors`, `warnings`, `first_errors`, `result`, `shot`, `shot_source`, `gpu_live`, plus `export_log` on export failure).
+- `results.json`: Per-demo JSON records (`name`, `export_ok`, `export_rc`, `first_frame_ms`, `frames`, `stable_frames`, `gpu_errors`, `js_errors`, `env_errors`, `warnings`, `first_errors`, `result`, `skipped_checks`, `shot`, `shot_source`, `gpu_live`, plus `export_log` on export failure).
 - `summary.md`: Markdown summary table sorted with failures (and regressions) first.
 
 ### Chrome screenshot sources
@@ -103,6 +103,8 @@ A project is treated as a self-checking test if any `.gd` file in its directory 
 - Missing that line within `--max-seconds` + `--seconds`, printing `FAILED`, drawing no frames, an uncaptured WebGPU error, or an uncaught JavaScript exception all fail the project. On `FAILED`, `first_errors` starts with the result line and any `FAILED:` lines.
 - Because these projects often draw nothing and provoke engine errors on purpose, a blank canvas is allowed and engine `ERROR:` lines printed before `passed` are counted as warnings.
 - The matched line is stored in `result` in `results.json` and shown in the errors column of `summary.md` when the project passes.
+- Lines starting with `skipped:` or `skipped part:` are stored in `skipped_checks` and listed below the table in `summary.md`. They do not fail the project.
+- Check projects run with the Mobile renderer. The exceptions are listed in `FORWARD_PLUS_CHECKS` in `sweep.py` and always run with Forward+. The names in that list start with `checks_`, so they match only when the projects are in a `checks/` folder under `--demos`, as in CI. A new project that needs Forward+ must be added there.
 
 In CI, both jobs automatically copy every check project under `webgpu_tests/` into `/tmp/demos/checks/<name>` and run `--filter checks/`.
 

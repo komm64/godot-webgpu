@@ -14,7 +14,8 @@ Checks:
   `use_hdr_2d`, and a `sky` shader driven by `EYEDIR` across 7 directions.
 - `lights`: `DirectionalLight3D`, `OmniLight3D`, and `SpotLight3D` toggled on
   and off, 16 omni lights (more than the Mobile 8-per-mesh limit) spread across
-  16 meshes, light cull masks, and hard shadows for all three light types
+  16 meshes, 8 omni lights on different parts of one mesh, light cull masks, and
+  hard shadows for all three light types
   (shadowed pixel matches the unlit value, unblocked pixel is lit).
 - `transparency_and_order`: `blend_mix`, `blend_add`, `blend_sub`, and
   `blend_mul` in a linear `use_hdr_2d` viewport, `render_priority` ordering,
@@ -23,8 +24,9 @@ Checks:
   spatial shader (forcing a copy and breaking the Mobile subpass chain), both
   without MSAA and with 4x MSAA.
 - `msaa_and_scaling`: 2x and 4x MSAA 3D (interior, exterior, and an edge pixel
-  strictly between), `scaling_3d_scale = 0.5` with bilinear filtering, and
-  changing `msaa_3d` and `scaling_3d_scale` at run time.
+  strictly between), `scaling_3d_scale = 0.5` with bilinear filtering (softening
+  an edge), and changing `msaa_3d` and `scaling_3d_scale` at run time, where 4x
+  must give more edge levels than 2x can.
 - `environment`: linear tonemapper with exposure (`1.0` and `0.5` on values
   within Mobile's `0..2` range), brightness, contrast, saturation, 1D gradient
   colour correction, depth fog at two distances, and glow making a pixel next
@@ -45,7 +47,7 @@ or without `--rendering-driver` so `project.godot`'s `mobile` setting applies;
 passing `--rendering-driver vulkan` alone forces Forward+ in Godot), which is
 the reference, or export it with the WebGPU template and run it in the browser.
 Each check draws for at least 5 frames before reading back so async web
-readback can settle, and prints `ok: <name>`, `skipped: <name>: ...`, or
+readback can settle, and prints `ok: <name>` or
 `FAILED: <name>: <case>: got ... expected ...`, followed by
 `Mobile renderer check: passed` or `Mobile renderer check: FAILED (<names>)`.
 

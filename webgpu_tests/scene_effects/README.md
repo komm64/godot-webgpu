@@ -24,8 +24,8 @@ that switching the effect off restores the baseline image within `2/255`:
   floor green after 50 frames. Skipped where the device has
   fewer than 512 compute invocations per workgroup (SwiftShader).
 - `voxel_gi`: bakes a small `VoxelGI` at run time with `bake()` for the same
-  emissive-box-over-floor test; skips if runtime baking is unavailable in the
-  build.
+  emissive-box-over-floor test; skips if the build has no `bake()`, and fails if
+  `bake()` gives no data.
 - `reflection_probe_and_sky`: constant-colour custom `sky` shader reflections
   and radiance across `PROCESS_MODE_REALTIME`, `PROCESS_MODE_QUALITY`, and
   `PROCESS_MODE_INCREMENTAL`, plus `ReflectionProbe` with `UPDATE_ONCE`

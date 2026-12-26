@@ -44,7 +44,7 @@ values computed in GDScript:
 Run the project with Vulkan (`--rendering-driver vulkan`), which is the
 reference, or export it with the WebGPU template and run it in the browser.
 Each check renders its scene for several frames before reading back pixels and
-prints `ok: <name>`, `skipped: <name>: ...`, or `FAILED: <name>: ...`, followed
+prints `ok: <name>` or `FAILED: <name>: ...`, followed
 by `Compositor effect check: passed` or
 `Compositor effect check: FAILED (<names>)`.
 

@@ -22,7 +22,8 @@ with direction and margin otherwise:
   (`SHADOW_QUALITY_HARD` through `SHADOW_QUALITY_SOFT_ULTRA`) for both
   directional and positional lights, plus `light_angular_distance > 0` and
   `light_size > 0` contact hardening, checking shadow interiors, lit exteriors,
-  and wider intermediate border bands than hard shadows.
+  and wider intermediate border bands than hard shadows (for contact hardening
+  also wider than the same filter with a light of size 0).
 - `projectors`: `SpotLight3D` and `OmniLight3D` with procedural two-colour
   projector textures landing on the expected halves of a white matte wall.
 - `light_parameters`: `light_energy` linear scaling in an HDR 2D viewport,
@@ -50,7 +51,7 @@ with direction and margin otherwise:
 - `lod_and_culling`: mesh LODs generated at run time via
   `ImporterMesh.generate_lods` drawing fewer primitives with silhouette bounds
   within a few pixels of LOD 0, `visibility_parent` (HLOD) switching and high-bit layer masks, and
-  1000 out-of-view instances culled without appearing.
+  1000 out-of-view instances neither appearing nor counted as drawn objects.
 - `orthogonal_and_oblique_cameras`: orthogonal projection (depth-invariant
   size), `PROJECTION_FRUSTUM` with `frustum_offset`, `KEEP_HEIGHT` vs
   `KEEP_WIDTH`, near and far clipping boundaries, and switching between two
@@ -59,7 +60,7 @@ with direction and margin otherwise:
 Run the project with Vulkan (`--rendering-driver vulkan`), which is the
 reference, or export it with the WebGPU template and run it in the browser.
 Each check draws for several frames before reading back so async web readback
-can settle, and prints `ok: <name>`, `skipped: <name>: ...`, or
+can settle, and prints `ok: <name>` or
 `FAILED: <name>: <case>: got ... expected ...`, followed by
 `Lights and materials check: passed` or
 `Lights and materials check: FAILED (<names>)`.
