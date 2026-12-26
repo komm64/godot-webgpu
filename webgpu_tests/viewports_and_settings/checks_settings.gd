@@ -15,6 +15,29 @@ static func _count_intermediate(img: Image, bg_luma: float, fg_luma: float) -> i
 	return n
 
 
+# Number of pixels in which two images of one size differ clearly.
+static func _count_differing(a: Image, b: Image, tol: float) -> int:
+	var n := 0
+	for y in range(a.get_height()):
+		for x in range(a.get_width()):
+			var ca := a.get_pixel(x, y)
+			var cb := b.get_pixel(x, y)
+			if maxf(maxf(absf(ca.r - cb.r), absf(ca.g - cb.g)), absf(ca.b - cb.b)) > tol:
+				n += 1
+	return n
+
+
+# Number of distinct values between background and foreground: 1 with 2 samples, 3 with 4.
+static func _count_mid_levels(img: Image, bg_col: Color, fg_col: Color) -> int:
+	var levels := {}
+	for y in range(2, img.get_height() - 2):
+		for x in range(2, img.get_width() - 2):
+			var t := inverse_lerp(bg_col.r, fg_col.r, img.get_pixel(x, y).r)
+			if t > 0.05 and t < 0.95:
+				levels[roundi(t * 20.0)] = true
+	return levels.size()
+
+
 static func check_settings_live(ctx) -> bool:
 	# All render settings switched at run time in both directions inside ONE SubViewport.
 	var bg_col := Color(0.1, 0.15, 0.25, 1.0)
@@ -92,6 +115,9 @@ void fragment() { ALBEDO = vec3(2.5, 0.5, 0.25); }
 		var mid := _count_intermediate(img, bg_luma, fg_luma)
 		if st["expect_mid"]:
 			ctx.expect_true("%s_edge_mid" % st["name"], mid > 0, str(mid), "> 0")
+			if st["mode"] == Viewport.MSAA_4X:
+				var levels := _count_mid_levels(img, bg_col, fg_col)
+				ctx.expect_true("%s_levels" % st["name"], levels >= 3, "%d levels" % levels, ">= 3 (2x has 1)")
 		else:
 			ctx.expect_int("%s_no_mid" % st["name"], mid, 0)
 
@@ -111,6 +137,9 @@ void fragment() { ALBEDO = vec3(2.5, 0.5, 0.25); }
 		var mid := _count_intermediate(img, bg_luma, fg_luma)
 		if st["expect_mid"]:
 			ctx.expect_true("%s_edge_mid" % st["name"], mid > 0, str(mid), "> 0")
+			if st["mode"] == Viewport.MSAA_4X:
+				var levels := _count_mid_levels(img, bg_col, fg_col)
+				ctx.expect_true("%s_levels" % st["name"], levels >= 3, "%d levels" % levels, ">= 3 (2x has 1)")
 		else:
 			ctx.expect_int("%s_no_mid" % st["name"], mid, 0)
 	overlay_2d.visible = false
@@ -143,6 +172,9 @@ void fragment() { ALBEDO = vec3(2.5, 0.5, 0.25); }
 	ctx.expect_pixel_rgb("smaa_off_bg", img_smaa_off, bg_x, bg_y, bg_col)
 	ctx.expect_int("smaa_off_no_mid", _count_intermediate(img_smaa_off, bg_luma, fg_luma), 0)
 
+	var smaa_diff := _count_differing(img_fxaa, img_smaa, 0.03)
+	ctx.expect_true("smaa_is_not_fxaa", smaa_diff >= 20, "%d pixels differ" % smaa_diff, ">= 20")
+
 	# 6. TAA: off -> on -> off.
 	vp.use_taa = true
 	var img_taa: Image = await ctx.read_viewport(vp, 12)
@@ -166,10 +198,12 @@ void fragment() { ALBEDO = vec3(2.5, 0.5, 0.25); }
 		{"name": "fsr1_05", "mode": Viewport.SCALING_3D_MODE_FSR, "scale": 0.5, "expect_mid": true},
 		{"name": "fsr1_off", "mode": Viewport.SCALING_3D_MODE_BILINEAR, "scale": 1.0, "expect_mid": false},
 	]
+	var scale_imgs := {}
 	for st in scale_steps:
 		vp.scaling_3d_mode = st["mode"]
 		vp.scaling_3d_scale = st["scale"]
 		var img: Image = await ctx.read_viewport(vp)
+		scale_imgs[st["name"]] = img
 		ctx.expect_pixel_rgb("%s_fg" % st["name"], img, fg_x, fg_y, fg_col)
 		ctx.expect_pixel_rgb("%s_bg" % st["name"], img, bg_x, bg_y, bg_col)
 		var mid := _count_intermediate(img, bg_luma, fg_luma)
@@ -177,6 +211,9 @@ void fragment() { ALBEDO = vec3(2.5, 0.5, 0.25); }
 			ctx.expect_true("%s_edge_mid" % st["name"], mid > 0, str(mid), "> 0")
 		else:
 			ctx.expect_int("%s_no_mid" % st["name"], mid, 0)
+
+	var fsr1_diff := _count_differing(scale_imgs["fsr1_05"], scale_imgs["bilinear_05"], 0.03)
+	ctx.expect_true("fsr1_is_not_bilinear", fsr1_diff >= 40, "%d pixels differ" % fsr1_diff, ">= 40")
 
 	# 8. HDR 2D: false -> true (linear float, values > 1.0, finite & >= 0) -> false.
 	vp.use_hdr_2d = true
@@ -387,6 +424,7 @@ void fragment() {
 		{"name": "aces", "mode": Environment.TONE_MAPPER_ACES},
 		{"name": "agx", "mode": Environment.TONE_MAPPER_AGX},
 	]
+	var mode_vals: Array[Array] = []
 	for tm in modes:
 		env_cam.tonemap_mode = tm["mode"]
 		env_cam.tonemap_exposure = 1.0
@@ -394,6 +432,17 @@ void fragment() {
 		var vals: Array[float] = []
 		for i in range(4):
 			vals.append(img_t1.get_pixel(8 + i * 16, 24).r)
+		for j in range(mode_vals.size()):
+			var tm_diff := 0.0
+			for i in range(4):
+				tm_diff = maxf(tm_diff, absf(vals[i] - mode_vals[j][i]))
+			ctx.expect_true(
+				"cam_tm_%s_is_not_%s" % [tm["name"], modes[j]["name"]],
+				tm_diff > 0.02,
+				"largest difference %.4f" % tm_diff,
+				"> 0.02"
+			)
+		mode_vals.append(vals)
 		ctx.expect_true(
 			"cam_tm_%s_order" % tm["name"],
 			vals[0] > 0.0 and vals[0] < vals[1] and vals[1] < vals[2] and vals[2] < vals[3] and vals[3] <= 1.0,
@@ -500,6 +549,7 @@ static func check_debug_draw(ctx) -> bool:
 	var img_norm: Image = await ctx.read_viewport(vp)
 	var n_left := img_norm.get_pixel(16, 32)
 	var n_right := img_norm.get_pixel(48, 32)
+	var base_right := img_base.get_pixel(48, 32)
 	var n_diff := absf(n_left.r - n_right.r) + absf(n_left.g - n_right.g) + absf(n_left.b - n_right.b)
 	ctx.expect_true(
 		"normal_buffer_differs_by_orientation",
@@ -507,6 +557,16 @@ static func check_debug_draw(ctx) -> bool:
 		"left=%s right=%s diff=%.4f" % [ctx.fmt_color(n_left), ctx.fmt_color(n_right), n_diff],
 		"L1 diff > 0.25"
 	)
+	for pair in [["left", n_left, base_left], ["right", n_right, base_right]]:
+		var n: Color = pair[1]
+		var lit: Color = pair[2]
+		var d := absf(n.r - lit.r) + absf(n.g - lit.g) + absf(n.b - lit.b)
+		ctx.expect_true(
+			"normal_buffer_%s_is_not_the_lit_image" % pair[0],
+			d > 0.5,
+			"normal=%s lit=%s diff=%.4f" % [ctx.fmt_color(n), ctx.fmt_color(lit), d],
+			"L1 diff > 0.5"
+		)
 
 	# 5. DEBUG_DRAW_WIREFRAME: quad interior clears to background while edges draw lines.
 	# WebGPU has no wireframe polygon mode.

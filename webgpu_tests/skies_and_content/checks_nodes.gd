@@ -439,6 +439,26 @@ static func check_sprites_and_text_3d(ctx) -> bool:
 	ctx.expect_pixel_rgb("sprite3d_ac_hash_left", img_ac1, ax.call(ac_xs[3] - 0.24), 24, bg_ac)
 	ctx.expect_pixel_rgb("sprite3d_ac_hash_right", img_ac1, ax.call(ac_xs[3] + 0.24), 24, Color(0.90, 0.10, 0.10, 1.0))
 
+	# The mid band is a mix of kept and dropped pixels, with nothing blended.
+	var hash_red := 0
+	var hash_bg := 0
+	var hash_other := 0
+	for y in range(21, 28):
+		for x in range(ax.call(ac_xs[3]) - 2, ax.call(ac_xs[3]) + 3):
+			var c := img_ac1.get_pixel(x, y)
+			if ctx.max_channel_diff(c, Color(0.90, 0.10, 0.10)) <= ctx.TOL_8BIT:
+				hash_red += 1
+			elif ctx.max_channel_diff(c, bg_ac) <= ctx.TOL_8BIT:
+				hash_bg += 1
+			else:
+				hash_other += 1
+	ctx.expect_true(
+		"sprite3d_ac_hash_mid_dithers",
+		hash_red >= 3 and hash_bg >= 3 and hash_other == 0,
+		"%d red, %d background, %d other" % [hash_red, hash_bg, hash_other],
+		"both red and background, no blend"
+	)
+
 	# no_depth_test = false -> hidden behind green wall!
 	ctx.expect_pixel_rgb("sprite3d_depth_test_hidden", img_ac1, ax.call(1.85), 24, Color(0.10, 0.85, 0.20, 1.0))
 	s_ndt.no_depth_test = true

@@ -388,6 +388,9 @@ static func check_shadow_quality(ctx) -> bool:
 	# B. Directional contact hardening with light_angular_distance > 0.
 	RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_MEDIUM)
 	dlight.shadow_blur = 1.0
+	dlight.light_angular_distance = 0.0
+	var img_ang0: Image = await ctx.read_viewport(vp)
+	var ang0_mid := _count_border_intermediate(img_ang0, img_ang0.get_pixel(8, 16).r, img_ang0.get_pixel(120, 16).r)
 	dlight.light_angular_distance = 8.0
 	var img_ang: Image = await ctx.read_viewport(vp)
 	var ang_in := img_ang.get_pixel(8, 16)
@@ -400,6 +403,12 @@ static func check_shadow_quality(ctx) -> bool:
 		"r > %.3f" % (unlit.r + 0.35)
 	)
 	var ang_mid := _count_border_intermediate(img_ang, ang_in.r, ang_out.r)
+	ctx.expect_true(
+		"dir_angular_softer_than_filter_alone",
+		ang_mid >= ang0_mid + 8,
+		"mid=%d (angular distance 0: %d)" % [ang_mid, ang0_mid],
+		">= %d" % (ang0_mid + 8)
+	)
 	ctx.expect_true(
 		"dir_angular_softer_than_hard",
 		ang_mid > dir_hard_mid,
@@ -449,6 +458,8 @@ static func check_shadow_quality(ctx) -> bool:
 	# Positional contact hardening with light_size > 0.
 	RenderingServer.positional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_MEDIUM)
 	slight.shadow_blur = 1.0
+	var img_ls0: Image = await ctx.read_viewport(vp)
+	var ls0_mid := _count_border_intermediate(img_ls0, img_ls0.get_pixel(8, 16).r, img_ls0.get_pixel(120, 16).r)
 	slight.light_size = 0.6
 	var img_ls: Image = await ctx.read_viewport(vp)
 	var ls_in := img_ls.get_pixel(8, 16)
@@ -466,6 +477,17 @@ static func check_shadow_quality(ctx) -> bool:
 		ls_mid > pos_hard_mid,
 		"mid=%d (hard=%d)" % [ls_mid, pos_hard_mid],
 		"> %d" % pos_hard_mid
+	)
+
+	# A large light widens the border well beyond what the filter does alone.
+	slight.light_size = 6.0
+	var img_big: Image = await ctx.read_viewport(vp)
+	var big_mid := _count_border_intermediate(img_big, img_big.get_pixel(8, 16).r, img_big.get_pixel(120, 16).r)
+	ctx.expect_true(
+		"pos_light_size_softer_than_filter_alone",
+		big_mid >= ls0_mid + 6,
+		"mid=%d (light size 0: %d)" % [big_mid, ls0_mid],
+		">= %d" % (ls0_mid + 6)
 	)
 
 	# Restore hard shadow quality for subsequent checks.

@@ -579,6 +579,7 @@ def map_check_json(data: dict, out_dir: Path) -> dict:
         "warnings": int(data.get("warnings") or 0),
         "first_errors": list(data.get("first_errors") or [])[:5],
         "result": data.get("result"),
+        "skipped_checks": list(data.get("skipped_checks") or []),
         "shot": shot_rel,
         "shot_source": data.get("shot_source"),
         "gpu_live": data.get("gpu_live"),
@@ -849,6 +850,11 @@ def write_summary_md(out_dir: Path, results: list[dict], diffs: dict[str, dict] 
                 f"| {md_escape(item['name'])} | {exp} | {item['frames']} ({item.get('stable_frames', 0)}) | {ff} | {item['gpu_errors']} | {item['js_errors']} | {shot} | {errs} |"
             )
 
+    left_out = [(item["name"], line) for item in ordered for line in item.get("skipped_checks") or []]
+    if left_out:
+        lines += ["", "Checks that did not run (not failures):", ""]
+        lines += [f"- {md_escape(name)}: {md_escape(line)}" for name, line in left_out]
+
     (out_dir / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -1045,6 +1051,7 @@ def main(argv: list[str] | None = None) -> int:
                         "warnings": check.get("warnings", 0),
                         "first_errors": check["first_errors"],
                         "result": check.get("result"),
+                        "skipped_checks": check.get("skipped_checks", []),
                         "shot": check["shot"],
                         "shot_source": check.get("shot_source"),
                         "gpu_live": check.get("gpu_live"),

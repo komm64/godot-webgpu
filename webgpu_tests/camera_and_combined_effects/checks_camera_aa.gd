@@ -12,6 +12,8 @@ const AUTO_EXP_BRIGHTEN_MARGIN := 0.25
 const TAA_STABLE_TOL := 0.12
 const FSR2_STABLE_TOL := 0.12
 const TEMPORAL_MEAN_TOL := 0.01
+const TAA_EDGE_MIN := 40
+const FSR2_EDGE_MAX_RATIO := 0.8
 
 const FXAA_INTERMEDIATE_MIN := 35
 const SMAA_INTERMEDIATE_MIN := 45
@@ -31,6 +33,17 @@ static func _max_horiz_step(img: Image, x0: int, x1: int, y: int) -> float:
 		if d > best:
 			best = d
 	return best
+
+
+# Pixels between the two flat colours, which only a softened edge has.
+static func _count_edge_mix(img: Image, bg_col: Color, fg_col: Color) -> int:
+	var n := 0
+	for y in range(img.get_height()):
+		for x in range(img.get_width()):
+			var t := inverse_lerp(bg_col.r, fg_col.r, img.get_pixel(x, y).r)
+			if t > 0.1 and t < 0.9:
+				n += 1
+	return n
 
 
 static func check_depth_of_field(ctx) -> bool:
@@ -183,10 +196,13 @@ static func _run_temporal_case(
 	var img_off: Image = await ctx.read_viewport(vp)
 	ctx.expect_all_pixels_valid("%s_off_valid" % label, img_off)
 
+	# What the same settings give without the temporal effect: no antialiasing, or bilinear scaling.
+	vp.scaling_3d_scale = scale
+	var img_plain: Image = await ctx.read_viewport(vp)
+
 	# Enable temporal AA / FSR2.
 	vp.use_taa = use_taa
 	vp.scaling_3d_mode = scaling_mode
-	vp.scaling_3d_scale = scale
 
 	# Settle still scene.
 	var img_s1: Image = await ctx.read_viewport(vp, 20)
@@ -194,6 +210,24 @@ static func _run_temporal_case(
 
 	ctx.expect_pixel_rgb("%s_flat_fg_exact" % label, img_s1, lx, cy, fg_col, ctx.TOL_8BIT)
 	ctx.expect_pixel_rgb("%s_flat_bg_exact" % label, img_s1, rx, cy, bg_col, ctx.TOL_8BIT)
+
+	# TAA smooths the box edges; FSR 2 keeps them sharper than bilinear scaling does.
+	var mix_plain := _count_edge_mix(img_plain, bg_col, fg_col)
+	var mix_on := _count_edge_mix(img_s1, bg_col, fg_col)
+	if use_taa:
+		ctx.expect_true(
+			"%s_softens_edges" % label,
+			mix_on >= mix_plain + TAA_EDGE_MIN,
+			"%d mixed pixels (%d without)" % [mix_on, mix_plain],
+			">= %d more" % TAA_EDGE_MIN
+		)
+	else:
+		ctx.expect_true(
+			"%s_sharper_than_bilinear" % label,
+			mix_on > 0 and mix_on <= mix_plain * FSR2_EDGE_MAX_RATIO,
+			"%d mixed pixels (bilinear %d)" % [mix_on, mix_plain],
+			"> 0 and <= %.2f of bilinear" % FSR2_EDGE_MAX_RATIO
+		)
 
 	# Two pictures 5 frames apart are equal within a small tolerance.
 	var img_s2: Image = await ctx.read_viewport(vp, 5)

@@ -8,6 +8,7 @@ const TITLE := "Resource lifetime"
 const TOL_8BIT := 2.0 / 255.0 + 0.0002
 const TOL_HDR := 0.01
 const SETTLE_FRAMES := 5
+const ASYNC_WAIT_SECONDS := 30
 
 var _failed_checks: Array[String] = []
 var _current_name := ""
@@ -872,6 +873,7 @@ func _check_scenes() -> bool:
 
 	var img_first: Image = null
 	var img_last: Image = null
+	var img_no_glow: Image = null
 
 	for i in range(10):
 		var vp := _build_complex_scene()
@@ -879,11 +881,13 @@ func _check_scenes() -> bool:
 			img_first = await _render_and_read(vp, SETTLE_FRAMES + 4)
 		elif i == 9:
 			img_last = await _render_and_read(vp, SETTLE_FRAMES + 4)
+			vp.find_world_3d().environment.glow_enabled = false
+			img_no_glow = await _render_and_read(vp)
 		else:
 			await _wait_frames(2)
 		await _dispose_vp(vp)
 
-	if img_first == null or img_last == null:
+	if img_first == null or img_last == null or img_no_glow == null:
 		_record_error("capture", "null image", "valid first and last images")
 		return true
 
@@ -902,6 +906,15 @@ func _check_scenes() -> bool:
 		glow_px.r > 2.0,
 		"%.4f" % glow_px.r,
 		"> 2.0"
+	)
+	# Glow lights the floor next to the bright quad.
+	var near_glow := img_last.get_pixel(110, 19).r
+	var near_plain := img_no_glow.get_pixel(110, 19).r
+	_expect_true(
+		"glow_brightens_neighbour",
+		near_glow > near_plain + 0.08,
+		"%.4f (glow off: %.4f)" % [near_glow, near_plain],
+		"> glow off + 0.08"
 	)
 	# Particle 0 is at world (-0.4, 0.1, 0.4) -> px x = int(((-0.4 + 2.0) / 4.0) * 128) = 51,
 	# px y = int(((0.4 + 1.0) / 2.0) * 64) = 45.
@@ -1071,6 +1084,9 @@ func _check_lights_and_shadows() -> bool:
 	)
 	olight.queue_free()
 	await _wait_frames(1)
+
+	var img_dark := await _render_and_read(vp)
+	_expect_rgb("no_light_left", img_dark, 54, 16, unlit)
 
 	# Final known scene 3: SpotLight3D hard shadow.
 	var slight := SpotLight3D.new()
@@ -1656,12 +1672,11 @@ func _check_rd_resources() -> bool:
 
 	RenderingServer.call_on_render_thread(_rd_run_lifetime_ops.bind(add_file, accum_file, draw_file))
 
-	var waited := 0
-	while not _rd_done and waited < 120:
+	var deadline := Time.get_ticks_msec() + int(ASYNC_WAIT_SECONDS * 1000.0)
+	while not _rd_done and Time.get_ticks_msec() < deadline:
 		await _wait_frames(1)
-		waited += 1
 	if not _rd_done:
-		_record_error("async_wait", "timed out after 120 frames", "all readbacks completed")
+		_record_error("async_wait", "timed out after %d s" % ASYNC_WAIT_SECONDS, "all readbacks completed")
 
 	RenderingServer.call_on_render_thread(_rd_free_deferred)
 	await _wait_frames(2)

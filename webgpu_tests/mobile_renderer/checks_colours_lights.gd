@@ -169,6 +169,12 @@ static func _make_shadow_scene(ctx, unlit_col: Color) -> Dictionary:
 	return {"vp": vp, "cam": cam, "receiver": receiver, "blocker": blocker}
 
 
+# A different colour for each of 7 lights; the 8th repeats the first.
+static func _light_colour(idx: int) -> Color:
+	var bits := idx % 7 + 1
+	return Color(float(bits & 1), float((bits >> 1) & 1), float((bits >> 2) & 1), 1.0)
+
+
 static func check_lights(ctx) -> bool:
 	RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_HARD)
 	RenderingServer.positional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_HARD)
@@ -302,6 +308,35 @@ static func check_lights(ctx) -> bool:
 		"%d failed (%s)" % [bad_cells, first_bad],
 		"0 failed out of 16"
 	)
+
+	# One mesh lit by 8 omni lights, the Mobile limit per mesh. Each light reaches only its
+	# own part of the mesh, so a wrong entry in the light list shows as a dark or wrong cell.
+	var vp_one: SubViewport = ctx.make_viewport(Vector2i(64, 32))
+	ctx.add_world_env(vp_one, ctx.make_flat_env(Color.BLACK))
+	vp_one.add_child(ctx.make_ortho_camera(2.0 * spacing, 5.0))
+	vp_one.add_child(ctx.make_quad_node(4.0 * spacing, 2.0 * spacing, _make_lit_receiver_mat(base_dark)))
+	for idx in range(8):
+		var light := OmniLight3D.new()
+		light.position = Vector3((float(idx % 4) - 1.5) * spacing, (0.5 - float(idx / 4)) * spacing, 0.6)
+		light.omni_range = 1.2
+		light.omni_attenuation = 0.5
+		light.light_color = _light_colour(idx)
+		light.light_energy = 4.0
+		vp_one.add_child(light)
+
+	var img_one: Image = await ctx.read_viewport(vp_one)
+	for idx in range(8):
+		var got := img_one.get_pixel((idx % 4) * 16 + 8, (idx / 4) * 16 + 8)
+		var lc := _light_colour(idx)
+		var ok := true
+		for ch in range(3):
+			ok = ok and (got[ch] > base_dark[ch] + 0.35 if lc[ch] > 0.5 else absf(got[ch] - base_dark[ch]) <= ctx.TOL_8BIT)
+		ctx.expect_true(
+			"omni_8_on_one_mesh_%d" % idx,
+			ok,
+			ctx.fmt_color(got),
+			"lit by %s only" % ctx.fmt_color(lc)
+		)
 
 	# 3. Light cull masks.
 	var vp_mask: SubViewport = ctx.make_viewport(Vector2i(32, 16))

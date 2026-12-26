@@ -113,8 +113,10 @@ static func check_material_features(ctx) -> bool:
 	plane_mi.material_override = cc_mat
 
 	var img_cc_off: Image = await ctx.read_viewport(vp_spec)
+	ctx.expect_all_hdr_pixels_valid("cc_off_hdr_valid", img_cc_off)
 	cc_mat.clearcoat_enabled = true
 	var img_cc_on: Image = await ctx.read_viewport(vp_spec)
+	ctx.expect_all_hdr_pixels_valid("cc_on_hdr_valid", img_cc_on)
 	var cc_off_v := img_cc_off.get_pixel(48, 32).r
 	var cc_on_v := img_cc_on.get_pixel(48, 32).r
 	ctx.expect_true(
@@ -134,11 +136,14 @@ static func check_material_features(ctx) -> bool:
 	plane_mi.material_override = aniso_mat
 
 	var img_aniso_off: Image = await ctx.read_viewport(vp_spec)
+	ctx.expect_all_hdr_pixels_valid("aniso_off_hdr_valid", img_aniso_off)
 	aniso_mat.anisotropy_enabled = true
 	aniso_mat.anisotropy = 0.92
 	var img_aniso_pos: Image = await ctx.read_viewport(vp_spec)
+	ctx.expect_all_hdr_pixels_valid("aniso_pos_hdr_valid", img_aniso_pos)
 	aniso_mat.anisotropy = -0.92
 	var img_aniso_neg: Image = await ctx.read_viewport(vp_spec)
+	ctx.expect_all_hdr_pixels_valid("aniso_neg_hdr_valid", img_aniso_neg)
 
 	# Sample horizontal wing (48 + 18, 32) vs vertical wing (48, 32 - 14).
 	var off_diff := img_aniso_off.get_pixel(66, 32).r - img_aniso_off.get_pixel(48, 18).r
@@ -190,16 +195,19 @@ static func check_material_features(ctx) -> bool:
 	)
 	plane_mi.material_override = orm_mat
 	var img_orm_rough: Image = await ctx.read_viewport(vp_spec)
+	ctx.expect_all_hdr_pixels_valid("orm_rough_hdr_valid", img_orm_rough)
 
 	orm_mat.orm_texture = ImageTexture.create_from_image(
 		ctx.make_solid_image(4, 4, Image.FORMAT_RGBA8, Color(1.0, 0.08, 0.0, 1.0))
 	)
 	var img_orm_smooth: Image = await ctx.read_viewport(vp_spec)
+	ctx.expect_all_hdr_pixels_valid("orm_smooth_hdr_valid", img_orm_smooth)
 
 	orm_mat.orm_texture = ImageTexture.create_from_image(
 		ctx.make_solid_image(4, 4, Image.FORMAT_RGBA8, Color(1.0, 0.08, 1.0, 1.0))
 	)
 	var img_orm_metal: Image = await ctx.read_viewport(vp_spec)
+	ctx.expect_all_hdr_pixels_valid("orm_metal_hdr_valid", img_orm_metal)
 
 	var orm_r_c := img_orm_rough.get_pixel(48, 32)
 	var orm_s_c := img_orm_smooth.get_pixel(48, 32)
@@ -226,10 +234,12 @@ static func check_material_features(ctx) -> bool:
 		ctx.make_solid_image(4, 4, Image.FORMAT_RGBA8, Color(1.0, 1.0, 0.0, 1.0))
 	)
 	var img_orm_ao1: Image = await ctx.read_viewport(vp_spec)
+	ctx.expect_all_hdr_pixels_valid("orm_ao1_hdr_valid", img_orm_ao1)
 	orm_mat.orm_texture = ImageTexture.create_from_image(
 		ctx.make_solid_image(4, 4, Image.FORMAT_RGBA8, Color(0.0, 1.0, 0.0, 1.0))
 	)
 	var img_orm_ao0: Image = await ctx.read_viewport(vp_spec)
+	ctx.expect_all_hdr_pixels_valid("orm_ao0_hdr_valid", img_orm_ao0)
 	var orm_ao1 := img_orm_ao1.get_pixel(48, 32).r
 	var orm_ao0 := img_orm_ao0.get_pixel(48, 32).r
 	ctx.expect_true(

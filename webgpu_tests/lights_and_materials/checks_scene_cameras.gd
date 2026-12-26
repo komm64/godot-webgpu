@@ -294,6 +294,17 @@ static func check_lod_and_culling(ctx) -> bool:
 
 	var img_cull: Image = await ctx.read_viewport(vp_cull)
 	ctx.expect_pixel_rgb("cull_in_view_center_green", img_cull, 32, 32, center_col)
+	var cull_objects: int = RenderingServer.viewport_get_render_info(
+		vp_cull.get_viewport_rid(),
+		RenderingServer.VIEWPORT_RENDER_INFO_TYPE_VISIBLE,
+		RenderingServer.VIEWPORT_RENDER_INFO_OBJECTS_IN_FRAME
+	)
+	ctx.expect_true(
+		"cull_1000_out_of_view_not_drawn",
+		cull_objects >= 1 and cull_objects <= 10,
+		"%d objects drawn" % cull_objects,
+		"1 to 10 of 1001"
+	)
 	var red_leak := 0
 	for y in range(img_cull.get_height()):
 		for x in range(img_cull.get_width()):

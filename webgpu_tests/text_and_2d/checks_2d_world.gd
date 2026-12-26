@@ -292,8 +292,8 @@ void fragment() {
 
 	# 1. BackBufferCopy in COPY_MODE_RECT (left half only).
 	var vp_rect: SubViewport = ctx.make_viewport(Vector2i(64, 32))
-	ctx.add_rect(vp_rect, Vector2(0, 0), Vector2(32, 32), Color(0.85, 0.2, 0.15, 1.0))
-	ctx.add_rect(vp_rect, Vector2(32, 0), Vector2(32, 32), Color(0.15, 0.85, 0.25, 1.0))
+	var left_rect: ColorRect = ctx.add_rect(vp_rect, Vector2(0, 0), Vector2(32, 32), Color(0.85, 0.2, 0.15, 1.0))
+	var right_rect: ColorRect = ctx.add_rect(vp_rect, Vector2(32, 0), Vector2(32, 32), Color(0.15, 0.85, 0.25, 1.0))
 
 	var bbc_rect := BackBufferCopy.new()
 	bbc_rect.copy_mode = BackBufferCopy.COPY_MODE_RECT
@@ -309,6 +309,19 @@ void fragment() {
 	var img_rect: Image = await ctx.read_viewport(vp_rect)
 	ctx.expect_pixel_rgb("bbc_rect_left_swapped", img_rect, 16, 16, Color(0.15, 0.2, 0.85))
 	ctx.expect_pixel_rgb("bbc_rect_right_untouched", img_rect, 48, 16, Color(0.15, 0.85, 0.25))
+
+	# The copy leaves the back buffer alone outside the rectangle: after a full copy, a new
+	# colour on the right only reaches the screen, and the overlay still reads the old one.
+	bbc_rect.copy_mode = BackBufferCopy.COPY_MODE_VIEWPORT
+	ov_rect.size = Vector2(64, 32)
+	var img_full: Image = await ctx.read_viewport(vp_rect)
+	ctx.expect_pixel_rgb("bbc_full_right_swapped", img_full, 48, 16, Color(0.25, 0.85, 0.15))
+	bbc_rect.copy_mode = BackBufferCopy.COPY_MODE_RECT
+	left_rect.color = Color(0.2, 0.6, 0.9, 1.0)
+	right_rect.color = Color(0.9, 0.1, 0.6, 1.0)
+	var img_part: Image = await ctx.read_viewport(vp_rect)
+	ctx.expect_pixel_rgb("bbc_rect_inside_updated", img_part, 16, 16, Color(0.9, 0.6, 0.2))
+	ctx.expect_pixel_rgb("bbc_rect_outside_kept", img_part, 48, 16, Color(0.25, 0.85, 0.15))
 
 	# 2. Two BackBufferCopy (COPY_MODE_VIEWPORT) passes one after the other.
 	var vp_chain: SubViewport = ctx.make_viewport(Vector2i(64, 32))

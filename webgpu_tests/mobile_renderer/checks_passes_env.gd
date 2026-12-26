@@ -111,6 +111,17 @@ static func _make_diag_triangle_mesh() -> ArrayMesh:
 	return tri
 
 
+# Number of distinct values between black and white: 1 with 2 samples, 3 with 4.
+static func _count_grey_levels(img: Image) -> int:
+	var levels := {}
+	for y in range(img.get_height()):
+		for x in range(img.get_width()):
+			var v := img.get_pixel(x, y).r
+			if v > 0.05 and v < 0.95:
+				levels[roundi(v * 20.0)] = true
+	return levels.size()
+
+
 static func check_msaa_and_scaling(ctx) -> bool:
 	# 1. 2x MSAA 3D.
 	var vp2x: SubViewport = ctx.make_viewport(Vector2i(32, 32), {"msaa_3d": Viewport.MSAA_2X})
@@ -167,6 +178,14 @@ static func check_msaa_and_scaling(ctx) -> bool:
 	if ctx.expect_size("scale_bilinear_size", img_sc, Vector2i(64, 64)):
 		ctx.expect_pixel_rgb("scale_bilinear_fg", img_sc, 32, 32, fg_col)
 		ctx.expect_pixel_rgb("scale_bilinear_bg", img_sc, 4, 4, bg_col)
+		# The quad ends exactly between two pixels, so only scaling mixes the colours there.
+		var edge_sc := img_sc.get_pixel(15, 32)
+		ctx.expect_true(
+			"scale_bilinear_edge_is_mixed",
+			edge_sc.r > bg_col.r + 0.1 and edge_sc.r < fg_col.r - 0.1,
+			"%.4f" % edge_sc.r,
+			"strictly between %.2f and %.2f" % [bg_col.r, fg_col.r]
+		)
 
 	# 4. Runtime changes of msaa_3d and scaling_3d_scale on a single viewport.
 	var vp_dyn: SubViewport = ctx.make_viewport(
@@ -213,11 +232,27 @@ static func check_msaa_and_scaling(ctx) -> bool:
 		"strictly in (0.05, 0.95)"
 	)
 
+	# A shallow edge, to tell 4x from 2x.
+	mi_dyn.rotation_degrees.z = -30.0
+	var img_r4s: Image = await ctx.read_viewport(vp_dyn)
+	mi_dyn.rotation_degrees.z = 0.0
+	var levels := _count_grey_levels(img_r4s)
+	ctx.expect_true("runtime_msaa_4x_levels", levels >= 3, "%d levels" % levels, ">= 3 (2x has 1)")
+
 	vp_dyn.scaling_3d_scale = 0.5
 	var img_rs: Image = await ctx.read_viewport(vp_dyn)
 	if ctx.expect_size("runtime_scale_05_size", img_rs, Vector2i(32, 32)):
 		ctx.expect_pixel_rgb("runtime_scale_05_interior", img_rs, 26, 26, Color.WHITE)
 		ctx.expect_pixel_rgb("runtime_scale_05_exterior", img_rs, 4, 4, Color.BLACK)
+		# Two pixels outside the edge: black at scale 1.0, mixed by the scaling at 0.5.
+		var soft_10 := img_r4.get_pixel(14, 15).r
+		var soft_05 := img_rs.get_pixel(14, 15).r
+		ctx.expect_true(
+			"runtime_scale_05_softens_edge",
+			soft_10 < 0.05 and soft_05 > 0.15,
+			"%.4f (scale 1.0: %.4f)" % [soft_05, soft_10],
+			"> 0.15 (scale 1.0: < 0.05)"
+		)
 
 	vp_dyn.scaling_3d_scale = 1.0
 	vp_dyn.msaa_3d = Viewport.MSAA_DISABLED
