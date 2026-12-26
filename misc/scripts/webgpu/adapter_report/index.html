@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebGPU adapter report</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 12px; color: #111; background: #fff; }
+  header { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+  h1 { font-size: 1.1rem; margin: 0; }
+  button { font-size: 0.95rem; padding: 6px 12px; cursor: pointer; }
+  #out {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    background: #f5f5f5;
+    border: 1px solid #ddd;
+    border-radius: 4px;
+    padding: 10px;
+    margin: 0;
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>WebGPU adapter report</h1>
+  <button id="copy" type="button" disabled>Copy</button>
+</header>
+<pre id="out">Running...</pre>
+<script type="module">
+const t0 = performance.now();
+
+async function probe(fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    return { error: String(e) };
+  }
+}
+
+function readAdapterInfo(adapter) {
+  const info = {};
+  if (adapter.info) {
+    for (const k in adapter.info) {
+      const v = adapter.info[k];
+      if (typeof v === 'string') {
+        info[k] = v;
+      }
+    }
+    for (const k of ['vendor', 'architecture', 'device', 'description']) {
+      if (!(k in info) && typeof adapter.info[k] === 'string') {
+        info[k] = adapter.info[k];
+      }
+    }
+    if ('isFallbackAdapter' in adapter.info) {
+      info.isFallbackAdapter = adapter.info.isFallbackAdapter;
+    }
+  }
+  if (!('isFallbackAdapter' in info) && 'isFallbackAdapter' in adapter) {
+    info.isFallbackAdapter = adapter.isFallbackAdapter;
+  }
+  return info;
+}
+
+function readAdapterLimits(adapter) {
+  const limits = {};
+  for (const k in adapter.limits) {
+    const v = adapter.limits[k];
+    if (typeof v === 'number') {
+      limits[k] = v;
+    }
+  }
+  return limits;
+}
+
+function describeAdapter(adapter) {
+  if (!adapter) return null;
+  return {
+    info: readAdapterInfo(adapter),
+    features: [...adapter.features].sort(),
+    limits: readAdapterLimits(adapter),
+  };
+}
+
+const report = {};
+
+report.userAgent = await probe(() => navigator.userAgent);
+report.secureContext = await probe(() => isSecureContext);
+report.crossOriginIsolated = await probe(() => crossOriginIsolated);
+report.sharedArrayBuffer = await probe(() => typeof SharedArrayBuffer !== 'undefined');
+report.hardwareConcurrency = await probe(() => navigator.hardwareConcurrency);
+report.devicePixelRatio = await probe(() => devicePixelRatio);
+report.jspi = await probe(() => ({
+  suspending: typeof WebAssembly !== 'undefined' && typeof WebAssembly.Suspending === 'function',
+  promising: typeof WebAssembly !== 'undefined' && typeof WebAssembly.promising === 'function',
+}));
+
+let defaultAdapter = null;
+let defaultLimits = null;
+let preferredCanvasFormat = null;
+
+report.gpu = await probe(async () => {
+  if (!navigator.gpu) return false;
+  preferredCanvasFormat = await probe(() => navigator.gpu.getPreferredCanvasFormat());
+  const wgslLanguageFeatures = await probe(() =>
+    navigator.gpu.wgslLanguageFeatures ? [...navigator.gpu.wgslLanguageFeatures].sort() : null
+  );
+  const def = await probe(async () => {
+    defaultAdapter = await navigator.gpu.requestAdapter();
+    const desc = describeAdapter(defaultAdapter);
+    if (desc) defaultLimits = desc.limits;
+    return desc;
+  });
+  const highPerf = await probe(async () => {
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    return describeAdapter(adapter);
+  });
+  return {
+    preferredCanvasFormat,
+    wgslLanguageFeatures,
+    default: def,
+    highPerformance: highPerf,
+  };
+});
+
+let device = null;
+report.device = await probe(async () => {
+  if (!defaultAdapter) {
+    return { ok: false, error: 'no default adapter' };
+  }
+  try {
+    const requiredLimits = { ...defaultLimits };
+    const requiredFeatures = [...defaultAdapter.features];
+    device = await defaultAdapter.requestDevice({ requiredLimits, requiredFeatures });
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+});
+
+report.workerGpu = await probe(async () => {
+  const code = `
+    (async () => {
+      try {
+        const hasGpu = !!navigator.gpu;
+        let adapter = false;
+        if (hasGpu) {
+          adapter = !!(await navigator.gpu.requestAdapter());
+        }
+        self.postMessage({ hasGpu, adapter });
+      } catch (e) {
+        self.postMessage({ error: String(e) });
+      }
+    })();
+  `;
+  const blobUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+  let worker;
+  let timer;
+  try {
+    worker = new Worker(blobUrl);
+    return await new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ error: 'timeout' }), 5000);
+      worker.onmessage = (ev) => resolve(ev.data);
+      worker.onerror = (ev) => resolve({ error: ev.message || String(ev) });
+    });
+  } finally {
+    clearTimeout(timer);
+    if (worker) worker.terminate();
+    URL.revokeObjectURL(blobUrl);
+  }
+});
+
+report.offscreenWebgpu = await probe(() => {
+  const type = typeof OffscreenCanvas;
+  let context = false;
+  if (type !== 'undefined') {
+    context = new OffscreenCanvas(4, 4).getContext('webgpu') !== null;
+  }
+  return { type, context };
+});
+
+report.canvasCopy = await probe(async () => {
+  if (!device) {
+    return { error: 'no device' };
+  }
+  if (typeof preferredCanvasFormat !== 'string') {
+    return { error: 'no preferredCanvasFormat' };
+  }
+  const src = document.createElement('canvas');
+  src.width = 4;
+  src.height = 4;
+  const ctx = src.getContext('webgpu');
+  if (!ctx) {
+    return { error: 'no webgpu canvas context' };
+  }
+  ctx.configure({
+    device,
+    format: preferredCanvasFormat,
+    alphaMode: 'opaque',
+  });
+
+  const dst = document.createElement('canvas');
+  dst.width = 4;
+  dst.height = 4;
+  const dstCtx = dst.getContext('2d', { willReadFrequently: true });
+  const expected = [10, 200, 30, 255];
+
+  const readCanvas = () => {
+    dstCtx.clearRect(0, 0, 4, 4);
+    dstCtx.drawImage(src, 0, 0);
+    const data = dstCtx.getImageData(0, 0, 4, 4).data;
+    const pixel = [data[0], data[1], data[2], data[3]];
+    let exact = true;
+    let maxDiff = 0;
+    for (let i = 0; i < data.length; i++) {
+      const diff = Math.abs(data[i] - expected[i % 4]);
+      if (diff !== 0) exact = false;
+      if (diff > maxDiff) maxDiff = diff;
+    }
+    return { pixel, exact, maxDiff };
+  };
+
+  const encoder = device.createCommandEncoder();
+  const pass = encoder.beginRenderPass({
+    colorAttachments: [{
+      view: ctx.getCurrentTexture().createView(),
+      loadOp: 'clear',
+      storeOp: 'store',
+      clearValue: { r: 10 / 255, g: 200 / 255, b: 30 / 255, a: 1 },
+    }],
+  });
+  pass.end();
+  device.queue.submit([encoder.finish()]);
+  await device.queue.onSubmittedWorkDone();
+
+  const immediate = readCanvas();
+  const afterRaf = await new Promise((resolve) => {
+    const timer = setTimeout(() => resolve({ error: 'rAF timeout' }), 3000);
+    requestAnimationFrame(() => {
+      clearTimeout(timer);
+      try {
+        resolve(readCanvas());
+      } catch (e) {
+        resolve({ error: String(e) });
+      }
+    });
+  });
+
+  return { ...immediate, afterRaf };
+});
+
+if (device) {
+  try {
+    device.destroy();
+  } catch (_) {}
+}
+
+report.elapsedMs = Math.round((performance.now() - t0) * 100) / 100;
+
+globalThis.ADAPTER_REPORT = report;
+
+const json = JSON.stringify(report, null, 2);
+const outEl = document.getElementById('out');
+outEl.textContent = json;
+
+const copyBtn = document.getElementById('copy');
+copyBtn.disabled = false;
+copyBtn.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(json);
+    copyBtn.textContent = 'Copied';
+    setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500);
+  } catch (_) {
+    const range = document.createRange();
+    range.selectNodeContents(outEl);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+});
+
+try {
+  fetch('result', { method: 'POST', body: JSON.stringify(report) }).catch(() => {});
+} catch (_) {}
+</script>
+</body>
+</html>

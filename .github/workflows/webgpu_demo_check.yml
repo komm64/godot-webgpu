@@ -1,0 +1,181 @@
+name: WebGPU Demo Check
+
+# Exports representative godot-demo-projects with a template built from the
+# pull request and runs each in headless Chrome (SwiftShader). Fails on export
+# failures, WebGPU or JS errors, a demo that never draws a frame, a fallback from
+# Forward+ to Mobile, or GPU buffers/textures/query sets that are freed without
+# destroy() (live count grows).
+
+on:
+  pull_request:
+    branches: ['4.8']
+    paths:
+      - '.github/workflows/webgpu_demo_check.yml'
+      - '.github/workflows/komm64-webgpu-web-build.yml'
+      - 'drivers/webgpu/**'
+      - 'thirdparty/spirv-cross-wgsl/**'
+      - 'servers/rendering/**'
+      - 'platform/web/**'
+      - 'misc/dist/html/**'
+      - 'webgpu_tests/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demo-check|${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: 4.8-stable
+  DEMOS_COMMIT: b761b4cd5718a7118f2c95eb55f181d0a5f004f1
+
+jobs:
+  build:
+    uses: ./.github/workflows/komm64-webgpu-web-build.yml
+    with:
+      threads: 'no'
+      dlink: 'no'
+      dry_run: true
+
+  demos:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download template
+        uses: actions/download-artifact@v8
+        with:
+          name: webgpu-web-no-no
+          path: template
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Download Godot editor and demos
+        run: |
+          curl -sSLo /tmp/godot.zip "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          git init -q /tmp/demos
+          git -C /tmp/demos fetch -q --depth 1 https://github.com/godotengine/godot-demo-projects.git "$DEMOS_COMMIT"
+          git -C /tmp/demos checkout -q FETCH_HEAD
+          cp -r webgpu_tests/readback_check /tmp/demos/readback_check
+          cp -r webgpu_tests/gpu_churn /tmp/demos/gpu_churn
+          mkdir -p /tmp/demos/checks
+          for dir in webgpu_tests/*/; do
+            if [ -f "${dir}project.godot" ] && grep -q 'check: passed' "${dir}"*.gd 2>/dev/null; then
+              cp -r "${dir%/}" "/tmp/demos/checks/$(basename "$dir")"
+            fi
+          done
+
+      - name: Run demos
+        id: normal_sweep
+        run: |
+          python3 webgpu_tests/demo_sweep/sweep.py --strict \
+            --godot /tmp/godot/Godot_v${GODOT_VERSION}_linux.x86_64 \
+            --template "$(ls template/*.zip | head -1)" \
+            --demos /tmp/demos --out /tmp/sweep \
+            --chrome "$(command -v google-chrome)" \
+            --seconds 10 --max-seconds 240 \
+            --filter 2d/platformer --filter 2d/dodge_the_creeps --filter 2d/particles \
+            --filter 2d/lights_and_shadows --filter 2d/screen_space_shaders --filter gui/control_gallery \
+            --filter 3d/platformer --filter 3d/squash_the_creeps --filter 3d/lights_and_shadows \
+            --filter 3d/particles --filter 3d/material_testers --filter readback_check --filter gpu_churn \
+            --filter checks/
+
+      - name: Check Mobile materials with the minimum WebGPU texture budget
+        # An ordinary demo failure must not suppress the independent texture-limit check.
+        if: ${{ !cancelled() && (steps.normal_sweep.outcome == 'success' || steps.normal_sweep.outcome == 'failure') }}
+        env:
+          SWEEP_MIN_TEXTURE_LIMIT: '1'
+        run: |
+          python3 webgpu_tests/demo_sweep/sweep.py --strict \
+            --godot /tmp/godot/Godot_v${GODOT_VERSION}_linux.x86_64 \
+            --template "$(ls template/*.zip | head -1)" \
+            --demos /tmp/demos --out /tmp/sweep-min-textures \
+            --seconds 10 --max-seconds 240 --filter 3d/material_testers
+
+      - name: Summary
+        if: always()
+        run: |
+          test -f /tmp/sweep/summary.md && tee -a "$GITHUB_STEP_SUMMARY" < /tmp/sweep/summary.md || true
+          if [ -f /tmp/sweep-min-textures/summary.md ]; then
+            printf '\n## Minimum sampled texture budget\n\n' | tee -a "$GITHUB_STEP_SUMMARY"
+            tee -a "$GITHUB_STEP_SUMMARY" < /tmp/sweep-min-textures/summary.md
+          fi
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: demo-check
+          path: |
+            /tmp/sweep/summary.md
+            /tmp/sweep/results.json
+            /tmp/sweep/shots/
+            /tmp/sweep-min-textures/summary.md
+            /tmp/sweep-min-textures/results.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Same sweep in Chrome on Metal (the macOS WebGPU backend). Covers the Apple
+  # GPU path that SwiftShader cannot: Metal-specific validation errors and blank
+  # frames show up only here.
+  demos-macos:
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download template
+        uses: actions/download-artifact@v8
+        with:
+          name: webgpu-web-no-no
+          path: template
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Download Godot editor and demos
+        run: |
+          curl -sSLo /tmp/godot.zip "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_macos.arm64.zip"
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          xattr -dr com.apple.quarantine /tmp/godot/Godot.app || true
+          test -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" || brew install --cask google-chrome
+          git init -q /tmp/demos
+          git -C /tmp/demos fetch -q --depth 1 https://github.com/godotengine/godot-demo-projects.git "$DEMOS_COMMIT"
+          git -C /tmp/demos checkout -q FETCH_HEAD
+          cp -r webgpu_tests/readback_check /tmp/demos/readback_check
+          cp -r webgpu_tests/gpu_churn /tmp/demos/gpu_churn
+          mkdir -p /tmp/demos/checks
+          for dir in webgpu_tests/*/; do
+            if [ -f "${dir}project.godot" ] && grep -q 'check: passed' "${dir}"*.gd 2>/dev/null; then
+              cp -r "${dir%/}" "/tmp/demos/checks/$(basename "$dir")"
+            fi
+          done
+
+      - name: Run demos
+        run: |
+          python3 webgpu_tests/demo_sweep/sweep.py --strict \
+            --godot "/tmp/godot/Godot.app/Contents/MacOS/Godot" \
+            --template "$(ls template/*.zip | head -1)" \
+            --demos /tmp/demos --out /tmp/sweep \
+            --seconds 10 --max-seconds 240 \
+            --filter 2d/particles --filter gui/control_gallery \
+            --filter 3d/platformer --filter 3d/squash_the_creeps \
+            --filter 3d/lights_and_shadows --filter readback_check --filter gpu_churn \
+            --filter checks/
+
+      - name: Summary
+        if: always()
+        run: test -f /tmp/sweep/summary.md && tee -a "$GITHUB_STEP_SUMMARY" < /tmp/sweep/summary.md || true

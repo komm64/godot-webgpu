@@ -533,6 +533,12 @@ const GodotDisplay = {
 		return false;
 	},
 
+	godot_js_display_screen_is_hdr__proxy: 'sync',
+	godot_js_display_screen_is_hdr__sig: 'i',
+	godot_js_display_screen_is_hdr: function () {
+		return window.matchMedia('(dynamic-range: high)').matches ? 1 : 0;
+	},
+
 	/*
 	 * Canvas
 	 */
@@ -719,6 +725,16 @@ const GodotDisplay = {
 	godot_js_display_window_blur_cb: function (callback) {
 		const func = GodotRuntime.get_func(callback);
 		GodotEventListeners.add(window, 'blur', function () {
+			func();
+		}, false);
+	},
+
+	// Another screen, or HDR switched in the system.
+	godot_js_display_screen_hdr_cb__proxy: 'sync',
+	godot_js_display_screen_hdr_cb__sig: 'vi',
+	godot_js_display_screen_hdr_cb: function (callback) {
+		const func = GodotRuntime.get_func(callback);
+		GodotEventListeners.add(window.matchMedia('(dynamic-range: high)'), 'change', function () {
 			func();
 		}, false);
 	},

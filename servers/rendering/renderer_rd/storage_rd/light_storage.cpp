@@ -1632,6 +1632,8 @@ int LightStorage::reflection_atlas_get_size(RID p_ref_atlas) const {
 /* REFLECTION PROBE INSTANCE */
 
 RID LightStorage::reflection_probe_instance_create(RID p_probe) {
+	reflection_probes_used = true;
+
 	ReflectionProbeInstance rpi;
 	rpi.probe = p_probe;
 	rpi.forward_id = ForwardIDStorage::get_singleton()->allocate_forward_id(FORWARD_ID_TYPE_REFLECTION_PROBE);
@@ -2919,6 +2921,10 @@ uint32_t LightStorage::get_cubemap_depth_usage_bits() {
 
 bool LightStorage::get_shadow_cubemaps_used() const {
 	return shadow_cubemaps_used;
+}
+
+bool LightStorage::get_reflection_probes_used() const {
+	return reflection_probes_used;
 }
 
 bool LightStorage::get_shadow_dual_paraboloid_used() const {

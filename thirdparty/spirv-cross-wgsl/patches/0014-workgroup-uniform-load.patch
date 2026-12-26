@@ -1,0 +1,317 @@
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+index d09e2ac..2a35fdf 100644
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -141,6 +141,7 @@ string CompilerWGSL::compile()
+ 	analyze_mutable_temporaries();
+ 	analyze_single_store_variables();
+ 	analyze_16bit_integers();
++	analyze_workgroup_uniform_loads();
+ 	prepare_buffer_layouts();
+ 	analyze_active_resources();
+ 
+@@ -1868,6 +1869,259 @@ void CompilerWGSL::analyze_16bit_integers()
+ 	});
+ }
+ 
++void CompilerWGSL::analyze_workgroup_uniform_loads()
++{
++	workgroup_uniform_loads.clear();
++	if (get_execution_model() != ExecutionModelGLCompute)
++		return;
++
++	// The instructions a condition is traced through. The others make the condition different in every invocation, or
++	// do not depend on workgroup variables.
++	unordered_map<uint32_t, const Instruction *> definitions;
++	unordered_map<uint32_t, uint32_t> variable_values;
++	SmallVector<uint32_t> functions;
++	for (auto &id : ir.ids)
++	{
++		if (id.get_type() != TypeFunction)
++			continue;
++		functions.push_back(id.get<SPIRFunction>().self);
++		for (auto block_id : id.get<SPIRFunction>().blocks)
++		{
++			for (auto &i : get<SPIRBlock>(block_id).ops)
++			{
++				auto *ops = stream(i);
++				switch (static_cast<Op>(i.op))
++				{
++				case OpStore:
++					if (single_store_variables.count(ops[0]))
++						variable_values[ops[0]] = ops[1];
++					break;
++
++				case OpLoad:
++				case OpAccessChain:
++				case OpInBoundsAccessChain:
++				case OpFunctionCall:
++				case OpCompositeExtract:
++				case OpCopyObject:
++				case OpBitcast:
++				case OpUConvert:
++				case OpSConvert:
++				case OpSNegate:
++				case OpIAdd:
++				case OpISub:
++				case OpIMul:
++				case OpUDiv:
++				case OpSDiv:
++				case OpUMod:
++				case OpSRem:
++				case OpSMod:
++				case OpShiftRightLogical:
++				case OpShiftRightArithmetic:
++				case OpShiftLeftLogical:
++				case OpBitwiseOr:
++				case OpBitwiseXor:
++				case OpBitwiseAnd:
++				case OpNot:
++				case OpAny:
++				case OpAll:
++				case OpLogicalEqual:
++				case OpLogicalNotEqual:
++				case OpLogicalOr:
++				case OpLogicalAnd:
++				case OpLogicalNot:
++				case OpSelect:
++				case OpIEqual:
++				case OpINotEqual:
++				case OpUGreaterThan:
++				case OpSGreaterThan:
++				case OpUGreaterThanEqual:
++				case OpSGreaterThanEqual:
++				case OpULessThan:
++				case OpSLessThan:
++				case OpULessThanEqual:
++				case OpSLessThanEqual:
++				case OpFOrdEqual:
++				case OpFOrdLessThan:
++				case OpFOrdGreaterThan:
++				case OpFOrdLessThanEqual:
++				case OpFOrdGreaterThanEqual:
++					definitions[ops[1]] = &i;
++					break;
++
++				default:
++					break;
++				}
++			}
++		}
++	}
++
++	// Whether the pointer refers to a workgroup variable, or to a part of it which is known at compile time.
++	auto is_workgroup_pointer = [&](uint32_t ptr) {
++		auto itr = definitions.find(ptr);
++		while (itr != end(definitions))
++		{
++			auto op = static_cast<Op>(itr->second->op);
++			if (op != OpAccessChain && op != OpInBoundsAccessChain)
++				return false;
++			auto *ops = stream(*itr->second);
++			for (uint32_t i = 3; i < itr->second->length; i++)
++				if (ir.ids[ops[i]].get_type() != TypeConstant)
++					return false;
++			ptr = ops[2];
++			itr = definitions.find(ptr);
++		}
++		auto *var = this->maybe_get<SPIRVariable>(ptr);
++		return var && var->storage == StorageClassWorkgroup;
++	};
++
++	auto trace_condition = [&](uint32_t condition) {
++		unordered_set<uint32_t> visited;
++		SmallVector<uint32_t> pending = { condition };
++		while (!pending.empty())
++		{
++			uint32_t id = pending.back();
++			pending.pop_back();
++			auto itr = definitions.find(id);
++			if (!visited.insert(id).second || itr == end(definitions))
++				continue;
++
++			auto *ops = stream(*itr->second);
++			switch (static_cast<Op>(itr->second->op))
++			{
++			case OpLoad:
++				if (is_workgroup_pointer(ops[2]))
++					workgroup_uniform_loads.insert(id);
++				else if (variable_values.count(ops[2]))
++					pending.push_back(variable_values[ops[2]]);
++				break;
++
++			case OpAccessChain:
++			case OpInBoundsAccessChain:
++				break;
++
++			case OpFunctionCall:
++				for (auto block_id : this->get<SPIRFunction>(ops[2]).blocks)
++				{
++					auto &block = this->get<SPIRBlock>(block_id);
++					if (block.terminator == SPIRBlock::Return)
++						pending.push_back(block.return_value);
++				}
++				break;
++
++			case OpCompositeExtract:
++				pending.push_back(ops[2]);
++				break;
++
++			default:
++				for (uint32_t i = 2; i < itr->second->length; i++)
++					pending.push_back(ops[i]);
++				break;
++			}
++		}
++	};
++
++	auto get_successors = [&](const SPIRBlock &block) {
++		SmallVector<uint32_t> successors;
++		if (block.terminator == SPIRBlock::Direct)
++			successors.push_back(block.next_block);
++		else if (block.terminator == SPIRBlock::Select)
++		{
++			successors.push_back(block.true_block);
++			successors.push_back(block.false_block);
++		}
++		else if (block.terminator == SPIRBlock::MultiSelect)
++		{
++			for (auto &c : get_case_list(block))
++				successors.push_back(c.block);
++			successors.push_back(block.default_block);
++		}
++		return successors;
++	};
++
++	// workgroupUniformLoad() is a barrier itself, and a function with a barrier is one for its callers,
++	// so repeat this until there are no new ones.
++	unordered_set<uint32_t> barrier_functions;
++	for (bool changed = true; changed;)
++	{
++		changed = false;
++		for (auto func_id : functions)
++		{
++			auto &func = get<SPIRFunction>(func_id);
++
++			// The blocks which all invocations of a workgroup have to reach together.
++			unordered_set<uint32_t> uniform_blocks;
++			for (auto block_id : func.blocks)
++			{
++				for (auto &i : get<SPIRBlock>(block_id).ops)
++				{
++					auto *ops = stream(i);
++					auto op = static_cast<Op>(i.op);
++					if ((op == OpControlBarrier && evaluate_constant_u32(ops[0]) == ScopeWorkgroup) ||
++					    (op == OpFunctionCall && barrier_functions.count(ops[2])) ||
++					    (op == OpLoad && workgroup_uniform_loads.count(ops[1])))
++						uniform_blocks.insert(block_id);
++				}
++			}
++			if (uniform_blocks.empty())
++				continue;
++			if (barrier_functions.insert(func_id).second)
++				changed = true;
++
++			SmallVector<uint32_t> pending;
++			for (auto block_id : uniform_blocks)
++				pending.push_back(block_id);
++			while (!pending.empty())
++			{
++				uint32_t target = pending.back();
++				pending.pop_back();
++
++				// The blocks from which the function can end without going through the target.
++				unordered_set<uint32_t> avoids_target;
++				for (bool found = true; found;)
++				{
++					found = false;
++					for (auto block_id : func.blocks)
++					{
++						if (block_id == target || avoids_target.count(block_id))
++							continue;
++						auto successors = get_successors(get<SPIRBlock>(block_id));
++						bool avoids = successors.empty();
++						for (auto successor : successors)
++							avoids = avoids || avoids_target.count(successor);
++						if (avoids)
++						{
++							avoids_target.insert(block_id);
++							found = true;
++						}
++					}
++				}
++
++				// A branch decides about the target if only some of its directions always lead there.
++				for (auto block_id : func.blocks)
++				{
++					auto &block = get<SPIRBlock>(block_id);
++					if (block.terminator != SPIRBlock::Select && block.terminator != SPIRBlock::MultiSelect)
++						continue;
++					if (block_id != target && !avoids_target.count(block_id))
++						continue;
++					bool leads_to_target = false;
++					for (auto successor : get_successors(block))
++						leads_to_target = leads_to_target || !avoids_target.count(successor);
++					if (!leads_to_target)
++						continue;
++
++					size_t load_count = workgroup_uniform_loads.size();
++					trace_condition(block.condition);
++					if (workgroup_uniform_loads.size() != load_count)
++						changed = true;
++					if (uniform_blocks.insert(block_id).second)
++						pending.push_back(block_id);
++				}
++			}
++		}
++	}
++}
++
+ bool CompilerWGSL::leaves_16bit_range(Op opcode)
+ {
+ 	switch (opcode)
+@@ -4811,12 +5065,20 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 		// The value would be declared without a type, so type_to_glsl() does not see it.
+ 		if (is_override_sized_array(get<SPIRType>(ops[0])))
+ 			SPIRV_CROSS_THROW(override_sized_array_error);
+-		if (is_atomic_pointer(ops[2]))
++		bool workgroup_uniform = workgroup_uniform_loads.count(ops[1]) != 0;
++		if (workgroup_uniform)
++		{
++			// This is a barrier too, see OpControlBarrier.
++			assert(current_emitting_block);
++			flush_control_dependent_expressions(current_emitting_block->self);
++			flush_all_active_variables();
++		}
++		if (workgroup_uniform || is_atomic_pointer(ops[2]))
+ 		{
+ 			uint32_t result_type = ops[0];
+ 			uint32_t id = ops[1];
+ 			forced_temporaries.insert(id);
+-			auto expr = join("atomicLoad(&", to_expression(ops[2]), ")");
++			auto expr = join(workgroup_uniform ? "workgroupUniformLoad(&" : "atomicLoad(&", to_expression(ops[2]), ")");
+ 			auto basetype = atomic_basetype(ops[2]);
+ 			auto &out_type = get<SPIRType>(result_type);
+ 			if (out_type.basetype != basetype)
+diff --git a/spirv_wgsl.hpp b/spirv_wgsl.hpp
+index 5f3e799..e393113 100644
+--- a/spirv_wgsl.hpp
++++ b/spirv_wgsl.hpp
+@@ -299,6 +299,7 @@ private:
+ 	void analyze_single_store_variables();
+ 	void analyze_16bit_integers();
+ 	static bool leaves_16bit_range(Op opcode);
++	void analyze_workgroup_uniform_loads();
+ 	std::string bitcast_16bit_function(const SPIRType &out_type, const SPIRType &in_type);
+ 	bool is_16bit_integer_type(uint32_t type_id) const;
+ 	void mark_atomic_pointer(uint32_t ptr_id, Op opcode);
+@@ -327,6 +328,9 @@ private:
+ 	// Struct members and variables accessed with atomic operations.
+ 	std::unordered_set<uint64_t> atomic_members;
+ 	std::unordered_set<uint32_t> atomic_variables;
++	// Results of loads from workgroup variables which decide whether a barrier is reached. They are emitted as
++	// workgroupUniformLoad(), because WGSL considers a plain load to be different in every invocation.
++	std::unordered_set<uint32_t> workgroup_uniform_loads;
+ 	// Signedness of the atomic min / max operations on each struct member or variable, as a mask of
+ 	// ATOMIC_MIN_MAX_SIGNED and ATOMIC_MIN_MAX_UNSIGNED.
+ 	std::unordered_map<uint64_t, uint32_t> atomic_min_max_signedness;

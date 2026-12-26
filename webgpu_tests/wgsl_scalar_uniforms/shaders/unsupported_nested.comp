@@ -1,0 +1,7 @@
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 1) in;
+struct Nested { uint head; uvec4 cross_vector; };
+layout(set = 0, binding = 0, scalar) uniform ScalarNested { Nested value; } u;
+layout(set = 0, binding = 1, std430) buffer Results { uvec4 value; } dst;
+void main() { dst.value = u.value.cross_vector + u.value.head; }

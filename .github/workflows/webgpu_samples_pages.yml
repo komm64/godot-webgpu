@@ -1,0 +1,55 @@
+name: WebGPU Samples Pages
+
+# Publishes the sample site (webgpu_site/samples) to GitHub Pages. It never runs
+# by itself, and only accepts the site ZIP whose hash is committed.
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tag in this repository holding godot-webgpu-samples.zip'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: webgpu_site/samples
+
+      - name: Download and verify the site
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,90}$ ]]
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern godot-webgpu-samples.zip
+          sha256sum --check webgpu_site/samples/pages.sha256
+          unzip -q godot-webgpu-samples.zip -d site
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

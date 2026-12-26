@@ -1,0 +1,19 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std140, row_major) uniform NativeLayout {
+	vec2 values[2];
+	mat2x3 rows;
+} u;
+layout(set = 0, binding = 1, std430) buffer Results { uint words[10]; } dst;
+void main() {
+	dst.words[0] = floatBitsToUint(u.values[0][0]);
+	dst.words[1] = floatBitsToUint(u.values[0][1]);
+	dst.words[2] = floatBitsToUint(u.values[1][0]);
+	dst.words[3] = floatBitsToUint(u.values[1][1]);
+	dst.words[4] = floatBitsToUint(u.rows[0][0]);
+	dst.words[5] = floatBitsToUint(u.rows[0][1]);
+	dst.words[6] = floatBitsToUint(u.rows[0][2]);
+	dst.words[7] = floatBitsToUint(u.rows[1][0]);
+	dst.words[8] = floatBitsToUint(u.rows[1][1]);
+	dst.words[9] = floatBitsToUint(u.rows[1][2]);
+}

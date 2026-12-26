@@ -1,0 +1,199 @@
+diff --git a/spirv_glsl.cpp b/spirv_glsl.cpp
+index 0d8502a1ae1..7d3b7bbd1f4 100644
+--- a/spirv_glsl.cpp
++++ b/spirv_glsl.cpp
+@@ -12973,6 +12973,8 @@ uint32_t CompilerGLSL::get_integer_width_for_instruction(const Instruction &inst
+ 	case OpUGreaterThanEqual:
+ 		return expression_type(ops[2]).width;
+ 
++	case OpIAddCarry:
++	case OpISubBorrow:
+ 	case OpSMulExtended:
+ 	case OpUMulExtended:
+ 		return get<SPIRType>(get<SPIRType>(ops[0]).member_types[0]).width;
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+index f297117b00c..f789a5f234e 100644
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -352,6 +352,20 @@ void CompilerWGSL::emit_header()
+ 	emit_helper_functions();
+ }
+ 
++static const char *const umul_hi_names[4] = {
++	"spvUMulHigh",
++	"spvUMulHigh2",
++	"spvUMulHigh3",
++	"spvUMulHigh4",
++};
++
++static const char *const umul_hi_types[4] = {
++	"u32",
++	"vec2u",
++	"vec3u",
++	"vec4u",
++};
++
+ void CompilerWGSL::emit_helper_functions()
+ {
+ 	for (auto &function : bitcast_16bit_functions)
+@@ -453,6 +467,29 @@ void CompilerWGSL::emit_helper_functions()
+ 		end_scope();
+ 		statement("");
+ 	}
++
++	for (uint32_t i = 0; i < 4; i++)
++	{
++		if (!requires_umul_hi[i])
++			continue;
++		const char *type = umul_hi_types[i];
++		string mask = i == 0 ? "0xffffu" : join(type, "(0xffffu)");
++		string shift = i == 0 ? "16u" : join(type, "(16u)");
++		statement("fn ", umul_hi_names[i], "(a : ", type, ", b : ", type, ") -> ", type);
++		begin_scope();
++		statement("let al = a & ", mask, ";");
++		statement("let ah = a >> ", shift, ";");
++		statement("let bl = b & ", mask, ";");
++		statement("let bh = b >> ", shift, ";");
++		statement("let p0 = al * bl;");
++		statement("let p1 = ah * bl;");
++		statement("let p2 = al * bh;");
++		statement("let p3 = ah * bh;");
++		statement("let mid = (p0 >> ", shift, ") + (p1 & ", mask, ") + (p2 & ", mask, ");");
++		statement("return p3 + (p1 >> ", shift, ") + (p2 >> ", shift, ") + (mid >> ", shift, ");");
++		end_scope();
++		statement("");
++	}
+ }
+ 
+ void CompilerWGSL::replace_illegal_names()
+@@ -5626,6 +5663,100 @@ void CompilerWGSL::emit_bitfield_op(const Instruction &instruction)
+ 	emit_op(result_type, id, expr, forward);
+ }
+ 
++void CompilerWGSL::emit_extended_arithmetic_op(const Instruction &instruction)
++{
++	auto ops = stream(instruction);
++	auto opcode = static_cast<Op>(instruction.op);
++	uint32_t result_type = ops[0];
++	uint32_t result_id = ops[1];
++	uint32_t op0 = ops[2];
++	uint32_t op1 = ops[3];
++
++	auto &type = get<SPIRType>(result_type);
++	if (type.basetype != SPIRType::Struct || type.member_types.size() != 2)
++		SPIRV_CROSS_THROW("Extended arithmetic is not supported in WGSL.");
++
++	auto &elem_type = get<SPIRType>(type.member_types[0]);
++	auto &elem_type1 = get<SPIRType>(type.member_types[1]);
++	if (elem_type.width != 32 || (elem_type.basetype != SPIRType::UInt && elem_type.basetype != SPIRType::Int) ||
++	    elem_type.vecsize < 1 || elem_type.vecsize > 4 || elem_type.columns != 1 || !elem_type.array.empty() ||
++	    elem_type1.basetype != elem_type.basetype || elem_type1.width != elem_type.width ||
++	    elem_type1.vecsize != elem_type.vecsize)
++		SPIRV_CROSS_THROW("Extended arithmetic is not supported in WGSL.");
++
++	bool is_signed = opcode == OpSMulExtended;
++	SPIRType op_type = elem_type;
++	op_type.basetype = is_signed ? SPIRType::Int : SPIRType::UInt;
++
++	auto &type0 = expression_type(op0);
++	auto &type1 = expression_type(op1);
++	string expr0 = bitcast_expression(op_type, type0.basetype, to_unpacked_expression(op0));
++	string expr1 = bitcast_expression(op_type, type1.basetype, to_unpacked_expression(op1));
++
++	emit_uninitialized_temporary_expression(result_type, result_id);
++	string res = to_expression(result_id);
++	string m0 = join(res, ".", to_member_name(type, 0));
++	string m1 = join(res, ".", to_member_name(type, 1));
++	string a = join(res, "_a");
++	string b = join(res, "_b");
++
++	// Bind operands to temporaries so each expression is evaluated once.
++	statement("let ", a, " = ", expr0, ";");
++	statement("let ", b, " = ", expr1, ";");
++
++	switch (opcode)
++	{
++	case OpIAddCarry:
++	{
++		string low = join(res, "_low");
++		statement("let ", low, " = ", a, " + ", b, ";");
++		statement(m0, " = ", bitcast_expression(elem_type, SPIRType::UInt, low), ";");
++		const char *zero = elem_type.basetype == SPIRType::Int ? "0i" : "0u";
++		const char *one = elem_type.basetype == SPIRType::Int ? "1i" : "1u";
++		statement(m1, " = select(", splat(elem_type, zero), ", ", splat(elem_type, one), ", ", low, " < ", a, ");");
++		break;
++	}
++
++	case OpISubBorrow:
++	{
++		statement(m0, " = ", bitcast_expression(elem_type, SPIRType::UInt, join(a, " - ", b)), ";");
++		const char *zero = elem_type.basetype == SPIRType::Int ? "0i" : "0u";
++		const char *one = elem_type.basetype == SPIRType::Int ? "1i" : "1u";
++		statement(m1, " = select(", splat(elem_type, zero), ", ", splat(elem_type, one), ", ", a, " < ", b, ");");
++		break;
++	}
++
++	case OpUMulExtended:
++	{
++		require_enable(requires_umul_hi[elem_type.vecsize - 1]);
++		const char *hi_fn = umul_hi_names[elem_type.vecsize - 1];
++		statement(m0, " = ", bitcast_expression(elem_type, SPIRType::UInt, join(a, " * ", b)), ";");
++		statement(m1, " = ", bitcast_expression(elem_type, SPIRType::UInt, join(hi_fn, "(", a, ", ", b, ")")), ";");
++		break;
++	}
++
++	case OpSMulExtended:
++	{
++		require_enable(requires_umul_hi[elem_type.vecsize - 1]);
++		const char *hi_fn = umul_hi_names[elem_type.vecsize - 1];
++		SPIRType utype = elem_type;
++		utype.basetype = SPIRType::UInt;
++		string ua = bitcast_expression(utype, SPIRType::Int, a);
++		string ub = bitcast_expression(utype, SPIRType::Int, b);
++		string uhi = bitcast_expression(op_type, SPIRType::UInt, join(hi_fn, "(", ua, ", ", ub, ")"));
++		string zero = splat(op_type, "0i");
++		string hi = join(uhi, " - select(", zero, ", ", b, ", ", a, " < ", zero, ") - select(", zero, ", ", a, ", ", b,
++		                 " < ", zero, ")");
++		statement(m0, " = ", bitcast_expression(elem_type, SPIRType::Int, join(a, " * ", b)), ";");
++		statement(m1, " = ", bitcast_expression(elem_type, SPIRType::Int, hi), ";");
++		break;
++	}
++
++	default:
++		break;
++	}
++}
++
+ string CompilerWGSL::constant_op_expression(const SPIRConstantOp &cop)
+ {
+ 	switch (cop.opcode)
+@@ -6525,7 +6656,8 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 	case OpSMulExtended:
+ 	case OpIAddCarry:
+ 	case OpISubBorrow:
+-		SPIRV_CROSS_THROW("Extended arithmetic is not supported in WGSL.");
++		emit_extended_arithmetic_op(instruction);
++		break;
+ 
+ 	case OpExtInst:
+ 	{
+diff --git a/spirv_wgsl.hpp b/spirv_wgsl.hpp
+index 458ffc8caf1..e22fabfb9fd 100644
+--- a/spirv_wgsl.hpp
++++ b/spirv_wgsl.hpp
+@@ -355,6 +355,7 @@ private:
+ 	                         SPIRType::BaseType input_type, bool unordered, bool sign_invariant = false);
+ 	void emit_isnan_isinf(uint32_t result_type, uint32_t id, uint32_t op0, bool is_nan);
+ 	void emit_bitfield_op(const Instruction &instruction);
++	void emit_extended_arithmetic_op(const Instruction &instruction);
+ 	void emit_select_op(uint32_t result_type, uint32_t id, uint32_t cond, uint32_t true_value, uint32_t false_value);
+ 	void require_enable(bool &flag);
+ 	std::string get_entry_point_wrapper_name() const;
+@@ -405,6 +406,7 @@ private:
+ 	bool requires_inverse_2x2 = false;
+ 	bool requires_inverse_3x3 = false;
+ 	bool requires_inverse_4x4 = false;
++	bool requires_umul_hi[4] = {};
+ 	bool requires_f16 = false;
+ 	bool requires_subgroups = false;
+ 	bool requires_clip_distances = false;

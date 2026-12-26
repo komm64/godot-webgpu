@@ -1,0 +1,163 @@
+diff --git a/spirv_wgsl.cpp b/spirv_wgsl.cpp
+index ff38d94..582a557 100644
+--- a/spirv_wgsl.cpp
++++ b/spirv_wgsl.cpp
+@@ -3288,6 +3288,8 @@ void CompilerWGSL::emit_resources()
+ 				    statement("@id(65535) override godot_view_index : u32 = 0u;");
+ 				    init = join(" = ", type_to_glsl(get_variable_data_type(var)), "(godot_view_index)");
+ 			    }
++			    else if (builtin == BuiltInSubgroupSize && wgsl_options.emulate_subgroups)
++				    init = " = 1u";
+ 			    statement("var<private> ", builtin_to_glsl(builtin, var.storage), " : ",
+ 			              type_to_glsl(get_variable_data_type(var)), init, ";");
+ 			    emitted = true;
+@@ -3454,6 +3456,9 @@ void CompilerWGSL::add_stage_io_builtin(SmallVector<StageIOMember> &members, Bui
+ 		// WGSL has no multiview; the private variable reads the godot_view_index override instead.
+ 		if (builtin == BuiltInViewIndex && storage == StorageClassInput)
+ 			return;
++		// WGSL does not run side effects (or report anything) for helper invocations, so the private variable is false.
++		if (builtin == BuiltInHelperInvocation && storage == StorageClassInput)
++			return;
+ 		if (builtin == BuiltInClipDistance)
+ 		{
+ 			warn(WGSL_WARNING_IGNORED_BUILTIN,
+@@ -3467,7 +3472,12 @@ void CompilerWGSL::add_stage_io_builtin(SmallVector<StageIOMember> &members, Bui
+ 	if (builtin == BuiltInClipDistance)
+ 		require_enable(requires_clip_distances);
+ 	if (builtin == BuiltInSubgroupSize || builtin == BuiltInSubgroupLocalInvocationId)
++	{
++		// The private variables already have the values of a single invocation subgroup.
++		if (wgsl_options.emulate_subgroups)
++			return;
+ 		require_enable(requires_subgroups);
++	}
+ 
+ 	(void)execution;
+ 	auto &type = get<SPIRType>(type_id);
+@@ -4238,6 +4248,79 @@ void CompilerWGSL::cast_to_variable_store(uint32_t, string &, const SPIRType &)
+ {
+ }
+ 
++void CompilerWGSL::emit_single_invocation_subgroup_op(const Instruction &i)
++{
++	const uint32_t *ops = stream(i);
++	auto op = static_cast<Op>(i.op);
++	uint32_t result_type = ops[0];
++	uint32_t id = ops[1];
++
++	auto emit_value = [&](uint32_t value)
++	{
++		emit_op(result_type, id, to_unpacked_expression(value), should_forward(value));
++		inherit_expression_dependencies(id, value);
++	};
++
++	switch (op)
++	{
++	case OpGroupNonUniformElect:
++		emit_op(result_type, id, "true", true);
++		break;
++
++	case OpGroupNonUniformAll:
++	case OpGroupNonUniformAny:
++	case OpGroupNonUniformBroadcast:
++	case OpGroupNonUniformBroadcastFirst:
++	case OpGroupNonUniformShuffle:
++	case OpGroupNonUniformShuffleXor:
++	case OpGroupNonUniformShuffleUp:
++	case OpGroupNonUniformShuffleDown:
++		emit_value(ops[3]);
++		break;
++
++	case OpGroupNonUniformBallot:
++		emit_op(result_type, id, join("vec4u(select(0u, 1u, ", to_unpacked_expression(ops[3]), "), 0u, 0u, 0u)"),
++		        should_forward(ops[3]));
++		inherit_expression_dependencies(id, ops[3]);
++		break;
++
++	case OpGroupNonUniformBallotBitCount:
++		if (static_cast<GroupOperation>(ops[3]) == GroupOperationExclusiveScan)
++			emit_op(result_type, id, "0u", true);
++		else
++		{
++			emit_op(result_type, id, join("(", to_enclosed_expression(ops[4]), ".x & 1u)"), should_forward(ops[4]));
++			inherit_expression_dependencies(id, ops[4]);
++		}
++		break;
++
++	case OpGroupNonUniformIAdd:
++	case OpGroupNonUniformFAdd:
++	case OpGroupNonUniformIMul:
++	case OpGroupNonUniformFMul:
++	case OpGroupNonUniformSMin:
++	case OpGroupNonUniformUMin:
++	case OpGroupNonUniformFMin:
++	case OpGroupNonUniformSMax:
++	case OpGroupNonUniformUMax:
++	case OpGroupNonUniformFMax:
++	case OpGroupNonUniformBitwiseAnd:
++	case OpGroupNonUniformBitwiseOr:
++	case OpGroupNonUniformBitwiseXor:
++	case OpGroupNonUniformLogicalAnd:
++	case OpGroupNonUniformLogicalOr:
++	case OpGroupNonUniformLogicalXor:
++		if (static_cast<GroupOperation>(ops[3]) != GroupOperationReduce &&
++		    static_cast<GroupOperation>(ops[3]) != GroupOperationInclusiveScan)
++			SPIRV_CROSS_THROW("Exclusive subgroup scans are not supported with emulated subgroups in WGSL.");
++		emit_value(ops[4]);
++		break;
++
++	default:
++		SPIRV_CROSS_THROW("Subgroup operation is not supported with emulated subgroups in WGSL.");
++	}
++}
++
+ void CompilerWGSL::emit_subgroup_op(const Instruction &i)
+ {
+ 	const uint32_t *ops = stream(i);
+@@ -4248,6 +4331,12 @@ void CompilerWGSL::emit_subgroup_op(const Instruction &i)
+ 	if (evaluate_constant_u32(ops[2]) != ScopeSubgroup)
+ 		SPIRV_CROSS_THROW("Only subgroup scope is supported in WGSL.");
+ 
++	if (wgsl_options.emulate_subgroups)
++	{
++		emit_single_invocation_subgroup_op(i);
++		return;
++	}
++
+ 	require_enable(requires_subgroups);
+ 
+ 	auto emit_group_op = [&](const char *reduce, const char *inclusive, const char *exclusive)
+@@ -5340,7 +5429,8 @@ void CompilerWGSL::emit_instruction(const Instruction &instruction)
+ 		SPIRV_CROSS_THROW("Shader clocks are not supported in WGSL.");
+ 
+ 	case OpIsHelperInvocationEXT:
+-		SPIRV_CROSS_THROW("Helper invocation queries are not supported in WGSL.");
++		emit_op(ops[0], ops[1], "false", true);
++		break;
+ 
+ 	default:
+ 		CompilerGLSL::emit_instruction(instruction);
+diff --git a/spirv_wgsl.hpp b/spirv_wgsl.hpp
+index a02fcac..92cf333 100644
+--- a/spirv_wgsl.hpp
++++ b/spirv_wgsl.hpp
+@@ -108,6 +108,11 @@ public:
+ 		// If enabled, omit declarations for resources (and expanded resource array elements)
+ 		// that are not statically reachable from the entry point.
+ 		bool omit_unused_resources = false;
++
++		// If enabled, subgroup operations are lowered as if every subgroup had a single invocation, which is
++		// always a valid subgroup size. The "subgroups" feature, and the uniform control flow WGSL requires
++		// for subgroup operations, are then not needed.
++		bool emulate_subgroups = false;
+ 	};
+ 
+ 	explicit CompilerWGSL(std::vector<uint32_t> spirv_)
+@@ -209,6 +214,7 @@ protected:
+ 	std::string constant_expression_vector(const SPIRConstant &c, uint32_t vector) override;
+ 	std::string non_finite_float_expression(uint32_t bits);
+ 	void emit_subgroup_op(const Instruction &i) override;
++	void emit_single_invocation_subgroup_op(const Instruction &i);
+ 	void cast_from_variable_load(uint32_t source_id, std::string &expr, const SPIRType &expr_type) override;
+ 	void cast_to_variable_store(uint32_t target_id, std::string &expr, const SPIRType &expr_type) override;
+ 	bool skip_argument(uint32_t id) const override;

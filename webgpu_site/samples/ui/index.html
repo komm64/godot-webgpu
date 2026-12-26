@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<meta name="color-scheme" content="dark">
+	<meta name="description" content="Official Godot demo projects running in the browser with WebGPU.">
+	<title>Godot WebGPU samples</title>
+	<link rel="icon" href="icon.svg" type="image/svg+xml">
+	<link rel="stylesheet" href="style.css">
+	<script defer src="catalog.js"></script>
+	<script defer src="index.js"></script>
+</head>
+<body>
+	<header>
+		<h1>Godot WebGPU samples</h1>
+		<p>The official Godot 4.7.2 demo projects, running in your browser on a WebGPU rendering driver. Forward+ and Mobile, with no changes to the projects’ scenes or scripts.</p>
+		<p id="unsupported" class="notice" hidden>This browser does not offer WebGPU here. Use a current Chrome, Edge, Firefox or Safari 26 and later.</p>
+		<div id="build" role="radiogroup" aria-label="Engine build" hidden></div>
+	</header>
+	<main id="samples"></main>
+	<footer>
+		<p><a href="https://github.com/komm64/godot-webgpu">Source code of the engine</a> <span id="commit"></span></p>
+		<p>The demos come from <a href="https://github.com/godotengine/godot-demo-projects">godot-demo-projects</a>. Each sample links to its authors and licenses.</p>
+		<p>Safari draws the Forward+ samples with the Mobile renderer, because it offers fewer textures per shader than Forward+ needs. Godot itself applies this rule.</p>
+	</footer>
+</body>
+</html>

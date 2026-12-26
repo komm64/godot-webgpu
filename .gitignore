@@ -396,3 +396,11 @@ $RECYCLE.BIN/
 *.msp
 *.lnk
 *.generated.props
+
+# WebGPU test projects opened in place, and the Startup Lab build.
+/webgpu_tests/**/.godot/
+/webgpu_tests/**/*.import
+/webgpu_tests/**/*.uid
+/site/
+/godot-webgpu-lab-pages.zip
+.wrangler/

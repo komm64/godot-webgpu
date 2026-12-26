@@ -60,6 +60,14 @@ if env["opengl3"]:
     SConscript("gl_context/SCsub")
     SConscript("gles3/SCsub")
     SConscript("egl/SCsub")
+if env["webgpu"]:
+    if "webgpu" not in supported:
+        print_error("Target platform '{}' does not support the WebGPU rendering driver".format(env["platform"]))
+        Exit(255)
+    SConscript("webgpu/SCsub")
+elif env.editor_build:
+    # Only what the shader baker needs.
+    SConscript("webgpu/SCsub")
 
 # Input drivers
 if env["sdl"] and env["platform"] in ["linuxbsd", "macos", "windows", "ios", "visionos"]:

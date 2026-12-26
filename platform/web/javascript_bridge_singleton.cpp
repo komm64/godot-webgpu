@@ -31,12 +31,11 @@
 #include "api/javascript_bridge_singleton.h"
 
 #include "os_web.h"
+#include "web_callback.h"
+
+#include "core/object/callable_mp.h"
 
 #include <emscripten.h>
-
-#ifdef PROXY_TO_PTHREAD_ENABLED
-#include "core/object/callable_mp.h"
-#endif
 
 extern "C" {
 extern void godot_js_os_download_buffer(const uint8_t *p_buf, int p_buf_size, const char *p_name, const char *p_mime);
@@ -235,6 +234,13 @@ int JavaScriptObjectImpl::_variant2js(const void **p_args, int p_pos, godot_js_w
 			JavaScriptObject *js_obj = Object::cast_to<JavaScriptObject>(v->operator Object *());
 			r_val->i = js_obj != nullptr ? ((JavaScriptObjectImpl *)js_obj)->_js_id : 0;
 		} break;
+		case Variant::PACKED_BYTE_ARRAY: {
+			// wasm32: the pointer in the low half, the length in the high half.
+			// JS copies the bytes into a new Uint8Array while the Variant is alive.
+			static_assert(sizeof(void *) == 4, "PackedByteArray exchange assumes wasm32.");
+			const PackedByteArray arr = v->operator PackedByteArray();
+			r_val->i = (int64_t)(uint32_t)(uintptr_t)arr.ptr() | ((int64_t)arr.size() << 32);
+		} break;
 		default:
 			break;
 	}
@@ -267,12 +273,10 @@ void JavaScriptObjectImpl::callback(void *p_ref, int p_args_id, int p_argc) {
 	}
 	Variant arg = arg_arr;
 
-#ifdef PROXY_TO_PTHREAD_ENABLED
-	if (!Thread::is_main_thread()) {
+	if (web_callback_must_defer()) {
 		callable_mp_static(JavaScriptObjectImpl::_callback).call_deferred(obj, arg);
 		return;
 	}
-#endif
 
 	_callback(obj, arg);
 }

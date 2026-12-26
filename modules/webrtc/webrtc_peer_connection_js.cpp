@@ -34,15 +34,29 @@
 
 #include "webrtc_data_channel_js.h"
 
+#include "platform/web/web_callback.h"
+
 #include <emscripten.h>
+
+// A deferred signal is dropped if the peer is freed before it is emitted.
 
 void WebRTCPeerConnectionJS::_on_ice_candidate(void *p_obj, const char *p_mid_name, int p_mline_idx, const char *p_candidate) {
 	WebRTCPeerConnectionJS *peer = static_cast<WebRTCPeerConnectionJS *>(p_obj);
+	if (web_callback_must_defer()) {
+		peer->call_deferred(SNAME("emit_signal"), SNAME("ice_candidate_created"), String(p_mid_name), p_mline_idx, String(p_candidate));
+		return;
+	}
+
 	peer->emit_signal(SNAME("ice_candidate_created"), String(p_mid_name), p_mline_idx, String(p_candidate));
 }
 
 void WebRTCPeerConnectionJS::_on_session_created(void *p_obj, const char *p_type, const char *p_session) {
 	WebRTCPeerConnectionJS *peer = static_cast<WebRTCPeerConnectionJS *>(p_obj);
+	if (web_callback_must_defer()) {
+		peer->call_deferred(SNAME("emit_signal"), SNAME("session_description_created"), String(p_type), String(p_session));
+		return;
+	}
+
 	peer->emit_signal(SNAME("session_description_created"), String(p_type), String(p_session));
 }
 
@@ -67,7 +81,14 @@ void WebRTCPeerConnectionJS::_on_error(void *p_obj) {
 
 void WebRTCPeerConnectionJS::_on_data_channel(void *p_obj, int p_id) {
 	WebRTCPeerConnectionJS *peer = static_cast<WebRTCPeerConnectionJS *>(p_obj);
-	peer->emit_signal(SNAME("data_channel_received"), Ref<WebRTCDataChannel>(memnew(WebRTCDataChannelJS(p_id))));
+	// Not deferred, the channel would lose the messages that arrive before it listens.
+	Ref<WebRTCDataChannel> channel = Ref<WebRTCDataChannel>(memnew(WebRTCDataChannelJS(p_id)));
+	if (web_callback_must_defer()) {
+		peer->call_deferred(SNAME("emit_signal"), SNAME("data_channel_received"), channel);
+		return;
+	}
+
+	peer->emit_signal(SNAME("data_channel_received"), channel);
 }
 
 void WebRTCPeerConnectionJS::close() {

@@ -1,0 +1,130 @@
+name: WebGPU PR Check
+
+# Builds the web template from a pull request to 4.8, without and with
+# threads, and runs misc/scripts/webgpu/browser_check in headless Chrome with
+# both RD renderers. "WebGPU PR check" at the end is the one job to look at (and
+# to require in branch rules): it also passes when nothing the check covers has
+# changed.
+
+on:
+  pull_request:
+    branches: ['4.8']
+    # "edited" covers a base branch changed later. A new title or text starts it too.
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webgpu-pr-check|${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.diff.outputs.build }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2 # The merge commit and its first parent, the base branch.
+
+      - name: Look for changes that reach the web template
+        id: diff
+        shell: bash # With pipefail, so that a failed diff fails the job.
+        run: |
+          # Without --no-renames, a file moved out of the driver lists only its new place.
+          git diff --name-only --no-renames HEAD^1 HEAD | tee changed.txt
+          # Documentation, other platforms and the editor don't end up in the template.
+          if grep -vE '\.md$|^(doc|editor|tests|misc/logo)/|^platform/(android|ios|linuxbsd|macos|visionos|windows)/|^\.github/(ISSUE_TEMPLATE|CODEOWNERS)|^misc/scripts/webgpu/(adapter_report|jspi_probe|binding_audit)' changed.txt; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        threads: ['no', 'yes']
+    uses: ./.github/workflows/komm64-webgpu-web-build.yml
+    with:
+      threads: ${{ matrix.threads }}
+
+  browser:
+    needs: build
+    # Chrome has WARP here (Direct3D 12 on the CPU). On Linux it falls back to
+    # SwiftShader, whose limits are too low for the 3D shaders.
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        threads: ['no', 'yes']
+    name: Browser (threads=${{ matrix.threads }})
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+
+      - name: Download the template
+        uses: actions/download-artifact@v8
+        with:
+          name: webgpu-web-${{ matrix.threads }}-no
+          path: candidate
+
+      - name: Unpack the template
+        id: unpack
+        run: 7z x -y -bso0 -otemplate candidate/*.zip
+
+      - name: Mobile
+        run: node misc/scripts/webgpu/browser_check/check.mjs --template template --out results/mobile --method mobile
+
+      - name: Forward+
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: node misc/scripts/webgpu/browser_check/check.mjs --template template --out results/forward_plus --method forward_plus
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: cat results/*/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs and screenshots
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-check-threads-${{ matrix.threads }}
+          path: results/
+          retention-days: 14
+
+  result:
+    name: WebGPU PR check
+    needs: [changes, build, browser]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed, or was not needed
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          NEEDED: ${{ needs.changes.outputs.build }}
+          BUILD: ${{ needs.build.result }}
+          BROWSER: ${{ needs.browser.result }}
+        run: |
+          echo "changes=$CHANGES needed=$NEEDED build=$BUILD browser=$BROWSER"
+          [ "$CHANGES" = success ]
+          case "$NEEDED" in
+            true) [ "$BUILD" = success ] && [ "$BROWSER" = success ] ;;
+            false) ;;
+            *) exit 1 ;;
+          esac

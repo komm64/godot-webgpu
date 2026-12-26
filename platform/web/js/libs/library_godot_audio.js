@@ -213,6 +213,8 @@ function GodotSampleDriver(audioContext, positionWorkletPath) {
 		});
 		merger.connect(getBus(bus).getInputNode());
 
+		/** @type {!Array<number>} */ const lastVolume = [];
+
 		const node = {};
 		/** @return {!AudioNode} */ node.getInputNode = () => splitter;
 		/** @return {!AudioNode} */ node.getOutputNode = () => merger;
@@ -222,12 +224,20 @@ function GodotSampleDriver(audioContext, positionWorkletPath) {
 				GodotRuntime.error(`Volume length isn't "${MAX_VOLUME_CHANNELS}", is ${volume.length} instead`);
 				return;
 			}
-			channels[WebChannel.CHANNEL_L].gain.value = volume[GodotChannel.CHANNEL_L] ?? 0;
-			channels[WebChannel.CHANNEL_R].gain.value = volume[GodotChannel.CHANNEL_R] ?? 0;
-			channels[WebChannel.CHANNEL_SL].gain.value = volume[GodotChannel.CHANNEL_SL] ?? 0;
-			channels[WebChannel.CHANNEL_SR].gain.value = volume[GodotChannel.CHANNEL_SR] ?? 0;
-			channels[WebChannel.CHANNEL_C].gain.value = volume[GodotChannel.CHANNEL_C] ?? 0;
-			channels[WebChannel.CHANNEL_LFE].gain.value = volume[GodotChannel.CHANNEL_LFE] ?? 0;
+			// Called every frame for every playing sample; writing an AudioParam is costly even when the value doesn't change.
+			const set = (webChannel, godotChannel) => {
+				const value = volume[godotChannel] ?? 0;
+				if (lastVolume[webChannel] !== value) {
+					lastVolume[webChannel] = value;
+					channels[webChannel].gain.value = value;
+				}
+			};
+			set(WebChannel.CHANNEL_L, GodotChannel.CHANNEL_L);
+			set(WebChannel.CHANNEL_R, GodotChannel.CHANNEL_R);
+			set(WebChannel.CHANNEL_SL, GodotChannel.CHANNEL_SL);
+			set(WebChannel.CHANNEL_SR, GodotChannel.CHANNEL_SR);
+			set(WebChannel.CHANNEL_C, GodotChannel.CHANNEL_C);
+			set(WebChannel.CHANNEL_LFE, GodotChannel.CHANNEL_LFE);
 		};
 		node.clear = function () {
 			splitter.disconnect();
@@ -300,6 +310,7 @@ function GodotSampleDriver(audioContext, positionWorkletPath) {
 		/** @type {boolean} */ let paused = false;
 		/** @type {number} */ let processed = 0;
 		/** @type {number} */ let pitchScale = 1;
+		/** @type {number} */ let sourceRate = 1; // The rate last written to the source and worklet.
 		/** @type {?AudioBufferSourceNode} */ let source = null;
 		/** @type {?AudioWorkletNode} */ let worklet = null;
 		/** @type {number} */ let workletId = 0;
@@ -369,7 +380,7 @@ function GodotSampleDriver(audioContext, positionWorkletPath) {
 					output.mixers.set(bus, mixer);
 				}
 				const size = MAX_VOLUME_CHANNELS;
-				mixer.setVolume(volumes.slice(idx * size, (idx * size) + size));
+				mixer.setVolume(volumes.subarray(idx * size, (idx * size) + size));
 			}
 		}
 		function clearSource() {
@@ -403,6 +414,7 @@ function GodotSampleDriver(audioContext, positionWorkletPath) {
 
 			// Source
 			source = ctx.createBufferSource();
+			sourceRate = 1; // Default of a new source.
 			source.buffer = getStream(streamId).getBuffer();
 			source.onended = (_) => {
 				if (paused) {
@@ -452,6 +464,10 @@ function GodotSampleDriver(audioContext, positionWorkletPath) {
 			if (!source || paused) {
 				return;
 			}
+			if (sourceRate === pitchScale) {
+				return;
+			}
+			sourceRate = pitchScale;
 			source.playbackRate.value = pitchScale;
 			if (worklet) {
 				worklet.parameters.get('scale').setValueAtTime(pitchScale, ctx.currentTime);
@@ -467,6 +483,7 @@ function GodotSampleDriver(audioContext, positionWorkletPath) {
 				return;
 			}
 			if (enable) {
+				sourceRate = 0;
 				source.playbackRate.value = 0;
 				if (worklet) {
 					worklet.parameters.get('scale').setValueAtTime(0, ctx.currentTime);
@@ -640,6 +657,7 @@ const _GodotAudio = {
 		/** @type {AudioContext} */
 		ctx: null,
 		input: null,
+		input_request: null,
 		driver: null,
 		sample_driver: null,
 		interval: 0,
@@ -695,10 +713,24 @@ const _GodotAudio = {
 		},
 
 		create_input: function (callback) {
-			if (GodotAudio.input) {
-				return 0; // Already started.
+			if (GodotAudio.input || GodotAudio.input_request) {
+				return 0; // Already started or waiting for microphone permission.
+			}
+			const request = {};
+			GodotAudio.input_request = request;
+			function failed(error) {
+				if (GodotAudio.input_request === request) {
+					GodotAudio.input_request = null;
+					GodotRuntime.error('Error getting user media.', error);
+				}
 			}
 			function gotMediaInput(stream) {
+				if (GodotAudio.input_request !== request) {
+					// Capture was stopped while permission was pending.
+					stream.getTracks().forEach((track) => track.stop());
+					return;
+				}
+				GodotAudio.input_request = null;
 				try {
 					GodotAudio.input = GodotAudio.ctx.createMediaStreamSource(stream);
 					callback(GodotAudio.input);
@@ -709,22 +741,19 @@ const _GodotAudio = {
 			if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
 				navigator.mediaDevices.getUserMedia({
 					'audio': true,
-				}).then(gotMediaInput, function (e) {
-					GodotRuntime.error('Error getting user media.', e);
-				});
+				}).then(gotMediaInput, failed);
 			} else {
 				if (!navigator.getUserMedia) {
 					navigator.getUserMedia = navigator.webkitGetUserMedia || navigator.mozGetUserMedia;
 				}
 				if (!navigator.getUserMedia) {
+					GodotAudio.input_request = null;
 					GodotRuntime.error('getUserMedia not available.');
 					return 1;
 				}
 				navigator.getUserMedia({
 					'audio': true,
-				}, gotMediaInput, function (e) {
-					GodotRuntime.print(e);
-				});
+				}, gotMediaInput, failed);
 			}
 			return 0;
 		},
@@ -732,6 +761,7 @@ const _GodotAudio = {
 		close_async: function (resolve, reject) {
 			const ctx = GodotAudio.ctx;
 			GodotAudio.ctx = null;
+			GodotAudio.input_request = null;
 			// Audio was not initialized.
 			if (!ctx) {
 				resolve();
@@ -824,13 +854,29 @@ const _GodotAudio = {
 	godot_audio_input_start__sig: 'i',
 	godot_audio_input_start: function () {
 		return GodotAudio.create_input(function (input) {
-			input.connect(GodotAudio.driver.get_node());
+			const driver = GodotAudio.driver;
+			const node = driver.get_node();
+			if (node) {
+				input.connect(node);
+			} else {
+				// addModule() may still be loading the capture destination.
+				driver.promise.then(function () {
+					if (GodotAudio.input === input && GodotAudio.driver === driver) {
+						input.connect(driver.get_node());
+					}
+				}).catch(function (error) {
+					if (GodotAudio.input === input) {
+						GodotRuntime.error('Failed connecting audio input.', error);
+					}
+				});
+			}
 		});
 	},
 
 	godot_audio_input_stop__proxy: 'sync',
 	godot_audio_input_stop__sig: 'v',
 	godot_audio_input_stop: function () {
+		GodotAudio.input_request = null;
 		if (GodotAudio.input) {
 			const tracks = GodotAudio.input['mediaStream']['getTracks']();
 			for (let i = 0; i < tracks.length; i++) {
@@ -1178,7 +1224,7 @@ const GodotAudioWorklet = {
 						rpos = 0;
 					}
 					if (to_write) {
-						buffer.set(recv_buf.subarray(high, to_write), rpos);
+						buffer.set(recv_buf.subarray(high, high + to_write), rpos);
 					}
 					in_callback(from, recv_buf.length);
 					rpos += to_write;
@@ -1198,7 +1244,7 @@ const GodotAudioWorklet = {
 					'data': [buffer, p_in_size],
 				});
 				node.port.onmessage = function (event) {
-					if (!GodotAudioWorklet.worklet) {
+					if (GodotAudioWorklet.worklet !== node || !GodotAudio.ctx) {
 						return;
 					}
 					if (event.data['cmd'] === 'read') {
@@ -1208,6 +1254,11 @@ const GodotAudioWorklet = {
 							GodotAudioWorklet.worklet.port
 						);
 					} else if (event.data['cmd'] === 'input') {
+						// Release a credit even when dropping stale or oversized capture.
+						node.port.postMessage({ 'cmd': 'input_ack' });
+						if (GodotAudio.ctx.currentTime - event.data['time'] > 0.1) {
+							return;
+						}
 						const buf = event.data['data'];
 						if (buf.length > p_in_size) {
 							GodotRuntime.error('Input chunk is too big');
