@@ -3,9 +3,10 @@
 Godot Engine with a WebGPU rendering driver for web exports, tracking
 upstream **stable** releases.
 
-| Branch | Based on |
-|---|---|
-| `4.7` | Godot 4.7.2-stable |
+| Branch | Based on | Releases |
+|---|---|---|
+| [`4.7`](https://github.com/komm64/godot-webgpu/tree/4.7) | Godot 4.7.2-stable | `v4.7.2-webgpu.*` |
+| [`4.8`](https://github.com/komm64/godot-webgpu/tree/4.8) | Godot 4.8-stable | none yet, [open checks](https://github.com/komm64/godot-webgpu/issues/249) |
 
 The goal is a complete WebGPU driver for current stable Godot releases, with
 as small a diff from upstream as possible. The
