@@ -131,6 +131,6 @@ func _free() -> void:
 func _finish(failures: Array[String]) -> void:
 	for failure in failures:
 		print("FAILED: ", failure)
-	print("GPU timestamps check: ", "passed" if failures.is_empty() else "FAILED")
+	print("GPU timestamps check: passed" if failures.is_empty() else "GPU timestamps check: FAILED")
 	if not OS.has_feature("web"):
 		get_tree().quit(0 if failures.is_empty() else 1)

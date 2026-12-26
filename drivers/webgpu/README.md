@@ -505,7 +505,8 @@ The table groups related files by their role relative to `4.8-stable`.
   serialisation is empty. Command labels and breadcrumbs do nothing. Lazy
   memory usage reports zero.
 - **Timestamps.** GPU times need `timestamp-query` and are zero without it.
-  Browsers round them to about 100 microseconds. A frame can have 4095 of them.
-  They split passes, which costs time on tile-based GPUs while profiling.
+  Browsers round them to about 100 microseconds. A frame can have 256 of them
+  by default (`debug/settings/profiler/max_timestamp_query_elements`), at most
+  4095. They split passes, which costs time on tile-based GPUs while profiling.
   Without JSPI a frame with timestamps also delays the next one until the GPU
   has finished it.
