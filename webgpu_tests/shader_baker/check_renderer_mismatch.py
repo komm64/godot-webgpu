@@ -41,7 +41,12 @@ def run(editor, root, *, bake, method=None):
         [editor, *args, "--audio-driver", "Dummy", "--path", project, "--export-pack", "Web", pack],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600,
     )
-    assert p.returncode == 0 and pack.is_file(), f"Exit code {p.returncode}\n{p.stdout}"
+    # Stock Godot 4.7.2 on Windows sometimes crashes while quitting after a finished headless export.
+    # Report that crash, but accept it only when the pack was completed.
+    finished = pack.is_file() and re.search(r"\[ DONE \]\S*\s+\S*savepack", p.stdout)
+    assert finished and p.returncode in (0, 0xC0000005), f"Exit code {p.returncode:#x}\n{p.stdout}"
+    if p.returncode:
+        print(f"NOTE: the editor crashed while quitting, after the export ({project.parent.name}, bake={bake}).")
     canvas = re.search(rb"shader_cache/CanvasShaderRD/[^\0]+\.webgpu\.cache", pack.read_bytes())
     assert bool(canvas) == (bake and method == "mobile"), f"Baked canvas shaders in the pack: {bool(canvas)}\n{p.stdout}"
     return p.stdout
