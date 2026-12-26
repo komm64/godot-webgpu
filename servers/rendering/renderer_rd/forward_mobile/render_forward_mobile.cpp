@@ -3578,14 +3578,26 @@ RenderForwardMobile::RenderForwardMobile() {
 		defines += "\n#define USE_VERTEX_LIGHTING\n";
 	}
 
+	// The LTC lookup textures and area light atlas leave too few slots for material
+	// textures on devices with only 16 sampled textures per stage.
+	const bool low_texture_budget = RD::get_singleton()->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) <= 16;
+	if (low_texture_budget) {
+		defines += "\n#define AREA_LIGHTS_DISABLED\n";
+		// PCSS reads shadow depth without a comparison, requiring an additional
+		// texture binding on WebGPU. Keep the existing PCF fallback on this tier.
+		defines += "\n#define SHADOW_ATLAS_RAW_DEPTH_DISABLED\n";
+		print_verbose("Mobile renderer: Area lights disabled, lightmaps limited to one per pass, and local shadows use PCF (16 or fewer textures per shader stage).");
+	}
+
 	bool specular_occlusion = GLOBAL_GET("rendering/reflections/specular_occlusion/enabled");
 	if (!specular_occlusion) {
 		defines += "\n#define SPECULAR_OCCLUSION_DISABLED\n";
 	}
 
 	{
-		//lightmaps
-		scene_state.max_lightmaps = MAX_LIGHTMAPS;
+		// Each lightmap also reserves one shadowmask texture. Eight lightmaps would
+		// consume the entire minimum texture budget even before lighting or materials.
+		scene_state.max_lightmaps = low_texture_budget ? 1 : MAX_LIGHTMAPS;
 		defines += "\n#define MAX_LIGHTMAP_TEXTURES " + itos(scene_state.max_lightmaps) + "\n";
 		defines += "\n#define MAX_LIGHTMAPS " + itos(scene_state.max_lightmaps) + "\n";
 
