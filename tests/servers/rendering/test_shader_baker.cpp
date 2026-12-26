@@ -46,7 +46,7 @@ namespace TestShaderBaker {
 class TargetFormat : public RenderingShaderContainerFormatVulkan {
 public:
 	ShaderLanguageVersion get_shader_language_version() const override { return SHADER_LANGUAGE_VULKAN_VERSION_1_3; }
-	ShaderSpirvVersion get_shader_spirv_version() const override { return SHADER_SPIRV_VERSION_1_6; }
+	ShaderSpirvVersion get_shader_spirv_version(ShaderStage p_stage) const override { return SHADER_SPIRV_VERSION_1_6; }
 };
 
 class TestBaker : public ShaderBakerExportPlugin {
@@ -82,7 +82,7 @@ TEST_CASE("[ShaderBaker] Export bake uses the target format's SPIR-V version") {
 		REQUIRE(container->shaders.size() == 1);
 		const PackedByteArray &spirv = container->shaders[0].code_compressed_bytes;
 		REQUIRE(spirv.size() >= 5 * sizeof(uint32_t));
-		CHECK(decode_uint32(spirv.ptr() + sizeof(uint32_t)) == uint32_t(format->get_shader_spirv_version()));
+		CHECK(decode_uint32(spirv.ptr() + sizeof(uint32_t)) == uint32_t(format->get_shader_spirv_version(RenderingDeviceCommons::SHADER_STAGE_COMPUTE)));
 	}
 }
 

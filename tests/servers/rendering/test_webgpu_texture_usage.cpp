@@ -86,7 +86,7 @@ void main() {
 	RDC::ShaderStageSPIRVData stage;
 	stage.shader_stage = RDC::SHADER_STAGE_COMPUTE;
 	String error;
-	stage.spirv = compile_glslang_shader(stage.shader_stage, source, format.get_shader_language_version(), format.get_shader_spirv_version(), &error);
+	stage.spirv = compile_glslang_shader(stage.shader_stage, source, format.get_shader_language_version(), format.get_shader_spirv_version(stage.shader_stage), &error);
 	INFO(error);
 	REQUIRE_FALSE(stage.spirv.is_empty());
 
@@ -156,7 +156,7 @@ void main() {
 	RenderingShaderContainerFormatWebGPU format;
 	using RDC = RenderingDeviceCommons;
 	String error;
-	const Vector<uint8_t> spirv = compile_glslang_shader(RDC::SHADER_STAGE_FRAGMENT, source, format.get_shader_language_version(), format.get_shader_spirv_version(), &error);
+	const Vector<uint8_t> spirv = compile_glslang_shader(RDC::SHADER_STAGE_FRAGMENT, source, format.get_shader_language_version(), format.get_shader_spirv_version(RDC::SHADER_STAGE_FRAGMENT), &error);
 	INFO(error);
 	REQUIRE_FALSE(spirv.is_empty());
 

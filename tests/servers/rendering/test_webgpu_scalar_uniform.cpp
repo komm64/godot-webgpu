@@ -80,7 +80,7 @@ void main() {
 	RDC::ShaderStageSPIRVData stage;
 	stage.shader_stage = RDC::SHADER_STAGE_COMPUTE;
 	String error;
-	stage.spirv = compile_glslang_shader(stage.shader_stage, source, format.get_shader_language_version(), format.get_shader_spirv_version(), &error);
+	stage.spirv = compile_glslang_shader(stage.shader_stage, source, format.get_shader_language_version(), format.get_shader_spirv_version(stage.shader_stage), &error);
 	INFO(error);
 	REQUIRE_FALSE(stage.spirv.is_empty());
 	Vector<RDC::ShaderStageSPIRVData> stages;
