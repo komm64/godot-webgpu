@@ -168,7 +168,7 @@ private:
 		bool indirect_first_instance = false;
 		bool depth_clip_control = false;
 		bool subgroups = false;
-		bool component_swizzle = false; // "texture-component-swizzle", applied through library_godot_webgpu.js.
+		bool component_swizzle = false; // "texture-component-swizzle".
 		bool formats_tier1 = false; // "texture-formats-tier1": storage for 8/16-bit one- and two-channel formats.
 		bool formats_tier2 = false; // "texture-formats-tier2": reads and writes in one shader for more formats.
 	};

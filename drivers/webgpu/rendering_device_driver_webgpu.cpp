@@ -58,10 +58,9 @@ extern "C" void godot_js_webgpu_hold(); // Same, the loop starts no frame until 
 extern "C" void godot_js_webgpu_release();
 extern "C" int godot_js_webgpu_buffer_read_sync(WGPUDevice p_device, WGPUBuffer p_buffer, uint32_t p_offset, uint32_t p_size, uint8_t *p_dst); // Same, through a canvas.
 extern "C" int godot_js_webgpu_has_feature(WGPUDevice p_device, const char *p_name); // library_godot_webgpu.js.
-extern "C" void godot_js_webgpu_next_view_swizzle(const char *p_code); // Same, consumed by the next createView.
 extern "C" void godot_js_webgpu_on_device_lost(WGPUDevice p_device, void (*p_callback)(void *), void *p_userdata); // Same, calls back at most once.
 
-static void _work_done_callback(WGPUQueueWorkDoneStatus p_status, void *p_userdata1, void *p_userdata2) {
+static void _work_done_callback(WGPUQueueWorkDoneStatus p_status, WGPUStringView, void *p_userdata1, void *p_userdata2) {
 	RenderingDeviceDriverWebGPU::_on_work_done(p_status, static_cast<RenderingDeviceDriverWebGPU::WorkDoneContext *>(p_userdata1));
 }
 
@@ -1464,10 +1463,34 @@ static void _view_usage_for_format(WGPUTextureViewDescriptor &r_desc, WGPUTextur
 }
 
 WGPUTextureView RenderingDeviceDriverWebGPU::Texture::create_sampled_view(WGPUTexture p_texture, const WGPUTextureViewDescriptor &p_desc) const {
-	if (needs_shader_swizzle) {
-		godot_js_webgpu_next_view_swizzle(swizzle);
+	if (!needs_shader_swizzle) {
+		return wgpuTextureCreateView(p_texture, &p_desc);
 	}
-	return wgpuTextureCreateView(p_texture, &p_desc);
+	const auto component = [](char p_char) {
+		switch (p_char) {
+			case '0':
+				return WGPUComponentSwizzle_Zero;
+			case '1':
+				return WGPUComponentSwizzle_One;
+			case 'r':
+				return WGPUComponentSwizzle_R;
+			case 'g':
+				return WGPUComponentSwizzle_G;
+			case 'b':
+				return WGPUComponentSwizzle_B;
+			default:
+				return WGPUComponentSwizzle_A;
+		}
+	};
+	WGPUTextureComponentSwizzleDescriptor swizzle_desc = WGPU_TEXTURE_COMPONENT_SWIZZLE_DESCRIPTOR_INIT;
+	swizzle_desc.swizzle.r = component(swizzle[0]);
+	swizzle_desc.swizzle.g = component(swizzle[1]);
+	swizzle_desc.swizzle.b = component(swizzle[2]);
+	swizzle_desc.swizzle.a = component(swizzle[3]);
+	WGPUTextureViewDescriptor desc = p_desc;
+	desc.nextInChain = &swizzle_desc.chain;
+	desc.usage = WGPUTextureUsage_TextureBinding; // Other uses don't allow a swizzle.
+	return wgpuTextureCreateView(p_texture, &desc);
 }
 
 WGPUTextureAspect RenderingDeviceDriverWebGPU::_default_aspect_for_format(DataFormat p_format) {
@@ -1558,8 +1581,7 @@ static bool _is_bc1(WGPUTextureFormat p_format) {
 
 // Resolves the view's swizzle. Nothing is needed when it restates the format's defaults
 // (missing channels read 0, alpha 1). Otherwise sampled views get it through
-// "texture-component-swizzle" (emdawnwebgpu has no field for it; library_godot_webgpu.js
-// adds it and narrows the view's usage to TEXTURE_BINDING), or shaders read a sampled copy.
+// "texture-component-swizzle" (see create_sampled_view()), or shaders read a sampled copy.
 void RenderingDeviceDriverWebGPU::_set_view_swizzle(Texture *p_tex, const TextureView &p_view) const {
 	TextureSwizzle swizzle[4];
 	if (!_resolve_swizzle(p_view, swizzle) || !(p_tex->usage & WGPUTextureUsage_TextureBinding)) {
@@ -4389,6 +4411,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 				// As for clears, the levels and layers count from the original texture.
 				WGPUTextureViewDescriptor src_vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
 				src_vd.format = src->wgpu_format;
+				src_vd.usage = WGPUTextureUsage_RenderAttachment;
 				src_vd.dimension = WGPUTextureViewDimension_2D;
 				src_vd.baseMipLevel = cmd.resolve_texture.src_mipmap;
 				src_vd.mipLevelCount = 1;
@@ -4398,6 +4421,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 
 				WGPUTextureViewDescriptor dst_vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
 				dst_vd.format = dst->wgpu_format;
+				dst_vd.usage = WGPUTextureUsage_RenderAttachment;
 				dst_vd.dimension = WGPUTextureViewDimension_2D;
 				dst_vd.baseMipLevel = cmd.resolve_texture.dst_mipmap;
 				dst_vd.mipLevelCount = 1;
@@ -4468,6 +4492,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 						if (is_3d) {
 							WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
 							vd.format = tex->wgpu_format;
+							vd.usage = WGPUTextureUsage_RenderAttachment;
 							vd.dimension = WGPUTextureViewDimension_3D;
 							vd.baseMipLevel = mip;
 							vd.mipLevelCount = 1;
@@ -4500,6 +4525,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 							for (uint32_t l = 0; l < layer_count; l++) {
 								WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
 								vd.format = tex->wgpu_format;
+								vd.usage = WGPUTextureUsage_RenderAttachment;
 								vd.dimension = WGPUTextureViewDimension_2D;
 								vd.baseMipLevel = mip;
 								vd.mipLevelCount = 1;
@@ -4614,6 +4640,7 @@ Error RenderingDeviceDriverWebGPU::_replay_command_buffer(ReplayState &r_state, 
 					for (uint32_t l = 0; l < layer_count; l++) {
 						WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
 						vd.format = tex->wgpu_format;
+						vd.usage = WGPUTextureUsage_RenderAttachment;
 						vd.dimension = WGPUTextureViewDimension_2D;
 						vd.baseMipLevel = mip;
 						vd.mipLevelCount = 1;

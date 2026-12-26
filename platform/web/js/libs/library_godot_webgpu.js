@@ -38,7 +38,7 @@ const GodotWebGPU = {
 		addAtExit('_emwgpuOnCreateComputePipelineCompleted = _emwgpuOnCreateRenderPipelineCompleted = '
 			+ '_emwgpuOnMapAsyncCompleted = _emwgpuOnPopErrorScopeCompleted = _emwgpuOnWorkDoneCompleted = () => {};'
 			+ 'GodotWebGPU.exited = true;');
-		return 'GodotWebGPU.detectJSPI(); GodotWebGPU.patchViewUsage(); GodotWebGPU.wrapCallbacks();';
+		return 'GodotWebGPU.detectJSPI(); GodotWebGPU.wrapCallbacks();';
 	},
 	$GodotWebGPU: {
 		jspi: false,
@@ -143,32 +143,6 @@ const GodotWebGPU = {
 			return promise;
 		},
 
-		// emdawnwebgpu drops WGPUTextureViewDescriptor.usage. An sRGB view of a
-		// storage-capable texture needs it: sRGB formats can't be storage-bound,
-		// so such a view inherits the texture's usage minus STORAGE_BINDING.
-		patchViewUsage: function () {
-			if (typeof GPUTexture === 'undefined' || GPUTexture.prototype.godotViewUsage) {
-				return;
-			}
-			const createView = GPUTexture.prototype.createView;
-			const STORAGE = 0x08; // GPUTextureUsage.STORAGE_BINDING
-			GPUTexture.prototype.godotViewUsage = true;
-			GPUTexture.prototype.createView = function (p_desc) {
-				if (p_desc && p_desc.usage === undefined && (this.usage & STORAGE)
-					&& typeof p_desc.format === 'string' && p_desc.format.endsWith('-srgb') && p_desc.format !== this.format) {
-					p_desc.usage = this.usage & ~STORAGE;
-				}
-				// emdawnwebgpu has no swizzle field either; the driver sets it
-				// right before the call (godot_js_webgpu_next_view_swizzle).
-				const swizzle = GodotWebGPU.nextSwizzle;
-				if (swizzle) {
-					GodotWebGPU.nextSwizzle = null;
-					return createView.call(this, { ...p_desc, swizzle: swizzle, usage: GPUTextureUsage.TEXTURE_BINDING });
-				}
-				return createView.call(this, p_desc);
-			};
-		},
-		nextSwizzle: null,
 		resume: null,
 
 		hdrCanvas: null, // Null until godot_js_webgpu_has_hdr_canvas() ran.
@@ -320,11 +294,6 @@ const GodotWebGPU = {
 			}
 		}
 		return GodotWebGPU.hdrCanvas ? 1 : 0;
-	},
-
-	godot_js_webgpu_next_view_swizzle__sig: 'vp',
-	godot_js_webgpu_next_view_swizzle: function (p_code) {
-		GodotWebGPU.nextSwizzle = GodotRuntime.parseString(p_code);
 	},
 
 	godot_js_webgpu_is_suspended__sig: 'i',
