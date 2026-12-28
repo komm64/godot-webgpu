@@ -4897,6 +4897,11 @@ void Compiler::build_function_control_flow_graphs_and_analyze()
 	for (auto &f : function_cfgs)
 	{
 		auto &func = get<SPIRFunction>(f.first);
+		// Analyzing again on a repeated compile() would append the same variables and temporaries again.
+		if (func.analyzed_variable_scope)
+			continue;
+		func.analyzed_variable_scope = true;
+
 		AnalyzeVariableScopeAccessHandler scope_handler(*this, func);
 		analyze_variable_scope(func, scope_handler);
 		find_function_local_luts(func, scope_handler, single_function);

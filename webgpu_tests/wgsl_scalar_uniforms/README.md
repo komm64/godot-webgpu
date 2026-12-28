@@ -20,7 +20,8 @@ members: a vec3 at byte 12 in a 28-byte UBO, and an ivec4 at byte 4 in both a
 16-byte words, while the WGSL struct has logical member types. Nested scalar layouts, scalar storage blocks, and a type shared by uniform
 and storage bindings still fail explicitly. Ordinary row-major
 std140 arrays/matrices and the existing raw std430 push-constant array path
-remain covered.
+remain covered. `nested_loops` checks that compiling twice on one instance declares each loop
+variable once and returns the same WGSL.
 
 Optional real WebGPU validation (Node.js with a Vulkan adapter, including
 SwiftShader; install the `webgpu` Node package separately):

@@ -17,7 +17,15 @@ static void check(bool condition, const std::string &message) {
 	}
 }
 
-enum class Kind { SCALAR_VEC3, SCALAR_VEC4, NATIVE, RAW, UNSUPPORTED };
+enum class Kind { SCALAR_VEC3, SCALAR_VEC4, NATIVE, RAW, LOOPS, UNSUPPORTED };
+
+static size_t count(const std::string &text, const std::string &needle) {
+	size_t found = 0;
+	for (size_t pos = text.find(needle); pos != std::string::npos; pos = text.find(needle, pos + needle.size())) {
+		found++;
+	}
+	return found;
+}
 
 template <size_t N>
 static void run(const char *name, const uint32_t (&spirv)[N], Kind kind, const std::string &output_dir) {
@@ -30,6 +38,7 @@ static void run(const char *name, const uint32_t (&spirv)[N], Kind kind, const s
 		options.push_constant_binding = 0;
 		compiler.set_wgsl_options(options);
 
+		std::string first_wgsl;
 		for (int pass = 1; pass <= 2; pass++) {
 			const std::string wgsl = compiler.compile();
 			const std::string label = std::string(name) + " compile #" + std::to_string(pass);
@@ -53,6 +62,13 @@ static void run(const char *name, const uint32_t (&spirv)[N], Kind kind, const s
 				check(wgsl.find("vec4u(" + raw + "[0].y, " + raw + "[0].z, " + raw + "[0].w, " + raw + "[1].x)") != std::string::npos, label + ": cross-group vec4 assembled from exact words");
 			} else if (kind == Kind::NATIVE) {
 				check(wgsl.find("var<uniform> u : NativeLayout;") != std::string::npos, label + ": native std140 layout remains native");
+			} else if (kind == Kind::LOOPS) {
+				check(count(wgsl, "var i ") == 1, label + ": outer loop variable declared once");
+				check(count(wgsl, "var j ") == 1, label + ": inner loop variable declared once");
+				if (pass == 1) {
+					first_wgsl = wgsl;
+				}
+				check(wgsl == first_wgsl, label + ": repeated compile gives the same WGSL");
 			} else {
 				check(wgsl.find("var<uniform> pc_raw : array<vec4<u32>, 2>") != std::string::npos, label + ": existing std430 packed array loader");
 				check(wgsl.find("pc_raw[0].zw") != std::string::npos, label + ": aligned same-group swizzle retained");
@@ -74,6 +90,7 @@ int main(int argc, char **argv) {
 	run("vec4_push", vec4_push_spirv, Kind::SCALAR_VEC4, out);
 	run("vec4_ubo", vec4_ubo_spirv, Kind::SCALAR_VEC4, out);
 	run("native", native_spirv, Kind::NATIVE, out);
+	run("nested_loops", nested_loops_spirv, Kind::LOOPS, out);
 	run("raw_std430", raw_std430_spirv, Kind::RAW, out);
 	run("unsupported_storage", unsupported_storage_spirv, Kind::UNSUPPORTED, out);
 	run("unsupported_nested", unsupported_nested_spirv, Kind::UNSUPPORTED, out);
