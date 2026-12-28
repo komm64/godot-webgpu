@@ -37,19 +37,57 @@ class MobileTextureBudget(unittest.TestCase):
                         str(Path(__file__).with_name("mobile_texture_budget_probe.cpp")),
                         *(str(VENDOR / f"{name}.cpp") for name in sources), "-o", str(cls.probe)], check=True)
 
-    def test_lit_material(self):
-        # Use the actual renderer's array length and capability defines; the
-        # strict browser sweep separately tests its C++ setup and final pipeline.
+    def renderer_configs(self, temp):
+        # Compile the renderer's selection and define emission with a stub device.
         constructor = MOBILE.with_suffix(".cpp").read_text()
-        default_count = re.search(r"\bMAX_LIGHTMAPS = (\d+)", MOBILE.with_suffix(".h").read_text())
-        assigned_count = re.search(r"scene_state\.max_lightmaps = (?:low_texture_budget \? (\d+) : )?MAX_LIGHTMAPS;", constructor)
-        low_tier_block = re.search(r"if \(low_texture_budget\) \{([^{}]*)\}", constructor)
-        self.assertIsNotNone(default_count)
-        self.assertIsNotNone(assigned_count)
-        self.assertIsNotNone(low_tier_block)
-        default_count = int(default_count[1])
-        low_count = int(assigned_count[1]) if assigned_count[1] else default_count
-        low_defines = re.findall(r'defines \+= "\\n#define (\w+)\\n";', low_tier_block[1])
+        maximum = re.search(r"\bMAX_LIGHTMAPS = (\d+)", MOBILE.with_suffix(".h").read_text())[1]
+        start = constructor.rindex("\n\t}", 0, constructor.index("RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE")) + 3
+        tier = constructor[start:constructor.index("bool specular_occlusion", start)]
+        start = constructor.index("scene_state.max_lightmaps =", start)
+        count = constructor[start:constructor.index('defines += "\\n#define MAX_LIGHTMAP_TEXTURES', start)]
+        probe = Path(temp, "select_budget")
+        program = r"""
+#include <algorithm>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#define MIN std::min
+#define print_verbose(message) ((void)0)
+struct RD {
+    enum { LIMIT_MAX_TEXTURES_PER_SHADER_STAGE };
+    static RD *get_singleton() { static RD device; return &device; }
+    uint64_t limit_get(int) const { return limit; }
+    std::string get_device_api_name() const { return "WebGPU"; }
+    uint64_t limit;
+};
+int main() {
+    while (std::cin >> RD::get_singleton()->limit) {
+        struct { uint32_t max_lightmaps; } scene_state;
+        std::string defines;
+        constexpr int MAX_LIGHTMAPS = """ + maximum + ";\n" + tier + count + r"""
+        std::cout << scene_state.max_lightmaps << defines << ";\n";
+    }
+}
+"""
+        subprocess.run([CXX, "-std=c++17", "-x", "c++", "-", "-o", str(probe)], input=program, text=True, check=True)
+        expected = {16: 1, 17: 1, 18: 1, 19: 1, 20: 1, 22: 2, 24: 3, 26: 4, 28: 5, 30: 6, 32: 7, 33: 7, 34: 8, 48: 8, 256: 8}
+        output = subprocess.check_output([str(probe)], input=" ".join(map(str, expected)), text=True)
+        rows = output.strip().split(";")[:-1]
+        self.assertEqual(len(rows), len(expected))
+        configs = {}
+        for limit, row in zip(expected, rows):
+            count = int(row.split()[0])
+            defines = tuple(re.findall(r"#define (\w+)", row))
+            with self.subTest(limit=limit):
+                self.assertEqual(count, expected[limit])
+                self.assertEqual(set(defines), {"AREA_LIGHTS_DISABLED", "SHADOW_ATLAS_RAW_DEPTH_DISABLED"} if limit < 20 else set())
+            # Limits are ascending. The smallest one bounds every identical configuration.
+            configs.setdefault((count, defines), limit)
+        return configs
+
+    def test_lit_material(self):
+        with tempfile.TemporaryDirectory() as temp:
+            configs = self.renderer_configs(temp)
         area = {"ltc_lut1", "ltc_lut2", "area_light_atlas"}
         source = expand_includes(SCENE.read_text().split("#[fragment]", 1)[1], SCENE.parent)
         for refraction in (False, True):
@@ -68,13 +106,13 @@ class MobileTextureBudget(unittest.TestCase):
                 spirv = Path(temp, "scene.spv")
                 wgsl = Path(temp, "scene.wgsl")
                 # Variants 1/10 are the lightmap versions of regular/uber color passes.
-                for low_tier, use_lightmap, ubershader in itertools.product((False, True), repeat=3):
-                    with self.subTest(low_tier=low_tier, use_lightmap=use_lightmap, ubershader=ubershader, refraction=refraction):
-                        count = low_count if low_tier else default_count
+                for config, use_lightmap, ubershader in itertools.product(configs, (False, True), (False, True)):
+                    count, budget_defines = config
+                    limit = configs[config]
+                    with self.subTest(limit=limit, use_lightmap=use_lightmap, ubershader=ubershader, refraction=refraction):
                         flags = ["MAX_ROUGHNESS_LOD 7.0", "MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS 8", f"MAX_LIGHTMAP_TEXTURES {count}",
                                  f"MAX_LIGHTMAPS {count}", "MATERIAL_UNIFORM_SET 3", "UV_USED"]
-                        if low_tier:
-                            flags += low_defines
+                        flags += budget_defines
                         if use_lightmap:
                             flags.append("USE_LIGHTMAP")
                         if ubershader:
@@ -95,8 +133,9 @@ class MobileTextureBudget(unittest.TestCase):
                             self.assertEqual(bindings["color_buffer"], (1, 0))
                             self.assertEqual(bindings["depth_buffer"], (1, 0))
                         self.assertEqual(bindings["directional_shadow_atlas"], (1, 0))
-                        if low_tier:
-                            self.assertLessEqual(actual_count, 16, bindings)
+                        self.assertLessEqual(actual_count, limit, bindings)
+                        self.assertEqual(actual_count, (14 if limit < 20 else 18) + (2 * count if use_lightmap else 0))
+                        if limit < 20:
                             self.assertEqual(bindings["shadow_atlas"], (1, 0))
                             self.assertTrue(all(bindings[name] == (0, 0) for name in area))
                             code = wgsl.read_text()

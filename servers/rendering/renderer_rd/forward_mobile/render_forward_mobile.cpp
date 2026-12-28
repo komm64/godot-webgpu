@@ -3631,15 +3631,18 @@ RenderForwardMobile::RenderForwardMobile() {
 		defines += "\n#define USE_VERTEX_LIGHTING\n";
 	}
 
-	// The LTC lookup textures and area light atlas leave too few slots for material
-	// textures on devices with only 16 sampled textures per stage.
-	const bool low_texture_budget = RD::get_singleton()->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) <= 16;
+	// Full WebGPU lighting needs eight material/screen textures, six common
+	// textures, three for area lights and one raw shadow alias, plus a lightmap pair.
+	const uint64_t texture_limit = RD::get_singleton()->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE);
+	const bool webgpu = RD::get_singleton()->get_device_api_name() == "WebGPU";
+	const uint64_t full_lighting_textures = 18;
+	const bool low_texture_budget = webgpu ? texture_limit < full_lighting_textures + 2 : texture_limit <= 16;
 	if (low_texture_budget) {
 		defines += "\n#define AREA_LIGHTS_DISABLED\n";
 		// PCSS reads shadow depth without a comparison, requiring an additional
 		// texture binding on WebGPU. Keep the existing PCF fallback on this tier.
 		defines += "\n#define SHADOW_ATLAS_RAW_DEPTH_DISABLED\n";
-		print_verbose("Mobile renderer: Area lights disabled, lightmaps limited to one per pass, and local shadows use PCF (16 or fewer textures per shader stage).");
+		print_verbose("Mobile renderer: Area lights disabled, lightmaps limited to one per pass, and local shadows use PCF (low texture budget).");
 	}
 
 	bool specular_occlusion = GLOBAL_GET("rendering/reflections/specular_occlusion/enabled");
@@ -3651,6 +3654,9 @@ RenderForwardMobile::RenderForwardMobile() {
 		// Each lightmap also reserves one shadowmask texture. Eight lightmaps would
 		// consume the entire minimum texture budget even before lighting or materials.
 		scene_state.max_lightmaps = low_texture_budget ? 1 : MAX_LIGHTMAPS;
+		if (webgpu && !low_texture_budget) {
+			scene_state.max_lightmaps = MIN(uint64_t(MAX_LIGHTMAPS), (texture_limit - full_lighting_textures) / 2);
+		}
 		defines += "\n#define MAX_LIGHTMAP_TEXTURES " + itos(scene_state.max_lightmaps) + "\n";
 		defines += "\n#define MAX_LIGHTMAPS " + itos(scene_state.max_lightmaps) + "\n";
 
