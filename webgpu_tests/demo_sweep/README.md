@@ -81,6 +81,36 @@ records the missing readback as an environment error. It never substitutes a
 backup for a completed blank image. Compare like sources when inspecting
 screenshots manually; `--compare` checks counts and exports, not pixels.
 
+## Capturing a frame inside a page
+
+`capture_frame.js` is a classic script for recorders that cannot use DevTools. It keeps the first frame that is not one flat color, also when the project draws only once (`low_processor_mode`). It patches nothing: the page reports the calls. Attach it before the engine starts, so that the first draw is not missed:
+
+```js
+const { device } = await Engine.requestWebGPUDevice();
+const canvas = document.getElementById('canvas');
+const context = canvas.getContext('webgpu'); // The engine gets the same object.
+const capture = createFrameCapture(document, 640); // Longest side of the picture.
+function after(object, method, report) {
+	const original = object[method];
+	object[method] = function (...args) {
+		const result = original.apply(this, args);
+		report();
+		return result;
+	};
+}
+after(context, 'getCurrentTexture', () => capture.acquire(canvas));
+after(device.queue, 'submit', () => capture.submit());
+
+const engine = new Engine({ ...GODOT_CONFIG, canvas, preinitializedWebGPUDevice: device });
+await engine.startGame();
+await new Promise((resolve) => setTimeout(resolve, 5000)); // Let the project settle.
+const picture = capture.picture(); // JPEG data URL, or null if every frame was flat.
+```
+
+Every submit after an acquisition replaces the copy until the next acquisition. If the page also submits work after the frame was presented, don't report those submits: the canvas may read as blank by then.
+
+Run its tests with `node --test webgpu_tests/demo_sweep/capture_frame.test.js`.
+
 ## Error counts
 
 - `gpu_errors`: WebGPU uncaptured errors (validation, out of memory).
