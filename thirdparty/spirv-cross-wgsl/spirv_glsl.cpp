@@ -392,6 +392,7 @@ void CompilerGLSL::reset(uint32_t iteration_count)
 	indent = 0;
 	current_loop_level = 0;
 	loop_guard_count = 0;
+	loop_continuing_steps.clear();
 }
 
 void CompilerGLSL::remap_pls_variables()
@@ -19226,6 +19227,22 @@ bool CompilerGLSL::loop_counter_can_start_at_zero(const SPIRVariable &var) const
 	return store_count == 2;
 }
 
+bool CompilerGLSL::loop_starts_at_negative_constant(const SPIRBlock &block) const
+{
+	for (auto &loop_var : block.loop_variables)
+	{
+		auto &var = get<SPIRVariable>(loop_var);
+		auto *start = maybe_get<SPIRConstant>(var.static_expression);
+		if (!start || start->specialization)
+			continue;
+		auto basetype = get_variable_data_type(var).basetype;
+		if ((basetype == SPIRType::Int && start->scalar_i32() < 0) ||
+		    (basetype == SPIRType::Short && start->scalar_i16() < 0))
+			return true;
+	}
+	return false;
+}
+
 void CompilerGLSL::break_unless(const string &condition)
 {
 	if (!condition.empty())
@@ -19266,8 +19283,21 @@ void CompilerGLSL::begin_for_loop(const SPIRBlock &block, const SPIRBlock &test_
 		}
 	}
 
-	statement("for (", initializer, "; ", limit.empty() ? condition : limit, "; ", step, ")");
-	begin_scope();
+	auto &bound = limit.empty() ? condition : limit;
+	if (control_flow.bounded_loops && !initializer.empty() && loop_starts_at_negative_constant(block))
+	{
+		// Mali-G615 may skip a for loop which starts below zero. The end of the block emits the step.
+		statement(initializer, ";");
+		statement(control_flow.infinite_loop_header);
+		begin_scope();
+		break_unless(bound);
+		loop_continuing_steps[block.self] = step;
+	}
+	else
+	{
+		statement("for (", initializer, "; ", bound, "; ", step, ")");
+		begin_scope();
+	}
 	if (!limit.empty())
 		break_unless(condition);
 }
@@ -20410,7 +20440,18 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 			}
 		}
 		else
+		{
+			auto step = loop_continuing_steps.find(block.self);
+			if (step != end(loop_continuing_steps))
+			{
+				statement("continuing");
+				begin_scope();
+				statement(step->second, ";");
+				end_scope();
+				loop_continuing_steps.erase(step);
+			}
 			end_scope();
+		}
 
 		loop_level_saver.release();
 
