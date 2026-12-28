@@ -998,6 +998,9 @@ protected:
 	// Number of loop counters added for control_flow.bounded_loops in this pass.
 	uint32_t loop_guard_count = 0;
 
+	// Steps of the open loops, by header block, which end in a continuing block instead of using a for header.
+	std::unordered_map<uint32_t, std::string> loop_continuing_steps;
+
 	// Number of statements in the last continue block emitted by emit_continue_block().
 	uint32_t continue_block_statement_count = 0;
 
@@ -1012,6 +1015,7 @@ protected:
 	std::string begin_guarded_loop();
 	void break_unless(const std::string &condition);
 	bool loop_counter_can_start_at_zero(const SPIRVariable &var) const;
+	bool loop_starts_at_negative_constant(const SPIRBlock &block) const;
 	std::string get_loop_counter_limit(const SPIRBlock &block, const SPIRBlock &test_block,
 	                                   const std::string &condition, const std::string &step);
 

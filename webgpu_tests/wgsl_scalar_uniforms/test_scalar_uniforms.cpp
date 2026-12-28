@@ -68,8 +68,49 @@ static void run(const char *name, const uint32_t (&spirv)[N], Kind kind, const s
 	}
 }
 
+// Minimal compute SPIR-V for "for (int i = start; i <= 3; i++) { last = i; }".
+// The same loop with a zero start must retain its ordinary for header.
+static void check_loop(int start, const std::string &out) {
+	const uint32_t module[] = {
+		0x07230203, 0x00010000, 0, 24, 0,
+		0x20011, 1, 0x3000e, 0, 1, // Shader, Logical GLSL450
+		0x5000f, 5, 10, 0x6e69616d, 0, 0x60010, 10, 17, 1, 1, 1,
+		0x30005, 12, 0x69, // i
+		0x20013, 1, 0x30021, 2, 1, 0x40015, 3, 32, 1, 0x20014, 4,
+		0x40020, 5, 7, 3, 0x40020, 6, 6, 3,
+		0x4002b, 3, 7, uint32_t(start), 0x4002b, 3, 8, 3, 0x4002b, 3, 9, 1,
+		0x4003b, 6, 23, 6,
+		0x50036, 1, 10, 0, 2, 0x200f8, 11,
+		0x4003b, 5, 12, 7, 0x3003e, 12, 7, 0x200f9, 13,
+		0x200f8, 13, 0x400f6, 18, 17, 0, 0x200f9, 14, // loop header
+		0x200f8, 14, 0x4003d, 3, 19, 12, 0x500b3, 4, 20, 19, 8,
+		0x400fa, 20, 15, 18, // i <= 3
+		0x200f8, 15, 0x4003d, 3, 16, 12, 0x3003e, 23, 16, 0x200f9, 17,
+		0x200f8, 17, 0x4003d, 3, 21, 12, 0x50080, 3, 22, 21, 9,
+		0x3003e, 12, 22, 0x200f9, 13, // i++
+		0x200f8, 18, 0x100fd, 0x10038,
+	};
+	CompilerWGSL compiler(module, sizeof(module) / sizeof(*module));
+	const auto wgsl = compiler.compile();
+	if (!out.empty()) {
+		std::ofstream(out + (start < 0 ? "/negative.wgsl" : "/zero.wgsl")) << wgsl;
+	}
+	if (start < 0) {
+		check(wgsl.find("for (") == std::string::npos && wgsl.find("loop") != std::string::npos, "negative start uses loop");
+		const auto guard = wgsl.find("if (!(i <= 3)) { break; }");
+		const auto continuing = wgsl.find("continuing");
+		const auto step = wgsl.find("i++;");
+		check(wgsl.find("var i = -3;") < guard && guard < continuing, "preserve negative start and inclusive bound");
+		check(continuing < step && step != std::string::npos, "increment inside continuing");
+	} else {
+		check(wgsl.find("for (") != std::string::npos, "zero start retains for");
+	}
+}
+
 int main(int argc, char **argv) {
 	const std::string out = argc > 1 ? argv[1] : "";
+	check_loop(-3, out);
+	check_loop(0, out);
 	run("vec3_ubo", vec3_ubo_spirv, Kind::SCALAR_VEC3, out);
 	run("vec4_push", vec4_push_spirv, Kind::SCALAR_VEC4, out);
 	run("vec4_ubo", vec4_ubo_spirv, Kind::SCALAR_VEC4, out);

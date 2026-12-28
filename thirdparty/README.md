@@ -1204,6 +1204,7 @@ Patches:
   blocks as logical values and assemble vectors spanning more than one raw vec4.
 - `0031-workgroup-inputs-as-parameters.patch` (Godot-specific): pass `gl_WorkGroupID` and `gl_NumWorkGroups`
   to the entry point function as parameters, so that branches on them may guard barriers.
+- `0033-negative-loop-start.patch` (Godot-specific): use WGSL `loop` and `continuing` for negative constant starts.
 
 
 ## spirv-headers
