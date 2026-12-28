@@ -97,6 +97,15 @@ void organise_groups_orthogonal(vec4 light, int group_id, ivec2 group_offset, in
 	group_delta = group_end - group_start;
 }
 
+float read_depth(ivec2 pixel) {
+	// WebGPU has no clamp-to-border sampler. Off-screen samples must read far depth.
+	if (any(lessThan(pixel, ivec2(0))) || any(greaterThanEqual(pixel, params.screen_size))) {
+		return DEPTH_FAR;
+	}
+	vec2 uv = (vec2(pixel) + 0.5) / vec2(params.screen_size);
+	return textureLod(depth_buffer, uv, 0.0).x;
+}
+
 void main() {
 	int group_id = int(gl_WorkGroupID.x);
 	int thread_id = int(gl_LocalInvocationID.x);
@@ -139,11 +148,8 @@ void main() {
 		ivec2 neighbor_offset = x_major_axis ? ivec2(0, neighbor_bias) : ivec2(neighbor_bias, 0);
 
 		vec2 depths;
-		vec2 uv = (read_xy + 0.5) / vec2(params.screen_size);
-		depths.x = textureLod(depth_buffer, uv, 0.0).x;
-
-		vec2 uv_neighbor = (vec2(ivec2(read_xy) + neighbor_offset) + 0.5) / vec2(params.screen_size);
-		depths.y = textureLod(depth_buffer, uv_neighbor, 0.0).x;
+		depths.x = read_depth(ivec2(read_xy));
+		depths.y = read_depth(ivec2(read_xy) + neighbor_offset);
 
 		depth_thickness_scale[i] = abs(DEPTH_FAR - depths.x);
 		bool use_point_filter = abs(depths.x - depths.y) > depth_thickness_scale[i] * BILINEAR_THRESHOLD;
