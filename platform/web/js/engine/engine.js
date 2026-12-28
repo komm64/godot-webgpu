@@ -13,7 +13,6 @@ const Engine = (function () {
 
 	let loadPromise = null;
 	let loadPath = '';
-	let initPromise = null;
 
 	/**
 	 * @classdesc The ``Engine`` class provides methods for loading and starting exported projects on the Web. For default export
@@ -29,6 +28,7 @@ const Engine = (function () {
 	function Engine(initConfig) { // eslint-disable-line no-shadow
 		this.config = new InternalConfig(initConfig);
 		this.rtenv = null;
+		this.initPromise = null;
 		this.gpuPromise = null;
 	}
 
@@ -192,7 +192,7 @@ const Engine = (function () {
 			// Under JSPI (-sJSPI=1), callMain wraps main() via WebAssembly.promising()
 			// and returns a Promise; await it before treating startup as complete.
 			Promise.resolve(me.rtenv['callMain'](args)).then(function () {
-				initPromise = null;
+				me.initPromise = null;
 				me.installServiceWorker();
 				resolve();
 			}, reject);
@@ -215,17 +215,19 @@ const Engine = (function () {
 			 * @return {!Promise} A Promise that resolves once the engine is loaded and initialized.
 			 */
 			init: function (basePath) {
-				if (initPromise) {
-					return initPromise;
+				if (this.initPromise) {
+					return this.initPromise;
 				}
 				if (loadPromise == null) {
 					if (!basePath) {
-						initPromise = Promise.reject(new Error('A base path must be provided when calling `init` and the engine is not loaded.'));
-						return initPromise;
+						return Promise.reject(new Error('A base path must be provided when calling `init` and the engine is not loaded.'));
 					}
 					Engine.load(basePath, this.config.fileSizes[`${basePath}.wasm`]);
 				}
 				const me = this;
+				// Another instance can replace the shared download while this one initializes.
+				const request = loadPromise;
+				const path = loadPath;
 				function doInit(promise) {
 					// Care! Promise chaining is bogus with old emscripten versions.
 					// This caused a regression with the Mono build (which uses an older emscripten version).
@@ -233,11 +235,11 @@ const Engine = (function () {
 					return new Promise(function (resolve, reject) {
 						promise.then(function (response) {
 							const cloned = new Response(response.clone().body, { 'headers': [['content-type', 'application/wasm']] });
-							Godot(me.config.getModuleConfig(loadPath, cloned, reject)).then(function (module) {
+							Godot(me.config.getModuleConfig(path, cloned, reject)).then(function (module) {
 								const paths = me.config.persistentPaths;
 								module['initFS'](paths).then(function (err) {
 									me.rtenv = module;
-									if (me.config.unloadAfterInit) {
+									if (me.config.unloadAfterInit && loadPromise === request) {
 										Engine.unload();
 									}
 									resolve();
@@ -247,17 +249,16 @@ const Engine = (function () {
 					});
 				}
 				preloader.setProgressFunc(this.config.onProgress);
-				const request = loadPromise;
-				initPromise = doInit(request).catch(function (err) {
+				this.initPromise = doInit(request).catch(function (err) {
 					// A streaming load can resolve at the headers and fail later when
 					// instantiating its body. A new launch needs a fresh response.
 					if (loadPromise === request) {
 						Engine.unload();
 					}
-					initPromise = null;
+					me.initPromise = null;
 					throw err;
 				});
-				return initPromise;
+				return this.initPromise;
 			},
 
 			/**
