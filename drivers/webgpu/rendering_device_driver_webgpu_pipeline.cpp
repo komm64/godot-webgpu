@@ -1185,12 +1185,20 @@ RenderingDeviceDriverWebGPU::Pipeline *RenderingDeviceDriverWebGPU::_compute_pip
 			if (binding.wgpu_binding != st.binding || binding.texture_count == 0) {
 				continue;
 			}
-			const DataFormat bound = set->textures[binding.texture_offset]->view_format;
-			for (uint32_t j = 1; j < binding.texture_count; j++) {
-				ERR_FAIL_COND_V_MSG(set->textures[binding.texture_offset + j]->view_format != bound, nullptr, vformat("WebGPU: shader '%s' set %d binding %d is an array of storage images of different formats.", shader->name, st.group, st.binding));
+			// Elements that the shader doesn't use are in neither the layout nor the WGSL.
+			const Texture *first_used = nullptr;
+			for (uint32_t j = 0; j < binding.texture_count; j++) {
+				if (_bitset_test(shader->omitted_bindings[st.group], st.binding + j)) {
+					continue;
+				}
+				const Texture *texture = set->textures[binding.texture_offset + j];
+				if (!first_used) {
+					first_used = texture;
+				}
+				ERR_FAIL_COND_V_MSG(texture->view_format != first_used->view_format, nullptr, vformat("WebGPU: shader '%s' set %d binding %d is an array of storage images of different formats.", shader->name, st.group, st.binding));
 			}
-			if (_format_to_wgpu(bound) != _format_to_wgpu(st.format)) {
-				formats[i] = bound;
+			if (first_used && _format_to_wgpu(first_used->view_format) != _format_to_wgpu(st.format)) {
+				formats[i] = first_used->view_format;
 				is_declared = false;
 			}
 			break;

@@ -917,6 +917,9 @@ private:
 	void _pipeline_jobs_pump();
 	void _pipeline_requests_flush();
 	static void _render_desc_free(Pipeline *p_pipeline);
+	static bool _bitset_test(const LocalVector<uint64_t> &p_bits, uint32_t p_bit) {
+		return (p_bit >> 6) < p_bits.size() && ((p_bits[p_bit >> 6] >> (p_bit & 63)) & 1) != 0;
+	}
 	static uint32_t _storage_texel_size(WGPUTextureFormat p_format);
 	bool _storage_access_native(WGPUTextureFormat p_format, WGPUStorageTextureAccess p_access) const;
 	bool _shader_create_module(Shader *p_shader, ShaderStage p_stage, std::string_view p_wgsl, std::string &r_code);
