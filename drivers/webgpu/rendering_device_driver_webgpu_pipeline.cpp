@@ -482,6 +482,9 @@ void RenderingDeviceDriverWebGPU::_pipeline_job_finish(PipelineJob *p_job, WGPUR
 	}
 	if (driver) {
 		DeviceScope scope(driver, false);
+		if (p_job->pipeline && p_job->render_slot == &p_job->pipeline->render_pipeline_undefined && !*p_job->render_slot) {
+			p_job->pipeline->render_pipeline_failed = true;
+		}
 		driver->pipeline_jobs.erase(p_job);
 		driver->started_pipeline_jobs--;
 		const bool resume = p_job->awaited && --driver->awaited_pipeline_jobs == 0;
@@ -502,6 +505,9 @@ void RenderingDeviceDriverWebGPU::_sync_pipeline_scope_done(bool p_failed, void 
 			if (scope->render_slot) {
 				if (scope->render_handle && *scope->render_slot == scope->render_handle) {
 					*scope->render_slot = nullptr;
+					if (scope->render_slot == &scope->pipeline->render_pipeline_undefined) {
+						scope->pipeline->render_pipeline_failed = true;
+					}
 					scope->driver->_retire_resource(RetiredResource::KIND_RENDER_PIPELINE, scope->render_handle, scope->pipeline->last_use_generation);
 				}
 			} else if (scope->compute_handle && scope->pipeline->compute_pipeline == scope->compute_handle) {
@@ -621,13 +627,22 @@ void RenderingDeviceDriverWebGPU::_wait_for_used_pipelines(VectorView<CommandBuf
 }
 
 bool RenderingDeviceDriverWebGPU::render_pipeline_is_ready(PipelineID p_pipeline) {
+	return render_pipeline_get_status(p_pipeline) == RENDER_PIPELINE_STATUS_READY;
+}
+
+RDD::RenderPipelineStatus RenderingDeviceDriverWebGPU::render_pipeline_get_status(PipelineID p_pipeline) {
 	DeviceScope scope(this);
+	RenderPipelineStatus status = RENDER_PIPELINE_STATUS_READY;
 	for (const Pipeline *p = reinterpret_cast<const Pipeline *>(uintptr_t(p_pipeline.id)); p; p = p->next_view) {
-		if (!p->render_pipeline_undefined) {
-			return false;
+		if (p->render_pipeline_undefined) {
+			continue;
 		}
+		if (p->render_pipeline_failed) {
+			return RENDER_PIPELINE_STATUS_FAILED;
+		}
+		status = RENDER_PIPELINE_STATUS_PENDING;
 	}
-	return true;
+	return status;
 }
 
 void RenderingDeviceDriverWebGPU::_render_pipeline_job_start(PipelineJob *p_job, bool p_synchronous) {
@@ -726,6 +741,9 @@ void RenderingDeviceDriverWebGPU::_render_pipeline_job_start(PipelineJob *p_job,
 		wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
 		WGPURenderPipeline handle = wgpuDeviceCreateRenderPipeline(device, &desc);
 		*p_job->render_slot = handle;
+		if (!handle && p_job->render_slot == &p_job->pipeline->render_pipeline_undefined) {
+			p_job->pipeline->render_pipeline_failed = true;
+		}
 		SyncPipelineScope *scope = memnew(SyncPipelineScope);
 		scope->driver = this;
 		scope->pipeline = p_job->pipeline;
@@ -1014,8 +1032,11 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 	pipe->unread_alias_mask = _unread_alias_mask(shader, p_specialization_constants);
 
 	_on_device([=] {
-		ERR_FAIL_NULL(_shader_get_pipeline_layout(shader));
+		// On another thread the caller already has the pipeline, so a failure here must be recorded.
+		pipe->render_pipeline_failed = !_shader_get_pipeline_layout(shader);
+		ERR_FAIL_COND(pipe->render_pipeline_failed);
 		WGPUShaderModule vert = _shader_get_module(shader, SHADER_STAGE_VERTEX);
+		pipe->render_pipeline_failed = !vert;
 		ERR_FAIL_NULL_MSG(vert, vformat("WebGPU: missing vertex module for shader '%s'.", shader->name));
 		if (needs_empty_fragment && !empty_fragment) {
 			WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
@@ -1025,7 +1046,8 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(
 			empty_fragment = wgpuDeviceCreateShaderModule(device, &desc);
 		}
 		WGPUShaderModule frag = has_fragment ? _shader_get_module(shader, SHADER_STAGE_FRAGMENT) : (needs_empty_fragment ? empty_fragment : nullptr);
-		ERR_FAIL_COND_MSG((has_fragment || needs_empty_fragment) && !frag, vformat("WebGPU: missing fragment module for shader '%s'.", shader->name));
+		pipe->render_pipeline_failed = (has_fragment || needs_empty_fragment) && !frag;
+		ERR_FAIL_COND_MSG(pipe->render_pipeline_failed, vformat("WebGPU: missing fragment module for shader '%s'.", shader->name));
 		rd->vert_module = vert;
 		wgpuShaderModuleAddRef(vert);
 		rd->frag_module = frag;

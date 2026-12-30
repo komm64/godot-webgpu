@@ -84,6 +84,23 @@ private:
 		return !hashes_added.is_empty();
 	}
 
+	// A pipeline that failed stays in the map, so it isn't compiled again and clear_pipelines() frees it.
+	static RID _get_usable_pipeline(RID p_pipeline, bool p_wait_for_compilation) {
+		if (p_pipeline.is_null()) {
+			return RID();
+		}
+		switch (RD::get_singleton()->render_pipeline_get_status(p_pipeline)) {
+			case RDD::RENDER_PIPELINE_STATUS_READY:
+				return p_pipeline;
+			case RDD::RENDER_PIPELINE_STATUS_PENDING:
+				// The driver is still compiling it, and waits for it if it's used.
+				return p_wait_for_compilation ? p_pipeline : RID();
+			case RDD::RENDER_PIPELINE_STATUS_FAILED:
+				break;
+		}
+		return RID();
+	}
+
 	void _wait_for_all_pipelines() {
 		thread_local LocalVector<WorkerThreadPool::TaskID> tasks_to_wait;
 		tasks_to_wait.clear();
@@ -175,7 +192,7 @@ public:
 		}
 	}
 
-	// Retrieve a pipeline. It'll return an empty pipeline if it's not available yet, but it'll be guaranteed to succeed if 'wait for compilation' is true and stall as necessary. Source is just an optional number to aid debugging.
+	// Retrieve a pipeline. It'll return an empty pipeline if it's not available yet, unless 'wait for compilation' is true, which stalls as necessary. It'll always return an empty pipeline if the compilation failed. Source is just an optional number to aid debugging.
 	RID get_pipeline(const Key &p_key, uint32_t p_key_hash, bool p_wait_for_compilation, RSE::PipelineSource p_source) {
 		RBMap<uint32_t, RID>::Element *e = hash_map.find(p_key_hash);
 
@@ -196,7 +213,7 @@ public:
 
 				e = hash_map.find(p_key_hash);
 				if (e != nullptr) {
-					return e->value();
+					return _get_usable_pipeline(e->value(), p_wait_for_compilation);
 				} else {
 					// Pipeline could not be compiled due to an internal error. Store an empty RID so compilation is not attempted again.
 					hash_map[p_key_hash] = RID();
@@ -205,11 +222,8 @@ public:
 			} else {
 				return RID();
 			}
-		} else if (!p_wait_for_compilation && e->value().is_valid() && !RD::get_singleton()->render_pipeline_is_ready(e->value())) {
-			// The driver is still compiling it.
-			return RID();
 		} else {
-			return e->value();
+			return _get_usable_pipeline(e->value(), p_wait_for_compilation);
 		}
 	}
 

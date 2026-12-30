@@ -225,7 +225,9 @@ needs them, and shaders with the same bind group layouts share one: Firefox
 takes 0.1 to 0.3 s for each on Direct3D 12.
 
 While a specialised render pipeline compiles, `render_pipeline_is_ready()`
-lets the renderer use an ubershader.
+lets the renderer use an ubershader. `render_pipeline_get_status()` also
+reports a failed creation, which `PipelineHashMapRD` answers with an empty RID
+until its pipelines are cleared.
 Before opening the encoder, the driver scans the commands and waits for the
 pipelines the submission actually uses. A late callback releases the handle
 if the pipeline was freed during compilation.

@@ -452,6 +452,7 @@ private:
 		WGPUComputePipeline compute_pipeline = nullptr;
 		bool compute_requested = false;
 		WGPURenderPipeline render_pipeline_undefined = nullptr;
+		bool render_pipeline_failed = false; // Only for render_pipeline_undefined, not for the strip variants.
 		WGPURenderPipeline render_pipeline_u16 = nullptr;
 		WGPURenderPipeline render_pipeline_u32 = nullptr;
 		bool u16_requested = false;
@@ -1242,6 +1243,7 @@ public:
 			uint32_t p_render_subpass,
 			VectorView<PipelineSpecializationConstant> p_specialization_constants) override final;
 	virtual bool render_pipeline_is_ready(PipelineID p_pipeline) override final;
+	virtual RenderPipelineStatus render_pipeline_get_status(PipelineID p_pipeline) override final;
 
 	/*****************/
 	/**** COMPUTE ****/
