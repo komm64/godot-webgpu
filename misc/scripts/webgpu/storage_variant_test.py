@@ -84,7 +84,7 @@ struct RenderingDeviceDriverWebGPU {
 		struct StorageTexture {
 			uint32_t group, uniform, binding, count;
 			DataFormat format;
-			bool read_write;
+			bool access;
 		};
 		std::string name;
 		Source source;
