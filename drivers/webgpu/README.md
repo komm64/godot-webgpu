@@ -168,7 +168,8 @@ when an upload contains transparent texels.
 **Multisampling.** Textures and pipelines use one sample or four. Every
 multisample request becomes 4x. Multisampling requires a single-layer 2D texture
 with one mip level, so it cannot be combined with emulated multiview. 1D textures
-require uncompressed colour formats and cannot be render attachments.
+require uncompressed colour formats that need no conversion on upload or
+readback. They cannot be render attachments.
 Renderable single-sample 2D copy destinations
 can also serve as resolve targets.
 
