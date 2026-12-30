@@ -1857,6 +1857,10 @@ void RendererSceneRenderRD::init() {
 	bool can_use_storage = _render_buffers_can_be_storage();
 	bool can_use_vrs = is_vrs_supported();
 	BitField<RendererRD::CopyEffects::RasterEffects> raster_effects = {};
+	// The compute octmap filter writes six roughness levels in one dispatch.
+	if (RD::get_singleton()->limit_get(RD::LIMIT_MAX_STORAGE_IMAGES_PER_SHADER_STAGE) < 6) {
+		raster_effects.set_flag(RendererRD::CopyEffects::RASTER_EFFECT_OCTMAP);
+	}
 	if (!can_use_storage) {
 		raster_effects.set_flag(RendererRD::CopyEffects::RASTER_EFFECT_COPY);
 		raster_effects.set_flag(RendererRD::CopyEffects::RASTER_EFFECT_GAUSSIAN_BLUR);
