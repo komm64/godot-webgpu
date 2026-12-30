@@ -18,8 +18,12 @@ DRIVER = ROOT / "drivers/webgpu/rendering_device_driver_webgpu_shader.cpp"
 
 
 def method(source, signature):
+    if signature == "static bool _bitset_test(" and signature not in source:
+        source = DRIVER.with_name("rendering_device_driver_webgpu.h").read_text(encoding="utf-8")
     start = source.index(signature)
-    stop = source.index("\n}", start) + len("\n}")
+    indent = source[source.rfind("\n", 0, start) + 1 : start]
+    end = "\n" + indent + "}"
+    stop = source.index(end, start) + len(end)
     return source[start:stop]
 
 
