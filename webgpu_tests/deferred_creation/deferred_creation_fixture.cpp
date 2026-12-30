@@ -69,7 +69,7 @@ struct FakeContext {
 	WGPUQueue wgpu_queue() { return &object; }
 };
 struct RetiredResource {
-	enum Kind { KIND_TEXTURE_VIEW, KIND_TEXTURE };
+	enum Kind { KIND_TEXTURE_VIEW, KIND_TEXTURE, KIND_EXTERNAL_TEXTURE };
 };
 
 struct RenderingDeviceDriverWebGPU {
@@ -98,6 +98,7 @@ struct RenderingDeviceDriverWebGPU {
 		LocalVector<WGPUTextureView> layer_views;
 		uint64_t alloc_size = 32;
 		uint64_t last_use_generation = 0;
+		bool is_external = false;
 	};
 	struct ReplayState {
 		const LocalVector<StagingWrite> *writes = nullptr;
@@ -135,7 +136,12 @@ struct RenderingDeviceDriverWebGPU {
 	void _start_readbacks() {}
 	void _free_sampled_copy(Texture *) {}
 	void _free_buffer_image(Texture *) {}
-	void _retire_resource(RetiredResource::Kind, void *, uint64_t) {}
+	LocalVector<RetiredResource::Kind> retired_textures;
+	void _retire_resource(RetiredResource::Kind kind, void *handle, uint64_t) {
+		if (handle && kind != RetiredResource::KIND_TEXTURE_VIEW) {
+			retired_textures.push_back(kind);
+		}
+	}
 
 	// The real replay path already skips COPY_BUFFER when either GPU handle
 	// is missing. This fake replay models that existing contract.
@@ -197,12 +203,19 @@ int main(int argc, char **argv) {
 	} else if (test == "texture_free") {
 		Texture *failed = new Texture; // Not charged: the allocation returned null.
 		driver._texture_free(TextureID { reinterpret_cast<uintptr_t>(failed) });
-		if (driver.total_memory_used != 128) return 1;
-		Texture *valid = new Texture;
-		valid->tex = &object;
-		driver.total_memory_used += valid->alloc_size;
-		driver._texture_free(TextureID { reinterpret_cast<uintptr_t>(valid) });
-		if (driver.total_memory_used != 128) return 1;
+		if (driver.total_memory_used != 128 || !driver.retired_textures.empty()) return 1;
+		// The driver destroys its own textures, but only releases the page's.
+		for (bool is_external : { false, true }) {
+			Texture *valid = new Texture;
+			valid->tex = &object;
+			valid->is_external = is_external;
+			driver.total_memory_used += valid->alloc_size;
+			driver.retired_textures.clear();
+			driver._texture_free(TextureID { reinterpret_cast<uintptr_t>(valid) });
+			if (driver.total_memory_used != 128) return 1;
+			const RetiredResource::Kind expected = is_external ? RetiredResource::KIND_EXTERNAL_TEXTURE : RetiredResource::KIND_TEXTURE;
+			if (driver.retired_textures.size() != 1 || driver.retired_textures[0] != expected) return 1;
+		}
 	} else {
 		return 2;
 	}
