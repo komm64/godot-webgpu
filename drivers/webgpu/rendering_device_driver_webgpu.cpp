@@ -1710,6 +1710,8 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 			get_compressed_image_format_block_dimensions(p_format.format, block_width, block_height);
 			ERR_FAIL_COND_V_MSG(_wgpu_format_has_depth(wgpu_format) || _wgpu_format_has_stencil(wgpu_format) || block_width > 1 || block_height > 1,
 					TextureID(), "WebGPU: 1D textures require an uncompressed color format.");
+			ERR_FAIL_COND_V_MSG(_get_unpacked_format(p_format.format) != nullptr,
+					TextureID(), vformat("WebGPU: format %d requires transfer conversion, which is unavailable for 1D textures. Use a native format or a 2D texture.", p_format.format));
 			dim = WGPUTextureDimension_1D;
 			view_dim = WGPUTextureViewDimension_1D;
 			height = 1;
