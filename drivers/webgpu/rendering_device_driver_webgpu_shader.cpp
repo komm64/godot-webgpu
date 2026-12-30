@@ -1439,7 +1439,6 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 				for (uint32_t j = 0; j < b.sampler_count; j++) {
 					Sampler *samp = p_set->samplers[b.sampler_offset + j];
 					ERR_FAIL_NULL_V(samp, nullptr);
-					ERR_FAIL_NULL_V(samp->sampler, nullptr);
 					key.push_back(uint64_t(uintptr_t(samp->sampler)));
 				}
 			} break;
@@ -1465,7 +1464,6 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 				for (uint32_t j = 0; j < b.sampler_count; j++) {
 					Sampler *samp = p_set->samplers[b.sampler_offset + j];
 					ERR_FAIL_NULL_V(samp, nullptr);
-					ERR_FAIL_NULL_V(samp->sampler, nullptr);
 					key.push_back(uint64_t(uintptr_t(samp->sampler)));
 				}
 			} break;
@@ -1548,6 +1546,22 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 	// Cache miss: build the WGPUBindGroup.
 	LocalVector<WGPUBindGroupEntry> bg_entries;
 	bg_entries.reserve(p_set->bindings.size() * 2U + (with_push ? 1U : 0U));
+	// A sampler made on another thread has a wrapper even if its creation failed. That only matters in
+	// a slot of the layout. Checked here because a group without the sampler never enters the cache.
+	auto add_sampler = [&](uint32_t p_binding, const Sampler *p_sampler) {
+		if (!in_layout(p_binding)) {
+			return true;
+		}
+		if (!p_sampler->sampler) {
+			ERR_PRINT_ONCE("WebGPU: skipping draws and dispatches that use a sampler that could not be created."); // Not in every frame.
+			return false;
+		}
+		WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
+		e.binding = p_binding;
+		e.sampler = p_sampler->sampler;
+		bg_entries.push_back(e);
+		return true;
+	};
 
 	dynamic_index = 0;
 	for (uint32_t i = 0; i < p_set->bindings.size(); i++) {
@@ -1591,11 +1605,8 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 
 			case UNIFORM_TYPE_SAMPLER: {
 				for (uint32_t j = 0; j < b.sampler_count; j++) {
-					WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
-					e.binding = b.wgpu_binding + j;
-					e.sampler = p_set->samplers[b.sampler_offset + j]->sampler;
-					if (in_layout(e.binding)) {
-						bg_entries.push_back(e);
+					if (!add_sampler(b.wgpu_binding + j, p_set->samplers[b.sampler_offset + j])) {
+						return nullptr;
 					}
 				}
 			} break;
@@ -1636,11 +1647,8 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_uniform_set_get_bind_group(UniformSe
 					}
 				}
 				for (uint32_t j = 0; j < b.sampler_count; j++) {
-					WGPUBindGroupEntry samp_e = WGPU_BIND_GROUP_ENTRY_INIT;
-					samp_e.binding = b.wgpu_binding + b.texture_count + j;
-					samp_e.sampler = p_set->samplers[b.sampler_offset + j]->sampler;
-					if (in_layout(samp_e.binding)) {
-						bg_entries.push_back(samp_e);
+					if (!add_sampler(b.wgpu_binding + b.texture_count + j, p_set->samplers[b.sampler_offset + j])) {
+						return nullptr;
 					}
 				}
 			} break;
