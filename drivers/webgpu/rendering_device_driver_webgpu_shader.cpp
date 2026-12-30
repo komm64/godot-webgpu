@@ -713,7 +713,11 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 			ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' uses %d sampled textures in the %s stage, exceeding maxSampledTexturesPerShaderStage (%d).", shader_name, sc.sampled_textures, sc.name, limits.maxSampledTexturesPerShaderStage));
 		}
 		if (limits.maxStorageBuffersPerShaderStage != WGPU_LIMIT_U32_UNDEFINED && sc.storage_buffers > limits.maxStorageBuffersPerShaderStage) {
-			ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' uses %d storage buffers in the %s stage, exceeding maxStorageBuffersPerShaderStage (%d).", shader_name, sc.storage_buffers, sc.name, limits.maxStorageBuffersPerShaderStage));
+			String message = vformat("WebGPU: shader '%s' uses %d storage buffers in the %s stage, exceeding maxStorageBuffersPerShaderStage (%d).", shader_name, sc.storage_buffers, sc.name, limits.maxStorageBuffersPerShaderStage);
+			if (sc.bit == WGPUShaderStage_Fragment && sc.storage_buffers - limits.maxStorageBuffersPerShaderStage == 1) {
+				message += " For Mobile materials using LightmapGI and texture streaming, try disabling rendering/textures/streaming/enabled to free the feedback buffer slot.";
+			}
+			ERR_FAIL_V_MSG(false, message);
 		}
 		if (limits.maxStorageTexturesPerShaderStage != WGPU_LIMIT_U32_UNDEFINED && sc.storage_textures > limits.maxStorageTexturesPerShaderStage) {
 			ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' uses %d storage textures in the %s stage, exceeding maxStorageTexturesPerShaderStage (%d).", shader_name, sc.storage_textures, sc.name, limits.maxStorageTexturesPerShaderStage));
