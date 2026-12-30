@@ -183,6 +183,10 @@ layout(location = 14) out vec2 point_coord_interp;
 
 invariant gl_Position;
 
+// Only fragment shaders can bias the implicit LOD.
+#define MATERIAL_TEXTURE_BIAS
+#define MATERIAL_TEXTURE_BIAS_ADD
+
 #GLOBALS
 
 #ifdef USE_DOUBLE_PRECISION
@@ -996,6 +1000,15 @@ layout(set = MATERIAL_UNIFORM_SET, binding = 0, std140) uniform MaterialUniforms
 #MATERIAL_UNIFORMS
 } material;
 /* clang-format on */
+#endif
+
+// WebGPU samplers have no LOD bias. Other drivers apply it in the sampler.
+#ifdef RENDER_DRIVER_WEBGPU
+#define MATERIAL_TEXTURE_BIAS , scene_data_block.data.texture_mipmap_bias
+#define MATERIAL_TEXTURE_BIAS_ADD +scene_data_block.data.texture_mipmap_bias
+#else
+#define MATERIAL_TEXTURE_BIAS
+#define MATERIAL_TEXTURE_BIAS_ADD
 #endif
 
 #GLOBALS

@@ -859,6 +859,9 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 
 		actions.apply_luminance_multiplier = true; // apply luminance multiplier to screen texture
 		actions.check_multiview_samplers = true;
+		// Set for every driver: the generated code is part of the key of baked shaders, which an
+		// editor on another driver makes. Only the templates know if the target is WebGPU.
+		actions.use_material_texture_bias = true;
 
 		compiler.initialize(actions);
 	}

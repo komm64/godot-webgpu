@@ -2385,7 +2385,7 @@ RDD::SamplerID RenderingDeviceDriverWebGPU::sampler_create(const SamplerState &p
 		}
 	}
 	if (p_state.lod_bias != 0.0f && p_state.max_lod > p_state.min_lod) {
-		WARN_PRINT_ONCE("WebGPU: sampler LOD bias is ignored.");
+		WARN_PRINT_ONCE("WebGPU: samplers have no LOD bias. Only texture() calls in the fragment stage of spatial shaders apply the viewport's texture mipmap bias.");
 	}
 	if (p_state.unnormalized_uvw) {
 		WARN_PRINT_ONCE("WebGPU: samplers require normalized coordinates.");

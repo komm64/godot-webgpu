@@ -75,6 +75,7 @@ public:
 	bool material_uv2_mode = false;
 	float emissive_exposure_normalization = 0.0;
 	bool shadow_pass = false;
+	float texture_mipmap_bias = 0.0; // Must match the material samplers bound for the pass.
 
 	Size2 shadow_atlas_pixel_size;
 	Size2 directional_shadow_pixel_size;
@@ -162,7 +163,7 @@ private:
 		float ambient_light_color_energy[4];
 
 		float reflection_color[3];
-		uint32_t pad;
+		float texture_mipmap_bias;
 
 		float ambient_color_sky_mix;
 		float fog_density;

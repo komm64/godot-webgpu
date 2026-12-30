@@ -1255,6 +1255,7 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 					// sampler2D and sampler2D array and vec2 UV and vec3 UV.
 					bool multiview_uv_needed = false;
 					bool is_normal_roughness_texture = false;
+					bool use_texture_bias = false;
 
 					for (int i = 1; i < onode->arguments.size(); i++) {
 						if (i > 1) {
@@ -1323,6 +1324,8 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 								// Need to map from texture to sampler in order to sample when using Vulkan GLSL.
 								String sampler_name;
 								bool is_depth_texture = false;
+								// Stays unmipped for custom samplers, which don't use the viewport's bias.
+								SL::TextureFilter material_filter = SL::FILTER_NEAREST;
 
 								if (actions.custom_samplers.has(texture_uniform)) {
 									sampler_name = actions.custom_samplers[texture_uniform];
@@ -1337,6 +1340,7 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 											is_normal_roughness_texture = true;
 										}
 										sampler_name = _get_sampler_name(u.filter, u.repeat);
+										material_filter = u.filter;
 									} else {
 										bool found = false;
 
@@ -1357,6 +1361,7 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 														is_normal_roughness_texture = true;
 													}
 													sampler_name = _get_sampler_name(function->arguments[j].tex_argument_filter, function->arguments[j].tex_argument_repeat);
+													material_filter = function->arguments[j].tex_argument_filter;
 													found = true;
 													break;
 												}
@@ -1371,6 +1376,15 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 
 								if (texture_uniform == SNAME("RADIANCE")) {
 									is_radiance_texture = true;
+								}
+
+								if (actions.use_material_texture_bias && texture_func_simple && !is_screen_texture && !is_depth_texture && !is_normal_roughness_texture) {
+									const SL::DataType sampler_type = onode->arguments[i]->get_datatype();
+									const bool is_float_sampler = sampler_type == SL::TYPE_SAMPLER2D || sampler_type == SL::TYPE_SAMPLER2DARRAY || sampler_type == SL::TYPE_SAMPLER3D || sampler_type == SL::TYPE_SAMPLERCUBE || sampler_type == SL::TYPE_SAMPLERCUBEARRAY;
+									if (material_filter == SL::FILTER_DEFAULT) {
+										material_filter = actions.default_filter;
+									}
+									use_texture_bias = is_float_sampler && material_filter >= SL::FILTER_NEAREST_MIPMAP;
 								}
 
 								String data_type_name = "";
@@ -1425,9 +1439,15 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 							}
 
 							code += node_code;
+						} else if (use_texture_bias && i == 3) {
+							// The shader's own bias adds to the one of the sampler.
+							code += "(" + node_code + ") MATERIAL_TEXTURE_BIAS_ADD";
 						} else {
 							code += node_code;
 						}
+					}
+					if (use_texture_bias && onode->arguments.size() == 3) {
+						code += " MATERIAL_TEXTURE_BIAS";
 					}
 					code += ")";
 					if (is_screen_texture && !texture_func_returns_data && actions.apply_luminance_multiplier) {

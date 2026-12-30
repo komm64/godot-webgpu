@@ -242,6 +242,14 @@ Raise `FORMAT_VERSION` by hand whenever translation or the manifest changes.
 Baked and cached shaders depend on this version. The container includes it
 in the format magic so the driver rejects a different layout.
 
+**Texture mipmap bias.** WebGPU samplers have no LOD bias. The shader compiler
+puts `MATERIAL_TEXTURE_BIAS` after the arguments of `texture()` in spatial
+shaders. The scene templates define it as the bias from the scene uniforms in
+the fragment stage when `RENDER_DRIVER_WEBGPU` is defined, and as nothing
+otherwise. The generated code is the same for all drivers because its hash is
+the key of baked shaders. Passes with the default samplers have a bias of 0.
+`misc/scripts/webgpu/test_texture_bias.py` checks this without a GPU.
+
 The patch numbers below correspond to `thirdparty/spirv-cross-wgsl/patches/`.
 
 | Patch | Effect on WGSL or reflection |
@@ -429,6 +437,9 @@ The table groups related files by their role relative to `4.8-stable`.
 | `rendering_device.*` | Size shared copies for all mips, layers and slices |
 | `rendering_device_driver.h`, `rendering_device.*` | Flush size and readiness |
 | `rendering_device_driver_vulkan.*` | Accept and ignore the flush size |
+| `shader_compiler.*`, `scene_shader_forward_*.cpp`, `scene_forward_*.glsl` | Mark `texture()` calls that need the mipmap bias |
+| `render_scene_data_rd.*`, `scene_data_inc.glsl` | Pass the mipmap bias in former padding |
+| `shader_rd.*`, `shader_baker_export_plugin.cpp` | Define the target driver, not the editor's, in baked shaders |
 | `pipeline_hash_map_rd.h` | Check readiness on nonblocking cache hits |
 | `renderer_canvas_render_rd.*` | Flush used bytes and initialise shadow size |
 | `render_forward_clustered.cpp`, `render_forward_mobile.cpp` | Sized flushes |
@@ -438,7 +449,7 @@ The table groups related files by their role relative to `4.8-stable`.
 | `rendering_device_driver_d3d12.cpp` | Report the vertex buffer limit |
 | `web_callback.h`, `webrtc_peer_connection_js.cpp`, `webxr_interface_js.cpp` | Defer events that arrive during a GPU wait |
 | `thirdparty/README.md`, `COPYRIGHT.txt` | Translator provenance and licence |
-| `misc/scripts/webgpu/` | Adapter report, binding audit, storage variant test and JSPI probe |
+| `misc/scripts/webgpu/` | Adapter report, binding audit, storage variant test, JSPI probe and texture bias test |
 | `.github/workflows/`, `.github/scripts/webgpu_release.py` | Builds and releases |
 
 ## 10. Known limitations
@@ -473,7 +484,8 @@ The table groups related files by their role relative to `4.8-stable`.
   blend, 32-bit float ones only with `float32-blendable`.
 - **Sampling.** Samplers require normalised coordinates. Border clamp and
   mirror clamp fall back to edge clamp, so screen-space contact shadows can
-  differ near the edges of the screen. LOD bias is ignored. Shaders can only
+  differ near the edges of the screen. Samplers have no LOD bias; the next
+  item lists what applies the texture mipmap bias. Shaders can only
   fetch texels from integer textures, not sample them. Filtering 32-bit
   float colour textures without `float32-filterable` uses a half-float
   sampled copy (single-sampled 2D, array, cube or 3D views only).
@@ -481,6 +493,16 @@ The table groups related files by their role relative to `4.8-stable`.
   `texture-component-swizzle`, swizzles of integer, depth, multisampled and
   1D textures are ignored with a warning. An opaque alpha swizzle does not
   affect other alpha values uploaded to an uncompressed RGBA texture.
+- **Texture mipmap bias.** The viewport's bias, including the parts for 3D
+  scaling, TAA, FSR 2 and FXAA, only reaches `texture()` calls in the fragment
+  stage of spatial shaders, on material and global textures with a mipmap
+  filter. A bias argument in the shader adds to it. Where Vulkan also applies
+  the bias, these calls still ignore it: `textureProj()`, `textureLod()`,
+  `textureGrad()` and their variants, `texture()` in the vertex stage, screen,
+  depth and normal-roughness textures, decals and light projectors.
+  `textureQueryLod()` does not include it either. A sampler that a project
+  creates with an LOD bias ignores it. The driver warns once when it creates
+  a sampler with a bias, even if all uses of it are covered.
 - **Vertex data.** Strides and offsets must be multiples of 4, and 8-bit and
   16-bit formats with three components do not exist.
 - **Shaders.** Sparse varying locations can exceed the limit in section 6.

@@ -1078,6 +1078,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	_update_dirty_geometry_pipelines();
 
 	p_render_data->scene_data->emissive_exposure_normalization = -1.0;
+	p_render_data->scene_data->texture_mipmap_bias = samplers.mipmap_bias;
 
 	RD::get_singleton()->draw_command_begin_label("Render Setup");
 

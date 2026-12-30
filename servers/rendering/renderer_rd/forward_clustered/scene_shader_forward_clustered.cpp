@@ -924,6 +924,9 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		actions.instance_uniform_index_variable = "instances.data[instance_index_interp].instance_uniforms_ofs";
 
 		actions.check_multiview_samplers = true;
+		// Set for every driver: the generated code is part of the key of baked shaders, which an
+		// editor on another driver makes. Only the templates know if the target is WebGPU.
+		actions.use_material_texture_bias = true;
 
 		compiler.initialize(actions);
 	}

@@ -109,6 +109,9 @@ public:
 		uint32_t base_varying_index = 0;
 		bool apply_luminance_multiplier = false;
 		bool check_multiview_samplers = false;
+		// Emit MATERIAL_TEXTURE_BIAS after texture() calls that use a mipmapped material sampler.
+		// The shader template must define it, and MATERIAL_TEXTURE_BIAS_ADD, for every stage.
+		bool use_material_texture_bias = false;
 	};
 
 private:
