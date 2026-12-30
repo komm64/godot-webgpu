@@ -123,10 +123,6 @@ static void _bitset_set(LocalVector<uint64_t> &r_bits, uint32_t p_bit) {
 	r_bits[p_bit >> 6] |= 1ULL << (p_bit & 63);
 }
 
-static bool _bitset_test(const LocalVector<uint64_t> &p_bits, uint32_t p_bit) {
-	return (p_bit >> 6) < p_bits.size() && ((p_bits[p_bit >> 6] >> (p_bit & 63)) & 1) != 0;
-}
-
 static bool _resource_keys_equal(const LocalVector<uint64_t> &p_a, const LocalVector<uint64_t> &p_b) {
 	if (p_a.size() != p_b.size()) {
 		return false;
@@ -713,7 +709,11 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 			ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' uses %d sampled textures in the %s stage, exceeding maxSampledTexturesPerShaderStage (%d).", shader_name, sc.sampled_textures, sc.name, limits.maxSampledTexturesPerShaderStage));
 		}
 		if (limits.maxStorageBuffersPerShaderStage != WGPU_LIMIT_U32_UNDEFINED && sc.storage_buffers > limits.maxStorageBuffersPerShaderStage) {
-			ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' uses %d storage buffers in the %s stage, exceeding maxStorageBuffersPerShaderStage (%d).", shader_name, sc.storage_buffers, sc.name, limits.maxStorageBuffersPerShaderStage));
+			String message = vformat("WebGPU: shader '%s' uses %d storage buffers in the %s stage, exceeding maxStorageBuffersPerShaderStage (%d).", shader_name, sc.storage_buffers, sc.name, limits.maxStorageBuffersPerShaderStage);
+			if (sc.bit == WGPUShaderStage_Fragment && sc.storage_buffers - limits.maxStorageBuffersPerShaderStage == 1) {
+				message += " For Mobile materials using LightmapGI and texture streaming, try disabling rendering/textures/streaming/enabled to free the feedback buffer slot.";
+			}
+			ERR_FAIL_V_MSG(false, message);
 		}
 		if (limits.maxStorageTexturesPerShaderStage != WGPU_LIMIT_U32_UNDEFINED && sc.storage_textures > limits.maxStorageTexturesPerShaderStage) {
 			ERR_FAIL_V_MSG(false, vformat("WebGPU: shader '%s' uses %d storage textures in the %s stage, exceeding maxStorageTexturesPerShaderStage (%d).", shader_name, sc.storage_textures, sc.name, limits.maxStorageTexturesPerShaderStage));
@@ -1254,7 +1254,13 @@ void RenderingDeviceDriverWebGPU::_request_sampled_copies(const Pipeline *p_pipe
 				continue;
 			}
 			SampledCopy *copy = _sampled_copy_get(binding.texture, _binding_uses_filterable_float_copy(shader, g, binding.binding, binding.texture));
-			if (copy && copy->dirty) {
+			if (!copy) {
+				continue;
+			}
+			// External producers can write between submissions without notifying RD.
+			const Texture *owner = copy->source->owner ? copy->source->owner : copy->source;
+			if (copy->dirty || (owner->is_external && copy->refresh_generation != submitted_generation + 1)) {
+				copy->refresh_generation = submitted_generation + 1;
 				copy->dirty = false;
 				pending_sampled_copies.push_back(copy);
 			}

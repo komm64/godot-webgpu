@@ -1119,6 +1119,9 @@ struct SPIRFunction : IVariant
 	bool flush_undeclared = true;
 	bool do_combined_parameters = true;
 
+	// The results of the variable scope analysis live in the blocks and variables, and survive compile().
+	bool analyzed_variable_scope = false;
+
 	SPIRV_CROSS_DECLARE_CLONE(SPIRFunction)
 };
 

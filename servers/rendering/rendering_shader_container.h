@@ -120,6 +120,14 @@ protected:
 	virtual uint32_t _from_bytes_shader_extra_data(const uint8_t *p_bytes, uint32_t p_index);
 	virtual uint32_t _from_bytes_footer_extra_data(const uint8_t *p_bytes);
 
+	// Optional checks for formats that validate their extra data. from_bytes() refuses the container if one fails.
+	// Called before _from_bytes_reflection_extra_data() with the number of bytes left.
+	virtual bool _from_bytes_check_reflection_extra_data(const uint8_t *p_bytes, uint64_t p_size) const;
+	// Minimum extra bytes per uniform, checked before the uniforms of a set are allocated or read.
+	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data_min_size() const;
+	// Called after everything was read.
+	virtual bool _from_bytes_check_finished() const;
+
 	// These methods will be called with a nullptr to retrieve the size of the data.
 	virtual uint32_t _to_bytes_header_extra_data(uint8_t *p_bytes) const;
 	virtual uint32_t _to_bytes_reflection_extra_data(uint8_t *p_bytes) const;

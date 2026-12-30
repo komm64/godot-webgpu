@@ -1,0 +1,30 @@
+diff --git a/spirv_common.hpp b/spirv_common.hpp
+index 7b3a442ae3d..b81b7127d03 100644
+--- a/spirv_common.hpp
++++ b/spirv_common.hpp
+@@ -1119,6 +1119,9 @@ struct SPIRFunction : IVariant
+ 	bool flush_undeclared = true;
+ 	bool do_combined_parameters = true;
+ 
++	// The results of the variable scope analysis live in the blocks and variables, and survive compile().
++	bool analyzed_variable_scope = false;
++
+ 	SPIRV_CROSS_DECLARE_CLONE(SPIRFunction)
+ };
+ 
+diff --git a/spirv_cross.cpp b/spirv_cross.cpp
+index 69c414173d4..6a0c94ef85d 100644
+--- a/spirv_cross.cpp
++++ b/spirv_cross.cpp
+@@ -4897,6 +4897,11 @@ void Compiler::build_function_control_flow_graphs_and_analyze()
+ 	for (auto &f : function_cfgs)
+ 	{
+ 		auto &func = get<SPIRFunction>(f.first);
++		// Analyzing again on a repeated compile() would append the same variables and temporaries again.
++		if (func.analyzed_variable_scope)
++			continue;
++		func.analyzed_variable_scope = true;
++
+ 		AnalyzeVariableScopeAccessHandler scope_handler(*this, func);
+ 		analyze_variable_scope(func, scope_handler);
+ 		find_function_local_luts(func, scope_handler, single_function);

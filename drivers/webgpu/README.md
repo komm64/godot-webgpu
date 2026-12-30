@@ -449,7 +449,7 @@ The table groups related files by their role relative to `4.8-stable`.
 | `rendering_device_driver_d3d12.cpp` | Report the vertex buffer limit |
 | `web_callback.h`, `webrtc_peer_connection_js.cpp`, `webxr_interface_js.cpp` | Defer events that arrive during a GPU wait |
 | `thirdparty/README.md`, `COPYRIGHT.txt` | Translator provenance and licence |
-| `misc/scripts/webgpu/` | Adapter report, binding audit, JSPI probe and texture bias test |
+| `misc/scripts/webgpu/` | Adapter report, binding audit, storage variant test, JSPI probe and texture bias test |
 | `.github/workflows/`, `.github/scripts/webgpu_release.py` | Builds and releases |
 
 ## 10. Known limitations
@@ -473,8 +473,10 @@ The table groups related files by their role relative to `4.8-stable`.
   shared formats support reads through RD's copy fallback. Writes through
   that copy do not update the owner. `buffer_set_texel_format()` stores the
   format but shader translation rejects texel and image buffer uniforms.
-- **Formats.** D24S8 is unavailable because WebGPU does not guarantee 24-bit
-  depth. D32S8 needs device support. Buffer uploads to 32-bit float depth
+- **Formats.** D32S8 needs device support. Only without it, D24S8 is offered as
+  `depth24plus-stencil8`, for sampling and depth-stencil attachments. Its depth
+  encoding is up to the browser, so uploads, copies, resolves, readback and
+  imports with copy usages are refused. Buffer uploads to 32-bit float depth
   are skipped. Normalised 16-bit render targets and storage images are stored
   as half floats, so results are rounded to 11 bits. Conversion and
   depth-stencil copy restrictions are in section 4. Compressed 3D textures need

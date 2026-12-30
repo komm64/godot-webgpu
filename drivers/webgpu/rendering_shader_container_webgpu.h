@@ -99,6 +99,8 @@ private:
 	Vector<UniformData> wgpu_uniforms_data;
 	Vector<uint32_t> wgpu_binding_stages;
 
+	bool _is_manifest_valid() const;
+
 protected:
 	virtual uint32_t _format() const override final;
 	virtual uint32_t _format_version() const override final;
@@ -107,6 +109,10 @@ protected:
 	virtual uint32_t _from_bytes_reflection_extra_data(const uint8_t *p_bytes) override final;
 	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes) override final;
 	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint32_t p_index) override final;
+
+	virtual bool _from_bytes_check_reflection_extra_data(const uint8_t *p_bytes, uint64_t p_size) const override final;
+	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data_min_size() const override final;
+	virtual bool _from_bytes_check_finished() const override final;
 
 	virtual uint32_t _to_bytes_reflection_extra_data(uint8_t *p_bytes) const override final;
 	virtual uint32_t _to_bytes_reflection_binding_uniform_extra_data(uint8_t *p_bytes, uint32_t p_index) const override final;

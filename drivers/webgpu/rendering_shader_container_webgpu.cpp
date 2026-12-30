@@ -547,15 +547,31 @@ uint32_t RenderingShaderContainerWebGPU::_to_bytes_reflection_binding_uniform_ex
 	return sizeof(UniformData);
 }
 
+bool RenderingShaderContainerWebGPU::_from_bytes_check_reflection_extra_data(const uint8_t *p_bytes, uint64_t p_size) const {
+	ERR_FAIL_COND_V(p_size < sizeof(HeaderData), false);
+	HeaderData header;
+	memcpy(&header, p_bytes, sizeof(HeaderData));
+	ERR_FAIL_COND_V(header.total_binding_stages_count > MAX_BINDING_STAGES, false);
+	return uint64_t(header.total_binding_stages_count) * sizeof(uint32_t) <= p_size - sizeof(HeaderData);
+}
+
+uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_binding_uniform_extra_data_min_size() const {
+	return sizeof(UniformData);
+}
+
+bool RenderingShaderContainerWebGPU::_from_bytes_check_finished() const {
+	return _is_manifest_valid();
+}
+
+// from_bytes() has already checked that the data read below is there.
 uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_extra_data(const uint8_t *p_bytes) {
 	wgpu_uniforms_data.clear();
 	wgpu_binding_stages.clear();
 	memcpy(&wgpu_header, p_bytes, sizeof(HeaderData));
 	const uint32_t stages_count = wgpu_header.total_binding_stages_count;
-	if (stages_count > MAX_BINDING_STAGES) {
-		return sizeof(HeaderData); // Damaged data; get_webgpu_manifest() refuses it.
+	if (wgpu_binding_stages.resize(stages_count) != OK) {
+		return sizeof(HeaderData); // _is_manifest_valid() refuses the wrong size.
 	}
-	wgpu_binding_stages.resize(stages_count);
 	const uint32_t stages_bytes = stages_count * uint32_t(sizeof(uint32_t));
 	if (stages_bytes > 0) {
 		memcpy(wgpu_binding_stages.ptrw(), p_bytes + sizeof(HeaderData), stages_bytes);
@@ -575,19 +591,29 @@ uint32_t RenderingShaderContainerWebGPU::_from_bytes_reflection_binding_uniform_
 	return sizeof(UniformData);
 }
 
-bool RenderingShaderContainerWebGPU::get_webgpu_manifest(WebGPUShaderManifest &r_manifest) const {
+bool RenderingShaderContainerWebGPU::_is_manifest_valid() const {
+	ERR_FAIL_COND_V(wgpu_uniforms_data.size() != reflection_binding_set_uniforms_data.size(), false);
 	const uint32_t stages_count = wgpu_binding_stages.size();
 	ERR_FAIL_COND_V(stages_count != wgpu_header.total_binding_stages_count, false);
 	if (wgpu_header.push_constant_size > 0) {
 		ERR_FAIL_COND_V(wgpu_header.push_constant_group != PUSH_CONSTANT_GROUP || wgpu_header.push_constant_binding >= MAX_BINDING, false);
 	}
+	// The uniforms split binding_stages into consecutive ranges, in order and without gaps.
+	uint32_t stages_offset = 0;
 	for (const UniformData &ud : wgpu_uniforms_data) {
-		ERR_FAIL_COND_V(ud.wgpu_binding >= MAX_BINDING || ud.binding_count > MAX_BINDING - ud.wgpu_binding, false);
-		ERR_FAIL_COND_V(ud.binding_stages_offset > stages_count || ud.binding_count > stages_count - ud.binding_stages_offset, false);
+		ERR_FAIL_COND_V(ud.wgpu_binding >= MAX_BINDING || ud.binding_count == 0 || ud.binding_count > MAX_BINDING - ud.wgpu_binding, false);
+		ERR_FAIL_COND_V(ud.binding_stages_offset != stages_offset || ud.binding_count > stages_count - stages_offset, false);
+		stages_offset += ud.binding_count;
 		ERR_FAIL_COND_V(ud.depth_alias_binding != UINT32_MAX && ud.depth_alias_binding >= MAX_BINDING, false);
 		ERR_FAIL_COND_V(ud.storage_format >= RDC::DATA_FORMAT_MAX, false);
 		ERR_FAIL_COND_V(RDC::UniformType(ud.rd_type) == RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE && (ud.binding_count % 2) != 0, false);
 	}
+	ERR_FAIL_COND_V(stages_offset != stages_count, false);
+	return true;
+}
+
+bool RenderingShaderContainerWebGPU::get_webgpu_manifest(WebGPUShaderManifest &r_manifest) const {
+	ERR_FAIL_COND_V(!_is_manifest_valid(), false);
 
 	r_manifest.header = wgpu_header;
 	r_manifest.binding_stages = wgpu_binding_stages;

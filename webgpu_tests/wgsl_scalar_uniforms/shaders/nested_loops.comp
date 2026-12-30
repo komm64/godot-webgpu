@@ -1,0 +1,13 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std140) uniform LoopHost {
+	uvec4 rows[2];
+} u;
+layout(set = 0, binding = 1, std430) buffer Results { uint words[8]; } dst;
+void main() {
+	for (int i = 0; i < 2; i++) {
+		for (int j = 0; j < 4; j++) {
+			dst.words[i * 4 + j] = u.rows[i][j];
+		}
+	}
+}

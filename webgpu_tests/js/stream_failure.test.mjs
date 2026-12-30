@@ -53,10 +53,10 @@ function fixture(interrupt, streaming = true) {
 		},
 	};
 	vm.runInNewContext(source, context);
-	const engine = new context.window.Engine({
-		executable: 'game', renderingDriver: 'opengl3', canvas: new HTMLCanvasElement(), args: ['--verbose'],
+	const createEngine = (config = {}) => new context.window.Engine({
+		executable: 'game', renderingDriver: 'opengl3', canvas: new HTMLCanvasElement(), args: ['--verbose'], ...config,
 	});
-	return { engine, fetches, copies, starts, frames };
+	return { engine: createEngine(), createEngine, fetches, copies, starts, frames };
 }
 
 test('a partially read PCK retries from byte zero and starts exactly once', { timeout: 3000 }, async () => {
@@ -92,3 +92,34 @@ for (const streaming of [true, false]) {
 		assert.deepEqual(starts, [['--main-pack', 'new.pck', '--verbose']]);
 	});
 }
+
+test('a new Engine starts only its own pack after another one failed to stream', { timeout: 3000 }, async () => {
+	const { engine, createEngine, fetches, copies, starts } = fixture((path) => path === 'game.pck');
+	await assert.rejects(engine.startGame(), /connection interrupted/);
+	assert.deepEqual(starts, []);
+	await createEngine().startGame({ mainPack: 'new.pck' });
+	assert.equal(fetches.filter((path) => path === 'game.pck').length, 4);
+	assert.equal(fetches.filter((path) => path === 'new.pck').length, 1);
+	assert.deepEqual(copies, [['new.pck', Array.from(pack)]]);
+	assert.deepEqual(starts, [['--main-pack', 'new.pck', '--verbose']]);
+});
+
+test('init without a base path rejects and can be called again with one', { timeout: 3000 }, async () => {
+	const { engine, fetches, starts } = fixture(() => false);
+	await assert.rejects(engine.init(), /A base path must be provided/);
+	assert.deepEqual(fetches, []);
+	await engine.init('game');
+	assert.deepEqual(fetches, ['game.wasm']);
+	await engine.start();
+	assert.deepEqual(starts, [['--verbose']]);
+});
+
+test('Engine instances share one WASM download', { timeout: 3000 }, async () => {
+	const { createEngine, fetches, starts } = fixture(() => false);
+	const engines = [1, 2, 3].map(() => createEngine({ unloadAfterInit: false }));
+	await Promise.all([engines[0].init('game'), engines[1].init('game')]);
+	await engines[2].init('game');
+	assert.deepEqual(fetches, ['game.wasm']);
+	for (const engine of engines) await engine.start();
+	assert.deepEqual(starts, [['--verbose'], ['--verbose'], ['--verbose']]);
+});
