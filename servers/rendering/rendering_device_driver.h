@@ -726,6 +726,16 @@ public:
 	// False while a driver that creates pipelines asynchronously is still compiling this one.
 	virtual bool render_pipeline_is_ready(PipelineID p_pipeline) { return true; }
 
+	enum RenderPipelineStatus {
+		RENDER_PIPELINE_STATUS_PENDING,
+		RENDER_PIPELINE_STATUS_READY,
+		RENDER_PIPELINE_STATUS_FAILED, // Never becomes ready.
+	};
+
+	virtual RenderPipelineStatus render_pipeline_get_status(PipelineID p_pipeline) {
+		return render_pipeline_is_ready(p_pipeline) ? RENDER_PIPELINE_STATUS_READY : RENDER_PIPELINE_STATUS_PENDING;
+	}
+
 	/*****************/
 	/**** COMPUTE ****/
 	/*****************/

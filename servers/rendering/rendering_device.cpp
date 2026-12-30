@@ -5168,6 +5168,13 @@ bool RenderingDevice::render_pipeline_is_ready(RID p_pipeline) {
 	return driver->render_pipeline_is_ready(pipeline->driver_id);
 }
 
+RDD::RenderPipelineStatus RenderingDevice::render_pipeline_get_status(RID p_pipeline) {
+	const RenderPipeline *pipeline = render_pipeline_owner.get_or_null(p_pipeline);
+	ERR_FAIL_NULL_V(pipeline, RDD::RENDER_PIPELINE_STATUS_FAILED);
+
+	return driver->render_pipeline_get_status(pipeline->driver_id);
+}
+
 RID RenderingDevice::compute_pipeline_create(RID p_shader, const Vector<PipelineSpecializationConstant> &p_specialization_constants) {
 	Shader *shader;
 
