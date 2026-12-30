@@ -48,5 +48,17 @@ class DeferredCreationTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, case)
 
 
+    def test_failed_storage_image_is_not_queried_or_cached(self):
+        shader = DRIVER.with_name("rendering_device_driver_webgpu_shader.cpp").read_text(encoding="utf-8")
+        getter = method(shader, "RenderingDeviceDriverWebGPU::BufferImage *RenderingDeviceDriverWebGPU::_buffer_image_get(")
+        fixture = Path(__file__).with_name("deferred_image_fixture.cpp").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "test.cpp"
+            exe = Path(tmp) / "test"
+            src.write_text(fixture.replace("// DRIVER_METHODS", getter))
+            subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", str(src), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1134,6 +1134,9 @@ WGPUBindGroup RenderingDeviceDriverWebGPU::_get_empty_bind_group() {
 // there for the pass and back after it.
 
 RenderingDeviceDriverWebGPU::BufferImage *RenderingDeviceDriverWebGPU::_buffer_image_get(Texture *p_tex) {
+	// Pass collection runs before bind-group validation can reject a failed deferred texture.
+	ERR_FAIL_NULL_V(p_tex->tex, nullptr);
+
 	for (BufferImage *image : buffer_images) {
 		if (image->source == p_tex) {
 			return image;
