@@ -814,7 +814,7 @@ static const WGPUTextureFormat RD_TO_WGPU_TEXTURE_FORMAT[RDD::DATA_FORMAT_MAX] =
 	WGPUTextureFormat_Depth32Float, // DATA_FORMAT_D32_SFLOAT
 	WGPUTextureFormat_Stencil8, // DATA_FORMAT_S8_UINT
 	WGPUTextureFormat_Undefined, // DATA_FORMAT_D16_UNORM_S8_UINT
-	WGPUTextureFormat_Undefined, // DATA_FORMAT_D24_UNORM_S8_UINT (Depth24PlusStencil8 is not D24; Godot falls back to D32S8)
+	WGPUTextureFormat_Undefined, // DATA_FORMAT_D24_UNORM_S8_UINT (see _format_to_wgpu)
 	WGPUTextureFormat_Depth32FloatStencil8, // DATA_FORMAT_D32_SFLOAT_S8_UINT
 	WGPUTextureFormat_BC1RGBAUnorm, // DATA_FORMAT_BC1_RGB_UNORM_BLOCK
 	WGPUTextureFormat_BC1RGBAUnormSrgb, // DATA_FORMAT_BC1_RGB_SRGB_BLOCK
@@ -923,6 +923,11 @@ static const WGPUTextureFormat RD_TO_WGPU_TEXTURE_FORMAT[RDD::DATA_FORMAT_MAX] =
 WGPUTextureFormat RenderingDeviceDriverWebGPU::_format_to_wgpu(DataFormat p_format) const {
 	if (p_format < 0 || p_format >= DATA_FORMAT_MAX) {
 		return WGPUTextureFormat_Undefined;
+	}
+	if (p_format == DATA_FORMAT_D24_UNORM_S8_UINT && !features.depth32float_stencil8) {
+		// The only depth-stencil format left. Its depth has at least 24 bits, but no defined
+		// encoding, so the driver offers no transfers.
+		return WGPUTextureFormat_Depth24PlusStencil8;
 	}
 	WGPUTextureFormat fmt = RD_TO_WGPU_TEXTURE_FORMAT[p_format];
 	if (fmt == WGPUTextureFormat_Undefined) {
@@ -1680,6 +1685,9 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 
 	WGPUTextureFormat wgpu_format = _format_to_wgpu(p_format.format);
 	ERR_FAIL_COND_V_MSG(wgpu_format == WGPUTextureFormat_Undefined, TextureID(), vformat("WebGPU: unsupported texture format %d.", int(p_format.format)));
+	const bool transferable = wgpu_format != WGPUTextureFormat_Depth24PlusStencil8;
+	ERR_FAIL_COND_V_MSG(!transferable && (p_format.usage_bits & (TEXTURE_USAGE_CPU_READ_BIT | TEXTURE_USAGE_CAN_UPDATE_BIT | TEXTURE_USAGE_CAN_COPY_FROM_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT)),
+			TextureID(), "WebGPU: D24S8 textures cannot be updated, copied or read back on this device.");
 
 	const uint32_t sample_count = webgpu_sample_count(p_format.samples);
 	if (sample_count > 1) {
@@ -1760,7 +1768,10 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 		ERR_FAIL_COND_V_MSG(!supported, TextureID(), vformat("WebGPU: this device cannot create 3D textures with the compressed format %s. Use an uncompressed format.", FORMAT_NAMES[p_format.format]));
 	}
 
-	WGPUTextureUsage wgpu_usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
+	WGPUTextureUsage wgpu_usage = WGPUTextureUsage_TextureBinding;
+	if (transferable) {
+		wgpu_usage |= WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
+	}
 	if (p_format.usage_bits & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
 		wgpu_usage |= WGPUTextureUsage_RenderAttachment;
 	} else if ((p_format.usage_bits & TEXTURE_USAGE_CAN_COPY_TO_BIT) && p_format.samples == TEXTURE_SAMPLES_1 && dim == WGPUTextureDimension_2D &&
@@ -1904,6 +1915,10 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create_from_extension(uint64
 		wgpuTextureRelease(imported);
 		ERR_FAIL_V_MSG(TextureID(), vformat("WebGPU: the browser texture does not match the request (format %d/%d, dimension %d/%d, layers %d/%d, mipmaps %d/%d).",
 				int(wgpu_format), int(_format_to_wgpu(p_format)), int(dim), int(expected_dim), layers, p_array_layers, mipmaps, p_mipmaps));
+	}
+	if (wgpu_format == WGPUTextureFormat_Depth24PlusStencil8 && (wgpuTextureGetUsage(imported) & (WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst))) {
+		wgpuTextureRelease(imported);
+		ERR_FAIL_V_MSG(TextureID(), "WebGPU: a depth24plus-stencil8 browser texture must not have copy usages.");
 	}
 
 	WGPUTextureViewDescriptor view_desc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
@@ -2177,6 +2192,10 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverWebGPU::texture_get_usages_
 		return 0;
 	}
 
+	if (fmt == WGPUTextureFormat_Depth24PlusStencil8) {
+		return TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	}
+
 	BitField<TextureUsageBits> usage = {};
 	usage.set_flag(TEXTURE_USAGE_SAMPLING_BIT);
 	// WebGPU copies textures into 32-bit float depth, but not buffers.
@@ -2293,6 +2312,9 @@ bool RenderingDeviceDriverWebGPU::texture_can_make_shared_with_format(TextureID 
 				return true;
 			}
 		}
+	}
+	if (owner->wgpu_format == WGPUTextureFormat_Depth24PlusStencil8 || target == WGPUTextureFormat_Depth24PlusStencil8) {
+		return false; // No raw copies.
 	}
 	// RD keeps a second texture in p_format and copies through a buffer sized from the owner's
 	// logical pixel size, so raw reinterpretation only works when both formats have matching pixel sizes.
@@ -5670,6 +5692,8 @@ void RenderingDeviceDriverWebGPU::command_copy_texture(CommandBufferID p_cmd_buf
 	ERR_FAIL_COND(!p_cmd_buffer.id);
 	ERR_FAIL_COND(!p_src_texture.id);
 	ERR_FAIL_COND(!p_dst_texture.id);
+	ERR_FAIL_COND_MSG(reinterpret_cast<const Texture *>(uintptr_t(p_src_texture.id))->wgpu_format == WGPUTextureFormat_Depth24PlusStencil8, "WebGPU: D24S8 textures cannot be copied on this device.");
+	ERR_FAIL_COND_MSG(reinterpret_cast<const Texture *>(uintptr_t(p_dst_texture.id))->wgpu_format == WGPUTextureFormat_Depth24PlusStencil8, "WebGPU: D24S8 textures cannot be copied on this device.");
 	if (p_regions.size() == 0) {
 		return;
 	}
@@ -5687,6 +5711,8 @@ void RenderingDeviceDriverWebGPU::command_resolve_texture(CommandBufferID p_cmd_
 	ERR_FAIL_COND(!p_cmd_buffer.id);
 	ERR_FAIL_COND(!p_src_texture.id);
 	ERR_FAIL_COND(!p_dst_texture.id);
+	ERR_FAIL_COND_MSG(reinterpret_cast<const Texture *>(uintptr_t(p_src_texture.id))->wgpu_format == WGPUTextureFormat_Depth24PlusStencil8, "WebGPU: D24S8 textures cannot be copied on this device.");
+	ERR_FAIL_COND_MSG(reinterpret_cast<const Texture *>(uintptr_t(p_dst_texture.id))->wgpu_format == WGPUTextureFormat_Depth24PlusStencil8, "WebGPU: D24S8 textures cannot be copied on this device.");
 	WebGPUCommandList *cmd_list = reinterpret_cast<WebGPUCommandList *>(uintptr_t(p_cmd_buffer.id));
 	WebGPUCommandList::Cmd cmd;
 	cmd.type = WebGPUCommandList::CmdType::RESOLVE_TEXTURE;
@@ -5728,6 +5754,7 @@ void RenderingDeviceDriverWebGPU::command_copy_buffer_to_texture(CommandBufferID
 	ERR_FAIL_COND(!p_cmd_buffer.id);
 	ERR_FAIL_COND(!p_src_buffer.id);
 	ERR_FAIL_COND(!p_dst_texture.id);
+	ERR_FAIL_COND_MSG(reinterpret_cast<const Texture *>(uintptr_t(p_dst_texture.id))->wgpu_format == WGPUTextureFormat_Depth24PlusStencil8, "WebGPU: D24S8 textures cannot be copied on this device.");
 	if (p_regions.size() == 0) {
 		return;
 	}
@@ -5745,6 +5772,7 @@ void RenderingDeviceDriverWebGPU::command_copy_texture_to_buffer(CommandBufferID
 	ERR_FAIL_COND(!p_cmd_buffer.id);
 	ERR_FAIL_COND(!p_src_texture.id);
 	ERR_FAIL_COND(!p_dst_buffer.id);
+	ERR_FAIL_COND_MSG(reinterpret_cast<const Texture *>(uintptr_t(p_src_texture.id))->wgpu_format == WGPUTextureFormat_Depth24PlusStencil8, "WebGPU: D24S8 textures cannot be copied on this device.");
 	if (p_regions.size() == 0) {
 		return;
 	}

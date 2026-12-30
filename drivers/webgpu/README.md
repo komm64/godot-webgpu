@@ -462,8 +462,10 @@ The table groups related files by their role relative to `4.8-stable`.
   shared formats support reads through RD's copy fallback. Writes through
   that copy do not update the owner. `buffer_set_texel_format()` stores the
   format but shader translation rejects texel and image buffer uniforms.
-- **Formats.** D24S8 is unavailable because WebGPU does not guarantee 24-bit
-  depth. D32S8 needs device support. Buffer uploads to 32-bit float depth
+- **Formats.** D32S8 needs device support. Only without it, D24S8 is offered as
+  `depth24plus-stencil8`, for sampling and depth-stencil attachments. Its depth
+  encoding is up to the browser, so uploads, copies, resolves, readback and
+  imports with copy usages are refused. Buffer uploads to 32-bit float depth
   are skipped. Normalised 16-bit render targets and storage images are stored
   as half floats, so results are rounded to 11 bits. Conversion and
   depth-stencil copy restrictions are in section 4. Compressed 3D textures need
