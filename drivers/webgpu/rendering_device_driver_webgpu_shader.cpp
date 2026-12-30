@@ -123,10 +123,6 @@ static void _bitset_set(LocalVector<uint64_t> &r_bits, uint32_t p_bit) {
 	r_bits[p_bit >> 6] |= 1ULL << (p_bit & 63);
 }
 
-static bool _bitset_test(const LocalVector<uint64_t> &p_bits, uint32_t p_bit) {
-	return (p_bit >> 6) < p_bits.size() && ((p_bits[p_bit >> 6] >> (p_bit & 63)) & 1) != 0;
-}
-
 static bool _resource_keys_equal(const LocalVector<uint64_t> &p_a, const LocalVector<uint64_t> &p_b) {
 	if (p_a.size() != p_b.size()) {
 		return false;
