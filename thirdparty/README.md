@@ -1204,6 +1204,8 @@ Patches:
   blocks as logical values and assemble vectors spanning more than one raw vec4.
 - `0031-workgroup-inputs-as-parameters.patch` (Godot-specific): pass `gl_WorkGroupID` and `gl_NumWorkGroups`
   to the entry point function as parameters, so that branches on them may guard barriers.
+- `0032-analyze-variable-scope-once.patch` (Godot-specific): analyze the variable scopes of a function only once,
+  so that a repeated `compile()` does not declare its loop variables and hoisted temporaries twice.
 
 
 ## spirv-headers

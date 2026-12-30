@@ -26,6 +26,7 @@ const fixtures = [
 	{ name: "vec3_ubo", host: v3, expected: v3, push: false },
 	{ name: "vec4_ubo", host: v4, expected: v4, push: false },
 	{ name: "vec4_push", host: v4, expected: v4, push: true },
+	{ name: "nested_loops", host: floats.slice(0, 8), expected: floats.slice(0, 8), push: false },
 	{ name: "raw_std430", host: raw, expected: raw, push: true },
 	{
 		name: "native",
