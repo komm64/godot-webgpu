@@ -84,6 +84,7 @@ struct RenderingDeviceDriverWebGPU {
 		struct StorageTexture {
 			uint32_t group, uniform, binding, count;
 			DataFormat format;
+			bool read_write;
 		};
 		std::string name;
 		Source source;
@@ -117,6 +118,7 @@ struct RenderingDeviceDriverWebGPU {
 	int variants_created = 0;
 	DataFormat variant_format = FORMAT_A;
 
+	bool _storage_access_native(int p_format, bool p_read_write) const { return p_format != FORMAT_C || !p_read_write; }
 	int _format_to_wgpu(DataFormat p_format) const { return int(p_format); }
 	Shader *_shader_create_storage_variant(const Shader *, VectorView<DataFormat> p_formats) {
 		variants_created++;
@@ -140,11 +142,11 @@ static void check(const char *p_name, bool p_passed) {
 }
 
 // The shader declares format A. p_expected is the format of the pipeline, or '!' for an error.
-static void check_formats(const char *p_name, const std::string &p_bound, const std::vector<uint32_t> &p_omitted, char p_expected) {
+static void check_formats(const char *p_name, const std::string &p_bound, const std::vector<uint32_t> &p_omitted, char p_expected, bool p_read_write = false) {
 	const uint32_t binding = 62; // The array crosses a word of the bitset.
 	Driver driver;
 	Driver::Shader shader;
-	shader.storage_textures.push_back({ 1, 0, binding, uint32_t(p_bound.size()), Driver::FORMAT_A });
+	shader.storage_textures.push_back({ 1, 0, binding, uint32_t(p_bound.size()), Driver::FORMAT_A, p_read_write });
 	shader.omitted_bindings.resize(2);
 	for (uint32_t i = 0; i < p_bound.size(); i++) {
 		_bitset_set(shader.omitted_bindings[0], binding + i); // Another group doesn't matter.
@@ -186,6 +188,10 @@ static void check_formats(const char *p_name, const std::string &p_bound, const 
 }
 
 int main() {
+	check_formats("write-only format", "C", {}, 'C');
+	check_formats("unsupported read-write format", "C", {}, '!', true);
+	check_formats("supported read-write format", "B", {}, 'B', true);
+	check_formats("omitted unsupported format", "CB", { 0 }, 'B', true);
 	check_formats("declared format", "AAA", {}, 'A');
 	check_formats("one other format", "BBB", {}, 'B');
 	check_formats("single image", "B", {}, 'B');

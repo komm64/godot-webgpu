@@ -330,6 +330,7 @@ private:
 			uint32_t binding = 0;
 			uint32_t count = 0;
 			DataFormat format = DATA_FORMAT_MAX;
+			WGPUStorageTextureAccess access = WGPUStorageTextureAccess_WriteOnly;
 		};
 		LocalVector<StorageTexture> storage_textures;
 		bool push_constant_dynamic_offset = false;
