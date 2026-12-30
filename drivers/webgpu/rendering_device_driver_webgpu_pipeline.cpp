@@ -1198,6 +1198,9 @@ RenderingDeviceDriverWebGPU::Pipeline *RenderingDeviceDriverWebGPU::_compute_pip
 				ERR_FAIL_COND_V_MSG(texture->view_format != first_used->view_format, nullptr, vformat("WebGPU: shader '%s' set %d binding %d is an array of storage images of different formats.", shader->name, st.group, st.binding));
 			}
 			if (first_used && _format_to_wgpu(first_used->view_format) != _format_to_wgpu(st.format)) {
+				// A format substitution keeps the WGSL storage texture and its access mode.
+				// It cannot switch the declaration to a buffer like the initial translation can.
+				ERR_FAIL_COND_V_MSG(!_storage_access_native(_format_to_wgpu(first_used->view_format), st.access), nullptr, vformat("WebGPU: shader '%s' set %d binding %d requires storage access unsupported by format %s.", shader->name, st.group, st.binding, FORMAT_NAMES[first_used->view_format]));
 				formats[i] = first_used->view_format;
 				is_declared = false;
 			}

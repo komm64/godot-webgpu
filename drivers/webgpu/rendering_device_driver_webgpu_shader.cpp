@@ -636,7 +636,7 @@ bool RenderingDeviceDriverWebGPU::_shader_create_layouts(Shader *p_shader) {
 						push_or_omit(set_idx, entry);
 					}
 					if (p_shader->is_compute && is_used && !as_sampled && !as_buffer) {
-						p_shader->storage_textures.push_back({ set_idx, uint32_t(u_idx), ud.wgpu_binding, count, DataFormat(ud.storage_format) });
+						p_shader->storage_textures.push_back({ set_idx, uint32_t(u_idx), ud.wgpu_binding, count, DataFormat(ud.storage_format), _storage_access_to_wgpu(WebGPUStorageAccess(ud.storage_access)) });
 					}
 				} break;
 
