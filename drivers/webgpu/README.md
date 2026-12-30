@@ -449,7 +449,7 @@ The table groups related files by their role relative to `4.8-stable`.
 | `rendering_device_driver_d3d12.cpp` | Report the vertex buffer limit |
 | `web_callback.h`, `webrtc_peer_connection_js.cpp`, `webxr_interface_js.cpp` | Defer events that arrive during a GPU wait |
 | `thirdparty/README.md`, `COPYRIGHT.txt` | Translator provenance and licence |
-| `misc/scripts/webgpu/` | Adapter report, binding audit and JSPI probe |
+| `misc/scripts/webgpu/` | Adapter report, binding audit, JSPI probe and texture bias test |
 | `.github/workflows/`, `.github/scripts/webgpu_release.py` | Builds and releases |
 
 ## 10. Known limitations
