@@ -799,6 +799,63 @@ void RenderForwardMobile::_setup_lightmaps(const RenderDataRD *p_render_data, co
 	}
 }
 
+static Rect2i _get_directional_shadow_split_rect(RID p_light, int p_pass) {
+	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+
+	RID base = light_storage->light_instance_get_base_light(p_light);
+	Rect2i atlas_rect = light_storage->light_instance_get_directional_rect(p_light);
+
+	if (light_storage->light_directional_get_shadow_mode(base) == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS) {
+		atlas_rect.size.width /= 2;
+		atlas_rect.size.height /= 2;
+
+		if (p_pass == 1) {
+			atlas_rect.position.x += atlas_rect.size.width;
+		} else if (p_pass == 2) {
+			atlas_rect.position.y += atlas_rect.size.height;
+		} else if (p_pass == 3) {
+			atlas_rect.position += atlas_rect.size;
+		}
+	} else if (light_storage->light_directional_get_shadow_mode(base) == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_2_SPLITS) {
+		atlas_rect.size.height /= 2;
+
+		if (p_pass == 0) {
+		} else {
+			atlas_rect.position.y += atlas_rect.size.height;
+		}
+	}
+
+	return atlas_rect;
+}
+
+void RenderForwardMobile::_setup_directional_shadow_rects(const RenderDataRD *p_render_data) {
+	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+
+	for (int i = 0; i < p_render_data->render_shadow_count; i++) {
+		RID li = p_render_data->render_shadows[i].light;
+		ERR_CONTINUE(!light_storage->owns_light_instance(li));
+
+		if (light_storage->light_get_type(light_storage->light_instance_get_base_light(li)) != RSE::LIGHT_DIRECTIONAL) {
+			continue;
+		}
+
+		//set pssm stuff
+		uint64_t last_scene_shadow_pass = light_storage->light_instance_get_shadow_pass(li);
+		if (last_scene_shadow_pass != get_scene_pass()) {
+			light_storage->light_instance_set_directional_rect(li, light_storage->get_directional_shadow_rect());
+			light_storage->directional_shadow_increase_current_light();
+			light_storage->light_instance_set_shadow_pass(li, get_scene_pass());
+		}
+
+		int pass = p_render_data->render_shadows[i].pass;
+		float directional_shadow_size = light_storage->directional_shadow_get_size();
+		Rect2 atlas_rect_norm = _get_directional_shadow_split_rect(li, pass);
+		atlas_rect_norm.position /= directional_shadow_size;
+		atlas_rect_norm.size /= directional_shadow_size;
+		light_storage->light_instance_set_directional_shadow_atlas_rect(li, pass, atlas_rect_norm);
+	}
+}
+
 void RenderForwardMobile::_pre_opaque_render(RenderDataRD *p_render_data) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 
@@ -955,6 +1012,9 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		//do not render reflections when rendering a reflection probe
 		light_storage->update_reflection_probe_buffer(p_render_data, *p_render_data->reflection_probes, p_render_data->scene_data->cam_transform.affine_inverse(), p_render_data->environment);
 	}
+
+	// The light buffer stores the directional shadow atlas rects, so they must be up to date before it is filled.
+	_setup_directional_shadow_rects(p_render_data);
 
 	// Update light and decal buffer first so we know what lights and decals are safe to pair with.
 	uint32_t directional_light_count = 0;
@@ -1469,45 +1529,11 @@ void RenderForwardMobile::_render_shadow_pass(RID p_light, RID p_shadow_atlas, i
 	Transform3D light_transform;
 
 	if (light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL) {
-		//set pssm stuff
-		uint64_t last_scene_shadow_pass = light_storage->light_instance_get_shadow_pass(p_light);
-		if (last_scene_shadow_pass != get_scene_pass()) {
-			light_storage->light_instance_set_directional_rect(p_light, light_storage->get_directional_shadow_rect());
-			light_storage->directional_shadow_increase_current_light();
-			light_storage->light_instance_set_shadow_pass(p_light, get_scene_pass());
-		}
-
 		use_pancake = light_storage->light_get_param(base, RSE::LIGHT_PARAM_SHADOW_PANCAKE_SIZE) > 0;
 		light_projection = light_storage->light_instance_get_shadow_camera(p_light, p_pass);
 		light_transform = light_storage->light_instance_get_shadow_transform(p_light, p_pass);
 
-		atlas_rect = light_storage->light_instance_get_directional_rect(p_light);
-
-		if (light_storage->light_directional_get_shadow_mode(base) == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS) {
-			atlas_rect.size.width /= 2;
-			atlas_rect.size.height /= 2;
-
-			if (p_pass == 1) {
-				atlas_rect.position.x += atlas_rect.size.width;
-			} else if (p_pass == 2) {
-				atlas_rect.position.y += atlas_rect.size.height;
-			} else if (p_pass == 3) {
-				atlas_rect.position += atlas_rect.size;
-			}
-		} else if (light_storage->light_directional_get_shadow_mode(base) == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_2_SPLITS) {
-			atlas_rect.size.height /= 2;
-
-			if (p_pass == 0) {
-			} else {
-				atlas_rect.position.y += atlas_rect.size.height;
-			}
-		}
-
-		float directional_shadow_size = light_storage->directional_shadow_get_size();
-		Rect2 atlas_rect_norm = atlas_rect;
-		atlas_rect_norm.position /= directional_shadow_size;
-		atlas_rect_norm.size /= directional_shadow_size;
-		light_storage->light_instance_set_directional_shadow_atlas_rect(p_light, p_pass, atlas_rect_norm);
+		atlas_rect = _get_directional_shadow_split_rect(p_light, p_pass);
 
 		zfar = RSG::light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
 
