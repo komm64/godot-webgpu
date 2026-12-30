@@ -847,6 +847,7 @@ private:
 		WGPURenderPipeline pipeline = nullptr;
 		LocalVector<WGPUTextureView> layer_targets;
 		LocalVector<WGPUBindGroup> layer_bind_groups;
+		uint64_t refresh_generation = 0;
 		bool dirty = true;
 	};
 	LocalVector<SampledCopy *> sampled_copies;

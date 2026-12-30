@@ -1258,7 +1258,13 @@ void RenderingDeviceDriverWebGPU::_request_sampled_copies(const Pipeline *p_pipe
 				continue;
 			}
 			SampledCopy *copy = _sampled_copy_get(binding.texture, _binding_uses_filterable_float_copy(shader, g, binding.binding, binding.texture));
-			if (copy && copy->dirty) {
+			if (!copy) {
+				continue;
+			}
+			// External producers can write between submissions without notifying RD.
+			const Texture *owner = copy->source->owner ? copy->source->owner : copy->source;
+			if (copy->dirty || (owner->is_external && copy->refresh_generation != submitted_generation + 1)) {
+				copy->refresh_generation = submitted_generation + 1;
 				copy->dirty = false;
 				pending_sampled_copies.push_back(copy);
 			}
