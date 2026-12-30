@@ -272,12 +272,16 @@ test('does not compile what the engine requested first', async () => {
 
 test('a failed compile falls back to the request of the engine', async (t) => {
 	muteWarnings(t);
-	const pack = await recordPack((device) => [['createComputePipeline', compute(device, 'a')]]);
-	const { device, stats } = await startReplay(pack);
+	const pack = await recordPack((device) => [
+		['createComputePipeline', compute(device, 'a')],
+		['createComputePipeline', compute(device, 'b')],
+	]);
+	const { device, stats } = await startReplay(pack, { cores: 1 });
 	const descriptor = compute(device, 'a', { label: 'mine' });
 	const request = device.createComputePipelineAsync(descriptor);
 	device.of('async')[0].reject(new Error('internal'));
 	await tick();
+	assert.equal(device.of('async').length, 2);
 	const retry = device.of('async')[1];
 	assert.equal(retry.descriptor.layout, descriptor.layout);
 	assert.equal(retry.descriptor.compute.module, descriptor.compute.module);
@@ -285,6 +289,7 @@ test('a failed compile falls back to the request of the engine', async (t) => {
 	retry.resolve();
 	assert.equal(await request, retry.object);
 	assert.equal(stats.failed, 1);
+	assert.equal(device.of('async').length, 3);
 });
 
 test('ignores missing, broken and stale packs', async (t) => {

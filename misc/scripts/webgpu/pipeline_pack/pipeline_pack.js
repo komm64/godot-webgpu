@@ -374,13 +374,15 @@
 				if (descriptor.label !== undefined) {
 					own.label = descriptor.label;
 				}
-				return job.promise.then((pipeline) => {
+				const request = job.promise.then((pipeline) => {
 					this.stats.reused++;
 					return pipeline;
 				}, () => {
 					this.stats.missed++;
 					return create(own);
 				});
+				// Reserve capacity before rejection handlers can start another compile.
+				return job.pipeline ? request : this.track(entry.program, request);
 			}
 			this.stats.missed++;
 			if (!entry) {
